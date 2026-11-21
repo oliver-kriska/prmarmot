@@ -24,10 +24,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use chrono::Utc;
-use prmarmot_core::board::{
-    carry_forward_conflicts, fetch_tracked, resolve_pull_request_id, Mode, TrackedFetch,
-    TrackedPrStatus,
-};
+use prmarmot_core::board::{carry_forward_conflicts, Mode, TrackedFetch, TrackedPrStatus};
 use prmarmot_core::github::GhError;
 use prmarmot_local::config;
 use prmarmot_local::session::Session;
@@ -211,7 +208,7 @@ fn run_view(args: ViewArgs) -> ExitCode {
     );
     let now = Utc::now().timestamp();
     let fetched = view::fetch(
-        session.transport(),
+        session.provider(),
         args.mode,
         &setup.scope,
         &login,
@@ -292,7 +289,7 @@ fn run_watch(args: WatchArgs) -> ExitCode {
         EventFormat::Text => watch::Output::Text(Paint::new(term::color_enabled(args.no_color))),
     };
     let watch_session = watch::Session {
-        transport: session.transport(),
+        transport: session.provider_arc(),
         host: setup.auth.host.clone(),
         viewer: login,
         // A followed PR is classified as in Involving me, whatever the mode word.
@@ -330,11 +327,11 @@ fn run_pr(args: PrArgs) -> ExitCode {
         Ok(resolved) => resolved,
         Err(error) => return fail(&error),
     };
-    let transport = session.transport();
+    let transport = session.provider();
     // A PR GitHub doesn't return still gets its document (status
     // inaccessible, pr null), so a `--json` reader sees why; the exit is 1.
-    let mut fetched = match resolve_pull_request_id(transport, &args.pr.repo, args.pr.number) {
-        Ok(id) => match fetch_tracked(transport, &[id], &login, &setup.board) {
+    let mut fetched = match transport.resolve_pr(&args.pr.repo, args.pr.number) {
+        Ok(id) => match transport.fetch_tracked(&[id], &login, &setup.board) {
             Ok(fetched) => fetched,
             Err(error) => return fail(&error),
         },
@@ -402,8 +399,8 @@ fn run_report(args: ReportArgs) -> ExitCode {
     setup.board.authored_only = true;
     let now = Utc::now();
     let since = args.since.resolve(now);
-    let transport = session.transport();
-    let report = match prmarmot_core::report::fetch_report(transport, &setup.scope, &login, since) {
+    let transport = session.provider();
+    let report = match transport.fetch_report(&setup.scope, &login, since) {
         Ok(report) => report,
         Err(error) => return fail(&error),
     };

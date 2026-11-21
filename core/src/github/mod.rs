@@ -7,6 +7,7 @@ pub mod device_flow;
 pub mod gh_cli;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod provider;
 pub mod query;
 pub mod rate_limit;
 pub mod response;

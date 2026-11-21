@@ -20,11 +20,13 @@
 
 use std::sync::Arc;
 
+use prmarmot_core::github::provider::GithubProvider;
 use prmarmot_core::github::response::{classify, form_encode, graphql_body, ResponseMeta};
 use prmarmot_core::github::{
     graphql_url, rest_url, AuthTransport as CoreAuthTransport, GhError,
     GithubTransport as CoreTransport, RestTransport as CoreRestTransport,
 };
+use prmarmot_core::provider::Provider;
 use serde_json::Value;
 
 use crate::error::FfiError;
@@ -194,7 +196,8 @@ fn ask<Req, M>(
 }
 
 /// The `prmarmot-core` transport the worker thread sees. Every call blocks
-/// until [`run`]'s loop has been round the foreign transport and back.
+/// until [`run_wire`]'s loop has been round the foreign transport and back.
+#[derive(Clone)]
 struct Bridged {
     calls: async_channel::Sender<Wire>,
     url: String,
@@ -243,6 +246,11 @@ impl CoreRestTransport for Bridged {
 }
 
 impl Bridged {
+    fn provider(&self) -> GithubProvider {
+        let wire = Arc::new(self.clone());
+        GithubProvider::new(wire.clone(), Some(wire))
+    }
+
     /// Pass a fetch's progress to the loop. A loop that has gone (the task
     /// was cancelled) drops it; the next request then fails the fetch.
     fn report(&self, event: prmarmot_core::board::FetchProgress) {
@@ -277,6 +285,7 @@ impl CoreAuthTransport for BridgedAuth {
 /// `fetch_more_board_scoped`, `fetch_tracked` — unchanged and still blocking.
 /// It runs on its own thread for the length of one fetch. Each of those makes
 /// exactly one request today, but nothing here assumes that.
+#[cfg(test)]
 pub(crate) async fn run<T, F>(
     transport: Arc<dyn GithubTransport>,
     tokens: Arc<dyn TokenSource>,
@@ -313,7 +322,7 @@ pub(crate) async fn run_with_progress<T, F, P>(
 ) -> Result<T, FfiError>
 where
     F: FnOnce(
-            &dyn CoreTransport,
+            &dyn Provider,
             &mut dyn FnMut(prmarmot_core::board::FetchProgress),
         ) -> Result<T, GhError>
         + Send
@@ -328,16 +337,16 @@ where
         user_agent,
         move |wire| {
             let mut report = |event| wire.report(event);
-            work(wire, &mut report)
+            work(&wire.provider(), &mut report)
         },
         on_progress,
     )
     .await
 }
 
-/// The same, for the one operation that talks REST: walking `user/repos` to
-/// fill the repository picker.
-pub(crate) async fn run_rest<T, F>(
+/// One semantic operation. The foreign protocol stays unchanged: GitHub's
+/// provider chooses GraphQL or REST and the bridge only sends it.
+pub(crate) async fn run_provider<T, F>(
     transport: Arc<dyn GithubTransport>,
     tokens: Arc<dyn TokenSource>,
     host: &str,
@@ -345,7 +354,7 @@ pub(crate) async fn run_rest<T, F>(
     work: F,
 ) -> Result<T, FfiError>
 where
-    F: FnOnce(&dyn CoreRestTransport) -> Result<T, GhError> + Send + 'static,
+    F: FnOnce(&dyn Provider) -> Result<T, GhError> + Send + 'static,
     T: Send + 'static,
 {
     run_wire(
@@ -353,7 +362,7 @@ where
         tokens,
         host,
         user_agent,
-        move |wire| work(wire),
+        move |wire| work(&wire.provider()),
         |_| {},
     )
     .await

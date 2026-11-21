@@ -7,12 +7,13 @@
 
 use std::sync::Arc;
 
-use prmarmot_core::github::gh_cli::{self, GhCliTransport, RepoDiscovery};
+use prmarmot_core::github::gh_cli::{self, RepoDiscovery};
 use prmarmot_core::github::http::HttpTransport;
+use prmarmot_core::github::provider::GithubProvider;
 use prmarmot_core::github::{
-    normalize_host, viewer_login, AuthTransport, GhError, GithubTransport, RestTransport,
-    StaticToken, TokenSource,
+    normalize_host, AuthTransport, GhError, GithubTransport, StaticToken, TokenSource,
 };
+use prmarmot_core::provider::Provider;
 
 use crate::auth::{token_store, StoredTokenSource, TokenKind, TokenStore};
 use crate::config::{AuthMode, AuthSettings};
@@ -46,8 +47,7 @@ impl Connection {
 
 /// A ready-to-use GitHub connection.
 pub struct Session {
-    transport: Arc<dyn GithubTransport>,
-    rest: Option<Arc<HttpTransport>>,
+    provider: Arc<dyn Provider>,
     pub connection: Connection,
     pub host: String,
     /// The login remembered at sign-in, when there is one; `login()` falls
@@ -60,23 +60,20 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn transport(&self) -> &dyn GithubTransport {
-        self.transport.as_ref()
+    pub fn provider(&self) -> &dyn Provider {
+        self.provider.as_ref()
     }
 
-    /// The same transport as an `Arc`, for front ends that keep it alive
+    /// The same provider as an `Arc`, for front ends that keep it alive
     /// across refreshes (the desktop app's `AppState`).
-    pub fn transport_arc(&self) -> Arc<dyn GithubTransport> {
-        self.transport.clone()
+    pub fn provider_arc(&self) -> Arc<dyn Provider> {
+        self.provider.clone()
     }
 
     /// The signed-in account. The `gh` path keeps using `gh api user` so it
     /// spends REST budget rather than a GraphQL point, exactly as before.
     pub fn login(&self) -> Result<String, GhError> {
-        match self.connection {
-            Connection::GhCli => gh_cli::current_login(&self.host),
-            _ => viewer_login(self.transport()),
-        }
+        self.provider.viewer_login(false)
     }
 
     /// The signed-in account for a caller that runs once and exits (the CLI),
@@ -90,29 +87,13 @@ impl Session {
         if let Some(login) = &self.stored_login {
             return Ok(login.clone());
         }
-        match self.connection {
-            Connection::GhCli => gh_cli::current_login_cached(&self.host),
-            _ => viewer_login(self.transport()),
-        }
+        self.provider.viewer_login(true)
     }
 
     /// Every repository affiliation visible to this account, bounded exactly
     /// as the `gh` path bounds it.
     pub fn list_repos(&self) -> Result<RepoDiscovery, GhError> {
-        match &self.rest {
-            None => gh_cli::list_repos(&self.host),
-            Some(rest) => gh_cli::discover_repos_with(|page| {
-                rest.rest_get(
-                    "user/repos",
-                    &[
-                        ("affiliation", "owner,collaborator,organization_member"),
-                        ("per_page", "100"),
-                        ("sort", "pushed"),
-                        ("page", &page.to_string()),
-                    ],
-                )
-            }),
-        }
+        self.provider.discover_repos()
     }
 }
 
@@ -270,8 +251,7 @@ enum TokenNeed {
 
 fn gh_session(settings: &AuthSettings) -> Session {
     Session {
-        transport: Arc::new(GhCliTransport::for_host(&settings.host)),
-        rest: None,
+        provider: Arc::new(GithubProvider::for_cli(&settings.host)),
         connection: Connection::GhCli,
         host: settings.host.clone(),
         stored_login: None,
@@ -341,8 +321,7 @@ fn http_session(
     let transport =
         Arc::new(HttpTransport::new(&settings.host, source).with_user_agent(user_agent));
     Session {
-        transport: transport.clone(),
-        rest: Some(transport),
+        provider: Arc::new(GithubProvider::new(transport.clone(), Some(transport))),
         connection,
         host: settings.host.clone(),
         stored_login,

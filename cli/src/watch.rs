@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -12,13 +13,14 @@ use prmarmot_core::attention::{
     semantic_notice, NoticeKind, Observation, SnapshotNamespace, SnapshotStore,
 };
 use prmarmot_core::board::{
-    carry_forward_conflicts, fetch_tracked, fetch_tracked_status, resolve_pull_request_id,
-    BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, Mode, TrackedPrStatus,
+    carry_forward_conflicts, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, Mode,
+    TrackedPrStatus,
 };
 use prmarmot_core::github::rate_limit::{
     backoff_secs, rate_limited_wait_secs, should_back_off, RateLimitInfo, MIN_REFRESH_SECS,
 };
-use prmarmot_core::github::{GhError, GithubTransport};
+use prmarmot_core::github::GhError;
+use prmarmot_core::provider::Provider;
 use prmarmot_core::status::{paused_text, retrying_text, PauseReason};
 use prmarmot_local::attention_state::AttentionState;
 use serde_json::{json, Value};
@@ -630,8 +632,8 @@ pub enum Output {
     Json,
 }
 
-pub struct Session<'a> {
-    pub transport: &'a dyn GithubTransport,
+pub struct Session {
+    pub transport: Arc<dyn Provider>,
     pub host: String,
     pub viewer: String,
     pub mode: Mode,
@@ -707,7 +709,9 @@ fn resolve_removals(session: &Session, removed: &[Seen]) -> HashMap<String, Trac
         .take(MAX_RESOLVED_REMOVALS)
         .map(|seen| seen.id.clone())
         .collect();
-    fetch_tracked_status(session.transport, &ids)
+    session
+        .transport
+        .fetch_tracked_status(&ids)
         .map(|fetch| {
             fetch
                 .tracked
@@ -730,12 +734,10 @@ fn fetch_pull_request(
 ) -> Result<(BoardFetch, Option<Gone>), GhError> {
     // The row carries the viewer's own standing review (`my_review`), which
     // `--until approved` counts on someone else's PR.
-    let fetched = fetch_tracked(
-        session.transport,
-        &[id.to_owned()],
-        &session.viewer,
-        &session.board,
-    )?;
+    let fetched =
+        session
+            .transport
+            .fetch_tracked(&[id.to_owned()], &session.viewer, &session.board)?;
     let unknown = || Seen {
         id: id.to_owned(),
         repo: pr.repo.clone(),
@@ -826,7 +828,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
     );
     // `--pr`: resolve the node id once; each poll is then one small request.
     let followed = match &session.pr {
-        Some(pr) => match resolve_pull_request_id(session.transport, &pr.repo, pr.number) {
+        Some(pr) => match session.transport.resolve_pr(&pr.repo, pr.number) {
             Ok(id) => Some((pr, id)),
             Err(error) => return Stop::Failed(error),
         },
@@ -870,7 +872,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
         let fetched = match &followed {
             Some((pr, id)) => fetch_pull_request(&session, pr, id),
             None => view::fetch(
-                session.transport,
+                session.transport.as_ref(),
                 session.mode,
                 &session.scope,
                 &session.viewer,
@@ -1689,20 +1691,22 @@ mod tests {
 
     // ---- The poll loop, end to end against a scripted transport ----------------
 
+    use prmarmot_core::github::{provider::GithubProvider, GithubTransport};
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
     /// Canned GraphQL responses served in order; records every query sent.
+    #[derive(Clone)]
     struct Script {
-        responses: Mutex<VecDeque<Result<Value, GhError>>>,
-        queries: Mutex<Vec<String>>,
+        responses: Arc<Mutex<VecDeque<Result<Value, GhError>>>>,
+        queries: Arc<Mutex<Vec<String>>>,
     }
 
     impl Script {
         fn new(responses: Vec<Result<Value, GhError>>) -> Self {
             Self {
-                responses: Mutex::new(responses.into()),
-                queries: Mutex::new(Vec::new()),
+                responses: Arc::new(Mutex::new(responses.into())),
+                queries: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -1767,9 +1771,9 @@ mod tests {
         Ok(json!({"data": {"tracked": [node], "rateLimit": null}}))
     }
 
-    fn session(transport: &Script, pr: Option<PrRef>, max_events: Option<u64>) -> Session<'_> {
+    fn session(transport: &Script, pr: Option<PrRef>, max_events: Option<u64>) -> Session {
         Session {
-            transport,
+            transport: Arc::new(GithubProvider::new(Arc::new(transport.clone()), None)),
             // No attention state exists for this host, so none is read.
             host: "loop-test.invalid".into(),
             viewer: "me".into(),

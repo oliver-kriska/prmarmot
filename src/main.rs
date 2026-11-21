@@ -24,7 +24,7 @@ use gpui::{
     WindowKind, WindowOptions,
 };
 use prmarmot_core::board::{BoardConfig, BoardScope, Mode};
-use prmarmot_core::github::gh_cli::GhCliTransport;
+use prmarmot_core::github::provider::GithubProvider;
 use prmarmot_local::updates;
 
 use crate::app::RootView;
@@ -354,7 +354,7 @@ fn main() {
                         // Replaced by the connector's transport as soon as the
                         // first setup check resolves; until then `gh`, for the
                         // configured host.
-                        Arc::new(GhCliTransport::for_host(&auth.host)),
+                        Arc::new(GithubProvider::for_cli(&auth.host)),
                         Arc::new(ConfiguredConnector::new(auth)),
                         attention_preferences,
                     )

@@ -1,0 +1,114 @@
+//! Semantic reads for one signed-in account. Providers return board facts,
+//! not another forge's wire format. Scheduling, attention and rendering stay
+//! with the callers. Implementations are blocking and run off the UI thread.
+//!
+//! `GhError` remains the error vocabulary for compatibility with existing
+//! callers and the additive-only Swift boundary.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::board::{
+    BoardConfig, BoardFetch, BoardScope, FetchProgress, Mode, Tracked, TrackedFetch,
+};
+use crate::github::{gh_cli::RepoDiscovery, GhError};
+use crate::report::ReportFetch;
+use crate::search::RemoteFilter;
+
+/// Facts an API can supply, not whether a particular response contained them.
+/// Missing fields on old saved GitHub rows retain the historical behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    pub reviewer_requests: bool,
+    pub team_requests: bool,
+    pub mergeability: bool,
+    pub change_size: bool,
+    pub merge_queue: bool,
+    pub native_stacks: bool,
+    pub review_request_times: bool,
+    pub commits_since_review: bool,
+    pub all_repositories: bool,
+    pub reports: bool,
+}
+
+impl Capabilities {
+    pub const GITHUB: Self = Self {
+        reviewer_requests: true,
+        team_requests: true,
+        mergeability: true,
+        change_size: true,
+        merge_queue: true,
+        native_stacks: true,
+        review_request_times: true,
+        commits_since_review: true,
+        all_repositories: true,
+        reports: true,
+    };
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self::GITHUB
+    }
+}
+
+pub trait Provider: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+
+    /// `cached` allows the CLI's existing ten-minute `gh api user` cache.
+    /// A remembered login remains the session's responsibility.
+    fn viewer_login(&self, cached: bool) -> Result<String, GhError>;
+    fn discover_repos(&self) -> Result<RepoDiscovery, GhError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_view(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        small_pages: bool,
+    ) -> Result<BoardFetch, GhError>;
+
+    /// A window's complete fetch. Each provider owns its paging and retry
+    /// policy; this seam must not introduce extra GitHub requests.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_view_with_progress(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        small_pages: bool,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<BoardFetch, GhError>;
+
+    fn fetch_more(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        current: &BoardFetch,
+    ) -> Result<BoardFetch, GhError>;
+
+    fn fetch_tracked(
+        &self,
+        ids: &[String],
+        me: &str,
+        cfg: &BoardConfig,
+    ) -> Result<TrackedFetch, GhError>;
+    fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError>;
+    fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError>;
+    fn fetch_report(
+        &self,
+        scope: &BoardScope,
+        me: &str,
+        since: DateTime<Utc>,
+    ) -> Result<ReportFetch, GhError>;
+}

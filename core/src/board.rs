@@ -1358,6 +1358,14 @@ pub fn apply_turns(row: &mut BoardRow, turns: Turns, mode: Mode, me: &str, cfg: 
 }
 
 fn derive_row(pr: &RawPr, mode: Mode, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow {
+    let mut row = github_facts(pr, repo, me, cfg);
+    classify_row(&mut row, mode, me, cfg);
+    row.waiting_since = pickup_since(pr, &row, me);
+    row
+}
+
+/// GitHub wire fields become facts before the shared classifier sees them.
+fn github_facts(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow {
     let labels: Vec<String> = pr.labels.nodes.iter().map(|l| l.name.clone()).collect();
     let bug = labels.iter().any(|l| l == "bug");
     let unresolved = pr
@@ -1398,7 +1406,7 @@ fn derive_row(pr: &RawPr, mode: Mode, repo: &str, me: &str, cfg: &BoardConfig) -
     let url = pr.canonical_url(repo);
     let own = is_own_pr(pr, me);
 
-    let mut row = BoardRow {
+    BoardRow {
         id: pr_identity(pr, repo),
         repo: pr.repository_name(repo).to_owned(),
         updated_at: pr.updated_at.clone(),
@@ -1466,17 +1474,21 @@ fn derive_row(pr: &RawPr, mode: Mode, repo: &str, me: &str, cfg: &BoardConfig) -
         size: ChangeSize::from_counts(pr.additions, pr.deletions, pr.changed_files),
         checks: derive_checks(pr),
         note: String::new(),
-    };
+    }
+}
 
+/// Derive category and Note from facts, without interpreting a provider's
+/// response. Each provider supplies its own review and pickup evidence.
+pub(crate) fn classify_row(row: &mut BoardRow, mode: Mode, me: &str, cfg: &BoardConfig) {
     match mode {
         // All open rows come from `derive_all_open_row`, which asks for one of
         // the other two; asked directly, a row reads as its author's.
         Mode::Authored | Mode::AllOpen => {
-            row.review_state = others_review_state(&row);
-            classify_authored(&mut row, cfg);
+            row.review_state = others_review_state(row);
+            classify_authored(row, cfg);
         }
         Mode::Review => {
-            row.category = if pr.is_draft {
+            row.category = if row.draft {
                 Category::Draft
             } else if row
                 .my_review
@@ -1487,11 +1499,9 @@ fn derive_row(pr: &RawPr, mode: Mode, repo: &str, me: &str, cfg: &BoardConfig) -
             } else {
                 Category::Todo
             };
-            row.note = review_note(&row, me);
+            row.note = review_note(row, me);
         }
     }
-    row.waiting_since = pickup_since(pr, &row, me);
-    row
 }
 
 fn derive_review_row(

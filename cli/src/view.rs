@@ -5,14 +5,12 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use prmarmot_core::attention::{Observation, SnapshotNamespace};
-use prmarmot_core::board::{
-    fetch_more_board_scoped, fetch_view, BoardConfig, BoardFetch, BoardRow, BoardScope, Mode,
-    Tracked,
-};
+use prmarmot_core::board::{BoardConfig, BoardFetch, BoardRow, BoardScope, Mode, Tracked};
 use prmarmot_core::github::rate_limit::RateLimitInfo;
-use prmarmot_core::github::{GhError, GithubTransport};
+use prmarmot_core::github::GhError;
 use prmarmot_core::layout::{layout_ordered, LayoutItem, SectionOrder, Sort};
 use prmarmot_core::pickup::{is_stale, DEFAULT_STALE_AFTER_DAYS};
+use prmarmot_core::provider::Provider;
 use prmarmot_core::search::{
     local_only_terms, take_filter_chips, FilterChip, Qualifier, RemoteFilter, Search, StaleRule,
 };
@@ -257,7 +255,7 @@ pub fn all_open_needs_repository() -> String {
 /// fetch's `pagination.small_pages()` for a caller that polls (false once).
 #[allow(clippy::too_many_arguments)]
 pub fn fetch(
-    transport: &dyn GithubTransport,
+    transport: &dyn Provider,
     mode: Mode,
     scope: &BoardScope,
     viewer: &str,
@@ -266,8 +264,7 @@ pub fn fetch(
     pages: u8,
     small_pages: bool,
 ) -> Result<BoardFetch, GhError> {
-    let mut board = fetch_view(
-        transport,
+    let mut board = transport.fetch_view(
         mode,
         scope,
         viewer,
@@ -280,7 +277,7 @@ pub fn fetch(
         if !board.pagination.can_load_more(mode) {
             break;
         }
-        board = fetch_more_board_scoped(transport, mode, scope, viewer, config, &board)?;
+        board = transport.fetch_more(mode, scope, viewer, config, &board)?;
     }
     Ok(board)
 }

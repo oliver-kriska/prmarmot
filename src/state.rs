@@ -13,14 +13,14 @@ use prmarmot_core::attention::{
     ObservationKind, SnapshotNamespace, MAX_SNAPSHOTS,
 };
 use prmarmot_core::board::{
-    carry_forward_conflicts, fetch_more_board_scoped, fetch_view_with_progress, BoardConfig,
-    BoardFetch, BoardPagination, BoardRow, BoardScope, FetchProgress, FetchStep, Mode, Tracked,
-    TrackedPr, TrackedPrStatus,
+    carry_forward_conflicts, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope,
+    FetchProgress, FetchStep, Mode, Tracked, TrackedPr, TrackedPrStatus,
 };
 use prmarmot_core::github::access::AccessGaps;
 use prmarmot_core::github::gh_cli::RepoDiscovery;
 use prmarmot_core::github::rate_limit::{rate_limited_wait_secs, RateLimitInfo};
-use prmarmot_core::github::{GhError, GithubTransport};
+use prmarmot_core::github::GhError;
+use prmarmot_core::provider::Provider;
 use prmarmot_core::search::RemoteFilter;
 use prmarmot_core::status::{paused_text, retrying_text, PauseReason};
 use prmarmot_local::board_cache::{self, CachedBoard};
@@ -67,7 +67,7 @@ pub enum SetupStatus {
 /// One opened GitHub connection: which account, over which transport.
 pub struct Connection {
     pub login: String,
-    pub transport: Arc<dyn GithubTransport>,
+    pub transport: Arc<dyn Provider>,
     /// The host the attention state is namespaced by.
     pub host: String,
     /// Which sign-in `auto` settled on, for Settings to name.
@@ -161,7 +161,7 @@ impl Connector for ConfiguredConnector {
             && matches!(session::gh_login(&session.host), session::GhLogin::SignedIn);
         let connection = Connection {
             login,
-            transport: session.transport_arc(),
+            transport: session.provider_arc(),
             host: session.host.clone(),
             via: session.connection,
             token_reach_hint,
@@ -203,7 +203,7 @@ pub struct AppState {
     pub setup: SetupStatus,
     pub mode: Mode,
     pub config: BoardConfig,
-    pub transport: Arc<dyn GithubTransport>,
+    pub transport: Arc<dyn Provider>,
     connector: Arc<dyn Connector>,
     pub rows: Vec<BoardRow>,
     pub last_synced: Option<DateTime<Local>>,
@@ -464,7 +464,7 @@ impl AppState {
         scope: BoardScope,
         mode: Mode,
         config: BoardConfig,
-        transport: Arc<dyn GithubTransport>,
+        transport: Arc<dyn Provider>,
         connector: Arc<dyn Connector>,
         attention_preferences: AttentionPreferences,
     ) -> Self {
@@ -1299,8 +1299,7 @@ impl AppState {
                 let mut report = |event: FetchProgress| {
                     let _ = progress_tx.try_send(event);
                 };
-                fetch_view_with_progress(
-                    transport.as_ref(),
+                transport.fetch_view_with_progress(
                     mode,
                     &scope,
                     &me,
@@ -1625,16 +1624,7 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_executor()
-                .spawn(async move {
-                    fetch_more_board_scoped(
-                        transport.as_ref(),
-                        mode,
-                        &scope,
-                        &me,
-                        &config,
-                        &current,
-                    )
-                })
+                .spawn(async move { transport.fetch_more(mode, &scope, &me, &config, &current) })
                 .await;
             let _ = this.update(cx, |state, cx| {
                 let Some(slot) = state.slots.get_mut(&key) else {

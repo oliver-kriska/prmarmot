@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prmarmot_core::board as core_board;
-use prmarmot_core::github::{gh_cli, viewer_login};
+use prmarmot_core::provider::Provider;
 use prmarmot_core::search::RemoteFilter;
 
 use crate::error::FfiError;
@@ -154,7 +154,7 @@ impl BoardClient {
     /// The login GitHub says this token belongs to. Worth calling once after
     /// sign-in rather than trusting what the user typed.
     pub async fn viewer_login(&self) -> Result<String, FfiError> {
-        self.run(|core| viewer_login(core)).await
+        self.run(|core| core.viewer_login(false)).await
     }
 
     /// One complete board. `now_epoch` is Unix seconds and decides every
@@ -177,8 +177,7 @@ impl BoardClient {
         let flag = gave_up.clone();
         let fetched = self
             .run(move |core| {
-                core_board::fetch_view(
-                    core,
+                core.fetch_view(
                     core_mode,
                     &core_scope,
                     &viewer,
@@ -217,16 +216,7 @@ impl BoardClient {
             FfiError::invalid("load_more needs a board to continue; fetch one first")
         })?;
         let fetched = self
-            .run(move |core| {
-                core_board::fetch_more_board_scoped(
-                    core,
-                    core_mode,
-                    &core_scope,
-                    &viewer,
-                    &cfg,
-                    &current,
-                )
-            })
+            .run(move |core| core.fetch_more(core_mode, &core_scope, &viewer, &cfg, &current))
             .await?;
         self.remember(core_mode, &fetched, generation);
         board(mode, fetched, now_epoch, settings.stale_after_days)
@@ -332,26 +322,7 @@ impl BoardClient {
     /// walk bounded at ten pages of a hundred, exactly as the desktop bounds
     /// it, and deliberately not a GraphQL point.
     pub async fn discover_repos(&self) -> Result<RepoList, FfiError> {
-        let found = transport::run_rest(
-            self.transport.clone(),
-            self.tokens.clone(),
-            &self.config.host,
-            &self.config.user_agent,
-            move |rest| {
-                gh_cli::discover_repos_with(|page| {
-                    rest.rest_get(
-                        "user/repos",
-                        &[
-                            ("affiliation", "owner,collaborator,organization_member"),
-                            ("per_page", "100"),
-                            ("sort", "pushed"),
-                            ("page", &page.to_string()),
-                        ],
-                    )
-                })
-            },
-        )
-        .await?;
+        let found = self.run(|core| core.discover_repos()).await?;
         Ok(RepoList {
             repos: found.repos,
             truncated: found.truncated,
@@ -385,14 +356,10 @@ impl BoardClient {
 impl BoardClient {
     async fn run<T, F>(&self, work: F) -> Result<T, FfiError>
     where
-        F: FnOnce(
-                &dyn prmarmot_core::github::GithubTransport,
-            ) -> Result<T, prmarmot_core::github::GhError>
-            + Send
-            + 'static,
+        F: FnOnce(&dyn Provider) -> Result<T, prmarmot_core::github::GhError> + Send + 'static,
         T: Send + 'static,
     {
-        transport::run(
+        transport::run_provider(
             self.transport.clone(),
             self.tokens.clone(),
             &self.config.host,
@@ -450,8 +417,7 @@ impl BoardClient {
             &self.config.host,
             &self.config.user_agent,
             move |core, report| {
-                core_board::fetch_view_with_progress(
-                    core,
+                core.fetch_view_with_progress(
                     core_mode,
                     &scope,
                     &viewer,

@@ -19,6 +19,7 @@ pub mod github;
 pub mod layout;
 pub mod pickup;
 pub mod process;
+pub mod provider;
 pub mod report;
 pub mod search;
 pub mod share;
