@@ -45,7 +45,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// Published Pushin API, not yet verified against an account.
+    /// Published Pushin API, checked against an account on 2026-11-21:
+    /// rate-limit headers arrive on every successful response, not only 429.
     pub const PUSHIN: Self = Self {
         reviewer_requests: false,
         team_requests: false,
@@ -59,7 +60,7 @@ impl Capabilities {
         reports: false,
         embedded_details: false,
         conditional_requests: false,
-        success_rate_limit_headers: false,
+        success_rate_limit_headers: true,
         collaborator_repositories: false,
         assignees: false,
         bot_identity: false,

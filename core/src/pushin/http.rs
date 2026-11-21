@@ -1,5 +1,5 @@
-//! Spec-only Pushin REST transport. No OAuth or `gh` fallback. Tests and the
-//! developer mock use literal 127.0.0.1; never probe the hosted service.
+//! Pushin REST transport. No OAuth or `gh` fallback. Tests and the developer
+//! mock use literal 127.0.0.1; tests never probe the hosted service.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +61,7 @@ impl RestTransport for HttpTransport {
         // URLs. Refuse traversal and query injection even for custom callers.
         if path
             .split('/')
-            .any(|segment| !super::valid_segment(segment))
+            .any(|segment| !super::valid_path_segment(segment))
         {
             return Err(GhError::Network("Invalid Pushin API path".into()));
         }

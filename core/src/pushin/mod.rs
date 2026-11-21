@@ -1,6 +1,8 @@
-//! Experimental Pushin adapter, based only on the published 2026-11-21 API.
-//! No endpoint has been verified live. See `scripts/pushin-mock.md` for the
-//! development-only server and the assumptions awaiting early access.
+//! Experimental Pushin adapter, written from the published 2026-11-21 API and
+//! corrected by a live run against an account the same day: `head.sha` is
+//! null (CI is read by branch), rate-limit headers arrive on every success,
+//! and `Link` URLs name `pushin.eu/api/v1` (only their `rel` is read). See
+//! `scripts/pushin-mock.md` for the development-only server.
 
 #[cfg(feature = "http")]
 pub mod http;
@@ -40,9 +42,10 @@ pub const MAX_CACHE_ENTRIES: usize = 384;
 /// bounded separately by the HTTP transport.
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// The spec says new visible comments, replies and submitted reviews advance
-/// updated_at; comment edits do not. Thread resolution and workflow results
-/// are unspecified. Revalidate after three provider reads even when keys
-/// match; pending status is never cached.
+/// updated_at; comment edits do not. Live, a reply did and a workflow result
+/// did not; thread resolution is untested. Revalidate after three provider
+/// reads even when keys match; pending status is never cached, and status
+/// read by branch is never cached at all.
 pub const CACHE_FETCHES: u64 = 3;
 const MAX_ROW_REQUESTS: usize = MAX_DETAIL_PAGES * 2 + 1;
 
@@ -227,21 +230,27 @@ impl PushinProvider {
         let status = match pr.head.sha.as_deref().filter(|sha| valid_segment(sha)) {
             Some(sha) => {
                 let key = format!("repos/{repo}/commits/{sha}/status");
-                let status = match state.cached(&key, sha) {
-                    Some(Cached::Status(status)) if !status.pending() => status,
+                match state.cached(&key, sha) {
+                    Some(Cached::Status(status)) if !status.pending() => Some(status),
                     _ => {
-                        let response = self.get(state, &key, &[("per_page", "100")])?;
-                        let mut status: Status = decode(response.body)?;
-                        status.statuses.truncate(100);
-                        if !status.pending() {
+                        let status = self.status(state, &key)?;
+                        if let Some(status) = status.as_ref().filter(|s| !s.pending()) {
                             state.remember(key, sha.into(), Cached::Status(status.clone()));
                         }
                         status
                     }
-                };
-                Some(status)
+                }
             }
-            None => None,
+            // Live Pushin leaves `head.sha` null on every PR object
+            // (2026-11-21), but resolves a branch name here and returns its
+            // SHA. Asked every read, not cached: a workflow result does not
+            // move `updated_at` (measured), so no key we hold would notice it.
+            None => match pr.head.name.as_deref().and_then(ref_segment) {
+                Some(branch) => {
+                    self.status(state, &format!("repos/{repo}/commits/{branch}/status"))?
+                }
+                None => None,
+            },
         };
         Ok(Details {
             reviews,
@@ -250,6 +259,21 @@ impl PushinProvider {
             comments_capped,
             status,
         })
+    }
+
+    /// A missing commit or branch (deleted head, 404) or a token without
+    /// the status permission (the spec's 403) is "no CI" on that row, not a
+    /// failed board. A spent budget arrives as `RateLimited`, not 403.
+    fn status(&self, state: &mut State, path: &str) -> Result<Option<Status>, GhError> {
+        let response = match self.get(state, path, &[("per_page", "100")]) {
+            Err(GhError::Http {
+                status: 403 | 404, ..
+            }) => return Ok(None),
+            result => result?,
+        };
+        let mut status: Status = decode(response.body)?;
+        status.statuses.truncate(100);
+        Ok(Some(status))
     }
 
     fn notifications(&self, state: &mut State, repo: &str) -> Result<(Vec<String>, bool), GhError> {
@@ -671,6 +695,63 @@ fn has_next(response: &RestResponse) -> bool {
     })
 }
 
+/// A branch name as one path segment: every byte outside `[A-Za-z0-9._-]`
+/// percent-encoded, so `test/x` becomes `test%2Fx` (Pushin answers 404 to
+/// the unencoded slash). Names `git check-ref-format` refuses are not asked
+/// for.
+pub(crate) fn ref_segment(name: &str) -> Option<String> {
+    let refused = name.is_empty()
+        || name.len() > 255
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || name.contains("..")
+        || name.contains("@{")
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..");
+    (!refused).then(|| {
+        name.bytes()
+            .map(|c| match c {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => {
+                    char::from(c).to_string()
+                }
+                _ => format!("%{c:02X}"),
+            })
+            .collect()
+    })
+}
+
+/// A path segment the transport may send: a plain identifier, or exactly
+/// what `ref_segment` produces for some branch. The round trip refuses any
+/// other escape (`%2e%2e`, `%3F`, lower-case forms) a caller could smuggle.
+#[cfg(feature = "http")]
+pub(crate) fn valid_path_segment(value: &str) -> bool {
+    valid_segment(value)
+        || percent_decode(value)
+            .and_then(|name| ref_segment(&name))
+            .as_deref()
+            == Some(value)
+}
+
+#[cfg(feature = "http")]
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub(crate) fn valid_segment(value: &str) -> bool {
     !value.is_empty()
         && value != "."
@@ -714,4 +795,53 @@ fn parse_id(id: &str) -> Result<(&str, u64), GhError> {
 
 fn unsupported(message: &str) -> GhError {
     GhError::Network(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names_become_one_encoded_segment_or_none() {
+        assert_eq!(
+            ref_segment("test/readme-intro").as_deref(),
+            Some("test%2Freadme-intro")
+        );
+        assert_eq!(
+            ref_segment("feat/a+b@c").as_deref(),
+            Some("feat%2Fa%2Bb%40c")
+        );
+        assert_eq!(ref_segment("é").as_deref(), Some("%C3%A9"));
+        for refused in [
+            "", "a//b", "../x", "x/..", ".", "a\nb", "/x", "x/", "a?b", "a b", "a..b", "a@{1}",
+        ] {
+            assert_eq!(ref_segment(refused), None, "{refused:?}");
+        }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn only_canonical_branch_escapes_pass_the_transport_check() {
+        for ok in ["repos", "test%2Freadme-intro", "%C3%A9", "a.b_c-d"] {
+            assert!(valid_path_segment(ok), "{ok}");
+        }
+        for bad in [
+            "..",
+            "%2e%2e",
+            "%2E%2E",
+            "a%2fb",
+            "a%3Fb%3D1",
+            "a?b",
+            "%",
+            "%2",
+            "%ZZ",
+            "a%2F%2Fb",
+            "%2Fx",
+            "x%2F",
+            "%FF",
+            "a%2Db",
+        ] {
+            assert!(!valid_path_segment(bad), "{bad}");
+        }
+    }
 }

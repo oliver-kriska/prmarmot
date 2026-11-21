@@ -1,4 +1,6 @@
-//! Spec-shaped fixtures, not captured responses. No hosted service is used.
+//! Fixtures in the shape of live Pushin responses (2026-11-21: same keys,
+//! same nulls, `head.sha` null); every value is invented. No hosted service
+//! is used.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +28,7 @@ struct Data {
     pages: BTreeMap<usize, Vec<Value>>,
     responses: BTreeMap<String, Value>,
     more: BTreeSet<String>,
+    missing: BTreeSet<String>,
     rate_headers: bool,
     error: Option<GhError>,
     calls: Vec<(String, Vec<(String, String)>)>,
@@ -41,6 +44,7 @@ impl Fake {
             fixture,
             responses: BTreeMap::new(),
             more: BTreeSet::new(),
+            missing: BTreeSet::new(),
             rate_headers: true,
             error: None,
             calls: Vec::new(),
@@ -83,6 +87,12 @@ impl RestTransport for Fake {
         if let Some(error) = &data.error {
             return Err(error.clone());
         }
+        if data.missing.contains(path) {
+            return Err(GhError::Http {
+                status: 404,
+                message: "not found".into(),
+            });
+        }
         let page = query
             .iter()
             .find(|(key, _)| *key == "page")
@@ -108,6 +118,7 @@ impl RestTransport for Fake {
         } else {
             panic!("unexpected request {path}");
         };
+        // Live Pushin sends these five on every successful response.
         let mut headers = vec![
             ("X-RateLimit-Limit".into(), "5000".into()),
             (
@@ -115,16 +126,31 @@ impl RestTransport for Fake {
                 (5000 - data.calls.len()).to_string(),
             ),
             ("X-RateLimit-Reset".into(), "2000000000".into()),
+            ("X-RateLimit-Used".into(), data.calls.len().to_string()),
+            ("X-RateLimit-Resource".into(), "core".into()),
         ];
         if !data.rate_headers {
             headers.clear();
         }
+        // Live `Link` URLs name `pushin.eu/api/v1`, not the API host the
+        // transport talks to, and the last page carries only `prev`. The
+        // provider reads the relation and pages its own path; a URL is never
+        // followed, so a foreign host here would be harmless too.
+        let mut links = Vec::new();
         if data.more.contains(path) || (path == PULLS && data.pages.contains_key(&(page + 1))) {
-            // This deliberately isn't an approved host. It must never be followed.
-            headers.push((
-                "Link".into(),
-                "<https://elsewhere.invalid/stolen>; rel=\"next\"".into(),
+            links.push(format!(
+                "<https://pushin.eu/api/v1/{path}?page={}&per_page=30>; rel=\"next\"",
+                page + 1
             ));
+        }
+        if page > 1 {
+            links.push(format!(
+                "<https://pushin.eu/api/v1/{path}?page={}&per_page=30>; rel=\"prev\"",
+                page - 1
+            ));
+        }
+        if !links.is_empty() {
+            headers.push(("Link".into(), links.join(", ")));
         }
         Ok(RestResponse { body, headers })
     }
@@ -184,7 +210,7 @@ fn approved_is_not_mergeable_and_missing_facts_are_not_blockers() {
         d.rate_headers = false;
     });
     let mut board = fetch(&provider, Mode::Authored).unwrap();
-    // Only 429 headers are documented. Never invent a budget or carry a
+    // Live responses carry the budget, but never invent one or carry a
     // previously observed balance into a response that doesn't supply one.
     assert!(board.rate.is_none());
     let row = board.rows.remove(0);
@@ -565,4 +591,211 @@ fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect
         "test"
     )
     .is_err());
+}
+
+#[test]
+fn ci_is_read_by_branch_while_head_sha_is_null_and_by_sha_when_pushin_sends_one() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        d.pages.get_mut(&1).unwrap()[0]["head"]["ref"] = json!("test/keep-board");
+        d.fixture["status"]["state"] = json!("failure");
+        d.fixture["status"]["statuses"][0]["state"] = json!("failure");
+    });
+    let provider = PushinProvider::new(fake.clone());
+    assert!(provider.capabilities().success_rate_limit_headers);
+    let encoded = "repos/demo-labs/atlas/commits/test%2Fkeep-board/status";
+    let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
+    assert_eq!(row.ci, Ci::Fail);
+    assert_eq!(row.failed_checks.len(), 1);
+    // The resolved commit comes from the status, not the PR object.
+    assert_eq!(
+        row.head_oid.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    fetch(&provider, Mode::Authored).unwrap();
+    // A workflow result does not move updated_at: the branch status is asked
+    // every read while reviews are served from the cache.
+    assert_eq!((fake.count(encoded), fake.count(REVIEWS)), (2, 1));
+
+    // No workflow ran: Pushin says "pending" with no statuses.
+    fake.edit(|d| d.fixture["status"] = d.fixture["status_none"].clone());
+    let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
+    assert_eq!(row.ci, Ci::None);
+
+    // A deleted head branch is "no CI", not a failed board.
+    fake.edit(|d| {
+        d.missing.insert(encoded.into());
+    });
+    assert_eq!(
+        fetch(&provider, Mode::Authored).unwrap().rows[0].ci,
+        Ci::None
+    );
+
+    // If Pushin starts filling head.sha, the SHA-keyed cache applies again.
+    fake.edit(|d| {
+        d.fixture["status"] = fixtures()["status"].clone();
+        d.pages.get_mut(&1).unwrap()[0]["head"]["sha"] =
+            json!("3333333333333333333333333333333333333333");
+    });
+    let sha_status =
+        "repos/demo-labs/atlas/commits/3333333333333333333333333333333333333333/status";
+    for _ in 0..2 {
+        let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
+        assert_eq!(row.ci, Ci::Pass);
+        assert_eq!(
+            row.head_oid.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+    }
+    assert_eq!(fake.count(sha_status), 1);
+    assert_eq!(fake.count(encoded), 4);
+}
+
+#[test]
+fn a_second_page_is_asked_on_our_path_with_our_page_number() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        let page = |first: u64| {
+            (first..first + 30)
+                .map(|number| {
+                    let mut pr = d.fixture["pull"].clone();
+                    pr["number"] = json!(number);
+                    pr
+                })
+                .collect::<Vec<_>>()
+        };
+        let (one, two) = (page(1), page(31));
+        d.pages.insert(1, one);
+        d.pages.insert(2, two[..5].to_vec());
+    });
+    let provider = PushinProvider::new(fake.clone());
+    let first = fetch(&provider, Mode::Authored).unwrap();
+    assert_eq!(first.rows.len(), 30);
+    assert!(first.pagination.can_load_more(Mode::Authored));
+    let both = provider
+        .fetch_more(
+            Mode::Authored,
+            &BoardScope::Repository(REPO.into()),
+            "morgan",
+            &BoardConfig::default(),
+            &first,
+        )
+        .unwrap();
+    assert_eq!(both.rows.len(), 35);
+    assert!(!both.pagination.can_load_more(Mode::Authored));
+    assert!(!both.truncated);
+    let pages: Vec<_> = fake
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(path, _)| path == PULLS)
+        .map(|(_, query)| {
+            let get = |key: &str| query.iter().find(|(k, _)| k == key).unwrap().1.clone();
+            (get("page"), get("per_page"))
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [("1".into(), "30".into()), ("2".into(), "30".into())]
+    );
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn an_encoded_branch_reaches_the_wire_intact_and_other_escapes_never_leave() {
+    use prmarmot_core::github::StaticToken;
+    use prmarmot_core::pushin::http::HttpTransport;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = vec![0; 4096];
+        let n = socket.read(&mut request).unwrap();
+        let line = String::from_utf8_lossy(&request[..n])
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = r#"{"state":"pending","statuses":[],"total_count":0,"sha":null}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        line
+    });
+    let transport =
+        HttpTransport::new(&host, Arc::new(StaticToken("fixture-only".into())), "test").unwrap();
+    for smuggled in ["%2e%2e", "a%3Fb", "a%2fb"] {
+        assert!(transport
+            .rest_get_response(&format!("repos/o/r/commits/{smuggled}/status"), &[])
+            .is_err());
+    }
+    transport
+        .rest_get_response("repos/o/r/commits/test%2Fkeep-board/status", &[])
+        .unwrap();
+    assert!(server
+        .join()
+        .unwrap()
+        .starts_with("GET /api/v1/repos/o/r/commits/test%2Fkeep-board/status?"));
+}
+
+/// Every capability declared off must be backed by the provider never asking
+/// for it: these endpoints answered 404 live (2026-11-21) or do not exist.
+#[test]
+fn declared_absent_capabilities_never_reach_their_endpoints() {
+    let fake = Fake::new();
+    let provider = PushinProvider::new(fake.clone());
+    let caps = provider.capabilities();
+    type Probe = fn(&str) -> bool;
+    let forbidden: [(bool, &str, Probe); 7] = [
+        (caps.reviewer_requests, "requested_reviewers", |p| {
+            p.ends_with("/requested_reviewers")
+        }),
+        (caps.change_size, "PR files", |p| p.ends_with("/files")),
+        (caps.commits_since_review, "PR commits", |p| {
+            p.ends_with("/commits")
+        }),
+        (caps.mergeability, "merge", |p| p.ends_with("/merge")),
+        (caps.all_repositories, "search", |p| {
+            p.starts_with("search/")
+        }),
+        (caps.embedded_details, "check runs", |p| {
+            p.ends_with("/check-runs")
+        }),
+        (caps.review_request_times, "timeline", |p| {
+            p.ends_with("/timeline")
+        }),
+    ];
+    provider.viewer_login(false).unwrap();
+    provider.discover_repos().unwrap();
+    for mode in [Mode::Authored, Mode::Review, Mode::AllOpen] {
+        let board = fetch(&provider, mode).unwrap();
+        // Declared on: the budget comes from a successful response.
+        assert!(caps.success_rate_limit_headers && board.rate.is_some());
+    }
+    provider
+        .fetch_tracked(
+            &[format!("pushin:{REPO}#1")],
+            "morgan",
+            &BoardConfig::default(),
+        )
+        .unwrap();
+    let calls = fake.0.lock().unwrap().calls.clone();
+    assert!(calls.len() > 10);
+    for (path, _) in calls {
+        assert_ne!(path, "rate_limit", "GET /rate_limit is 404 on Pushin");
+        for (declared, name, probe) in &forbidden {
+            assert!(
+                *declared || !probe(&path),
+                "{path} reads {name}, which Pushin declares absent"
+            );
+        }
+    }
 }

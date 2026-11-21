@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Local-only developer fixture server. Not a Pushin emulator or live evidence."""
+"""Local-only developer fixture server, shaped like live Pushin (2026-11-21).
+
+What it copies from the real service: `head.sha` is null on every PR, so CI is
+only found by asking `commits/<branch, slash as %2F>/status`, which answers
+with the resolved `sha`; a branch no workflow ran on answers `pending` with no
+statuses; rate-limit headers on every success; `Link` URLs naming
+`https://pushin.eu/api/v1/...`, `rel="next"` until the last page, `rel="prev"`
+after the first. Values are invented."""
 import argparse
 import copy
 import json
@@ -11,7 +18,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "core/tests/fixtures/pushin.json").read_text())
@@ -28,13 +35,15 @@ def board(count):
         pull = copy.deepcopy(FIXTURE["pull"])
         pull.update(id=100 + number, node_id=f"pull:{number}", number=number,
                     title=titles[scenario], draft=scenario == 4)
-        pull["head"] = {"ref": f"change-{number}", "sha": f"{number:040x}"}
+        sha = f"{number:040x}"
+        # Live Pushin never fills head.sha; the status by branch resolves it.
+        pull["head"] = {"ref": f"change/{number}", "sha": None}
         for field in ("url", "issue_url", "html_url"):
             pull[field] = pull[field].rsplit("/", 1)[0] + f"/{number}"
         if scenario in (2, 3):
             pull["user"] = copy.deepcopy(FIXTURE["review"]["user"])
         review = copy.deepcopy(FIXTURE["review"])
-        review["commit_id"] = pull["head"]["sha"]
+        review["commit_id"] = sha
         if scenario == 2:
             review.update(user=copy.deepcopy(FIXTURE["user"]), state="COMMENTED")
         if scenario == 5:
@@ -49,10 +58,15 @@ def board(count):
                 reply = copy.deepcopy(FIXTURE["comment"])
                 reply.update(id=302, in_reply_to_id=301, created_at="2026-11-21T10:00:00Z")
                 comments[number].append(reply)
-        status = copy.deepcopy(FIXTURE["status"])
-        status.update(sha=pull["head"]["sha"], state="failure" if scenario == 1 else "success")
-        status["statuses"][0]["state"] = status["state"]
-        statuses[pull["head"]["sha"]] = status
+        if scenario == 3:
+            # No workflow ran on this branch (a base other than main, live).
+            status = copy.deepcopy(FIXTURE["status_none"])
+            status["sha"] = sha
+        else:
+            status = copy.deepcopy(FIXTURE["status"])
+            status.update(sha=sha, state="failure" if scenario == 1 else "success")
+            status["statuses"][0]["state"] = status["state"]
+        statuses[pull["head"]["ref"]] = statuses[sha] = status
         rows.append(pull)
     return rows, reviews, comments, statuses
 
@@ -91,7 +105,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = [r for r in result if labels <= {v["name"] for v in r["labels"]}]
             result = sorted(result, key=lambda r: (r["updated_at"], r["number"]), reverse=True)
         elif path.startswith("repos/demo-labs/atlas/commits/") and path.endswith("/status"):
-            status = statuses.get(path.split("/")[-2])
+            # Live: a branch is found only with its slash encoded; an
+            # unencoded slash splits the path and answers 404.
+            parts = path.split("/")
+            status = statuses.get(unquote(parts[-2])) if len(parts) == 6 else None
             return self.answer(200, status) if status else self.answer(404, {})
         elif path.startswith("repos/demo-labs/atlas/pulls/"):
             parts = path.split("/")
@@ -114,11 +131,12 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.answer(422, {})
         start = (page - 1) * size
-        link = None
-        if start + size < len(result):
-            query.update(page=[str(page + 1)], per_page=[str(size)])
-            link = f'<http://127.0.0.1:{self.server.server_port}{url.path}?{urlencode(query, doseq=True)}>; rel="next"'
-        self.answer(200, result[start:start + size], link)
+        links = []
+        for other, rel in ((page + 1, "next"), (page - 1, "prev")):
+            if (rel == "next" and start + size < len(result)) or (rel == "prev" and page > 1):
+                query.update(page=[str(other)], per_page=[str(size)])
+                links.append(f'<https://pushin.eu{url.path}?{urlencode(query, doseq=True)}>; rel="{rel}"')
+        self.answer(200, result[start:start + size], ", ".join(links) or None)
 
     def answer(self, status, value, link=None):
         self.server.requests += 1
@@ -129,6 +147,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-RateLimit-Limit", "5000")
         self.send_header("X-RateLimit-Remaining", str(max(0, 5000 - self.server.requests)))
         self.send_header("X-RateLimit-Reset", str(int(time.time()) + 3600))
+        self.send_header("X-RateLimit-Used", str(min(5000, self.server.requests)))
+        self.send_header("X-RateLimit-Resource", "core")
         if status == 429:
             self.send_header("Retry-After", "120")
         if link:
@@ -150,7 +170,7 @@ def main():
     server.requests = 0
     server.fail_status = options.fail_status
     server.board = board(options.rows)
-    print(f"Spec-only fixtures at 127.0.0.1:{server.server_port}; no outbound requests", file=sys.stderr, flush=True)
+    print(f"Live-shaped fixtures at 127.0.0.1:{server.server_port}; no outbound requests", file=sys.stderr, flush=True)
     if not options.run:
         try:
             server.serve_forever()

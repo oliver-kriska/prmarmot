@@ -1,5 +1,6 @@
-//! Handwritten readers for the 2026-11-21 published spec, not live evidence.
-//! Never deserialize Pushin into GitHub's GraphQL objects.
+//! Handwritten readers for the 2026-11-21 published spec, checked against
+//! live responses the same day (`core/tests/fixtures/pushin.json` mirrors
+//! their shape). Never deserialize Pushin into GitHub's GraphQL objects.
 
 use std::collections::BTreeMap;
 
@@ -65,6 +66,10 @@ pub struct Comment {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Status {
+    /// The commit the status belongs to. A status asked for by branch name
+    /// is the only place the head SHA appears while `head.sha` is null.
+    #[serde(default)]
+    pub sha: Option<String>,
     pub state: String,
     pub statuses: Vec<Workflow>,
     pub total_count: usize,
@@ -78,8 +83,24 @@ pub struct Workflow {
 }
 
 impl Status {
+    /// Not final: still running, or nothing reported yet. Never cached.
     pub fn pending(&self) -> bool {
         !matches!(self.state.as_str(), "success" | "failure" | "error")
+    }
+
+    /// Pushin answers `pending` with no statuses for a commit no workflow
+    /// ran on (live, 2026-11-21). That is "no CI", not "running".
+    pub fn reported(&self) -> bool {
+        self.total_count > 0 || !self.statuses.is_empty()
+    }
+
+    pub fn ci(&self) -> Ci {
+        match self.state.as_str() {
+            _ if !self.reported() => Ci::None,
+            "success" => Ci::Pass,
+            "failure" | "error" => Ci::Fail,
+            _ => Ci::Running,
+        }
     }
 }
 
@@ -130,7 +151,15 @@ pub fn row(
         url: web_url(&pr.html_url).unwrap_or_default(),
         updated_at: Some(pr.updated_at.clone()),
         created_at: pr.created_at.clone(),
-        head_oid: pr.head.sha.clone(),
+        // `head.sha` is null on every live PR object; the branch status
+        // carries the resolved commit instead.
+        head_oid: pr.head.sha.clone().or_else(|| {
+            details
+                .status
+                .as_ref()
+                .and_then(|status| status.sha.clone())
+                .filter(|sha| is_commit_sha(sha))
+        }),
         base_ref_name: pr.base.name.clone(),
         head_ref_name: pr.head.name.clone(),
         // The spec has no head repository. Do not invent same-repo ancestry.
@@ -138,12 +167,7 @@ pub fn row(
         draft: pr.draft,
         author,
         labels: pr.labels.iter().map(|l| l.name.clone()).collect(),
-        ci: match details.status.as_ref().map(|status| status.state.as_str()) {
-            Some("success") => Ci::Pass,
-            Some("failure" | "error") => Ci::Fail,
-            Some(_) => Ci::Running,
-            None => Ci::None,
-        },
+        ci: details.status.as_ref().map_or(Ci::None, Status::ci),
         ..BoardRow::default()
     };
     row.agent = row
@@ -312,6 +336,10 @@ pub fn row(
             .push_str(" · details truncated; review/comment state may be incomplete");
     }
     row
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 fn web_url(value: &str) -> Option<String> {
