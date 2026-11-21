@@ -361,7 +361,12 @@ pub fn review_cell(row: &BoardRow) -> ReviewCell {
         };
     }
     ReviewCell::NotRequested {
-        text: "Not requested".to_owned(),
+        text: if row.capabilities.reviewer_requests {
+            "Not requested"
+        } else {
+            "Requests unavailable"
+        }
+        .to_owned(),
     }
 }
 

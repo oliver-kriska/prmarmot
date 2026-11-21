@@ -28,7 +28,7 @@ use prmarmot_core::cells::{
     common_labels, label_order, note_presentation, review_cell, NotePresentation, ReviewCell, Tone,
 };
 use prmarmot_core::layout::{
-    layout_collapsible, section_explanation, section_summary, LayoutItem, SectionKind,
+    layout_collapsible, section_explanation_for, section_summary, LayoutItem, SectionKind,
     SectionOrder, Sort,
 };
 use prmarmot_core::pickup::{is_stale, wait_label, waiting_secs, DEFAULT_STALE_AFTER_DAYS};
@@ -1232,8 +1232,16 @@ impl BoardTableDelegate {
                     collapsed,
                     label,
                     count,
-                    explanation: section_explanation(self.mode, kind, self.all_repos)
-                        .map(Into::into),
+                    explanation: section_explanation_for(
+                        self.mode,
+                        kind,
+                        self.all_repos,
+                        self.rows
+                            .first()
+                            .map(|row| row.capabilities)
+                            .unwrap_or_default(),
+                    )
+                    .map(Into::into),
                     // Collapsed, a section says what it holds instead.
                     detail: if collapsed {
                         section_summary(

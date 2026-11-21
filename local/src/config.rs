@@ -141,6 +141,8 @@ impl Default for FileConfig {
 /// order is `session::sign_in_used`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AuthSection {
+    /// Experimental providers are configured here, not offered at sign-in.
+    pub provider: Option<String>,
     /// `github.com`, or a GitHub Enterprise Server hostname.
     pub host: Option<String>,
     /// The OAuth client ID for this host. Public by design — the device flow
@@ -732,8 +734,18 @@ impl AuthMode {
 /// Everything needed to obtain a token, resolved across CLI, environment and
 /// config file. Unknown words in the file or the environment are reported and
 /// then ignored — a typo must never make the app unlaunchable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProviderKind {
+    #[default]
+    Github,
+    Pushin,
+    /// Fail closed: a misspelling must not send a token to another provider.
+    Unsupported,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthSettings {
+    pub provider: ProviderKind,
     pub host: String,
     pub client_id: String,
     pub mode: AuthMode,
@@ -747,6 +759,7 @@ pub struct AuthSettings {
 impl std::fmt::Debug for AuthSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthSettings")
+            .field("provider", &self.provider)
             .field("host", &self.host)
             .field("client_id", &self.client_id)
             .field("mode", &self.mode)
@@ -763,6 +776,15 @@ impl std::fmt::Debug for AuthSettings {
 }
 
 impl AuthSettings {
+    /// Keep credentials from different providers apart even on one host.
+    pub fn token_namespace(&self) -> String {
+        match self.provider {
+            ProviderKind::Github => self.host.clone(),
+            ProviderKind::Pushin => format!("pushin:{}", self.host),
+            ProviderKind::Unsupported => "unsupported".into(),
+        }
+    }
+
     /// True while the GitHub App has not been registered, so the device flow
     /// cannot work and callers should steer the user to the token path.
     pub fn client_id_is_placeholder(&self) -> bool {
@@ -807,15 +829,34 @@ pub fn auth_settings(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
+    let provider = match section.provider.as_deref().unwrap_or("github") {
+        "github" => ProviderKind::Github,
+        "pushin" => ProviderKind::Pushin,
+        _ => {
+            warnings.push("unsupported [auth] provider; sign-in is disabled".into());
+            ProviderKind::Unsupported
+        }
+    };
     let host = cli_host
         .map(str::to_owned)
         .filter(|host| !host.trim().is_empty())
         .or_else(|| env("PRMARMOT_HOST"))
         // GH_HOST is what `gh` itself reads; honouring it keeps one setting
         // for both front doors.
-        .or_else(|| env("GH_HOST"))
+        .or_else(|| {
+            (provider == ProviderKind::Github)
+                .then(|| env("GH_HOST"))
+                .flatten()
+        })
         .or_else(|| section.host.clone())
-        .unwrap_or_else(|| "github.com".into());
+        .unwrap_or_else(|| {
+            if provider == ProviderKind::Pushin {
+                "pushin.eu"
+            } else {
+                "github.com"
+            }
+            .into()
+        });
     let client_id = env("PRMARMOT_CLIENT_ID")
         .or_else(|| section.client_id.clone())
         .filter(|id| !id.trim().is_empty())
@@ -852,11 +893,16 @@ pub fn auth_settings(
         })
         .unwrap_or_default();
     AuthSettings {
+        provider,
         host: prmarmot_core::github::normalize_host(&host),
         client_id,
         mode,
         store,
-        inline_token: env("PRMARMOT_TOKEN"),
+        inline_token: env(if provider == ProviderKind::Pushin {
+            "PRMARMOT_PUSHIN_TOKEN"
+        } else {
+            "PRMARMOT_TOKEN"
+        }),
     }
 }
 
@@ -1115,6 +1161,7 @@ store = 'vault'",
     fn a_clean_config_signs_in_to_github_com_with_the_built_in_registration() {
         let mut warnings = Vec::new();
         let resolved = auth_settings(&FileConfig::default(), None, None, &mut warnings);
+        assert_eq!(resolved.provider, ProviderKind::Github);
         assert_eq!(resolved.host, "github.com");
         assert_eq!(resolved.mode, AuthMode::Auto);
         assert_eq!(
@@ -1123,6 +1170,23 @@ store = 'vault'",
         );
         assert!(!resolved.client_id_is_placeholder());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn providers_are_explicit_and_credentials_are_namespaced() {
+        let file: FileConfig = toml::from_str("[auth]\nprovider = 'pushin'").unwrap();
+        let mut warnings = Vec::new();
+        let resolved = auth_settings(&file, None, None, &mut warnings);
+        assert_eq!(resolved.provider, ProviderKind::Pushin);
+        assert_eq!(resolved.host, "pushin.eu");
+        assert_eq!(resolved.token_namespace(), "pushin:pushin.eu");
+        assert!(warnings.is_empty());
+        let typo: FileConfig = toml::from_str("[auth]\nprovider = 'pusin'").unwrap();
+        assert_eq!(
+            auth_settings(&typo, None, None, &mut warnings).provider,
+            ProviderKind::Unsupported
+        );
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]
@@ -1143,6 +1207,7 @@ store = 'vault'",
     fn another_host_takes_its_own_client_id_unless_one_was_configured() {
         use prmarmot_core::github::device_flow::GITHUB_COM_CLIENT_ID;
         let github = AuthSettings {
+            provider: ProviderKind::Github,
             host: "github.com".into(),
             client_id: GITHUB_COM_CLIENT_ID.into(),
             mode: AuthMode::Auto,

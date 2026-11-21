@@ -563,7 +563,10 @@ pub struct Turns {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BoardRow {
-    /// GitHub node id (canonical URL for legacy prototype fixtures).
+    /// Which facts this provider can establish. Old saved rows are GitHub.
+    pub capabilities: crate::provider::Capabilities,
+    /// Stable provider identity: GitHub node id, Pushin repo/number key,
+    /// or canonical URL for legacy prototype fixtures.
     pub id: String,
     pub repo: String,
     pub updated_at: Option<String>,
@@ -659,6 +662,7 @@ impl Default for BoardRow {
     /// for fixtures and builders; `derive_row` fills every field itself.
     fn default() -> Self {
         Self {
+            capabilities: crate::provider::Capabilities::GITHUB,
             id: String::new(),
             repo: String::new(),
             updated_at: None,
@@ -778,6 +782,7 @@ impl AliasCursor {
 
 #[derive(Debug, Clone, Default)]
 pub struct BoardPagination {
+    pub rest: Option<crate::provider::RestPagination>,
     /// The single search of My PRs and All open.
     authored: AliasCursor,
     requested: AliasCursor,
@@ -795,6 +800,13 @@ pub struct BoardPagination {
 }
 
 impl BoardPagination {
+    pub fn from_rest(cursor: crate::provider::RestPagination) -> Self {
+        Self {
+            rest: Some(cursor),
+            ..Self::default()
+        }
+    }
+
     /// Whether this view fell back to [`SMALL_PAGE_SIZE`] pages. A front end
     /// passes it back to the next refresh of the same view, so a view GitHub
     /// could not answer in time stops asking for full pages until it quits.
@@ -839,6 +851,9 @@ impl BoardPagination {
     }
 
     pub fn can_load_more(&self, mode: Mode) -> bool {
+        if let Some(rest) = &self.rest {
+            return rest.has_next && !rest.capped;
+        }
         let cap = self.page_cap();
         match mode {
             Mode::Authored => self.authored.can_load(cap),
@@ -848,6 +863,9 @@ impl BoardPagination {
     }
 
     pub fn page_limit_reached(&self, mode: Mode) -> bool {
+        if let Some(rest) = &self.rest {
+            return rest.capped;
+        }
         let cap = self.page_cap();
         let limited = |c: &AliasCursor| c.has_next && c.pages >= cap;
         match mode {
@@ -1098,13 +1116,13 @@ fn derive_involving_row(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> 
 /// no Author column, so the Note names them; All open has one, and repeating
 /// the name in every row would only push the facts out of view.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Named {
+pub(crate) enum Named {
     Yes,
     No,
 }
 
 /// Status-only Note for someone else's PR in the involving view.
-fn classify_other_author(row: &mut BoardRow, named: Named) {
+pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
     row.blockers.clear();
     let author = row.author.as_deref().unwrap_or("Unknown author").to_owned();
     if row.draft {
@@ -1234,7 +1252,7 @@ fn classify_authored(row: &mut BoardRow, cfg: &BoardConfig) {
         || row.blocks_on_rebase()
         || row.review_decision == Some(ReviewDecision::ChangesRequested)
         || row.awaiting_you() > 0
-        || row.review_state == ReviewState::None
+        || (row.capabilities.reviewer_requests && row.review_state == ReviewState::None)
     {
         Category::Action
     } else {
@@ -1407,6 +1425,7 @@ fn github_facts(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow
     let own = is_own_pr(pr, me);
 
     BoardRow {
+        capabilities: crate::provider::Capabilities::GITHUB,
         id: pr_identity(pr, repo),
         repo: pr.repository_name(repo).to_owned(),
         updated_at: pr.updated_at.clone(),
@@ -1954,7 +1973,10 @@ fn url_component(text: &str) -> String {
     out
 }
 
-fn derive_title(raw_title: &str, cfg: &BoardConfig) -> (Option<String>, Option<String>, String) {
+pub(crate) fn derive_title(
+    raw_title: &str,
+    cfg: &BoardConfig,
+) -> (Option<String>, Option<String>, String) {
     let (issue, issue_url) = match &cfg.issue_link {
         Some(rule) => match rule.pattern.find(raw_title) {
             Some(m) => {
@@ -1984,7 +2006,7 @@ fn derive_title(raw_title: &str, cfg: &BoardConfig) -> (Option<String>, Option<S
 /// await rows carry no blockers.
 fn authored_blockers(row: &BoardRow, cfg: &BoardConfig) -> Vec<Blocker> {
     let mut blockers = Vec::new();
-    if row.review_state == ReviewState::None {
+    if row.capabilities.reviewer_requests && row.review_state == ReviewState::None {
         blockers.push(Blocker::NoReviewers {
             suggested: cfg.suggested_reviewers(&row.repo).to_vec(),
         });
@@ -2131,6 +2153,13 @@ pub fn strip_note_glyphs(note: &str) -> String {
 /// fixtures pin. A branch GitHub cannot rebase, in a repository that allows
 /// other methods, gets [`CANNOT_REBASE_NOTE`] as a tail.
 fn approved_note(row: &BoardRow) -> String {
+    if !row.capabilities.mergeability {
+        return if row.ci == Ci::Running {
+            "🟢 approved — CI pending".into()
+        } else {
+            "🟢 approved".into()
+        };
+    }
     if let Some(queue) = row.merge_queue {
         let mut note = format!("🟢 approved — {}", merge_queue_text(queue));
         if row.cannot_rebase {
@@ -2187,7 +2216,7 @@ impl BoardRow {
     /// Whether GitHub's own merge state agrees the merge button would work.
     /// `true` when GitHub did not report one (prototype fixtures).
     pub fn merge_state_clean(&self) -> bool {
-        matches!(self.merge_state, None | Some(MergeState::Clean))
+        self.capabilities.mergeability && matches!(self.merge_state, None | Some(MergeState::Clean))
     }
 }
 
@@ -2235,7 +2264,7 @@ fn authored_note(row: &BoardRow) -> String {
 
 /// Mode B Note (SKILL.md). A request that reached you only through a team,
 /// with no review yet, says so.
-fn review_note(row: &BoardRow, me: &str) -> String {
+pub(crate) fn review_note(row: &BoardRow, me: &str) -> String {
     let note = match row.category {
         // The author answered threads you opened: that is what returned the
         // PR to you, ahead of what else it carries — red CI or a conflict
@@ -2255,6 +2284,12 @@ fn review_note(row: &BoardRow, me: &str) -> String {
                 }
             } else if row.conflict {
                 "⚠️ has conflicts".to_string()
+            } else if !row.capabilities.reviewer_requests {
+                if row.category == Category::Available {
+                    "no submitted review found".into()
+                } else {
+                    "review-request notification".into()
+                }
             } else if row.category == Category::Available {
                 "available for review".to_string()
             } else if !row.requested_teams.is_empty()

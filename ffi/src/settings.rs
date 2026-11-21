@@ -182,6 +182,7 @@ impl From<AppConfig> for FileConfig {
             colors: None,
             skin: None,
             auth: config.auth.map(|auth| AuthSection {
+                provider: None,
                 host: auth.host,
                 client_id: auth.client_id,
                 mode: auth.mode,

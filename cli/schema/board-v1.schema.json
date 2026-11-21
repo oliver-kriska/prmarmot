@@ -160,7 +160,31 @@
         "attention"
       ],
       "properties": {
-        "id": { "type": "string", "description": "GitHub's node id." },
+        "capabilities": {
+          "type": "object",
+          "description": "Documented API capabilities, not per-PR state. Absent on older GitHub output. A false capability means an empty/null field is unavailable, not evidence that the fact is absent. Undocumented rate headers are still used when present. Pushin requested queue entries are historical notifications, not standing assignments.",
+          "properties": {
+            "reviewer_requests": { "type": "boolean" },
+            "team_requests": { "type": "boolean" },
+            "mergeability": { "type": "boolean" },
+            "change_size": { "type": "boolean" },
+            "merge_queue": { "type": "boolean" },
+            "native_stacks": { "type": "boolean" },
+            "review_request_times": { "type": "boolean" },
+            "commits_since_review": { "type": "boolean" },
+            "all_repositories": { "type": "boolean" },
+            "reports": { "type": "boolean" },
+            "embedded_details": { "type": "boolean" },
+            "conditional_requests": { "type": "boolean" },
+            "success_rate_limit_headers": { "type": "boolean" },
+            "collaborator_repositories": { "type": "boolean" },
+            "assignees": { "type": "boolean" },
+            "bot_identity": { "type": "boolean" },
+            "device_flow": { "type": "boolean" },
+            "outdated_threads": { "type": "boolean" }
+          }
+        },
+        "id": { "type": "string", "description": "Stable provider identity: GitHub node id or pushin:owner/repo#number." },
         "repo": { "$ref": "#/$defs/repo" },
         "number": { "type": "integer", "minimum": 1 },
         "url": { "type": "string", "format": "uri" },

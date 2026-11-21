@@ -224,6 +224,16 @@ pub fn layout_collapsible<'a>(
         display.push(LayoutItem::Header {
             kind,
             label: match kind {
+                SectionKind::Category(Category::Todo)
+                    if !rows[order[start]].capabilities.reviewer_requests =>
+                {
+                    "Review-request notifications"
+                }
+                SectionKind::Category(Category::Available)
+                    if !rows[order[start]].capabilities.reviewer_requests =>
+                {
+                    "No submitted review"
+                }
                 SectionKind::Approved => "Approved",
                 SectionKind::Category(cat) => group_label(mode, cat, all_repos),
                 SectionKind::Stack | SectionKind::Snoozed => "Other",
@@ -522,6 +532,23 @@ pub fn group_label(mode: Mode, cat: Category, _all_repos: bool) -> &'static str 
 /// with no reviewer is blocked, someone else's is not, and an approved PR
 /// that is blocked stays with the blocked ones. `None` for a stack
 /// sub-header, which explains itself with its own hover.
+pub fn section_explanation_for(
+    mode: Mode,
+    kind: SectionKind,
+    all_repos: bool,
+    capabilities: crate::provider::Capabilities,
+) -> Option<String> {
+    if !capabilities.reviewer_requests {
+        match kind {
+            SectionKind::Category(Category::Todo) => return Some("A review-request notification was found; the API cannot confirm a standing assignment. Future-snoozed notifications are absent.".into()),
+            SectionKind::Category(Category::Available) => return Some("Open PRs by other authors with no submitted review in the complete response. Reviewer requests are unavailable.".into()),
+            SectionKind::Approved => return Some("A submitted approval was found. Mergeability and branch rules are unavailable.".into()),
+            _ => {}
+        }
+    }
+    section_explanation(mode, kind, all_repos)
+}
+
 pub fn section_explanation(mode: Mode, kind: SectionKind, all_repos: bool) -> Option<String> {
     // The views that hold other people's PRs next to yours.
     let mixed = mode == Mode::AllOpen || (mode == Mode::Authored && all_repos);

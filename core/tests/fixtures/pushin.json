@@ -1,0 +1,108 @@
+{
+  "user": {
+    "id": 1, "node_id": "user:1", "login": "morgan", "type": "User",
+    "avatar_url": null, "html_url": "https://pushin.invalid/morgan"
+  },
+  "organization": {
+    "id": 10, "node_id": "org:10", "login": "demo-labs", "type": "Organization",
+    "avatar_url": null, "html_url": "https://pushin.invalid/demo-labs"
+  },
+  "repository": {
+    "id": 11, "node_id": "repo:11", "name": "atlas", "full_name": "demo-labs/atlas",
+    "owner": {
+      "id": 10, "node_id": "org:10", "login": "demo-labs", "type": "Organization",
+      "html_url": "https://pushin.invalid/demo-labs"
+    },
+    "private": false, "visibility": "public", "description": "Local test fixture",
+    "default_branch": "main", "homepage": null, "topics": [],
+    "clone_url": "https://pushin.invalid/demo-labs/atlas.git",
+    "html_url": "https://pushin.invalid/demo-labs/atlas",
+    "url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas",
+    "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-21T10:00:00Z",
+    "forks_count": 0, "stargazers_count": 0, "watchers_count": 0
+  },
+  "pull": {
+    "id": 101, "node_id": "pull:101", "number": 1,
+    "title": "Keep the last board while refreshing", "body": "Handwritten test data, not a live response.",
+    "state": "open", "draft": false, "merged": false,
+    "created_at": "2026-11-19T09:00:00Z", "updated_at": "2026-11-21T10:00:00Z",
+    "closed_at": null, "merged_at": null, "merge_commit_sha": null,
+    "url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas/pulls/1",
+    "issue_url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas/issues/1",
+    "html_url": "https://pushin.invalid/demo-labs/atlas/pulls/1",
+    "user": {
+      "id": 1, "node_id": "user:1", "login": "morgan", "type": "User",
+      "avatar_url": null, "html_url": "https://pushin.invalid/morgan"
+    },
+    "labels": [], "base": {"ref": "main"},
+    "head": {"ref": "keep-board", "sha": "1111111111111111111111111111111111111111"}
+  },
+  "review": {
+    "id": 201, "node_id": "review:201", "state": "APPROVED", "body": null,
+    "created_at": "2026-11-21T09:30:00Z", "submitted_at": "2026-11-21T09:30:00Z",
+    "commit_id": "1111111111111111111111111111111111111111",
+    "html_url": "https://pushin.invalid/demo-labs/atlas/pulls/1#review-201",
+    "user": {
+      "id": 2, "node_id": "user:2", "login": "sam", "type": "User",
+      "avatar_url": null, "html_url": "https://pushin.invalid/sam"
+    }
+  },
+  "comment": {
+    "id": 301, "node_id": "comment:301", "body": "What happens on a failed refresh?",
+    "created_at": "2026-11-21T09:00:00Z", "updated_at": "2026-11-21T09:00:00Z",
+    "in_reply_to_id": null, "resolved": false, "path": "src/board.rs",
+    "commit_id": "1111111111111111111111111111111111111111",
+    "pull_request_review_id": null, "diff_hunk": null, "line": 12,
+    "side": "RIGHT", "start_line": null, "start_side": null,
+    "html_url": "https://pushin.invalid/demo-labs/atlas/pulls/1#comment-301",
+    "user": {
+      "id": 2, "node_id": "user:2", "login": "sam", "type": "User",
+      "avatar_url": null, "html_url": "https://pushin.invalid/sam"
+    }
+  },
+  "status": {
+    "sha": "1111111111111111111111111111111111111111", "state": "success", "total_count": 1,
+    "statuses": [{
+      "id": 401, "context": "unit tests", "state": "success", "description": null,
+      "created_at": "2026-11-21T09:00:00Z", "updated_at": "2026-11-21T09:05:00Z",
+      "avatar_url": null, "target_url": "https://pushin.invalid/demo-labs/atlas/actions/runs/401"
+    }],
+    "repository": {
+      "id": 11, "node_id": "repo:11", "name": "atlas", "full_name": "demo-labs/atlas",
+      "owner": {
+        "id": 10, "node_id": "org:10", "login": "demo-labs", "type": "Organization",
+        "html_url": "https://pushin.invalid/demo-labs"
+      },
+      "private": false, "visibility": "public", "description": "Local test fixture",
+      "default_branch": "main", "homepage": null, "topics": [],
+      "clone_url": "https://pushin.invalid/demo-labs/atlas.git",
+      "html_url": "https://pushin.invalid/demo-labs/atlas",
+      "url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas",
+      "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-21T10:00:00Z",
+      "forks_count": 0, "stargazers_count": 0, "watchers_count": 0
+    }
+  },
+  "notification": {
+    "id": 501, "node_id": "notification:501", "reason": "review_requested", "unread": false,
+    "last_read_at": "2026-11-21T09:40:00Z", "updated_at": "2026-11-21T10:00:00Z",
+    "html_url": "https://pushin.invalid/demo-labs/atlas/pulls/1",
+    "subject": {
+      "title": "Keep the last board while refreshing", "type": "PullRequest",
+      "url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas/pulls/1"
+    },
+    "repository": {
+      "id": 11, "node_id": "repo:11", "name": "atlas", "full_name": "demo-labs/atlas",
+      "owner": {
+        "id": 10, "node_id": "org:10", "login": "demo-labs", "type": "Organization",
+        "html_url": "https://pushin.invalid/demo-labs"
+      },
+      "private": false, "visibility": "public", "description": "Local test fixture",
+      "default_branch": "main", "homepage": null, "topics": [],
+      "clone_url": "https://pushin.invalid/demo-labs/atlas.git",
+      "html_url": "https://pushin.invalid/demo-labs/atlas",
+      "url": "https://pushin.invalid/api/v1/repos/demo-labs/atlas",
+      "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-21T10:00:00Z",
+      "forks_count": 0, "stargazers_count": 0, "watchers_count": 0
+    }
+  }
+}

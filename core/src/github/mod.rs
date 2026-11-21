@@ -224,6 +224,34 @@ pub trait RestTransport: Send + Sync {
     /// GET `path` (relative to the host's REST root, e.g. `user/repos`) with
     /// query parameters; return the parsed response body.
     fn rest_get(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, GhError>;
+
+    /// Additive header-aware read. Existing GraphQL-era implementations keep
+    /// working; providers requiring pagination/budget headers must supply it.
+    fn rest_get_response(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<RestResponse, GhError> {
+        self.rest_get(path, query).map(|body| RestResponse {
+            body,
+            headers: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestResponse {
+    pub body: serde_json::Value,
+    pub headers: Vec<(String, String)>,
+}
+
+impl RestResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// `github.com` for a blank, `api.`-prefixed, or scheme-prefixed host, so a

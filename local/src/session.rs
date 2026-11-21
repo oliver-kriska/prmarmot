@@ -16,7 +16,7 @@ use prmarmot_core::github::{
 use prmarmot_core::provider::Provider;
 
 use crate::auth::{token_store, StoredTokenSource, TokenKind, TokenStore};
-use crate::config::{AuthMode, AuthSettings};
+use crate::config::{AuthMode, AuthSettings, ProviderKind};
 
 /// Which door this run actually went through, after `auto` resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +210,13 @@ fn connect_with(
     store: &dyn TokenStore,
     gh: impl FnOnce() -> GhLogin,
 ) -> Result<Session, GhError> {
+    match settings.provider {
+        ProviderKind::Pushin => return pushin_session(settings, store, user_agent),
+        ProviderKind::Unsupported => {
+            return Err(GhError::Network("Unsupported [auth] provider".into()))
+        }
+        ProviderKind::Github => {}
+    }
     match settings.mode {
         AuthMode::Gh => Ok(gh_session(settings)),
         AuthMode::Token => direct_session(settings, store, user_agent, TokenNeed::Any),
@@ -241,6 +248,41 @@ fn connect_with(
             }
         }
     }
+}
+
+fn pushin_session(
+    settings: &AuthSettings,
+    store: &dyn TokenStore,
+    user_agent: &str,
+) -> Result<Session, GhError> {
+    if !matches!(settings.mode, AuthMode::Auto | AuthMode::Token) {
+        return Err(GhError::Network(
+            "Pushin supports token authentication only".into(),
+        ));
+    }
+    let (token, stored_login) = match &settings.inline_token {
+        Some(token) => (token.clone(), None),
+        None => {
+            let stored = store.load(&settings.token_namespace())?
+                .filter(|stored| stored.kind == TokenKind::Token)
+                .ok_or_else(|| GhError::Network("Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login --with-token`".into()))?;
+            (stored.token.access_token, stored.login)
+        }
+    };
+    let transport = prmarmot_core::pushin::http::HttpTransport::new(
+        &settings.host,
+        Arc::new(StaticToken(token)),
+        user_agent,
+    )?;
+    Ok(Session {
+        provider: Arc::new(prmarmot_core::pushin::PushinProvider::new(Arc::new(
+            transport,
+        ))),
+        connection: Connection::Token,
+        host: settings.host.clone(),
+        stored_login,
+        fine_grained_token: false,
+    })
 }
 
 enum TokenNeed {
@@ -339,6 +381,30 @@ pub fn probe_transport(host: &str, token: &str, user_agent: &str) -> impl Github
     HttpTransport::new(host, Arc::new(StaticToken(token.to_owned()))).with_user_agent(user_agent)
 }
 
+/// Check a pasted token with its selected provider, without resolving `auto`
+/// or reading a saved token. GitHub keeps its original GraphQL probe.
+pub fn probe_login(
+    settings: &AuthSettings,
+    token: &str,
+    user_agent: &str,
+) -> Result<String, GhError> {
+    match settings.provider {
+        ProviderKind::Github => {
+            prmarmot_core::github::viewer_login(&probe_transport(&settings.host, token, user_agent))
+        }
+        ProviderKind::Pushin => {
+            use prmarmot_core::pushin::{http, PushinProvider};
+            let transport = http::HttpTransport::new(
+                &settings.host,
+                Arc::new(StaticToken(token.into())),
+                user_agent,
+            )?;
+            PushinProvider::new(Arc::new(transport)).viewer_login(false)
+        }
+        ProviderKind::Unsupported => Err(GhError::Network("Unsupported [auth] provider".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -368,6 +434,7 @@ mod tests {
 
     fn settings(mode: AuthMode, inline: Option<&str>) -> AuthSettings {
         AuthSettings {
+            provider: ProviderKind::Github,
             host: "github.com".into(),
             client_id: "Iv1.abc".into(),
             mode,
@@ -406,6 +473,39 @@ mod tests {
         fn describe(&self) -> String {
             "a test store".into()
         }
+    }
+
+    #[test]
+    fn pushin_never_falls_back_to_gh_or_accepts_a_device_token() {
+        let mut settings = settings(AuthMode::Auto, Some("fixture-only"));
+        settings.provider = ProviderKind::Pushin;
+        settings.host = "127.0.0.1:12345".into();
+        let connect = |settings: &AuthSettings, store: &dyn TokenStore| {
+            connect_with(settings, "test", store, || {
+                panic!("Pushin must never probe gh")
+            })
+        };
+        let session = connect(&settings, &Empty).unwrap();
+        assert_eq!(session.connection, Connection::Token);
+        assert_eq!(
+            session.provider().capabilities(),
+            prmarmot_core::provider::Capabilities::PUSHIN
+        );
+        settings.mode = AuthMode::Gh;
+        assert!(connect(&settings, &Empty).is_err());
+        settings.mode = AuthMode::Device;
+        assert!(connect(&settings, &Empty).is_err());
+        settings.mode = AuthMode::Auto;
+        settings.inline_token = None;
+        assert!(connect(&settings, &Empty).is_err());
+        let device = Holds(StoredAuth::device(
+            &settings.token_namespace(),
+            "unused",
+            TokenSet::from_pat("fixture-only"),
+        ));
+        assert!(connect(&settings, &device).is_err());
+        let pat = Holds(StoredAuth::pat(&settings.token_namespace(), "fixture-only"));
+        assert!(connect(&settings, &pat).is_ok());
     }
 
     #[test]

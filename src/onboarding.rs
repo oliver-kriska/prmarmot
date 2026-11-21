@@ -22,7 +22,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
 use prmarmot_core::github::device_flow::{DeviceCode, DeviceFlow, DevicePoll};
-use prmarmot_core::github::{viewer_login, AuthTransport, GhError};
+use prmarmot_core::github::{AuthTransport, GhError};
 use prmarmot_local::auth::{token_store, StoredAuth};
 use prmarmot_local::config::AuthSettings;
 use prmarmot_local::session;
@@ -109,7 +109,7 @@ impl OnboardingView {
 
     /// Verify the token against GitHub, remember the login, store it.
     fn store(&mut self, stored: StoredAuth, attempt: u64, cx: &mut Context<Self>) {
-        let host = self.settings.host.clone();
+        let settings = self.settings.clone();
         let agent = self.user_agent();
         let store_kind = self.settings.store;
         self.step = Step::Working("Checking the token…");
@@ -119,8 +119,8 @@ impl OnboardingView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let probe = session::probe_transport(&host, &stored.token.access_token, &agent);
-                    let login = viewer_login(&probe)?;
+                    let login =
+                        session::probe_login(&settings, &stored.token.access_token, &agent)?;
                     let stored = stored.with_login(login);
                     token_store(store_kind).save(&stored)?;
                     Ok::<(), GhError>(())
@@ -147,6 +147,12 @@ impl OnboardingView {
     }
 
     fn start_device_flow(&mut self, cx: &mut Context<Self>) {
+        if self.settings.provider != prmarmot_local::config::ProviderKind::Github {
+            self.message =
+                Some("This provider supports tokens only. Use the CLI token login.".into());
+            cx.notify();
+            return;
+        }
         if self.settings.client_id_is_placeholder() {
             self.message = Some(format!(
                 "No GitHub client ID is configured for {}. Set [auth] client_id in the config \
@@ -277,7 +283,7 @@ impl OnboardingView {
         }
         self.attempt += 1;
         let attempt = self.attempt;
-        let stored = StoredAuth::pat(&self.settings.host, &token);
+        let stored = StoredAuth::pat(&self.settings.token_namespace(), &token);
         self.store(stored, attempt, cx);
     }
 

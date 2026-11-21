@@ -13,7 +13,7 @@ use prmarmot_core::detail::detail_lines;
 use prmarmot_core::github::rate_limit::RateLimitInfo;
 use prmarmot_core::github::states::PrState;
 use prmarmot_core::layout::group_label;
-use prmarmot_core::layout::{section_explanation, LayoutItem, SectionKind, Sort};
+use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, Sort};
 use prmarmot_core::pickup::{wait_label, waiting_secs};
 use prmarmot_core::report::ReportPr;
 use prmarmot_core::status::{
@@ -123,6 +123,7 @@ fn blocker_json(blocker: &Blocker) -> Value {
 /// One PR with every fact the app shows, plus the attention overlay.
 pub fn pr_json(row: &BoardRow, marks: &Marks) -> Value {
     json!({
+        "capabilities": row.capabilities,
         "id": row.id,
         "repo": row.repo,
         "number": row.number,
@@ -675,7 +676,8 @@ pub fn board_json(view: &BoardView) -> Value {
             sections.push(json!({
                 "key": kind.key(),
                 "label": label,
-                "explanation": section_explanation(view.mode, kind, view.all_repos()),
+                "explanation": section_explanation_for(view.mode, kind, view.all_repos(),
+                    view.rows.first().map(|row| row.capabilities).unwrap_or_default()),
                 "count": count,
                 "prs": members
                     .iter()

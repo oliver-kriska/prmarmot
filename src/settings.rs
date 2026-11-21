@@ -93,7 +93,7 @@ struct StoredAccount {
 
 fn stored_account(auth: &AuthSettings) -> Option<StoredAccount> {
     let store = token_store(auth.store);
-    let stored = store.load(&auth.host).ok().flatten()?;
+    let stored = store.load(&auth.token_namespace()).ok().flatten()?;
     Some(StoredAccount {
         who: stored.login.unwrap_or_else(|| "this account".into()),
         how: match stored.kind {
@@ -636,7 +636,7 @@ impl SettingsView {
     /// client secret PR Marmot deliberately does not have, so we say so rather
     /// than pretend the app can do it.
     fn disconnect(&mut self, cx: &mut Context<Self>) {
-        match token_store(self.auth.store).delete(&self.auth.host) {
+        match token_store(self.auth.store).delete(&self.auth.token_namespace()) {
             Ok(()) => {
                 self.account_epoch += 1;
                 self.account = None;
@@ -1260,6 +1260,7 @@ mod tests {
     #[test]
     fn settings_opens_with_the_token_it_connected_with_without_asking_the_keychain() {
         let auth = |inline: Option<&str>| AuthSettings {
+            provider: Default::default(),
             host: "github.com".into(),
             client_id: "id".into(),
             mode: Default::default(),

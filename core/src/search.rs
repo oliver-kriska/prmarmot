@@ -346,6 +346,14 @@ impl RemoteFilter {
         self.labels.is_empty() && self.authors.is_empty()
     }
 
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub fn authors(&self) -> &[String] {
+        &self.authors
+    }
+
     /// The qualifiers to append to a search, each with a leading space, or
     /// nothing. Labels are always quoted; authors are logins and never need it.
     pub fn qualifiers(&self) -> String {

@@ -274,7 +274,9 @@ pub fn detail_fields(
         field(
             DetailKind::RequestedReviewers,
             Some("Requested reviewers"),
-            if row.requested.is_empty() {
+            if !row.capabilities.reviewer_requests {
+                "unavailable from this provider".into()
+            } else if row.requested.is_empty() {
                 "none".into()
             } else {
                 row.requested.join(", ")

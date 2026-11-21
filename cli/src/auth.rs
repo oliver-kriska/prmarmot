@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use prmarmot_core::github::device_flow::{DeviceFlow, DevicePoll, TokenSet};
 use prmarmot_core::github::{viewer_login, GhError};
 use prmarmot_local::auth::{token_store, StoredAuth, TokenKind};
-use prmarmot_local::config::{self, AuthMode, AuthSettings};
+use prmarmot_local::config::{self, AuthMode, AuthSettings, ProviderKind};
 use prmarmot_local::session::{self, GhLogin, SignIn};
 
 /// What `auth` was asked to do.
@@ -54,6 +54,9 @@ pub fn run(action: Action, options: Options, version: &str) -> Outcome {
     for warning in &warnings {
         eprintln!("prmarmot-cli: {warning}");
     }
+    if settings.provider == ProviderKind::Unsupported {
+        return Outcome::Failed(GhError::Network("Unsupported [auth] provider".into()));
+    }
     let agent = session::user_agent("prmarmot-cli", version);
     match action {
         Action::Login { with_token: true } => login_with_token(&settings, &agent),
@@ -71,12 +74,11 @@ fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
             return Outcome::NotSignedIn;
         }
     };
-    let probe = session::probe_transport(&settings.host, &token, agent);
-    let login = match viewer_login(&probe) {
+    let login = match session::probe_login(settings, &token, agent) {
         Ok(login) => login,
         Err(error) => return Outcome::Failed(error),
     };
-    let stored = StoredAuth::pat(&settings.host, &token).with_login(&login);
+    let stored = StoredAuth::pat(&settings.token_namespace(), &token).with_login(&login);
     store(settings, &stored, &login, "a personal access token")
 }
 
@@ -99,6 +101,10 @@ fn read_token_from_stdin() -> Result<String, String> {
 }
 
 fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
+    if settings.provider != ProviderKind::Github {
+        eprintln!("Pushin has no device flow; use `prmarmot-cli auth login --with-token`.");
+        return Outcome::NotSignedIn;
+    }
     if settings.client_id_is_placeholder() {
         eprintln!(
             "prmarmot-cli: no GitHub client ID is configured for {host}, so the device flow \
@@ -193,6 +199,18 @@ fn store(settings: &AuthSettings, stored: &StoredAuth, login: &str, how: &str) -
 }
 
 fn status(settings: &AuthSettings, agent: &str) -> Outcome {
+    if settings.provider == ProviderKind::Pushin {
+        return match session::connect(settings, agent).and_then(|session| session.login()) {
+            Ok(login) => {
+                println!(
+                    "Pushin {}: signed in as {login} with a token (experimental provider).",
+                    settings.host
+                );
+                Outcome::Ok
+            }
+            Err(error) => Outcome::Failed(error),
+        };
+    }
     let store = token_store(settings.store);
     println!("{}", settings.host);
     let stored = store.load(&settings.host).unwrap_or_else(|message| {
@@ -291,7 +309,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
 
 fn logout(settings: &AuthSettings) -> Outcome {
     let store = token_store(settings.store);
-    match store.load(&settings.host) {
+    match store.load(&settings.token_namespace()) {
         Err(error) => return Outcome::Failed(error.into()),
         Ok(None) => {
             println!("No stored token for {}.", settings.host);
@@ -299,10 +317,14 @@ fn logout(settings: &AuthSettings) -> Outcome {
         }
         Ok(Some(_)) => {}
     }
-    if let Err(error) = store.delete(&settings.host) {
+    if let Err(error) = store.delete(&settings.token_namespace()) {
         return Outcome::Failed(error.into());
     }
     println!("Removed the stored token for {}.", settings.host);
+    if settings.provider == ProviderKind::Pushin {
+        println!("This removed the local copy, not the token on Pushin.");
+        return Outcome::Ok;
+    }
     // Honest wording: revoking the grant at GitHub needs the client secret we
     // deliberately do not have, so the user does that half themselves.
     println!(

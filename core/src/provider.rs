@@ -15,7 +15,8 @@ use crate::github::{gh_cli::RepoDiscovery, GhError};
 use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 
-/// Facts an API can supply, not whether a particular response contained them.
+/// Documented API capabilities, not whether a particular response contained
+/// a fact. An undocumented response header can still be used when present.
 /// Missing fields on old saved GitHub rows retain the historical behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,9 +31,42 @@ pub struct Capabilities {
     pub commits_since_review: bool,
     pub all_repositories: bool,
     pub reports: bool,
+    /// Review, comment and CI facts available without per-PR detail reads.
+    pub embedded_details: bool,
+    /// REST ETag/Last-Modified support, not a promise GraphQL uses it.
+    pub conditional_requests: bool,
+    /// Remaining budget documented on successful responses, not only 429.
+    pub success_rate_limit_headers: bool,
+    pub collaborator_repositories: bool,
+    pub assignees: bool,
+    pub bot_identity: bool,
+    pub device_flow: bool,
+    pub outdated_threads: bool,
 }
 
 impl Capabilities {
+    /// Published Pushin API, not yet verified against an account.
+    pub const PUSHIN: Self = Self {
+        reviewer_requests: false,
+        team_requests: false,
+        mergeability: false,
+        change_size: false,
+        merge_queue: false,
+        native_stacks: false,
+        review_request_times: false,
+        commits_since_review: false,
+        all_repositories: false,
+        reports: false,
+        embedded_details: false,
+        conditional_requests: false,
+        success_rate_limit_headers: false,
+        collaborator_repositories: false,
+        assignees: false,
+        bot_identity: false,
+        device_flow: false,
+        outdated_threads: false,
+    };
+
     pub const GITHUB: Self = Self {
         reviewer_requests: true,
         team_requests: true,
@@ -44,6 +78,14 @@ impl Capabilities {
         commits_since_review: true,
         all_repositories: true,
         reports: true,
+        embedded_details: true,
+        conditional_requests: true,
+        success_rate_limit_headers: true,
+        collaborator_repositories: true,
+        assignees: true,
+        bot_identity: true,
+        device_flow: true,
+        outdated_threads: true,
     };
 }
 
@@ -51,6 +93,19 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self::GITHUB
     }
+}
+
+/// Numbered REST pagination. The provider owns the query; front ends only
+/// ask whether another bounded page is available.
+#[derive(Debug, Clone)]
+pub struct RestPagination {
+    pub page: u8,
+    pub has_next: bool,
+    pub capped: bool,
+    pub filter: RemoteFilter,
+    pub requested: Vec<String>,
+    pub notifications_truncated: bool,
+    pub details_truncated: bool,
 }
 
 pub trait Provider: Send + Sync {

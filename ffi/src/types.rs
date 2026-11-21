@@ -808,6 +808,8 @@ impl PullRequest {
     /// them, so they are dropped here rather than trusted.
     pub(crate) fn into_row(self) -> core_board::BoardRow {
         core_board::BoardRow {
+            // The foreign client remains GitHub-only; Pushin has no iPad UI.
+            capabilities: prmarmot_core::provider::Capabilities::GITHUB,
             id: self.id,
             repo: self.repo,
             updated_at: self.updated_at,
