@@ -16,6 +16,7 @@ pub mod board;
 pub mod cells;
 pub mod detail;
 pub mod github;
+pub mod gitlab;
 pub mod layout;
 pub mod pickup;
 pub mod process;

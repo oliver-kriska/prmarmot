@@ -488,9 +488,13 @@ impl BoardConfig {
         if author.typename.as_deref() == Some("Bot") {
             return true;
         }
-        let Some(login) = author.login.as_deref() else {
-            return false;
-        };
+        author
+            .login
+            .as_deref()
+            .is_some_and(|login| self.agent_login(login))
+    }
+
+    pub(crate) fn agent_login(&self, login: &str) -> bool {
         let login = login.to_lowercase();
         self.agent_authors
             .iter()
@@ -783,6 +787,7 @@ impl AliasCursor {
 #[derive(Debug, Clone, Default)]
 pub struct BoardPagination {
     pub rest: Option<crate::provider::RestPagination>,
+    pub(crate) gitlab: Option<crate::gitlab::Pagination>,
     /// The single search of My PRs and All open.
     authored: AliasCursor,
     requested: AliasCursor,
@@ -854,6 +859,9 @@ impl BoardPagination {
         if let Some(rest) = &self.rest {
             return rest.has_next && !rest.capped;
         }
+        if let Some(page) = &self.gitlab {
+            return page.can_load_more();
+        }
         let cap = self.page_cap();
         match mode {
             Mode::Authored => self.authored.can_load(cap),
@@ -865,6 +873,9 @@ impl BoardPagination {
     pub fn page_limit_reached(&self, mode: Mode) -> bool {
         if let Some(rest) = &self.rest {
             return rest.capped;
+        }
+        if let Some(page) = &self.gitlab {
+            return page.limit_reached();
         }
         let cap = self.page_cap();
         let limited = |c: &AliasCursor| c.has_next && c.pages >= cap;
@@ -1244,7 +1255,7 @@ impl BoardRow {
 
 /// Category, blockers, and Note for one of your own PRs, from row facts only
 /// (so a carried-forward fact can re-derive them).
-fn classify_authored(row: &mut BoardRow, cfg: &BoardConfig) {
+pub(crate) fn classify_authored(row: &mut BoardRow, cfg: &BoardConfig) {
     row.category = if row.draft {
         Category::Draft
     } else if row.ci == Ci::Fail

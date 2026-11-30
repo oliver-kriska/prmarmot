@@ -68,6 +68,27 @@ impl Capabilities {
         outdated_threads: false,
     };
 
+    pub const GITLAB: Self = Self {
+        reviewer_requests: true,
+        team_requests: false,
+        mergeability: true,
+        change_size: true,
+        merge_queue: false,
+        native_stacks: true, // 19.1+; narrowed per host
+        review_request_times: false,
+        commits_since_review: false,
+        all_repositories: true, // authored and requested connections only
+        reports: false,
+        embedded_details: true,
+        conditional_requests: false,
+        success_rate_limit_headers: true, // when the host enables API limits
+        collaborator_repositories: false,
+        assignees: false,
+        bot_identity: true,
+        device_flow: false,
+        outdated_threads: false,
+    };
+
     pub const GITHUB: Self = Self {
         reviewer_requests: true,
         team_requests: true,

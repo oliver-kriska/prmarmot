@@ -1,0 +1,35 @@
+{
+  "id": "gid://gitlab/MergeRequest/101",
+  "iid": "7",
+  "state": "opened",
+  "project": {"fullPath": "forge/tools/widget"},
+  "sourceProject": {"fullPath": "dev/widget-fork"},
+  "webUrl": "https://gitlab.example.test/forge/tools/widget/-/merge_requests/7",
+  "title": "Repair a widget",
+  "draft": false,
+  "createdAt": "2026-01-01T10:00:00Z",
+  "updatedAt": "2026-02-02T11:15:00Z",
+  "sourceBranch": "fix/widget",
+  "targetBranch": "fix/base",
+  "diffHeadSha": "0123456789abcdef0123456789abcdef01234567",
+  "author": {"username": "robin", "bot": true},
+  "detailedMergeStatus": "CONFLICT",
+  "conflicts": false,
+  "approved": false,
+  "approvalsRequired": 2,
+  "approvalsLeft": 1,
+  "approvedBy": {"nodes": [{"username": "pat", "bot": false}]},
+  "changeRequesters": {"nodes": [{"username": "sam", "bot": false}]},
+  "reviewers": {"nodes": [
+    {"username": "lee", "bot": false, "mergeRequestInteraction": {"reviewState": "UNREVIEWED", "updatedAt": "2026-02-01T10:00:00Z"}},
+    {"username": "sam", "bot": false, "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES", "updatedAt": "2026-02-02T10:00:00Z"}}
+  ]},
+  "labels": {"nodes": [{"title":"bug"},{"title":"type::normal"}]},
+  "resolvableDiscussionsCount": 5,
+  "resolvedDiscussionsCount": 3,
+  "headPipeline": {"status": "FAILED", "jobs": {"nodes": [
+    {"name": "lint", "allowFailure": false, "webPath": "/dev/widget-fork/-/jobs/99"},
+    {"name": "optional", "allowFailure": true, "webPath": "/dev/widget-fork/-/jobs/100"}
+  ]}},
+  "stack": [{"iid":"3", "targetBranch":"main"}, {"iid":"7", "targetBranch":"fix/base"}]
+}

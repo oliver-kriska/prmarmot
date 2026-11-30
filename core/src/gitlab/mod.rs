@@ -1,0 +1,572 @@
+//! Read-only GitLab boards for one host. Keep the multi-project searches
+//! personal: "available" has meaning inside a project or group, not across
+//! every public project a GitLab user can see.
+
+mod model;
+mod query;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use crate::board::{
+    self, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, FetchProgress, Mode,
+    Tracked, TrackedFetch, TrackedPr, TrackedPrStatus,
+};
+use crate::github::{gh_cli::RepoDiscovery, GhError, GithubTransport};
+use crate::provider::{Capabilities, Provider};
+use crate::report::ReportFetch;
+use crate::search::RemoteFilter;
+use crate::size::ChangeSize;
+use query::{Fields, Search};
+
+const PAGE: usize = 60;
+const SMALL: usize = 30;
+const MAX_PER_SEARCH: usize = 300;
+const MAX_SIZE_PROJECTS: usize = 4;
+const MAX_TURNS: usize = 8;
+const MAX_TRACKED_ROWS: usize = 20;
+const MAX_TRACKED: usize = 100;
+
+fn invalid(message: &str) -> GhError {
+    GhError::GraphqlErrors(vec![format!("GitLab: {message}")])
+}
+
+/// A GitLab group or subgroup full path, without the `group:` scope prefix.
+pub fn valid_group_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && path.split('/').all(|s| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s != "-"
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+}
+
+/// A project path has at least one namespace and may include subgroups.
+pub fn valid_project_path(path: &str) -> bool {
+    path.contains('/') && valid_group_path(path)
+}
+
+fn valid_gid(id: &str) -> bool {
+    id.strip_prefix("gid://gitlab/MergeRequest/")
+        .is_some_and(|s| {
+            s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
+        })
+}
+
+fn checked(body: Value) -> Result<Value, GhError> {
+    if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
+        // A 200 with partial data and even one Timeout error is a failed
+        // page. Never advance the cursor or derive negative facts from it.
+        let mut messages = Vec::new();
+        for e in errors {
+            let message = e["message"].as_str().unwrap_or("GitLab GraphQL error");
+            if !messages.iter().any(|m| m == message) {
+                messages.push(message.to_owned());
+            }
+        }
+        return Err(GhError::GraphqlErrors(messages));
+    }
+    body.get("data")
+        .filter(|d| d.is_object())
+        .ok_or_else(|| invalid("missing data"))?;
+    Ok(body)
+}
+
+#[derive(Clone, Debug)]
+struct Cursor {
+    search: Search,
+    after: Option<String>,
+    more: bool,
+    stalled: bool,
+    budget: usize,
+}
+
+impl Cursor {
+    fn ready(&self) -> bool {
+        self.more && !self.stalled && self.budget > 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Pagination {
+    mode: Mode,
+    scope: BoardScope,
+    me: String,
+    cursors: Vec<Cursor>,
+    filter: RemoteFilter,
+    tracked_truncated: bool,
+}
+
+impl Pagination {
+    pub(crate) fn can_load_more(&self) -> bool {
+        self.cursors.iter().any(Cursor::ready)
+    }
+    pub(crate) fn limit_reached(&self) -> bool {
+        self.cursors.iter().any(|c| c.more && c.budget == 0)
+    }
+}
+
+pub struct GitlabProvider {
+    transport: Arc<dyn GithubTransport>,
+    fields: Mutex<Option<Fields>>,
+}
+
+impl GitlabProvider {
+    pub fn new(transport: Arc<dyn GithubTransport>) -> Self {
+        Self {
+            transport,
+            fields: Mutex::new(None),
+        }
+    }
+
+    fn remember(&self, fields: Fields) -> Fields {
+        *self.fields.lock().unwrap() = Some(fields);
+        fields
+    }
+
+    fn fields(&self) -> Result<Fields, GhError> {
+        if let Some(fields) = *self.fields.lock().unwrap() {
+            return Ok(fields);
+        }
+        let body = checked(self.transport.graphql(query::VERSION, &[])?)?;
+        Ok(self.remember(Fields::for_metadata(&body["data"]["metadata"])))
+    }
+
+    fn facts(&self, make: impl Fn(Fields) -> query::Request) -> Result<(Value, Fields), GhError> {
+        let mut fields = self.fields()?;
+        let mut body = make(fields).send(self.transport.as_ref())?;
+        if body["errors"]
+            .as_array()
+            .is_some_and(|errors| fields.downgrade(errors))
+        {
+            self.remember(fields);
+            body = make(fields).send(self.transport.as_ref())?;
+        }
+        Ok((checked(body)?, fields))
+    }
+
+    /// At most four size reads per search page, even across projects. The
+    /// notes selection is much heavier: two four-PR batches at most. Neither
+    /// failure turns a successful search into an empty board.
+    fn enrich(&self, rows: &mut [BoardRow], mode: Mode, me: &str, cfg: &BoardConfig) {
+        let mut groups: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for row in rows.iter() {
+            if groups.len() < MAX_SIZE_PROJECTS || groups.contains_key(&row.repo) {
+                groups.entry(row.repo.clone()).or_default().push(row.number);
+            }
+        }
+        for (path, iids) in groups {
+            let Ok(body) = query::size(&path, &iids)
+                .send(self.transport.as_ref())
+                .and_then(checked)
+            else {
+                continue;
+            };
+            if let Some(found) = body
+                .pointer("/data/project/mergeRequests/nodes")
+                .and_then(Value::as_array)
+            {
+                for item in found.iter().take(iids.len()) {
+                    if let Some(row) = rows
+                        .iter_mut()
+                        .find(|r| r.repo == path && item["id"] == r.id)
+                    {
+                        let size = &item["diffStatsSummary"];
+                        row.size = ChangeSize::from_counts(
+                            size["additions"].as_u64(),
+                            size["deletions"].as_u64(),
+                            size["fileCount"].as_u64(),
+                        );
+                    }
+                }
+            }
+        }
+        if me.is_empty() {
+            return;
+        }
+        let mut selected: Vec<_> = rows
+            .iter()
+            .filter(|r| board::wants_turns(r, mode, me))
+            .collect();
+        selected.sort_by_key(|r| !board::asks_first(r, me));
+        let ids: Vec<_> = selected
+            .into_iter()
+            .take(MAX_TURNS)
+            .map(|r| r.id.clone())
+            .collect();
+        for batch in ids.chunks(4) {
+            let ids: Vec<_> = batch.iter().map(String::as_str).collect();
+            let Ok(body) = query::by_id("Turns", &ids, query::TURNS, "")
+                .send(self.transport.as_ref())
+                .and_then(checked)
+            else {
+                continue;
+            };
+            for (i, id) in ids.iter().enumerate() {
+                if let Some(row) = rows.iter_mut().find(|r| r.id == *id) {
+                    model::apply_notes(row, &body["data"][format!("mr{i}")], mode, me, cfg);
+                }
+            }
+        }
+    }
+
+    fn advance(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        board: &mut BoardFetch,
+    ) -> Result<(), GhError> {
+        let mut small = board.pagination.small_pages();
+        let pagination = board
+            .pagination
+            .gitlab
+            .as_mut()
+            .ok_or_else(|| invalid("not a GitLab cursor"))?;
+        if pagination.mode != mode || &pagination.scope != scope || pagination.me != me {
+            return Err(invalid("cursor belongs to a different board"));
+        }
+        for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
+            let read = |first| {
+                self.facts(|fields| {
+                    cursor.search.page(
+                        scope,
+                        me,
+                        first,
+                        cursor.after.as_deref(),
+                        &pagination.filter,
+                        fields,
+                    )
+                })
+            };
+            let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
+            let (body, fields) = match read(first) {
+                Err(e)
+                    if first > SMALL
+                        && (e.is_query_timeout()
+                            || matches!(e, GhError::Http { status: 503, .. })) =>
+                {
+                    first = SMALL;
+                    small = true;
+                    read(first)?
+                }
+                result => result?,
+            };
+            if body["data"]["scope"].is_null() {
+                return Err(match scope.repository() {
+                    Some(path) => invalid(&format!(
+                        "project or group {path} was not found or is inaccessible"
+                    )),
+                    None => GhError::NotAuthenticated,
+                });
+            }
+            let prs = &body["data"]["scope"]["prs"];
+            let nodes = prs["nodes"]
+                .as_array()
+                .ok_or_else(|| invalid("missing PR connection nodes"))?;
+            let more = prs["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or_else(|| invalid("missing pageInfo"))?;
+            let after = prs["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            cursor.stalled = more && (after.is_none() || after == cursor.after);
+            cursor.after = after;
+            cursor.more = more;
+            cursor.budget -= first;
+            if mode != Mode::Review {
+                board.total = prs["count"].as_u64();
+            }
+            let mut page = Vec::new();
+            let mut source = Vec::new();
+            for node in nodes.iter().take(first) {
+                if node.is_null() {
+                    board.access.pull_requests += 1;
+                    continue;
+                }
+                let row = model::row(node, cursor.search, me, cfg, fields)?;
+                if mode == Mode::Review
+                    && row
+                        .author
+                        .as_deref()
+                        .is_some_and(|author| author.eq_ignore_ascii_case(me))
+                {
+                    continue;
+                }
+                source.push(node);
+                page.push(row);
+            }
+            self.enrich(&mut page, mode, me, cfg);
+            for (mut row, node) in page.into_iter().zip(source) {
+                model::annotate(&mut row, node);
+                if let Some(old) = board.rows.iter_mut().find(|r| r.id == row.id) {
+                    if cursor.search != Search::Available
+                        || old.queue_provenance != Some(board::QueueProvenance::Requested)
+                    {
+                        *old = row;
+                    }
+                } else {
+                    board.rows.push(row);
+                }
+            }
+        }
+        board.truncated = pagination.cursors.iter().any(|c| c.more)
+            || board.access.pull_requests > 0
+            || pagination.tracked_truncated;
+        if small {
+            board.pagination.mark_small_pages();
+        }
+        board.rows.sort_by(board::board_order(mode, scope.is_all()));
+        Ok(())
+    }
+
+    fn tracked(
+        &self,
+        ids: &[String],
+        full: bool,
+        me: &str,
+        cfg: &BoardConfig,
+    ) -> Result<TrackedFetch, GhError> {
+        let mut tracked = Vec::new();
+        if ids.len() > if full { MAX_TRACKED_ROWS } else { MAX_TRACKED }
+            || ids.iter().any(|id| !valid_gid(id))
+        {
+            return Err(invalid("invalid or excessive tracked PR identities"));
+        }
+        for batch in ids.chunks(if full { 2 } else { 20 }) {
+            let ids: Vec<_> = batch.iter().map(String::as_str).collect();
+            let (body, fields) = if full {
+                self.facts(|f| query::by_id("Tracked", &ids, "...Facts", &f.fragment()))?
+            } else {
+                let body =
+                    query::by_id("Tracked", &ids, "id state", "").send(self.transport.as_ref())?;
+                (checked(body)?, Fields::for_metadata(&Value::Null))
+            };
+            for (i, id) in ids.iter().enumerate() {
+                let mr = body["data"]
+                    .get(format!("mr{i}"))
+                    .ok_or_else(|| invalid("missing tracked PR alias"))?;
+                let status = match mr["state"].as_str() {
+                    _ if mr.is_null() => TrackedPrStatus::Inaccessible,
+                    _ if mr["id"].as_str() != Some(*id) => {
+                        return Err(invalid("tracked PR returned a different identity"))
+                    }
+                    Some("opened") => TrackedPrStatus::Open,
+                    Some("closed") => TrackedPrStatus::Closed,
+                    Some("merged") => TrackedPrStatus::Merged,
+                    _ => return Err(invalid("unrecognized tracked PR state")),
+                };
+                let row = if full && status == TrackedPrStatus::Open {
+                    let mut row = model::row(mr, Search::AllOpen, me, cfg, fields)?;
+                    model::annotate(&mut row, mr);
+                    Some(row)
+                } else {
+                    None
+                };
+                tracked.push(TrackedPr {
+                    pr_id: (*id).to_owned(),
+                    status,
+                    row,
+                });
+            }
+        }
+        Ok(TrackedFetch {
+            tracked,
+            rate: None,
+            access: Default::default(),
+        })
+    }
+}
+
+impl Provider for GitlabProvider {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            native_stacks: self.fields.lock().unwrap().is_some_and(|f| f.stack),
+            ..Capabilities::GITLAB
+        }
+    }
+
+    fn viewer_login(&self, _cached: bool) -> Result<String, GhError> {
+        let body = checked(self.transport.graphql(query::VIEWER, &[])?)?;
+        self.remember(Fields::for_metadata(&body["data"]["metadata"]));
+        body.pointer("/data/currentUser/username")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(GhError::NotAuthenticated)
+    }
+
+    fn discover_repos(&self) -> Result<RepoDiscovery, GhError> {
+        Err(invalid(
+            "project discovery is not supported; choose a project by full path",
+        ))
+    }
+
+    fn fetch_view(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        small_pages: bool,
+    ) -> Result<BoardFetch, GhError> {
+        if mode == Mode::AllOpen && scope.is_all() {
+            return Err(GhError::NeedsRepository);
+        }
+        if mode != Mode::AllOpen && me.is_empty() {
+            return Err(GhError::NotAuthenticated);
+        }
+        if let Some(path) = scope.repository() {
+            if let Some(group) = path.strip_prefix("group:") {
+                if mode == Mode::AllOpen || !valid_group_path(group) {
+                    return Err(invalid(
+                        "choose a project for All open or a valid group for a personal board",
+                    ));
+                }
+            } else if !valid_project_path(path) {
+                return Err(invalid("invalid project path"));
+            }
+        }
+        if mode == Mode::AllOpen && filter.authors().len() > 1 {
+            return Err(invalid("All open supports one author filter at a time"));
+        }
+        let searches: &[Search] = match mode {
+            Mode::Authored => &[Search::Authored],
+            Mode::AllOpen => &[Search::AllOpen],
+            Mode::Review if scope.is_all() => &[Search::Requested],
+            Mode::Review => &[Search::Requested, Search::Available],
+        };
+        let mut pagination = BoardPagination::default();
+        pagination.gitlab = Some(Pagination {
+            mode,
+            scope: scope.clone(),
+            me: me.to_owned(),
+            tracked_truncated: tracked.rows.len() + tracked.status.len() > MAX_TRACKED,
+            cursors: searches
+                .iter()
+                .map(|&search| Cursor {
+                    search,
+                    after: None,
+                    more: true,
+                    stalled: false,
+                    budget: MAX_PER_SEARCH,
+                })
+                .collect(),
+            filter: filter.clone(),
+        });
+        if small_pages {
+            pagination.mark_small_pages();
+        }
+        let mut board = BoardFetch {
+            rows: Vec::new(),
+            rate: None,
+            truncated: false,
+            pagination,
+            tracked: Vec::new(),
+            access: Default::default(),
+            total: None,
+        };
+        self.advance(mode, scope, me, cfg, &mut board)?;
+        let n = tracked.rows.len().min(MAX_TRACKED_ROWS);
+        board.tracked = self.fetch_tracked(&tracked.rows[..n], me, cfg)?.tracked;
+        let other: Vec<_> = tracked.rows[n..]
+            .iter()
+            .chain(tracked.status)
+            .take(MAX_TRACKED - n)
+            .cloned()
+            .collect();
+        board
+            .tracked
+            .extend(self.fetch_tracked_status(&other)?.tracked);
+        Ok(board)
+    }
+
+    fn fetch_view_with_progress(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        small_pages: bool,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<BoardFetch, GhError> {
+        let mut board = self.fetch_view(mode, scope, me, cfg, filter, tracked, small_pages)?;
+        while board.pagination.can_load_more(mode) {
+            progress(FetchProgress::Rows(Box::new(board.clone())));
+            match self.fetch_more(mode, scope, me, cfg, &board) {
+                Ok(next) => board = next,
+                Err(_) => break,
+            }
+        }
+        Ok(board)
+    }
+
+    fn fetch_more(
+        &self,
+        mode: Mode,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        current: &BoardFetch,
+    ) -> Result<BoardFetch, GhError> {
+        let mut board = current.clone();
+        if board.pagination.can_load_more(mode) {
+            self.advance(mode, scope, me, cfg, &mut board)?;
+        }
+        Ok(board)
+    }
+
+    fn fetch_tracked(
+        &self,
+        ids: &[String],
+        me: &str,
+        cfg: &BoardConfig,
+    ) -> Result<TrackedFetch, GhError> {
+        self.tracked(ids, true, me, cfg)
+    }
+    fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError> {
+        self.tracked(ids, false, "", &BoardConfig::default())
+    }
+
+    fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError> {
+        if !valid_project_path(repo) || number == 0 {
+            return Err(invalid("invalid project or PR number"));
+        }
+        let body = checked(self.transport.graphql(
+            query::RESOLVE,
+            &[("path", repo), ("iid", &number.to_string())],
+        )?)?;
+        match body
+            .pointer("/data/project/mergeRequest/id")
+            .and_then(Value::as_str)
+        {
+            Some(id) if valid_gid(id) => Ok(id.to_owned()),
+            Some(_) => Err(invalid("invalid PR global id")),
+            None => Err(invalid(&format!(
+                "PR {repo}#{number} was not found or is inaccessible"
+            ))),
+        }
+    }
+
+    fn fetch_report(
+        &self,
+        _scope: &BoardScope,
+        _me: &str,
+        _since: DateTime<Utc>,
+    ) -> Result<ReportFetch, GhError> {
+        Err(invalid("reports are not supported"))
+    }
+}
