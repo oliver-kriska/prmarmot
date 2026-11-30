@@ -89,12 +89,12 @@
           "required": ["type", "repo"],
           "properties": {
             "type": { "const": "repository" },
-            "repo": { "$ref": "#/$defs/repo" }
+            "repo": { "anyOf": [{ "$ref": "#/$defs/repo" }, { "type": "string", "pattern": "^group:[^/\\s]+$" }] }
           }
         }
       ]
     },
-    "repo": { "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$", "description": "owner/name" },
+    "repo": { "type": "string", "pattern": "^[^/\\s]+(/[^/\\s]+)+$", "description": "Namespace and project name, including any subgroups." },
     "rate_limit": {
       "description": "GitHub's GraphQL budget after the request, or null when GitHub didn't report it.",
       "type": ["object", "null"],
@@ -377,7 +377,7 @@
         }
       }
     },
-    "review_state": { "enum": ["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"] },
+    "review_state": { "enum": ["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING", "REVIEWED"] },
     "blocker": {
       "oneOf": [
         {
