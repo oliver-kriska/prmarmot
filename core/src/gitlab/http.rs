@@ -151,35 +151,19 @@ impl GlabTransport {
             ..super::GitlabProvider::new(std::sync::Arc::new(self))
         }
     }
-}
 
-impl GithubTransport for GlabTransport {
-    fn request_budget(&self) -> Option<RateLimitInfo> {
-        self.rate.lock().unwrap().clone()
+    /// Check the configured host once at sign-in. A missing, signed-out or
+    /// unresponsive glab does not qualify for automatic selection.
+    pub fn has_login(&self) -> bool {
+        let mut cmd = self.command();
+        cmd.args(["auth", "status", "--hostname", &self.host]);
+        crate::process::run_bounded(&mut cmd, Duration::from_secs(10), 0, false)
+            .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
     }
 
-    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
-        self.graphql_with_ids(query, vars, &[])
-    }
-
-    fn graphql_with_ids(
-        &self,
-        query: &str,
-        vars: &[(&str, &str)],
-        ids: &[String],
-    ) -> Result<Value, GhError> {
-        check_query(query)?;
+    fn command(&self) -> Command {
         let mut cmd = Command::new("glab");
-        cmd.current_dir("/")
-            .args([
-                "api",
-                "graphql",
-                "--hostname",
-                &self.host,
-                "--include",
-                "-f",
-            ])
-            .arg(format!("query={query}"));
+        cmd.current_dir("/");
         for key in [
             "GITLAB_TOKEN",
             "OAUTH_TOKEN",
@@ -205,6 +189,36 @@ impl GithubTransport for GlabTransport {
             .env("GLAB_ENABLE_CI_AUTOLOGIN", "false")
             .env("GLAB_CHECK_UPDATE", "false")
             .env("GLAB_SEND_TELEMETRY", "false");
+        cmd
+    }
+}
+
+impl GithubTransport for GlabTransport {
+    fn request_budget(&self) -> Option<RateLimitInfo> {
+        self.rate.lock().unwrap().clone()
+    }
+
+    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.graphql_with_ids(query, vars, &[])
+    }
+
+    fn graphql_with_ids(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        ids: &[String],
+    ) -> Result<Value, GhError> {
+        check_query(query)?;
+        let mut cmd = self.command();
+        cmd.args([
+            "api",
+            "graphql",
+            "--hostname",
+            &self.host,
+            "--include",
+            "-f",
+        ])
+        .arg(format!("query={query}"));
         for (k, v) in vars {
             cmd.arg("-f").arg(format!("{k}={v}"));
         }

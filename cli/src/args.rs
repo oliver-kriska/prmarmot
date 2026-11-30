@@ -145,7 +145,7 @@ pub fn usage(provider: ProviderKind) -> String {
         ProviderKind::Gitlab => (
             "gitlab.com or a self-managed host",
             "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored PRs or requested reviews).\nFor pr and watch --pr, use PROJECT!IID or an HTTPS merge request URL on the configured host.",
-            "Use a read_api token, or explicitly select --auth glab for a signed-in glab CLI.\nWith --auth auto and no token, `all --repo GROUP/PROJECT` can read a public project.",
+            "Auto uses PRMARMOT_GITLAB_TOKEN, then a stored read_api token, then a glab login\nfor this host. Without any of these, `all --repo GROUP/PROJECT` can read a public project.\nUse --auth glab or --auth token to select one sign-in method explicitly.",
         ),
         ProviderKind::Pushin => (
             "pushin.eu",

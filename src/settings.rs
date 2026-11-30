@@ -142,7 +142,9 @@ fn account_detail(
         return format!("Using the token from {variable} as {login}.");
     }
     match (live, stored) {
-        (Some((Connection::Glab, login)), _) => format!("Using the glab login as {login}."),
+        (Some((Connection::Glab, login)), _) => {
+            format!("Using your GitLab CLI (glab) login as {login}.")
+        }
         (Some((Connection::GhCli, login)), None) => {
             format!("Using your GitHub CLI login as {login}.")
         }

@@ -108,7 +108,7 @@ fn read_token_from_stdin(provider: ProviderKind) -> Result<String, String> {
 
 fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
     if settings.provider == ProviderKind::Gitlab {
-        if settings.mode == AuthMode::Glab {
+        if matches!(settings.mode, AuthMode::Auto | AuthMode::Glab) {
             return status(settings, agent);
         }
         return Outcome::Failed(GhError::GitlabNotAuthenticated);
