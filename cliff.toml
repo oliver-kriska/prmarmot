@@ -55,6 +55,13 @@ commit_parsers = [
   { message = "^Merge ", skip = true },
   # The release-bump commit itself is noise in the next cycle's changelog.
   { message = "^chore\\(release\\)", skip = true },
+  # Work that is not announced yet stays out of the changelog (Oliver,
+  # 2026-11-30). Delete these seven lines when it is announced.
+  { message = "^[a-z]+\\((gitlab|pushin|provider)\\)", skip = true },
+  { message = "^[a-z]+(\\([^)]*\\))?!?: .*(?i:gitlab|pushin)", skip = true },
+  { sha = "d2faaf7fc5b2b0b5ca24348458d7e3573c26f839", skip = true },
+  { sha = "858f9594ce35ba0fc0dce32867a42502416456ee", skip = true },
+  { sha = "c3813ff670fef91284653ac7a3a450be63de00ad", skip = true },
   { message = "^feat", group = "<!-- 0 -->🚀 Features" },
   { message = "^fix", group = "<!-- 1 -->🐛 Bug Fixes" },
   { message = "^perf", group = "<!-- 2 -->⚡ Performance" },
