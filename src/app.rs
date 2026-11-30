@@ -1139,11 +1139,18 @@ impl RootView {
         }
     }
 
+    fn supports_repo_discovery(&self, cx: &App) -> bool {
+        self.onboarding.read(cx).provider() != prmarmot_local::config::ProviderKind::Gitlab
+    }
+
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discovering_repos {
             return;
         }
         self.repos_discovered = true;
+        if !self.supports_repo_discovery(cx) {
+            return;
+        }
         self.discovering_repos = true;
         self.repo_status = "Finding accessible repositories…".into();
         cx.notify();

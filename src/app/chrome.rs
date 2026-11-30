@@ -834,24 +834,26 @@ impl RootView {
                     .child(self.repo_status.clone()),
             )
         })
-        .child(
-            Button::new("discover-repos")
-                .small()
-                .map(|button| {
-                    if crate::skin::glacier(cx) {
-                        button.ghost()
+        .when(self.supports_repo_discovery(cx), |bar| {
+            bar.child(
+                Button::new("discover-repos")
+                    .small()
+                    .map(|button| {
+                        if crate::skin::glacier(cx) {
+                            button.ghost()
+                        } else {
+                            crate::skin::quiet(button, cx)
+                        }
+                    })
+                    .label("Repos")
+                    .tooltip(if self.repo_count.is_empty() {
+                        "Find the repositories you can read".to_owned()
                     } else {
-                        crate::skin::quiet(button, cx)
-                    }
-                })
-                .label("Repos")
-                .tooltip(if self.repo_count.is_empty() {
-                    "Find the repositories you can read".to_owned()
-                } else {
-                    format!("{} · click to look again", self.repo_count)
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.discover_repos(window, cx))),
-        )
+                        format!("{} · click to look again", self.repo_count)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.discover_repos(window, cx))),
+            )
+        })
         .child(
             Button::new("configuration")
                 .small()
