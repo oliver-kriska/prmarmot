@@ -157,6 +157,7 @@ pub struct Marks {
 pub struct BoardView {
     pub mode: Mode,
     pub scope: BoardScope,
+    pub capabilities: prmarmot_core::provider::Capabilities,
     pub viewer: String,
     pub generated_at: DateTime<Utc>,
     pub rows: Vec<BoardRow>,
@@ -325,6 +326,7 @@ pub fn build(
     BoardView {
         mode,
         scope,
+        capabilities: rows.first().map(|row| row.capabilities).unwrap_or_default(),
         viewer,
         generated_at: now,
         filtered_out: total - rows.len(),

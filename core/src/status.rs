@@ -617,12 +617,31 @@ pub struct QueueEmpty {
 /// already have a reviewer, so one page can hold none of them while the next
 /// does.
 pub fn queue_empty(mode: Mode, all_repos: bool, can_load_more: bool) -> QueueEmpty {
+    queue_empty_for(
+        mode,
+        all_repos,
+        can_load_more,
+        crate::provider::Capabilities::GITHUB,
+    )
+}
+
+/// What this provider actually looked for, even when there is no first row
+/// from which the front end could learn its capabilities.
+pub fn queue_empty_for(
+    mode: Mode,
+    all_repos: bool,
+    can_load_more: bool,
+    caps: crate::provider::Capabilities,
+) -> QueueEmpty {
     let text = match (mode, all_repos) {
         (Mode::Review, _) if can_load_more => {
             return QueueEmpty {
                 text: "Nothing in the PRs loaded so far needs your review.",
                 action: Some(EmptyAction::LoadMore),
             }
+        }
+        (Mode::Review, _) if !caps.reviewer_requests => {
+            "No review-request notifications or PRs available for a first review were found."
         }
         (Mode::Review, false) => {
             return QueueEmpty {

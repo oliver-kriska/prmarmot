@@ -837,8 +837,7 @@ pub struct BoardTableDelegate {
     /// The modifiers of the last mouse-down on a PR row, with the row, read
     /// once by the `SelectRow` that follows it.
     click_intent: Rc<Cell<Option<(usize, ClickIntent)>>>,
-    /// GitHub has another page for this view, for the empty board's copy.
-    can_load_more: bool,
+    pub empty: prmarmot_core::status::QueueEmpty,
     fits: CellFits,
     /// Widths `content_need` measured, reused across display changes.
     text_widths: RefCell<TextWidths>,
@@ -884,7 +883,7 @@ impl BoardTableDelegate {
             on_selection_action: None,
             multi: HashSet::new(),
             click_intent: Rc::new(Cell::new(None)),
-            can_load_more: false,
+            empty: prmarmot_core::status::queue_empty(mode, all_repos, false),
             fits: CellFits::default(),
             text_widths: RefCell::default(),
             copy_menu_open: Rc::new(Cell::new(None)),
@@ -946,12 +945,6 @@ impl BoardTableDelegate {
 
     pub fn set_stale_after_days(&mut self, days: u64) {
         self.stale_after_days = days;
-    }
-
-    /// Whether GitHub has another page for this view; the empty board says
-    /// so and offers Load more.
-    pub fn set_can_load_more(&mut self, can_load_more: bool) {
-        self.can_load_more = can_load_more;
     }
 
     /// Takes effect with the next `set_rows`.
@@ -2971,8 +2964,7 @@ impl TableDelegate for BoardTableDelegate {
         // "nothing here" so an empty Review queue never reads as no authored
         // PRs. Text only — the default empty view pulls an SVG from an asset
         // bundle this app does not ship.
-        let empty =
-            prmarmot_core::status::queue_empty(self.mode, self.all_repos, self.can_load_more);
+        let empty = self.empty;
         let handler = self.on_empty_action.clone();
         // The marmot keeps watch over a board with nothing on it, only when
         // the queue is whole: not when another page could hold something

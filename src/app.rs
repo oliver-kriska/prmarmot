@@ -813,7 +813,12 @@ impl RootView {
         }
         self.visible_count = rows.len();
         let sort = self.sort_here(state);
-        let can_load_more = state.pagination_can_load_more();
+        let empty = prmarmot_core::status::queue_empty_for(
+            state.mode,
+            state.scope.is_all(),
+            state.pagination_can_load_more(),
+            state.transport.capabilities(),
+        );
         let switching = self.pending_restore.take();
         let target_url = match &switching {
             Some(key) => self.selections.get(key).cloned(),
@@ -835,7 +840,7 @@ impl RootView {
             table
                 .delegate_mut()
                 .set_section_order(self.section_order.clone());
-            table.delegate_mut().set_can_load_more(can_load_more);
+            table.delegate_mut().empty = empty;
             table.delegate_mut().set_rows_and_attention(rows, attention);
             table.refresh(cx);
             if let Some(ix) = target_url.and_then(|u| table.delegate().display_index_of_url(&u)) {

@@ -247,6 +247,7 @@ fn run_view(args: ViewArgs) -> ExitCode {
         filters,
         Utc::now(),
     );
+    board.capabilities = session.provider().capabilities();
     board.authored_only = setup.board.authored_only;
     board.sort = args.sort;
     board.sections = setup.sections.clone();

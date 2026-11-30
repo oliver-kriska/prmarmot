@@ -17,7 +17,7 @@ use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, So
 use prmarmot_core::pickup::{wait_label, waiting_secs};
 use prmarmot_core::report::ReportPr;
 use prmarmot_core::status::{
-    all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_text,
+    all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
 };
 use serde_json::{json, Value};
 
@@ -77,7 +77,9 @@ fn empty_message(view: &BoardView) -> String {
     }
     // `--authored` across all repositories is My PRs, not Involving me.
     let widened = view.all_repos() && !(view.mode == Mode::Authored && view.authored_only);
-    queue_empty_text(view.mode, widened).into()
+    queue_empty_for(view.mode, widened, false, view.capabilities)
+        .text
+        .into()
 }
 
 /// All open and the review queue name each PR's author in their own column;
