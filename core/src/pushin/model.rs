@@ -83,11 +83,6 @@ pub struct Workflow {
 }
 
 impl Status {
-    /// Not final: still running, or nothing reported yet. Never cached.
-    pub fn pending(&self) -> bool {
-        !matches!(self.state.as_str(), "success" | "failure" | "error")
-    }
-
     /// Pushin answers `pending` with no statuses for a commit no workflow
     /// ran on (live, 2026-11-21). That is "no CI", not "running".
     pub fn reported(&self) -> bool {

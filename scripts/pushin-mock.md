@@ -26,7 +26,8 @@ state, disables automatic update checks, removes inherited PRMARMOT/GH/GITHUB
 environment variables, and supplies the disposable `fixture-only` token. It
 prints the dev app PID; it does not replace or control an installed app. Close
 that test window to finish and remove its temporary config. Do not use real
-tokens. Links in fixtures deliberately point to `pushin.invalid`.
+tokens. Links in fixtures deliberately point to `pushin.invalid`. The runner's
+`--view all_open` writes `view = "all"`, the desktop config spelling.
 
 What the mock copies from the live service: `head.sha` is null on every PR, so
 CI is found only by asking `commits/<branch>/status` with the branch's slash
@@ -44,9 +45,15 @@ pagination/truncation or error handling:
 ```sh
 python3 scripts/pushin-mock.py --rows 120 --run cli -- all --pages 5 --json
 python3 scripts/pushin-mock.py --fail-status 401 --run cli -- mine
+python3 scripts/pushin-mock.py --fail-status 403 --run cli -- mine
 python3 scripts/pushin-mock.py --fail-status 404 --run cli -- mine
 python3 scripts/pushin-mock.py --fail-status 429 --run cli -- mine
+python3 scripts/pushin-mock.py --ci-fail-status 403 --run cli -- all --json
 ```
+
+`--fail-status` refuses even sign-in; `--ci-fail-status` affects only PR #2's
+status request, leaving the other rows and their CI results intact. The runner
+prints the total HTTP request count, including the client's login read.
 
 Without `--run`, it stays up as a standalone server. For example
 `python3 scripts/pushin-mock.py --port 8765` serves the API under
@@ -116,25 +123,52 @@ collaborator repository; other repositories must be configured explicitly.
   Caps are visible as truncation. `Link` indicates another page; its URL is
   never followed. HTTP responses are capped at 8 MiB; redirects are refused.
 - A FIFO cache holds 384 entries and at most 8 MiB of serialized payload.
-  Reviews/comments use PR identity + `updated_at`. CI is read by branch on
-  every read and not cached, because `head.sha` is null and a workflow result
-  does not advance `updated_at` (measured live); if Pushin starts sending
-  `head.sha`, status is cached by repository + SHA again. The spec says new
-  visible comments, replies and submitted reviews advance `updated_at`; comment
-  edits do not; a reply did live. Whether thread resolution advances it is
-  untested. Entries revalidate after three provider reads, and pending CI is
-  reread each time. A status refused with 403 (token without that permission)
-  or 404 (deleted branch) shows as no CI on that row. Unresolved counts can lag
-  resolution until revalidation. Thus unchanged PRs do cost periodic requests;
-  eviction also causes rereads. No persistent cache.
+  Reviews/comments use PR identity + `updated_at` and revalidate after three
+  provider reads even if the timestamp is unchanged. A reply advanced the
+  timestamp live; whether thread resolution does is untested, so unresolved
+  counts can lag until revalidation. CI has no cache: every refresh reads the
+  SHA if supplied, otherwise the encoded branch. A rerun can change terminal
+  CI without changing the SHA or `updated_at`. No persistent cache.
+- HTTP 401 means the supplied token was rejected (invalid, expired, or revoked
+  are possible); an unthrottled 403 means access was denied, so check token
+  permissions/scopes; 404 cannot distinguish hidden from missing. A 403/404
+  from the status endpoint alone shows as no CI on that row. Auth and rate
+  errors from that endpoint still fail the read.
 - `X-RateLimit-*` feeds the budget display. Pushin sends it on every successful
   response (live; the spec documents it on 429 only); without it the budget
-  stays unknown and advance reserve protection is unavailable. When known, fetches preserve the shared reserve; 429 honors
-  `Retry-After` with the existing 60–900-second clamp. No background runtime or
-  extra refresh timer. Per-PR requests are serial.
+  stays unknown and advance reserve protection is unavailable. When known,
+  fetches preserve the shared reserve. HTTP 429, and 403 with a numeric
+  `Retry-After` or exhausted budget, trigger throttling. Numeric `Retry-After`
+  wins over the reset epoch; the existing caller clamps the actual wait to
+  60–900 seconds. No background runtime or extra refresh timer. Per-PR requests
+  are serial.
 - Partial review windows cannot establish approval/availability. Partial
   comment windows cannot establish whose turn it is. A refused detail request
   fails the read instead of inventing missing facts.
+
+## Loopback request measurements (2026-11-30)
+
+The progressive provider read over `HttpTransport` used the Python mock, a
+fresh provider instance per view, and the same provider for four refreshes.
+The mock's HTTP counter agreed with the sum of the costs. These counts exclude
+login, discovery and tracked PRs. Refreshes 2 and 3 were warm; refresh 4
+revalidated details and returned to the cold cost in every case.
+
+| Fixture PRs | View | Rows returned | Pages | Cold / warm HTTP requests |
+| ---: | --- | ---: | ---: | ---: |
+| 35 | All open | 35 | 2 | 108 / 38 |
+| 72 | My PRs | 48 | 2 | 146 / 50 |
+| 72 | Review queue | 24 | 3 | 76 / 28 |
+| 72 | All open | 72 | 3 | 220 / 76 |
+| 120 | My PRs | 80 | 3 | 243 / 83 |
+| 120 | Review queue (truncated) | 30 | 3 | 94 / 34 |
+| 120 | All open (truncated) | 90 | 3 | 274 / 94 |
+
+The actual CLI `all --pages 5 --json` returned all 35 rows for 109 requests
+and 90 of 120 rows for 275 requests (truncation shown, no fourth page). Those
+totals include `GET /user`; the CLI's JSON `rate_limit.cost` is the last read's
+cost, not a sum across Load more calls. Neither loopback probe measures hosted
+latency or proves live permissions, review semantics, or app rendering.
 
 ## What still needs live evidence and Oliver's decisions
 

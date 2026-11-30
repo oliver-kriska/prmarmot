@@ -108,7 +108,10 @@ class Handler(BaseHTTPRequestHandler):
             # Live: a branch is found only with its slash encoded; an
             # unencoded slash splits the path and answers 404.
             parts = path.split("/")
-            status = statuses.get(unquote(parts[-2])) if len(parts) == 6 else None
+            head = unquote(parts[-2]) if len(parts) == 6 else None
+            if head == "change/2" and self.server.ci_fail_status:
+                return self.answer(self.server.ci_fail_status, {"message": "Fixture CI access failure"})
+            status = statuses.get(head)
             return self.answer(200, status) if status else self.answer(404, {})
         elif path.startswith("repos/demo-labs/atlas/pulls/"):
             parts = path.split("/")
@@ -161,7 +164,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="default: a free loopback port")
     parser.add_argument("--rows", type=int, default=6, choices=range(1, 121), metavar="1..120")
-    parser.add_argument("--fail-status", type=int, choices=(401, 404, 429))
+    parser.add_argument("--fail-status", type=int, choices=(401, 403, 404, 429))
+    parser.add_argument("--ci-fail-status", type=int, choices=(403, 404),
+                        help="refuse only the status request for PR #2")
     parser.add_argument("--run", choices=("app", "cli"))
     parser.add_argument("--view", choices=("authored", "review", "all_open"), default="authored")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="after --: app or CLI arguments")
@@ -169,6 +174,7 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", options.port), Handler)
     server.requests = 0
     server.fail_status = options.fail_status
+    server.ci_fail_status = options.ci_fail_status
     server.board = board(options.rows)
     print(f"Live-shaped fixtures at 127.0.0.1:{server.server_port}; no outbound requests", file=sys.stderr, flush=True)
     if not options.run:
@@ -185,12 +191,13 @@ def main():
         parser.error(f"Build first: cargo build -p prmarmot -p prmarmot-cli (missing {binary})")
     args = options.args[1:] if options.args[:1] == ["--"] else options.args
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PRMARMOT_", "GH_", "GITHUB_"))}
+    view = "all" if options.view == "all_open" else options.view
     with tempfile.TemporaryDirectory(prefix="prmarmot-pushin-") as temp:
         config = Path(temp) / "prmarmot"
         config.mkdir()
         (config / "config.toml").write_text(f'''repo = "demo-labs/atlas"
 scope = "repo"
-view = "{options.view}"
+view = "{view}"
 theme = "light"
 refresh_secs = 300
 automatic_update_checks = false
@@ -216,6 +223,7 @@ height = 800
         finally:
             server.shutdown()
             server.server_close()
+            print(f"Mock served {server.requests} HTTP requests", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

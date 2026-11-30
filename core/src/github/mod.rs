@@ -23,9 +23,11 @@ pub enum GhError {
     NotInstalled,
     /// `gh` present but not authenticated (or token expired).
     NotAuthenticated,
+    /// Pushin rejected the supplied token, rather than refusing its scope.
+    PushinTokenRejected,
     /// GraphQL RATE_LIMITED error or HTTP 403/429 rate-limit response.
     /// `reset_epoch` is `x-ratelimit-reset` (Unix seconds) and
-    /// `retry_after_secs` is `retry-after`, each when GitHub sent it; core
+    /// `retry_after_secs` is `retry-after`, each when the API sent it; core
     /// reads no clock, so the caller turns them into a wait with
     /// [`rate_limit::rate_limited_wait_secs`].
     RateLimited {
@@ -41,7 +43,7 @@ pub enum GhError {
     PullRequestNotFound(String),
     /// All open was asked for across all repositories; it covers one.
     NeedsRepository,
-    /// GitHub answered with an HTTP error status. `message` is already a
+    /// The API answered with an HTTP error status. `message` is already a
     /// sentence for a person; `status` is there so a caller decides by the
     /// number, never by reading the sentence.
     Http { status: u16, message: String },
@@ -74,13 +76,17 @@ impl fmt::Display for GhError {
                 f,
                 "not signed in to GitHub — run `gh auth login`, or `prmarmot-cli auth login`"
             ),
+            GhError::PushinTokenRejected => write!(
+                f,
+                "Pushin rejected the token (HTTP 401): it may be invalid, expired, or revoked"
+            ),
             GhError::RateLimited {
                 reset_epoch,
                 retry_after_secs,
             } => match (reset_epoch, retry_after_secs) {
-                (_, Some(secs)) => write!(f, "GitHub rate limited (retry after {secs}s)"),
-                (Some(t), None) => write!(f, "GitHub rate limited (resets at epoch {t})"),
-                (None, None) => write!(f, "GitHub rate limited"),
+                (_, Some(secs)) => write!(f, "API rate limited (server retry-after: {secs}s)"),
+                (Some(t), None) => write!(f, "API rate limited (resets at epoch {t})"),
+                (None, None) => write!(f, "API rate limited"),
             },
             GhError::GraphqlErrors(msgs) => {
                 write!(

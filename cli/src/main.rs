@@ -135,7 +135,9 @@ fn print(text: &str) -> ExitCode {
 
 fn exit_code_for(error: &GhError) -> u8 {
     match error {
-        GhError::NotInstalled | GhError::NotAuthenticated => EXIT_AUTH,
+        GhError::NotInstalled | GhError::NotAuthenticated | GhError::PushinTokenRejected => {
+            EXIT_AUTH
+        }
         GhError::NeedsRepository => EXIT_USAGE,
         GhError::RateLimited { .. } => EXIT_RATE_LIMITED,
         _ => EXIT_GITHUB,

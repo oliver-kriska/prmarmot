@@ -95,19 +95,28 @@ impl RestTransport for HttpTransport {
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .and_then(|(_, value)| value.parse::<u64>().ok())
         };
-        if status == 429 || (status == 403 && header_number("x-ratelimit-remaining") == Some(0)) {
+        let retry_after_secs = header_number("retry-after");
+        if status == 429
+            || (status == 403
+                && (retry_after_secs.is_some()
+                    || header_number("x-ratelimit-remaining") == Some(0)))
+        {
             return Err(GhError::RateLimited {
                 reset_epoch: header_number("x-ratelimit-reset"),
-                retry_after_secs: header_number("retry-after"),
+                retry_after_secs,
             });
         }
         if status == 401 {
-            return Err(GhError::NotAuthenticated);
+            return Err(GhError::PushinTokenRejected);
         }
         if !(200..300).contains(&status) {
             return Err(GhError::Http {
                 status,
-                message: format!("Pushin refused the request (HTTP {status})"),
+                message: match status {
+                    403 => "Pushin denied access (HTTP 403): check the token's permissions and scopes".into(),
+                    404 => "Pushin resource not found (HTTP 404): it may be hidden from this token or missing".into(),
+                    _ => format!("Pushin refused the request (HTTP {status})"),
+                },
             });
         }
         let text = response

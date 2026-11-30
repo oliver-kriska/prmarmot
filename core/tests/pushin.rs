@@ -10,8 +10,8 @@ use prmarmot_core::board::{
 };
 use prmarmot_core::github::{GhError, RestResponse, RestTransport};
 use prmarmot_core::provider::{Capabilities, Provider};
-use prmarmot_core::pushin::{PushinProvider, MAX_BOARD_PAGES, MAX_CACHE_ENTRIES};
-use prmarmot_core::search::RemoteFilter;
+use prmarmot_core::pushin::{PushinProvider, MAX_BOARD_PAGES};
+use prmarmot_core::search::{RemoteFilter, Search, StaleRule};
 use serde_json::{json, Value};
 
 const REPO: &str = "demo-labs/atlas";
@@ -28,7 +28,7 @@ struct Data {
     pages: BTreeMap<usize, Vec<Value>>,
     responses: BTreeMap<String, Value>,
     more: BTreeSet<String>,
-    missing: BTreeSet<String>,
+    refused: BTreeMap<String, GhError>,
     rate_headers: bool,
     error: Option<GhError>,
     calls: Vec<(String, Vec<(String, String)>)>,
@@ -44,7 +44,7 @@ impl Fake {
             fixture,
             responses: BTreeMap::new(),
             more: BTreeSet::new(),
-            missing: BTreeSet::new(),
+            refused: BTreeMap::new(),
             rate_headers: true,
             error: None,
             calls: Vec::new(),
@@ -87,11 +87,8 @@ impl RestTransport for Fake {
         if let Some(error) = &data.error {
             return Err(error.clone());
         }
-        if data.missing.contains(path) {
-            return Err(GhError::Http {
-                status: 404,
-                message: "not found".into(),
-            });
+        if let Some(error) = data.refused.get(path) {
+            return Err(error.clone());
         }
         let page = query
             .iter()
@@ -166,6 +163,46 @@ fn fetch(provider: &dyn Provider, mode: Mode) -> Result<BoardFetch, GhError> {
         Tracked::default(),
         false,
     )
+}
+
+fn stale_rule() -> StaleRule {
+    StaleRule {
+        now: chrono::DateTime::from_timestamp(2_000_000_000, 0).unwrap(),
+        after_days: 7,
+    }
+}
+
+#[test]
+fn search_matches_pushin_facts_not_missing_capabilities() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        let mut draft = d.fixture["pull"].clone();
+        draft["number"] = json!(2);
+        draft["draft"] = json!(true);
+        draft["head"]["sha"] = json!("2222222");
+        d.responses.insert(format!("{PULLS}/2/reviews"), json!([]));
+        let mut failed = d.fixture["status"].clone();
+        failed["state"] = json!("failure");
+        d.responses
+            .insert(format!("repos/{REPO}/commits/2222222/status"), failed);
+        d.pages.get_mut(&1).unwrap().push(draft);
+    });
+    let provider = PushinProvider::new(fake);
+    let board = fetch(&provider, Mode::AllOpen).unwrap();
+    for (query, expected) in [
+        ("state:approved ci:pass", &[1][..]),
+        ("is:draft ci:fail", &[2][..]),
+        ("is:draft ci:pass", &[][..]),
+        ("is:conflict", &[][..]),
+    ] {
+        let actual: Vec<_> = board
+            .rows
+            .iter()
+            .filter(|row| Search::query(query).matches(row, stale_rule()))
+            .map(|row| row.number)
+            .collect();
+        assert_eq!(actual, expected, "{query}");
+    }
 }
 
 #[test]
@@ -269,6 +306,7 @@ fn review_notifications_are_not_assignments_and_turns_come_from_replies() {
     assert!(board.rows[0].note.contains("not a standing assignment"));
     assert!(board.rows[0].requested.is_empty());
     assert!(board.rows[0].waiting_since.is_none());
+    assert!(!Search::query("state:waiting").matches(&board.rows[0], stale_rule()));
     assert_eq!(board.rows[1].category, Category::Available);
     assert!(!board.rows[1].note.contains("needs your review"));
     let calls = &fake.0.lock().unwrap().calls;
@@ -278,12 +316,13 @@ fn review_notifications_are_not_assignments_and_turns_come_from_replies() {
 }
 
 #[test]
-fn cache_reuses_unchanged_details_but_revalidates_timestamps_pending_ci_and_old_keys() {
+fn cache_reuses_unchanged_details_but_revalidates_timestamps_and_old_keys() {
     let fake = Fake::new();
     let provider = PushinProvider::new(fake.clone());
     fetch(&provider, Mode::Authored).unwrap();
     fetch(&provider, Mode::Authored).unwrap();
     assert_eq!(fake.count(REVIEWS), 1);
+    assert_eq!(fake.count(COMMENTS), 1);
     fake.edit(|d| {
         d.pages.get_mut(&1).unwrap()[0]["updated_at"] = json!("2026-11-21T12:00:00Z");
         d.fixture["review"]["state"] = json!("CHANGES_REQUESTED");
@@ -291,32 +330,7 @@ fn cache_reuses_unchanged_details_but_revalidates_timestamps_pending_ci_and_old_
     let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
     assert_eq!(row.review_state, ReviewState::Changes);
     assert_eq!(fake.count(REVIEWS), 2);
-    fake.edit(|d| {
-        d.pages.get_mut(&1).unwrap()[0]["head"]["sha"] = json!("2222222");
-        d.fixture["status"]["state"] = json!("pending");
-    });
-    assert_eq!(
-        fetch(&provider, Mode::Authored).unwrap().rows[0].ci,
-        Ci::Running
-    );
-    fake.edit(|d| {
-        d.fixture["status"]["state"] = json!("success");
-    });
-    assert_eq!(
-        fetch(&provider, Mode::Authored).unwrap().rows[0].ci,
-        Ci::Pass
-    );
-    fake.edit(|d| {
-        d.fixture["status"]["state"] = json!("failure");
-    });
-    // Same SHA, no updated_at change: completed reruns are eventually noticed.
-    for _ in 0..3 {
-        fetch(&provider, Mode::Authored).unwrap();
-    }
-    assert_eq!(
-        fetch(&provider, Mode::Authored).unwrap().rows[0].ci,
-        Ci::Fail
-    );
+    assert_eq!(fake.count(COMMENTS), 2);
 
     fake.edit(|d| {
         d.pages.get_mut(&1).unwrap()[0]["updated_at"] = json!("2026-11-21T13:00:00Z");
@@ -331,11 +345,17 @@ fn cache_reuses_unchanged_details_but_revalidates_timestamps_pending_ci_and_old_
         // Resolution may not advance the PR timestamp: the spec is silent.
         d.responses.get_mut(COMMENTS).unwrap()[0]["resolved"] = json!(true);
     });
-    let mut last = None;
-    for _ in 0..3 {
-        last = Some(fetch(&provider, Mode::Authored).unwrap());
+    for _ in 0..2 {
+        assert_eq!(
+            fetch(&provider, Mode::Authored).unwrap().rows[0].unresolved,
+            1
+        );
     }
-    assert_eq!(last.unwrap().rows[0].unresolved, 0);
+    assert_eq!(
+        fetch(&provider, Mode::Authored).unwrap().rows[0].unresolved,
+        0
+    );
+    assert_eq!((fake.count(REVIEWS), fake.count(COMMENTS)), (4, 4));
 }
 
 #[test]
@@ -450,7 +470,7 @@ fn capped_reviews_never_establish_approval_or_availability() {
 }
 
 #[test]
-fn fifo_and_payload_limits_prevent_retaining_every_visited_pr() {
+fn an_oversized_detail_is_not_cached() {
     let fake = Fake::new();
     fake.edit(|d| {
         // A response can be within the HTTP bound yet too large to cache.
@@ -462,51 +482,11 @@ fn fifo_and_payload_limits_prevent_retaining_every_visited_pr() {
     fetch(&provider, Mode::Authored).unwrap();
     fetch(&provider, Mode::Authored).unwrap();
     assert_eq!(fake.count(COMMENTS), 2);
-    fake.edit(|d| {
-        d.responses.clear();
-    });
-    let before = fake.count(REVIEWS);
-    let provider = PushinProvider::new(fake.clone());
-    // Two full boards fill 540 entries. Read #1 again in generation 3,
-    // before age expiry, so only FIFO eviction can explain the reread.
-    for offset in [0, 90] {
-        fake.edit(|d| {
-            for page in 1..=3 {
-                let rows = (0..30)
-                    .map(|i| {
-                        let number = offset + (page - 1) * 30 + i + 1;
-                        let mut pr = d.fixture["pull"].clone();
-                        pr["number"] = json!(number);
-                        pr["head"]["sha"] = json!(format!("{number:040x}"));
-                        pr
-                    })
-                    .collect();
-                d.pages.insert(page, rows);
-            }
-        });
-        provider
-            .fetch_view_with_progress(
-                Mode::Authored,
-                &BoardScope::Repository(REPO.into()),
-                "morgan",
-                &BoardConfig::default(),
-                &RemoteFilter::default(),
-                Tracked::default(),
-                false,
-                &mut |_| {},
-            )
-            .unwrap();
-    }
-    const { assert!(180 * 3 > MAX_CACHE_ENTRIES) };
-    fake.edit(|d| {
-        d.pages = BTreeMap::from([(1, vec![d.fixture["pull"].clone()])]);
-    });
-    fetch(&provider, Mode::Authored).unwrap();
-    assert_eq!(fake.count(REVIEWS), before + 2);
+    assert_eq!(fake.count(REVIEWS), 1);
 }
 
 #[test]
-fn missing_repository_and_inaccessible_tracked_pr_are_distinct() {
+fn board_404_surfaces_while_tracked_404_is_inaccessible() {
     let fake = Fake::new();
     fake.edit(|d| {
         d.error = Some(GhError::Http {
@@ -515,10 +495,10 @@ fn missing_repository_and_inaccessible_tracked_pr_are_distinct() {
         });
     });
     let provider = PushinProvider::new(fake);
-    assert_eq!(
-        fetch(&provider, Mode::Authored).unwrap_err(),
-        GhError::RepositoryNotFound(REPO.into())
-    );
+    assert!(matches!(
+        fetch(&provider, Mode::Authored),
+        Err(GhError::Http { status: 404, .. })
+    ));
     let tracked = provider
         .fetch_tracked_status(&[format!("pushin:{REPO}#1")])
         .unwrap();
@@ -544,7 +524,17 @@ fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    for status in [200, 401, 404, 429, 302] {
+    for (status, remaining, retry_after, wait) in [
+        (200, 5000, None, None),
+        (401, 5000, None, None),
+        (403, 5000, None, None),
+        (404, 5000, None, None),
+        (429, 5000, Some(1), Some(60)),
+        (429, 5000, Some(999_999), Some(900)),
+        (403, 5000, Some(120), Some(120)),
+        (403, 0, None, Some(900)),
+        (302, 5000, None, None),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let server = std::thread::spawn(move || {
@@ -558,30 +548,42 @@ fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect
             assert!(request.contains("authorization: bearer fixture-only"));
             assert!(request.starts_with("get /api/v1/user?"));
             let body = r#"{"login":"morgan"}"#;
-            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 120\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 2000000000\r\nLocation: https://must-not-follow.invalid/\r\n\r\n{body}", body.len()).unwrap();
+            let retry = retry_after
+                .map(|secs| format!("Retry-After: {secs}\r\n"))
+                .unwrap_or_default();
+            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{retry}X-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: 2000000000\r\nLocation: https://must-not-follow.invalid/\r\n\r\n{body}", body.len()).unwrap();
         });
         let transport =
             HttpTransport::new(&host, Arc::new(StaticToken("fixture-only".into())), "test")
                 .unwrap();
         let result = transport.rest_get_response("user", &[]);
         server.join().unwrap();
-        match status {
-            200 => assert_eq!(result.unwrap().body["login"], "morgan"),
-            401 => assert_eq!(result.unwrap_err(), GhError::NotAuthenticated),
-            429 => match result.unwrap_err() {
+        match (status, wait) {
+            (200, _) => assert_eq!(result.unwrap().body["login"], "morgan"),
+            (401, _) => {
+                let error = result.unwrap_err();
+                assert_eq!(error, GhError::PushinTokenRejected);
+                assert!(error.to_string().contains("expired, or revoked"));
+            }
+            (_, Some(wait)) => match result.unwrap_err() {
                 GhError::RateLimited {
                     reset_epoch,
                     retry_after_secs,
                 } => {
+                    assert_eq!(retry_after_secs, retry_after);
                     assert_eq!(
                         rate_limited_wait_secs(reset_epoch, retry_after_secs, 0),
-                        120
+                        wait
                     );
-                    assert_eq!(rate_limited_wait_secs(None, Some(1), 0), 60);
-                    assert_eq!(rate_limited_wait_secs(None, Some(999999), 0), 900);
                 }
                 error => panic!("{error:?}"),
             },
+            (403, _) => assert!(
+                matches!(result, Err(GhError::Http { status: 403, message }) if message.contains("permissions and scopes"))
+            ),
+            (404, _) => assert!(
+                matches!(result, Err(GhError::Http { status: 404, message }) if message.contains("hidden from this token or missing"))
+            ),
             _ => assert!(matches!(result, Err(GhError::Http { status: s, .. }) if s == status)),
         }
     }
@@ -622,16 +624,7 @@ fn ci_is_read_by_branch_while_head_sha_is_null_and_by_sha_when_pushin_sends_one(
     let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
     assert_eq!(row.ci, Ci::None);
 
-    // A deleted head branch is "no CI", not a failed board.
-    fake.edit(|d| {
-        d.missing.insert(encoded.into());
-    });
-    assert_eq!(
-        fetch(&provider, Mode::Authored).unwrap().rows[0].ci,
-        Ci::None
-    );
-
-    // If Pushin starts filling head.sha, the SHA-keyed cache applies again.
+    // A terminal status can change even when the SHA and updated_at do not.
     fake.edit(|d| {
         d.fixture["status"] = fixtures()["status"].clone();
         d.pages.get_mut(&1).unwrap()[0]["head"]["sha"] =
@@ -639,16 +632,73 @@ fn ci_is_read_by_branch_while_head_sha_is_null_and_by_sha_when_pushin_sends_one(
     });
     let sha_status =
         "repos/demo-labs/atlas/commits/3333333333333333333333333333333333333333/status";
-    for _ in 0..2 {
+    for (status, expected) in [
+        ("success", Ci::Pass),
+        ("pending", Ci::Running),
+        ("failure", Ci::Fail),
+    ] {
+        fake.edit(|d| d.fixture["status"]["state"] = json!(status));
         let row = fetch(&provider, Mode::Authored).unwrap().rows.remove(0);
-        assert_eq!(row.ci, Ci::Pass);
+        assert_eq!(row.ci, expected);
         assert_eq!(
             row.head_oid.as_deref(),
             Some("3333333333333333333333333333333333333333")
         );
     }
-    assert_eq!(fake.count(sha_status), 1);
-    assert_eq!(fake.count(encoded), 4);
+    assert_eq!(fake.count(sha_status), 3);
+    assert_eq!(fake.count(encoded), 3);
+}
+
+#[test]
+fn status_access_errors_are_row_local_but_throttling_and_detail_errors_surface() {
+    let fake = Fake::new();
+    let path = format!("repos/{REPO}/commits/1111111/status");
+    fake.edit(|d| {
+        let mut second = d.fixture["pull"].clone();
+        second["number"] = json!(2);
+        let rows = d.pages.get_mut(&1).unwrap();
+        rows[0]["head"]["sha"] = json!("1111111");
+        rows.push(second);
+    });
+    let provider = PushinProvider::new(fake.clone());
+    for status in [403, 404] {
+        fake.edit(|d| {
+            d.refused.insert(
+                path.clone(),
+                GhError::Http {
+                    status,
+                    message: "fixture".into(),
+                },
+            );
+        });
+        let board = fetch(&provider, Mode::Authored).unwrap();
+        assert_eq!(
+            board.rows.iter().map(|row| row.ci).collect::<Vec<_>>(),
+            [Ci::None, Ci::Pass]
+        );
+        assert!(!board.truncated);
+    }
+    let throttle = GhError::RateLimited {
+        reset_epoch: None,
+        retry_after_secs: Some(120),
+    };
+    fake.edit(|d| {
+        d.refused.insert(path, throttle.clone());
+    });
+    assert_eq!(fetch(&provider, Mode::Authored).unwrap_err(), throttle);
+    fake.edit(|d| {
+        d.refused.insert(
+            REVIEWS.into(),
+            GhError::Http {
+                status: 403,
+                message: "fixture".into(),
+            },
+        );
+    });
+    assert!(matches!(
+        fetch(&PushinProvider::new(fake), Mode::Authored),
+        Err(GhError::Http { status: 403, .. })
+    ));
 }
 
 #[test]

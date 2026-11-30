@@ -35,8 +35,7 @@ pub const MAX_DISCOVERY_PAGES: usize = 10;
 pub const MAX_REPOSITORIES: usize = 1000;
 pub const MAX_TRACKED: usize = 20;
 pub const MAX_REQUESTS: usize = 300;
-// Holds one full 90-row board and 20 tracked rows (three entries each),
-// with room for recently replaced head SHAs instead of thrashing every page.
+// Holds two full 90-row boards (two entries per PR) under the entry limit.
 pub const MAX_CACHE_ENTRIES: usize = 384;
 /// Bound retained JSON payload as well as entry count. Response size is
 /// bounded separately by the HTTP transport.
@@ -44,8 +43,7 @@ pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// The spec says new visible comments, replies and submitted reviews advance
 /// updated_at; comment edits do not. Live, a reply did and a workflow result
 /// did not; thread resolution is untested. Revalidate after three provider
-/// reads even when keys match; pending status is never cached, and status
-/// read by branch is never cached at all.
+/// reads even when keys match. CI is never cached.
 pub const CACHE_FETCHES: u64 = 3;
 const MAX_ROW_REQUESTS: usize = MAX_DETAIL_PAGES * 2 + 1;
 
@@ -53,7 +51,6 @@ const MAX_ROW_REQUESTS: usize = MAX_DETAIL_PAGES * 2 + 1;
 enum Cached {
     Reviews(Vec<Review>, bool),
     Comments(Vec<Comment>, bool),
-    Status(Status),
 }
 
 struct CacheEntry {
@@ -227,30 +224,18 @@ impl PushinProvider {
                 (items, capped)
             }
         };
-        let status = match pr.head.sha.as_deref().filter(|sha| valid_segment(sha)) {
-            Some(sha) => {
-                let key = format!("repos/{repo}/commits/{sha}/status");
-                match state.cached(&key, sha) {
-                    Some(Cached::Status(status)) if !status.pending() => Some(status),
-                    _ => {
-                        let status = self.status(state, &key)?;
-                        if let Some(status) = status.as_ref().filter(|s| !s.pending()) {
-                            state.remember(key, sha.into(), Cached::Status(status.clone()));
-                        }
-                        status
-                    }
-                }
-            }
-            // Live Pushin leaves `head.sha` null on every PR object
-            // (2026-11-21), but resolves a branch name here and returns its
-            // SHA. Asked every read, not cached: a workflow result does not
-            // move `updated_at` (measured), so no key we hold would notice it.
-            None => match pr.head.name.as_deref().and_then(ref_segment) {
-                Some(branch) => {
-                    self.status(state, &format!("repos/{repo}/commits/{branch}/status"))?
-                }
-                None => None,
-            },
+        // A rerun can replace a terminal status without changing either the
+        // commit or updated_at. Ask every read, by branch when SHA is absent.
+        let head = pr
+            .head
+            .sha
+            .as_deref()
+            .filter(|sha| valid_segment(sha))
+            .map(str::to_owned)
+            .or_else(|| pr.head.name.as_deref().and_then(ref_segment));
+        let status = match head {
+            Some(head) => self.status(state, &format!("repos/{repo}/commits/{head}/status"))?,
+            None => None,
         };
         Ok(Details {
             reviews,
@@ -330,12 +315,7 @@ impl PushinProvider {
         if mode != Mode::Authored && cursor.filter.authors().len() == 1 {
             query.push(("creator", cursor.filter.authors()[0].as_str()));
         }
-        let response = self
-            .get(state, &format!("repos/{repo}/pulls"), &query)
-            .map_err(|error| match error {
-                GhError::Http { status: 404, .. } => GhError::RepositoryNotFound(repo.into()),
-                other => other,
-            })?;
+        let response = self.get(state, &format!("repos/{repo}/pulls"), &query)?;
         let prs: Vec<PullRequest> = decode(response.body.clone())?;
         cursor.has_next = has_next(&response);
         cursor.capped = prs.len() > PAGE_SIZE
@@ -800,6 +780,27 @@ fn unsupported(message: &str) -> GhError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_does_not_change_fifo_eviction_order() {
+        let mut state = State::default();
+        for key in 0..MAX_CACHE_ENTRIES {
+            state.remember(
+                key.to_string(),
+                "version".into(),
+                Cached::Reviews(vec![], false),
+            );
+        }
+        assert!(state.cached("0", "version").is_some());
+        state.remember(
+            "new".into(),
+            "version".into(),
+            Cached::Comments(vec![], false),
+        );
+        assert!(state.cached("0", "version").is_none());
+        assert!(state.cached("1", "version").is_some());
+        assert!(state.cached("new", "version").is_some());
+    }
 
     #[test]
     fn branch_names_become_one_encoded_segment_or_none() {
