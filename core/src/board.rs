@@ -37,7 +37,7 @@ mod fetch;
 pub use fetch::*;
 mod stacks;
 use serde::{Deserialize, Serialize};
-use stacks::infer_branch_stacks;
+pub(crate) use stacks::infer_branch_stacks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mode {

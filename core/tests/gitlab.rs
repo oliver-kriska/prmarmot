@@ -8,6 +8,7 @@ use prmarmot_core::board::{
 };
 use prmarmot_core::github::{GhError, GithubTransport};
 use prmarmot_core::gitlab::{valid_group_path, valid_project_path, GitlabProvider};
+use prmarmot_core::layout::{layout, LayoutItem, SectionKind, Sort};
 use prmarmot_core::provider::Provider;
 use serde_json::{json, Value};
 
@@ -246,6 +247,76 @@ fn a_partial_timeout_or_503_retries_without_consuming_the_failed_cursor() {
         assert_eq!(next.rows.len(), 1);
         assert!(!next.truncated && !next.pagination.can_load_more(Mode::AllOpen));
     }
+}
+
+#[test]
+fn native_stack_links_follow_loaded_branches_across_pages_and_sections() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let p = provider(move |q, vars| {
+        count.fetch_add(1, Ordering::Relaxed);
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabSize") {
+            return Ok(json!({"data":{"project":null}}));
+        }
+        assert!(q.contains("GitlabAuthored"));
+        let stack = json!([{"iid":"1","targetBranch":"main"},{"iid":"2","targetBranch":"part/1"}]);
+        let (mut row, next) = if vars.contains(&("after", "child")) {
+            let mut parent = project_mr(1);
+            parent["stack"] = stack;
+            (parent, Some("parent"))
+        } else if vars.contains(&("after", "parent")) {
+            let mut ambiguous = project_mr(3);
+            ambiguous["sourceBranch"] = json!("part/1");
+            (ambiguous, None)
+        } else {
+            let mut child = project_mr(2);
+            child["targetBranch"] = json!("part/1");
+            child["stack"] = stack;
+            child["draft"] = json!(true);
+            (child, Some("child"))
+        };
+        row["resolvedDiscussionsCount"] = json!(1);
+        Ok(page(vec![row], next))
+    });
+    let first = view(&p, Mode::Authored, &project(), "robin").unwrap();
+    assert_eq!(first.rows[0].base_pr, None); // native position alone is not a branch match
+    let more = |b| {
+        p.fetch_more(Mode::Authored, &project(), "robin", &Default::default(), b)
+            .unwrap()
+    };
+    let second = more(&first);
+    let child = second.rows.iter().find(|r| r.number == 2).unwrap();
+    assert_eq!(child.base_pr, Some(1));
+    let stack = child.stack.as_ref().unwrap();
+    assert_eq!(
+        (stack.number, stack.position, stack.branch),
+        (1, Some(2), None)
+    );
+    let coverage: Vec<_> = layout(
+        &second.rows,
+        Mode::Authored,
+        false,
+        &Default::default(),
+        false,
+        Sort::Wait,
+    )
+    .into_iter()
+    .filter_map(|item| match item {
+        LayoutItem::Header {
+            kind: SectionKind::Stack,
+            detail,
+            ..
+        } => detail,
+        _ => None,
+    })
+    .collect();
+    assert_eq!(coverage, ["1 of 2 layers shown"; 2]);
+    let third = more(&second);
+    assert!(third.rows.iter().all(|r| r.base_pr.is_none()));
+    assert_eq!(calls.load(Ordering::Relaxed), 7); // version, three pages and their size reads
 }
 
 #[test]

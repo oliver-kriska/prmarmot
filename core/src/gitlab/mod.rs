@@ -356,6 +356,7 @@ impl GitlabProvider {
         if small {
             board.pagination.mark_small_pages();
         }
+        board::infer_branch_stacks(&mut board.rows);
         board.rows.sort_by(board::board_order(mode, scope.is_all()));
         board.rate = self.transport.request_budget();
         Ok(())

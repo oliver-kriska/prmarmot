@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::{BoardRow, BranchLayer, StackInfo};
 
-pub(super) fn infer_branch_stacks(rows: &mut [BoardRow]) {
+pub(crate) fn infer_branch_stacks(rows: &mut [BoardRow]) {
     // Load more can supply a missing parent, or replace a retargeted PR.
     // Rebuild inferred metadata from facts, never from the previous tree.
     for row in rows.iter_mut() {
