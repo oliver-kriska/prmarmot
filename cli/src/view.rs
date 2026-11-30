@@ -174,6 +174,7 @@ pub struct Marks {
 pub struct BoardView {
     pub mode: Mode,
     pub scope: BoardScope,
+    pub provider_name: &'static str,
     pub capabilities: prmarmot_core::provider::Capabilities,
     pub viewer: String,
     pub generated_at: DateTime<Utc>,
@@ -343,6 +344,7 @@ pub fn build(
     BoardView {
         mode,
         scope,
+        provider_name: prmarmot_core::provider::GITHUB_NAME,
         capabilities,
         viewer,
         generated_at: now,

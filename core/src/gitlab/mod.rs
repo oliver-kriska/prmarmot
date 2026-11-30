@@ -391,6 +391,10 @@ impl GitlabProvider {
 }
 
 impl Provider for GitlabProvider {
+    fn display_name(&self) -> &'static str {
+        crate::provider::GITLAB_NAME
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             native_stacks: self.fields.lock().unwrap().is_some_and(|f| f.stack),

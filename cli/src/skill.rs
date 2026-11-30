@@ -310,7 +310,7 @@ mod tests {
                 .skip(1)
                 .take_while(|word| *word != "#" && *word != "|")
                 .map(str::to_owned);
-            match args::parse(words, false) {
+            match args::parse(words, prmarmot_local::config::ProviderKind::Github) {
                 Ok(
                     Command::View(_)
                     | Command::Watch(_)

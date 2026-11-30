@@ -15,6 +15,10 @@ use crate::github::{gh_cli::RepoDiscovery, GhError};
 use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 
+pub const GITHUB_NAME: &str = "GitHub";
+pub const GITLAB_NAME: &str = "GitLab";
+pub const PUSHIN_NAME: &str = "Pushin";
+
 /// Documented API capabilities, not whether a particular response contained
 /// a fact. An undocumented response header can still be used when present.
 /// Missing fields on old saved GitHub rows retain the historical behavior.
@@ -131,6 +135,9 @@ pub struct RestPagination {
 }
 
 pub trait Provider: Send + Sync {
+    /// Product name for user-facing copy, independent of host or loaded rows.
+    fn display_name(&self) -> &'static str;
+
     fn capabilities(&self) -> Capabilities;
 
     /// `cached` allows the CLI's existing ten-minute `gh api user` cache.

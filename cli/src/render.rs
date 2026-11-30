@@ -15,7 +15,7 @@ use prmarmot_core::github::states::PrState;
 use prmarmot_core::layout::group_label;
 use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, Sort};
 use prmarmot_core::pickup::{wait_label, waiting_secs};
-use prmarmot_core::provider::Capabilities;
+use prmarmot_core::provider::{Capabilities, GITHUB_NAME};
 use prmarmot_core::report::ReportPr;
 use prmarmot_core::status::{
     all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
@@ -926,9 +926,16 @@ fn footer_lines(view: &BoardView) -> Vec<String> {
         lines.extend(unavailable_filter_text(&unavailable));
     }
     if view.can_load_more {
-        lines.push("More results on GitHub — pass --pages N (up to 5) to load them".into());
+        lines.push(format!(
+            "More results on {} — pass --pages N (up to 5) to load them",
+            view.provider_name
+        ));
     } else if view.truncated {
-        lines.push("Results truncated at GitHub's page limit".into());
+        lines.push(if view.provider_name == GITHUB_NAME {
+            "Results truncated at GitHub's page limit".into()
+        } else {
+            format!("Results from {} are truncated", view.provider_name)
+        });
     }
     // The footer already says how to load more, so the notice doesn't.
     if view.mode == Mode::AllOpen && unavailable.is_empty() {

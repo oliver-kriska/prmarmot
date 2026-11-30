@@ -42,6 +42,10 @@ impl GithubProvider {
 }
 
 impl Provider for GithubProvider {
+    fn display_name(&self) -> &'static str {
+        crate::provider::GITHUB_NAME
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::GITHUB
     }

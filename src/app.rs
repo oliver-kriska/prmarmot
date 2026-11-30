@@ -2278,9 +2278,9 @@ impl RootView {
 // The header sentence, the toggle tooltips and the two duration phrasings
 // live in `prmarmot_core::status`, so the iPad shows the same words.
 use prmarmot_core::status::{
-    agent_toggle_tooltip, approved_toggle_tooltip, changed_toggle_tooltip,
-    header_counts as core_header_counts, loaded_more_text, needs_you_toggle_tooltip,
-    queue_loading_text, queue_sync_text as core_queue_sync_text, relative, snoozed_toggle_tooltip,
+    agent_toggle_tooltip, approved_toggle_tooltip, changed_toggle_tooltip, header_counts_for,
+    loaded_more_text, needs_you_toggle_tooltip, queue_loading_text,
+    queue_sync_text as core_queue_sync_text, relative, snoozed_toggle_tooltip,
     stale_toggle_tooltip, BadgeName, HeaderCounts, AGENT_TOGGLE_LABEL, APPROVED_TOGGLE_LABEL,
     NEEDS_YOU_TOGGLE_LABEL, REFRESH_NOTE, STALE_TOGGLE_LABEL, SYNC_STATUS_NOTE,
 };

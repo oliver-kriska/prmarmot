@@ -105,6 +105,15 @@ pub fn all_open_count(loaded: usize, total: u64, filtered: bool) -> String {
 
 /// The header's count line and the explanation behind it.
 pub fn header_counts(c: &HeaderCounts, badge_name: BadgeName) -> (String, String) {
+    header_counts_for(c, badge_name, crate::provider::GITHUB_NAME, true)
+}
+
+pub fn header_counts_for(
+    c: &HeaderCounts,
+    badge_name: BadgeName,
+    provider: &str,
+    can_load_more: bool,
+) -> (String, String) {
     let need_you = match c.need_you {
         0 => "nothing needs you".to_owned(),
         1 => "1 needs you".to_owned(),
@@ -135,11 +144,15 @@ pub fn header_counts(c: &HeaderCounts, badge_name: BadgeName) -> (String, String
         }
         None => format!("{} PRs loaded in this view", c.loaded),
     };
-    tip.push_str(match (c.truncated, total) {
-        (true, Some(_)) => "; Load more fetches the next ones.",
-        (true, None) => "; GitHub has more (Load more).",
-        (false, _) => ".",
-    });
+    if !c.truncated {
+        tip.push('.');
+    } else if provider != crate::provider::GITHUB_NAME && !can_load_more {
+        tip.push_str(&format!("; these are partial results from {provider}."));
+    } else if total.is_some() {
+        tip.push_str("; Load more fetches the next ones.");
+    } else {
+        tip.push_str(&format!("; {provider} has more (Load more)."));
+    }
     let todo = group_label(c.mode, Category::Todo, c.all_repos);
     let action = group_label(c.mode, Category::Action, c.all_repos);
     let counted = match c.mode {
@@ -691,14 +704,18 @@ pub enum PauseReason {
 /// status line and empty board, the CLI's `watch` stream. Front ends that
 /// redraw it pass the time left, so it counts down.
 pub fn paused_text(reason: PauseReason, retry_in_secs: u64) -> String {
+    paused_text_for(reason, retry_in_secs, crate::provider::GITHUB_NAME)
+}
+
+pub fn paused_text_for(reason: PauseReason, retry_in_secs: u64, provider: &str) -> String {
     let wait = human_duration(retry_in_secs);
     match reason {
-        PauseReason::RateLimited => format!("GitHub rate limited — retrying in {wait}"),
+        PauseReason::RateLimited => format!("{provider} rate limited — retrying in {wait}"),
         PauseReason::ProviderRateLimited { provider } => {
             format!("{provider} rate limited — retrying in {wait}")
         }
         PauseReason::BudgetLow { remaining } => {
-            format!("GitHub API budget low ({remaining} left) — retrying in {wait}")
+            format!("{provider} API budget low ({remaining} left) — retrying in {wait}")
         }
     }
 }
@@ -763,6 +780,26 @@ pub fn fetch_progress_text(
     elapsed_secs: u64,
     synced_secs_ago: Option<i64>,
 ) -> String {
+    fetch_progress_text_for(
+        mode,
+        all_repos,
+        step,
+        retry,
+        elapsed_secs,
+        synced_secs_ago,
+        crate::provider::GITHUB_NAME,
+    )
+}
+
+pub fn fetch_progress_text_for(
+    mode: Mode,
+    all_repos: bool,
+    step: FetchStep,
+    retry: bool,
+    elapsed_secs: u64,
+    synced_secs_ago: Option<i64>,
+    provider: &str,
+) -> String {
     let verb = if synced_secs_ago.is_some() {
         "Updating"
     } else {
@@ -770,7 +807,11 @@ pub fn fetch_progress_text(
     };
     let doing = match step {
         FetchStep::Search | FetchStep::ReviewRequested | FetchStep::MorePages { .. } if retry => {
-            format!("GitHub took too long; asking for {SMALL_PAGE_SIZE} PRs at a time")
+            if provider == crate::provider::GITHUB_NAME {
+                format!("GitHub took too long; asking for {SMALL_PAGE_SIZE} PRs at a time")
+            } else {
+                format!("{provider} took too long; asking for fewer PRs at a time")
+            }
         }
         FetchStep::Search => {
             let what = match (mode, all_repos) {
@@ -1143,6 +1184,18 @@ mod tests {
             "60 loaded · partial results · 1 needs you",
             "My PRs keeps its own line"
         );
+    }
+
+    #[test]
+    fn partial_results_name_the_provider_even_before_any_rows_match() {
+        let c = HeaderCounts {
+            loaded: 0,
+            ..counts(0, true, 0, (0, 0))
+        };
+        let tip = |provider, more| header_counts_for(&c, BadgeName::Dock, provider, more).1;
+        assert!(tip("GitHub", false).contains("; GitHub has more (Load more)."));
+        assert!(tip("Pushin", true).contains("; Pushin has more (Load more)."));
+        assert!(tip("GitLab", false).contains("; these are partial results from GitLab."));
     }
 
     #[test]

@@ -341,20 +341,21 @@ impl RootView {
         let paused = state.pause_text();
         let syncing = state.syncing();
         let can_refresh = !syncing && paused.is_none();
+        let provider = state.transport.display_name();
         let progress = if syncing {
-            "Updating from GitHub…".to_owned()
+            format!("Updating from {provider}…")
         } else if let Some(paused) = paused {
             format!("Refresh paused: {paused}.")
         } else if state.error.is_some() {
             match state.retry_remaining() {
                 Some(secs) => format!(
-                    "Couldn't refresh from GitHub — retrying in {}.",
+                    "Couldn't refresh from {provider} — retrying in {}.",
                     prmarmot_core::status::human_duration(secs)
                 ),
-                None => "Couldn't refresh from GitHub.".to_owned(),
+                None => format!("Couldn't refresh from {provider}."),
             }
         } else {
-            "Refresh to check GitHub.".to_owned()
+            format!("Refresh to check {provider}.")
         };
         let message = format!("{progress} PRs may have changed or merged.");
         let theme = cx.theme();
@@ -409,20 +410,25 @@ impl RootView {
         // redundant and truncates at narrow widths (design review). This frees
         // titlebar room. "Loaded", not "shown": search, Changed, and a
         // collapsed Snoozed group hide rows; the tools bar says how many.
-        let (counts, counts_tip) = header_counts(&HeaderCounts {
-            loaded: state.rows.len(),
-            truncated: state.truncated,
-            mode: state.mode,
-            all_repos: state.scope.is_all(),
-            need_you: self.counts.needs_you,
-            badge: state.badge_count,
-            badge_complete: state.badge_coverage_complete,
-            followed: self.counts.followed,
-            tracked_loaded: state.tracked_loaded,
-            tracked_total: state.tracked_total,
-            total: state.total,
-            filtered: !state.rows_filter.is_empty(),
-        });
+        let (counts, counts_tip) = header_counts_for(
+            &HeaderCounts {
+                loaded: state.rows.len(),
+                truncated: state.truncated,
+                mode: state.mode,
+                all_repos: state.scope.is_all(),
+                need_you: self.counts.needs_you,
+                badge: state.badge_count,
+                badge_complete: state.badge_coverage_complete,
+                followed: self.counts.followed,
+                tracked_loaded: state.tracked_loaded,
+                tracked_total: state.tracked_total,
+                total: state.total,
+                filtered: !state.rows_filter.is_empty(),
+            },
+            BadgeName::Dock,
+            state.transport.display_name(),
+            state.pagination_can_load_more(),
+        );
         // Status priority: a hard error wins; then a rate-limit back-off (so a
         // switch into a paused window shows "paused", not a permanent
         // "Loading…"); otherwise the queue-specific sync line. Static text only
@@ -466,19 +472,17 @@ impl RootView {
                 theme.muted_foreground,
             )
         };
-        // Under a tenth of the hourly budget left, the readout turns the
+        // Under a tenth of the budget left, the readout turns the
         // warning colour well before fetching pauses at the reserve.
         let budget = state.rate.as_ref().map(|r| {
-            let tip = match self.onboarding.read(cx).provider() {
-                prmarmot_local::config::ProviderKind::Gitlab => format!(
-                    "GitLab API requests remaining in the current window. Resets at {}.",
+            let tip = if github {
+                prmarmot_core::status::api_budget_tooltip(r.remaining, r.limit)
+            } else {
+                format!(
+                    "{} API requests remaining in the current window. Resets at {}.",
+                    state.transport.display_name(),
                     r.reset_at
-                ),
-                prmarmot_local::config::ProviderKind::Pushin => format!(
-                    "Pushin API requests remaining in the current window. Resets at {}.",
-                    r.reset_at
-                ),
-                _ => prmarmot_core::status::api_budget_tooltip(r.remaining, r.limit),
+                )
             };
             div()
                 .id("api-budget")
@@ -1271,12 +1275,6 @@ pub(super) fn view_toggle(
                     )
                 }),
         )
-}
-
-/// The header's count line and the tooltip that explains it, with the badge
-/// called by its desktop name.
-pub(super) fn header_counts(c: &HeaderCounts) -> (String, String) {
-    core_header_counts(c, BadgeName::Dock)
 }
 
 /// [`core_queue_sync_text`] with a local timestamp rather than an elapsed count.

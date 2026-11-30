@@ -20,8 +20,8 @@ use prmarmot_core::github::rate_limit::{
     backoff_secs, rate_limited_wait_secs, should_back_off, RateLimitInfo, MIN_REFRESH_SECS,
 };
 use prmarmot_core::github::GhError;
-use prmarmot_core::provider::Provider;
-use prmarmot_core::status::{paused_text, retrying_text, PauseReason};
+use prmarmot_core::provider::{Provider, GITHUB_NAME};
+use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::attention_state::AttentionState;
 use serde_json::{json, Value};
 
@@ -528,7 +528,10 @@ pub fn event_text(
             format!(
                 "{time}  {} {}",
                 paint.tone(Tone::Warning, "!"),
-                paint.tone(Tone::Warning, &paused_text(reason, *retry_in_secs))
+                paint.tone(
+                    Tone::Warning,
+                    &paused_text_for(reason, *retry_in_secs, provider.unwrap_or(GITHUB_NAME))
+                )
             )
         }
         Event::Error {
@@ -969,7 +972,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                     events.push(Event::RateLimited {
                         retry_in_secs: secs,
                         rate: Some(budget.clone()),
-                        provider: None,
+                        provider: Some(session.transport.display_name()),
                     });
                 }
                 (events, rate, wait)
@@ -1011,7 +1014,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
             }
             Err(error) => (
                 vec![Event::Error {
-                    message: error.to_string(),
+                    message: error.message_for(session.transport.display_name()),
                     retry_in_secs: session.interval.as_secs(),
                 }],
                 None,

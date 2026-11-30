@@ -490,6 +490,10 @@ impl PushinProvider {
 }
 
 impl Provider for PushinProvider {
+    fn display_name(&self) -> &'static str {
+        crate::provider::PUSHIN_NAME
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::PUSHIN
     }

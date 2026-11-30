@@ -751,6 +751,17 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// The configured name for messages before a session can be opened.
+    pub fn display_name(self) -> &'static str {
+        use prmarmot_core::provider::{GITHUB_NAME, GITLAB_NAME, PUSHIN_NAME};
+        match self {
+            Self::Github => GITHUB_NAME,
+            Self::Gitlab => GITLAB_NAME,
+            Self::Pushin => PUSHIN_NAME,
+            Self::Unsupported => "the configured provider",
+        }
+    }
+
     pub fn token_env(self) -> &'static str {
         match self {
             Self::Gitlab => "PRMARMOT_GITLAB_TOKEN",

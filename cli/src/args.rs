@@ -12,7 +12,7 @@ use crate::completions::Shell;
 use crate::skill::Agent;
 use crate::until::{parse_duration, Condition};
 use prmarmot_core::github::rate_limit::MIN_REFRESH_SECS;
-use prmarmot_local::config::AuthMode;
+use prmarmot_local::config::{AuthMode, ProviderKind};
 
 pub const USAGE: &str = "\
 prmarmot-cli — PR Marmot's views for terminals and coding agents
@@ -324,7 +324,11 @@ pub enum Command {
     Version,
 }
 
-pub fn parse(args: impl IntoIterator<Item = String>, gitlab: bool) -> Result<Command, String> {
+pub fn parse(
+    args: impl IntoIterator<Item = String>,
+    provider: ProviderKind,
+) -> Result<Command, String> {
+    let gitlab = provider == ProviderKind::Gitlab;
     // `--flag=value` is accepted everywhere a value is.
     let mut tokens = Vec::new();
     for arg in args {
@@ -445,7 +449,12 @@ pub fn parse(args: impl IntoIterator<Item = String>, gitlab: bool) -> Result<Com
                     ));
                 }
             }
-            "--interval" if watch => interval_secs = Some(parse_interval(&value("--interval")?)?),
+            "--interval" if watch => {
+                interval_secs = Some(parse_interval(
+                    &value("--interval")?,
+                    provider.display_name(),
+                )?)
+            }
             "--events" if watch => max_events = Some(parse_events(&value("--events")?)?),
             "--pr" if watch => pr = Some(parse_pr(&value("--pr")?, gitlab)?),
             "--pr" => return Err("--pr applies to `watch`".into()),
@@ -826,13 +835,13 @@ fn parse_pages(value: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("--pages must be 1-{MAX_PAGES_PER_ALIAS}, got: {value}"))
 }
 
-fn parse_interval(value: &str) -> Result<u64, String> {
+fn parse_interval(value: &str, provider: &str) -> Result<u64, String> {
     let secs = value
         .parse::<u64>()
         .map_err(|_| format!("--interval needs whole seconds, got: {value}"))?;
     if secs < MIN_REFRESH_SECS {
         return Err(format!(
-            "--interval must be at least {MIN_REFRESH_SECS} seconds; PR Marmot shares your GitHub API budget"
+            "--interval must be at least {MIN_REFRESH_SECS} seconds; PR Marmot shares your {provider} API budget"
         ));
     }
     Ok(secs)
@@ -851,12 +860,15 @@ mod tests {
     use super::*;
 
     fn parse_str(line: &str) -> Result<Command, String> {
-        parse(line.split_whitespace().map(str::to_owned), false)
+        parse(
+            line.split_whitespace().map(str::to_owned),
+            ProviderKind::Github,
+        )
     }
 
     /// For arguments that contain spaces, which `parse_str` would split.
     fn argv(words: &[&str]) -> Result<Command, String> {
-        parse(words.iter().map(|w| (*w).to_owned()), false)
+        parse(words.iter().map(|w| (*w).to_owned()), ProviderKind::Github)
     }
 
     fn view(line: &str) -> ViewArgs {
@@ -1024,14 +1036,15 @@ mod tests {
 
     #[test]
     fn nested_project_and_group_scopes_are_gitlab_only() {
-        let args = |line: &str, gitlab| parse(line.split_whitespace().map(str::to_owned), gitlab);
+        let args =
+            |line: &str, provider| parse(line.split_whitespace().map(str::to_owned), provider);
         for line in [
             "all --repo group/sub/project",
             "review --repo group:org/sub/team",
             "pr group/sub/project!7",
         ] {
-            assert!(args(line, true).is_ok(), "{line}");
-            assert!(args(line, false).is_err(), "{line}");
+            assert!(args(line, ProviderKind::Gitlab).is_ok(), "{line}");
+            assert!(args(line, ProviderKind::Github).is_err(), "{line}");
         }
         for line in [
             "all --repo group:org/sub",
@@ -1039,7 +1052,7 @@ mod tests {
             "pr org/sub/proj!0",
             "pr https://other.invalid/org/sub/proj/-/merge_requests/7",
         ] {
-            assert!(args(line, true).is_err(), "{line}");
+            assert!(args(line, ProviderKind::Gitlab).is_err(), "{line}");
         }
     }
 

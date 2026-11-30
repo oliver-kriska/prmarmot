@@ -22,7 +22,7 @@ use prmarmot_core::github::rate_limit::{rate_limited_wait_secs, RateLimitInfo};
 use prmarmot_core::github::GhError;
 use prmarmot_core::provider::Provider;
 use prmarmot_core::search::RemoteFilter;
-use prmarmot_core::status::{paused_text, retrying_text, PauseReason};
+use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::board_cache::{self, CachedBoard};
 use prmarmot_local::config::{AuthSettings, MAX_PINNED_REPOS};
 use prmarmot_local::session;
@@ -1151,7 +1151,7 @@ impl AppState {
     /// limit or the budget's reserve.
     pub fn pause_text(&self) -> Option<String> {
         self.backoff_remaining()
-            .map(|secs| paused_text(self.pause_reason, secs))
+            .map(|secs| paused_text_for(self.pause_reason, secs, self.transport.display_name()))
     }
 
     /// Kick off one fetch unless one is in flight or we are backing off.
@@ -1408,7 +1408,7 @@ impl AppState {
         let elapsed = slot
             .started
             .map_or(0, |started| started.elapsed().as_secs());
-        Some(prmarmot_core::status::fetch_progress_text(
+        Some(prmarmot_core::status::fetch_progress_text_for(
             self.mode,
             self.scope.is_all(),
             step,
@@ -1416,6 +1416,7 @@ impl AppState {
             elapsed,
             self.last_synced
                 .map(|synced| (Local::now() - synced).num_seconds()),
+            self.transport.display_name(),
         ))
     }
 
@@ -1526,7 +1527,7 @@ impl AppState {
                     }
                 }
                 if current {
-                    self.error = Some(error.to_string());
+                    self.error = Some(error.message_for(self.transport.display_name()));
                     if error.is_transient() {
                         self.schedule_retry(cx);
                     }

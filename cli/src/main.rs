@@ -48,10 +48,10 @@ type ConfigFile = Result<config::FileConfig, String>;
 
 fn main() -> ExitCode {
     let file = config::try_load();
-    let gitlab = file
+    let provider = file
         .as_ref()
-        .is_ok_and(|f| f.provider() == config::ProviderKind::Gitlab);
-    match args::parse(std::env::args().skip(1), gitlab) {
+        .map_or(config::ProviderKind::Github, config::FileConfig::provider);
+    match args::parse(std::env::args().skip(1), provider) {
         Err(message) => {
             eprintln!("prmarmot-cli: {message}\nRun `prmarmot-cli --help` for usage.");
             ExitCode::from(EXIT_USAGE)
@@ -75,7 +75,7 @@ fn run_auth(file: ConfigFile, action: auth::Action, options: auth::Options) -> E
     match auth::run(file, action, options, env!("CARGO_PKG_VERSION")) {
         auth::Outcome::Ok => ExitCode::SUCCESS,
         auth::Outcome::NotSignedIn => ExitCode::from(EXIT_AUTH),
-        auth::Outcome::Failed(error) => fail(&error),
+        auth::Outcome::Failed(error) => fail(&error, config::ProviderKind::Github.display_name()),
     }
 }
 
@@ -151,10 +151,12 @@ fn exit_code_for(error: &GhError) -> u8 {
     }
 }
 
-fn fail(error: &GhError) -> ExitCode {
-    // GitHub's own words can be in here (an HTTP body, a GraphQL message), so
-    // the terminal gets them cleaned like any other text from GitHub.
-    eprintln!("prmarmot-cli: {}", term::clean(&error.to_string()));
+fn fail(error: &GhError, provider: &str) -> ExitCode {
+    // Server error text can reach the terminal; clean it as we do titles.
+    eprintln!(
+        "prmarmot-cli: {}",
+        term::clean(&error.message_for(provider))
+    );
     ExitCode::from(exit_code_for(error))
 }
 
@@ -186,9 +188,10 @@ fn resolve(
     cli_scope: Option<prmarmot_core::board::BoardScope>,
     cli_host: Option<&str>,
     cli_auth: Option<config::AuthMode>,
-) -> Result<(view::Setup, Session, String), GhError> {
+) -> Result<(view::Setup, Session, String), (GhError, &'static str)> {
     let setup = setup(file, cli_scope, cli_host, cli_auth);
-    let (session, login) = connect(&setup, false)?;
+    let (session, login) =
+        connect(&setup, false).map_err(|error| (error, setup.auth.provider.display_name()))?;
     Ok((setup, session, login))
 }
 
@@ -203,7 +206,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         args.mode == Mode::AllOpen && args.scope.as_ref().and_then(|s| s.repository()).is_some();
     let (session, login) = match connect(&setup, public_project) {
         Ok(connected) => connected,
-        Err(error) => return fail(&error),
+        Err(error) => return fail(&error, setup.auth.provider.display_name()),
     };
     setup.board.authored_only =
         args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
@@ -241,7 +244,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     }
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
-        Err(error) => return fail(&error),
+        Err(error) => return fail(&error, session.provider().display_name()),
     };
     let attention = if anonymous {
         prmarmot_local::attention_state::AttentionState::empty(
@@ -268,6 +271,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         filters,
         Utc::now(),
     );
+    board.provider_name = session.provider().display_name();
     board.capabilities = session.provider().capabilities();
     board.authored_only = setup.board.authored_only;
     board.sort = args.sort;
@@ -295,7 +299,7 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
     let (mut setup, session, login) =
         match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
-            Err(error) => return fail(&error),
+            Err((error, provider)) => return fail(&error, provider),
         };
     setup.board.authored_only =
         args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
@@ -336,10 +340,11 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
         max_events: args.max_events,
         output,
     };
+    let provider = session.provider().display_name();
     let mut stdout = std::io::stdout().lock();
     let stop = watch::run(watch_session, &mut stdout, &mut watch::SystemClock::start());
     match stop {
-        watch::Stop::Failed(error) => fail(&error),
+        watch::Stop::Failed(error) => fail(&error, provider),
         stop => ExitCode::from(watch_exit_code(&stop)),
     }
 }
@@ -349,7 +354,7 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
 fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
     let (setup, session, login) = match resolve(file, None, args.host.as_deref(), args.auth) {
         Ok(resolved) => resolved,
-        Err(error) => return fail(&error),
+        Err((error, provider)) => return fail(&error, provider),
     };
     let transport = session.provider();
     // A PR GitHub doesn't return still gets its document (status
@@ -357,14 +362,14 @@ fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
     let mut fetched = match transport.resolve_pr(&args.pr.repo, args.pr.number) {
         Ok(id) => match transport.fetch_tracked(&[id], &login, &setup.board) {
             Ok(fetched) => fetched,
-            Err(error) => return fail(&error),
+            Err(error) => return fail(&error, transport.display_name()),
         },
         Err(GhError::PullRequestNotFound(_)) => TrackedFetch {
             tracked: Vec::new(),
             rate: None,
             access: Default::default(),
         },
-        Err(error) => return fail(&error),
+        Err(error) => return fail(&error, transport.display_name()),
     };
     let attention = view::attention(&setup.auth.provider.state_host(&setup.auth.host), &login);
     for tracked in &mut fetched.tracked {
@@ -419,7 +424,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     let (mut setup, session, login) =
         match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
-            Err(error) => return fail(&error),
+            Err((error, provider)) => return fail(&error, provider),
         };
     // Across every repository the board is your PRs, not everything
     // involving you: "still needs you" is about your own work.
@@ -429,7 +434,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     let transport = session.provider();
     let report = match transport.fetch_report(&setup.scope, &login, since) {
         Ok(report) => report,
-        Err(error) => return fail(&error),
+        Err(error) => return fail(&error, transport.display_name()),
     };
     let state_host = setup.auth.provider.state_host(&setup.auth.host);
     let small_pages_key =
@@ -453,7 +458,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     }
     let mut board = match fetched {
         Ok(fetch) => fetch,
-        Err(error) => return fail(&error),
+        Err(error) => return fail(&error, transport.display_name()),
     };
     let attention = view::attention(&state_host, &login);
     carry_forward_conflicts(

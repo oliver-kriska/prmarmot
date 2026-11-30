@@ -138,6 +138,23 @@ impl fmt::Display for GhError {
 impl std::error::Error for GhError {}
 
 impl GhError {
+    /// Legacy Display has GitHub's wording for query timeouts and parse errors.
+    /// With a known alternative forge, keep its HTTP error instead of claiming
+    /// GitHub's ten-second cut-off. This changes no retry classification.
+    pub fn message_for(&self, provider: &str) -> String {
+        if provider != crate::provider::GITHUB_NAME {
+            return match self {
+                Self::Http { message, .. } => message.clone(),
+                Self::Parse(message) => format!("unexpected {provider} response: {message}"),
+                _ if self.is_query_timeout() => {
+                    format!("{provider} did not complete this request — try again in a moment")
+                }
+                _ => self.to_string(),
+            };
+        }
+        self.to_string()
+    }
+
     /// The alternate forge's display name, when the rate error carries one.
     pub fn rate_limit_provider(&self) -> Option<&'static str> {
         match self {
@@ -371,6 +388,29 @@ pub fn viewer_login(transport: &dyn GithubTransport) -> Result<String, GhError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_timeout_copy_only_claims_githubs_cutoff_for_github() {
+        let http = GhError::Http {
+            status: 504,
+            message: "Pushin refused the request (HTTP 504)".into(),
+        };
+        let graphql = GhError::GraphqlErrors(vec!["Timeout".into()]);
+        for error in [&http, &graphql] {
+            assert_eq!(
+                error.message_for("GitHub"),
+                crate::status::query_timeout_text()
+            );
+        }
+        assert_eq!(
+            http.message_for("Pushin"),
+            "Pushin refused the request (HTTP 504)"
+        );
+        assert_eq!(
+            graphql.message_for("GitLab"),
+            "GitLab did not complete this request — try again in a moment"
+        );
+    }
 
     #[test]
     fn hosts_normalize_to_one_spelling() {
