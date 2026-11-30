@@ -399,6 +399,9 @@ impl RootView {
                     .chain(reach_notice)
                     .chain(filter_notice)
                     .chain(unavailable_notice)
+                    .chain(prmarmot_core::status::unknown_conflict_notice(
+                        self.excluded_unknown_conflicts,
+                    ))
                     .enumerate()
                     .map(|(index, notice)| {
                         let tooltip = notice.clone();

@@ -98,7 +98,7 @@ impl Qualifier {
                     || (same_text(value, "agent") && row.agent)
                     || (same_text(value, "human") && row.capabilities.bot_identity && !row.agent)
                     || (same_text(value, "draft") && row.draft)
-                    || (same_text(value, "conflict") && row.conflict)
+                    || (same_text(value, "conflict") && row.conflict && !unchecked_conflict(row))
             }
             Qualifier::State => {
                 state_value(value).is_some_and(|state| effective_review_state(row) == state)
@@ -134,6 +134,11 @@ fn ci_value(value: &str) -> Option<Ci> {
         "hidden" => Some(Ci::Hidden),
         _ => None,
     }
+}
+
+fn unchecked_conflict(row: &BoardRow) -> bool {
+    use crate::gitlab::ConflictStatus;
+    ConflictStatus::for_row(row) == Some(ConflictStatus::Unknown)
 }
 
 fn same_text(a: &str, b: &str) -> bool {
@@ -494,6 +499,20 @@ impl Search {
     /// True when it filters nothing.
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
+    }
+
+    /// Loaded PRs that cannot satisfy `is:conflict` because GitLab has not
+    /// established a verdict. They may also be excluded by another term.
+    pub fn excluded_unknown_conflicts(&self, rows: &[BoardRow]) -> usize {
+        if self
+            .terms
+            .iter()
+            .any(|(q, v)| *q == Some(Qualifier::Is) && same_text(v, "conflict"))
+        {
+            rows.iter().filter(|row| unchecked_conflict(row)).count()
+        } else {
+            0
+        }
     }
 
     /// Active predicates whose facts the provider cannot supply. Separate
@@ -1017,6 +1036,12 @@ mod tests {
         // GitHub not having worked mergeability out yet is not a conflict.
         r.conflict = false;
         r.mergeable_unknown = true;
+        assert!(!filtered(&r, "is:conflict"));
+        // A prior snapshot can carry a conflict over during a recheck. Keep
+        // GitHub's established behavior; GitLab filters on the current fetch.
+        r.conflict = true;
+        assert!(filtered(&r, "is:conflict"));
+        r.id = "gid://gitlab/MergeRequest/13".into();
         assert!(!filtered(&r, "is:conflict"));
     }
 

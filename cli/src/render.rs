@@ -19,7 +19,7 @@ use prmarmot_core::provider::{Capabilities, GITHUB_NAME};
 use prmarmot_core::report::ReportPr;
 use prmarmot_core::status::{
     all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
-    unavailable_filter_text,
+    unavailable_filter_text, unknown_conflict_notice,
 };
 use serde_json::{json, Value};
 
@@ -68,6 +68,9 @@ fn unavailable_terms(view: &BoardView) -> Vec<&'static str> {
 fn empty_message(view: &BoardView) -> String {
     if let Some(text) = unavailable_filter_text(&unavailable_terms(view)) {
         return text;
+    }
+    if view.excluded_unknown_conflicts > 0 {
+        return prmarmot_core::status::NO_CONFIRMED_CONFLICT_TEXT.into();
     }
     // All open: when GitHub answered the whole filter, or every open PR is
     // loaded, nothing matching is a fact about the repository.
@@ -217,6 +220,9 @@ pub fn pr_json(row: &BoardRow, marks: &Marks) -> Value {
     });
     if row.capabilities != Capabilities::GITHUB {
         value["capabilities"] = json!(row.capabilities);
+    }
+    if let Some(status) = prmarmot_core::gitlab::ConflictStatus::for_row(row) {
+        value["conflict_status"] = json!(status);
     }
     value
 }
@@ -741,6 +747,9 @@ pub fn board_json(view: &BoardView) -> Value {
     if !unavailable.is_empty() {
         value["filters"]["unavailable"] = json!(unavailable);
     }
+    if view.excluded_unknown_conflicts > 0 {
+        value["filters"]["excluded_unknown_conflicts"] = json!(view.excluded_unknown_conflicts);
+    }
     value
 }
 
@@ -922,6 +931,7 @@ fn filter_line(view: &BoardView) -> Option<String> {
 fn footer_lines(view: &BoardView) -> Vec<String> {
     let mut lines = Vec::new();
     let unavailable = unavailable_terms(view);
+    lines.extend(unknown_conflict_notice(view.excluded_unknown_conflicts));
     if !view.rows.is_empty() {
         lines.extend(unavailable_filter_text(&unavailable));
     }

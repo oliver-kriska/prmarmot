@@ -735,6 +735,20 @@ pub fn unavailable_filter_text(terms: &[&str]) -> Option<String> {
     })
 }
 
+/// Empty search result when the absence of a confirmed match isn't a clear board.
+pub const NO_CONFIRMED_CONFLICT_TEXT: &str =
+    "No loaded PR has a confirmed conflict matching the filter.";
+
+/// Explain why an unchecked PR isn't listed, including when a known conflict is.
+pub fn unknown_conflict_notice(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "is:conflict excludes {} with unknown conflict status.",
+            prs(count)
+        )
+    })
+}
+
 /// All open's empty body when GitHub answered the whole filter, or every open
 /// PR is loaded, and nothing matched: a statement about the repository, not
 /// about what happens to be loaded. `filter` is the search as the reader

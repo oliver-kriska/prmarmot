@@ -248,6 +248,7 @@ pub struct RootView {
     /// The search box's chips, ANDed with the typed words.
     filter_chips: Vec<FilterChip>,
     visible_count: usize,
+    excluded_unknown_conflicts: usize,
     details_open: bool,
     /// Details' scroll, read to say when its fields go on below the pane.
     details_scroll: gpui::ScrollHandle,
@@ -466,6 +467,7 @@ impl RootView {
             filter_text: String::new(),
             filter_chips: Vec::new(),
             visible_count: 0,
+            excluded_unknown_conflicts: 0,
             details_open: false,
             details_scroll: gpui::ScrollHandle::new(),
             snooze_dialog: None,
@@ -777,6 +779,7 @@ impl RootView {
         // The stores are scanned once here, not once per row.
         let marks = state.marks();
         let search = Search::new(&self.filter_text, &self.filter_chips);
+        self.excluded_unknown_conflicts = search.excluded_unknown_conflicts(&state.rows);
         // The rows and the pills' numbers by core's rules (`query_board`).
         let query = BoardQuery {
             search: &search,
@@ -1129,6 +1132,9 @@ impl RootView {
     fn no_match_text(&self, cx: &App) -> String {
         if let Some(text) = unavailable_filter_text(&self.unavailable_filter_terms(cx)) {
             return text;
+        }
+        if self.excluded_unknown_conflicts > 0 {
+            return prmarmot_core::status::NO_CONFIRMED_CONFLICT_TEXT.into();
         }
         let s = self.state.read(cx);
         let exact = s.mode == Mode::AllOpen

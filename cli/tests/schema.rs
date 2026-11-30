@@ -114,19 +114,12 @@ fn types(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
+fn gitlab_board(args: &[&str]) -> Value {
     let output = Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/gitlab-mock.py"))
-        .args([
-            "--run",
-            env!("CARGO_BIN_EXE_prmarmot-cli"),
-            "--",
-            "review",
-            "--repo",
-            "group:forge",
-            "--json",
-        ])
+        .args(["--run", env!("CARGO_BIN_EXE_prmarmot-cli"), "--"])
+        .args(args)
+        .arg("--json")
         .output()
         .unwrap();
     assert!(
@@ -136,6 +129,12 @@ fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
     );
     let board: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_conforms(Schema::Board, &board);
+    board
+}
+
+#[test]
+fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
+    let board = gitlab_board(&["review", "--repo", "group:forge"]);
     assert_eq!(board["rate_limit"]["remaining"], 87);
     assert_eq!(board["rate_limit"]["window_secs"], 60);
     assert_eq!(board["rate_limit"]["unit"], "requests");
@@ -147,6 +146,48 @@ fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
         .unwrap()["prs"][0];
     assert_eq!(submitted["repo"], "forge/tools/widget");
     assert_eq!(submitted["my_review"], "REVIEWED");
+}
+
+fn board_prs(board: &Value) -> impl Iterator<Item = &Value> {
+    board["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["prs"].as_array().unwrap())
+}
+
+#[test]
+fn gitlab_reports_three_conflict_verdicts_but_only_filters_in_confirmed_conflicts() {
+    let board = gitlab_board(&["all"]);
+    let mut statuses: Vec<_> = board_prs(&board)
+        .map(|pr| {
+            (
+                pr["number"].as_u64().unwrap(),
+                pr["conflict"].as_bool().unwrap(),
+                pr["conflict_status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [
+            (7, true, "conflict"),
+            (8, false, "unknown"),
+            (9, false, "clear"),
+            (10, false, "unknown")
+        ]
+    );
+    assert!(board["filters"].get("excluded_unknown_conflicts").is_none());
+
+    let filtered = gitlab_board(&["all", "--filter", "IS:Conflict"]);
+    assert_eq!(
+        board_prs(&filtered)
+            .map(|pr| pr["number"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [7]
+    );
+    assert_eq!(filtered["filters"]["excluded_unknown_conflicts"], 2);
 }
 
 #[test]
@@ -174,12 +215,9 @@ fn every_board_view_matches_the_board_schema() {
 
     // The fixtures reach the parts of a PR the schema describes.
     assert!(section_keys(mine).contains(&"action"), "{mine}");
-    let prs: Vec<&Value> = mine["sections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|section| section["prs"].as_array().unwrap())
-        .collect();
+    let prs: Vec<_> = board_prs(mine).collect();
+    assert!(prs.iter().all(|pr| pr.get("conflict_status").is_none()));
+    assert!(mine["filters"].get("excluded_unknown_conflicts").is_none());
     assert!(prs.iter().any(|pr| pr["stack"].is_object()));
     assert!(prs.iter().any(|pr| pr["issue"].is_object()));
     assert!(prs.iter().any(|pr| pr["blockers"]

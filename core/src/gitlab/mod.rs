@@ -62,6 +62,35 @@ fn valid_gid(id: &str) -> bool {
         })
 }
 
+/// GitLab's last response, distinct from a conflict carried forward from a snapshot.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictStatus {
+    Conflict,
+    Clear,
+    Unknown,
+}
+
+impl ConflictStatus {
+    /// Use the canonical identity, including on cached rows from earlier versions.
+    pub fn for_row(row: &BoardRow) -> Option<Self> {
+        if !valid_gid(&row.id) {
+            return None;
+        }
+        Some(if row.mergeable_unknown {
+            Self::Unknown
+        } else if row.conflict {
+            Self::Conflict
+        } else if row.merge_state == Some(crate::board::MergeState::Clean) {
+            Self::Clear
+        } else {
+            // GitLab names one blocking reason. Even on a CONFLICT row it
+            // can return conflicts:false, so another blocker isn't an all-clear.
+            Self::Unknown
+        })
+    }
+}
+
 fn checked(body: Value) -> Result<Value, GhError> {
     if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
         // A 200 with partial data and even one Timeout error is a failed

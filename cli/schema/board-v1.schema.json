@@ -57,6 +57,7 @@
           "description": "Days of waiting that make a PR `stale` (config `stale_after_days`, default 3)."
         },
         "filtered_out": { "type": "integer", "minimum": 0, "description": "PRs the filters dropped." },
+        "excluded_unknown_conflicts": { "type": "integer", "minimum": 1, "description": "Loaded GitLab PRs excluded by is:conflict because their current conflict status is unknown. Other terms may also exclude them. Omitted when none were excluded for this reason." },
         "unavailable": {
           "type": "array",
           "minItems": 1,
@@ -209,6 +210,7 @@
         },
         "ci": { "enum": ["pass", "fail", "running", "none", "hidden"], "description": "The head commit's check rollup; none when it has no checks, hidden when the token may not read them (a fine-grained token never can)." },
         "conflict": { "type": "boolean" },
+        "conflict_status": { "enum": ["clear", "conflict", "unknown"], "description": "GitLab's current conflict verdict. Clear requires MERGEABLE; an unchecked status or another blocking reason alone is unknown. The legacy conflict boolean can retain a previously seen conflict. Only a current conflict matches is:conflict. Absent for other providers and in older output." },
         "merge_queue": {
           "description": "The PR's entry in its repository's merge queue, or null when it is not queued. GitHub merges a queued PR when its turn comes, so the Note says \"in merge queue, position N\" rather than \"mergeable\". Absent from releases up to v0.14.0.",
           "type": ["object", "null"],

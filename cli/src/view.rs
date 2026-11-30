@@ -187,6 +187,7 @@ pub struct BoardView {
     pub filters: Filters,
     /// Rows dropped by `filters`.
     pub filtered_out: usize,
+    pub excluded_unknown_conflicts: usize,
     /// All-repositories My PRs searched only your PRs (`--authored`); set by
     /// the caller from the `BoardConfig` it fetched with.
     pub authored_only: bool,
@@ -323,6 +324,7 @@ pub fn build(
         .map(|row| row.capabilities)
         .unwrap_or_default();
     let search = filters.search();
+    let excluded_unknown_conflicts = search.excluded_unknown_conflicts(&board.rows);
     let stale = StaleRule {
         now,
         after_days: filters.stale_after_days,
@@ -349,6 +351,7 @@ pub fn build(
         viewer,
         generated_at: now,
         filtered_out: total - rows.len(),
+        excluded_unknown_conflicts,
         rows,
         marks,
         rate: board.rate,

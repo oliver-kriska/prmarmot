@@ -36,10 +36,13 @@ def unreviewed(iid, author, title):
 
 
 REVIEWED = unreviewed(10, "ash", "Document review states")
+REVIEWED["detailedMergeStatus"] = "NOT_APPROVED"
 REVIEWED["reviewers"]["nodes"].append({"username": VIEWER, "bot": False,
                                      "mergeRequestInteraction": {"reviewState": "REVIEWED", "updatedAt": "2026-02-02T10:00:00Z"}})
+CLEAR = unreviewed(9, "kit", "Add export tests")
+CLEAR.update(detailedMergeStatus="MERGEABLE", approved=True, approvalsLeft=0, approvalsRequired=0)
 ROWS = [REQUESTED, unreviewed(8, VIEWER, "Simplify release checks"),
-        unreviewed(9, "kit", "Add export tests"), REVIEWED]
+        CLEAR, REVIEWED]
 
 
 def answer(op, variables, authenticated):
