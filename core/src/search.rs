@@ -96,7 +96,7 @@ impl Qualifier {
             Qualifier::Is => {
                 (same_text(value, "stale") && stale.is_stale(row))
                     || (same_text(value, "agent") && row.agent)
-                    || (same_text(value, "human") && !row.agent)
+                    || (same_text(value, "human") && row.capabilities.bot_identity && !row.agent)
                     || (same_text(value, "draft") && row.draft)
                     || (same_text(value, "conflict") && row.conflict)
             }
@@ -502,11 +502,13 @@ impl Search {
         let mut terms = Vec::new();
         for (qualifier, value) in &self.terms {
             let term = match qualifier {
-                Some(Qualifier::Is)
-                    if !capabilities.mergeability && same_text(value, "conflict") =>
-                {
-                    "is:conflict"
-                }
+                Some(Qualifier::Is) => match value.to_ascii_lowercase().as_str() {
+                    "conflict" if !capabilities.mergeability => "is:conflict",
+                    "stale" if !capabilities.review_request_times => "is:stale",
+                    "agent" if !capabilities.bot_identity => "is:agent",
+                    "human" if !capabilities.bot_identity => "is:human",
+                    _ => continue,
+                },
                 Some(Qualifier::State) if !capabilities.reviewer_requests => {
                     match value.to_ascii_lowercase().as_str() {
                         "waiting" => "state:waiting",

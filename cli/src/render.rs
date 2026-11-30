@@ -17,7 +17,6 @@ use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, So
 use prmarmot_core::pickup::{wait_label, waiting_secs};
 use prmarmot_core::provider::Capabilities;
 use prmarmot_core::report::ReportPr;
-use prmarmot_core::search::Search;
 use prmarmot_core::status::{
     all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
     unavailable_filter_text,
@@ -63,12 +62,7 @@ pub fn scope_json(scope: &BoardScope) -> Value {
 }
 
 fn unavailable_terms(view: &BoardView) -> Vec<&'static str> {
-    view.filters
-        .query
-        .as_deref()
-        .map_or_else(Vec::new, |query| {
-            Search::query(query).unavailable_terms(view.capabilities)
-        })
+    view.filters.search().unavailable_terms(view.capabilities)
 }
 
 fn empty_message(view: &BoardView) -> String {
@@ -1508,6 +1502,16 @@ mod tests {
         assert_eq!(
             board_json(&partial)["filters"]["unavailable"],
             json!(["state:requested"])
+        );
+        let mut human = make_view("is:human", Capabilities::PUSHIN);
+        assert!(
+            human.rows.is_empty(),
+            "an unclassified author is not a confirmed human"
+        );
+        human.filters.stale = true;
+        assert_eq!(
+            board_json(&human)["filters"]["unavailable"],
+            json!(["is:stale", "is:human"])
         );
         let supported = make_view("state:approved ci:pass", Capabilities::PUSHIN);
         assert_eq!(supported.rows.len(), 1);

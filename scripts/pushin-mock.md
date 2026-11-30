@@ -119,7 +119,10 @@ collaborator repository; other repositories must be configured explicitly.
   head repository, so branch trees are not inferred across possible forks.
   `is:conflict` and `state:waiting` (`state:requested`) report that their
   facts are unavailable; a review-request notification is not a standing
-  request. The CLI's board JSON lists unsupported active terms under
+  request. `is:stale` lacks request times. `is:agent` can match configured
+  author patterns only; `is:human` cannot establish that an unclassified
+  author is human. These filters and their CLI flags carry the same warning.
+  The CLI's board JSON lists unsupported active terms under
   `filters.unavailable` only when present. Submitted review states, CI,
   and drafts can still be filtered.
 - Up to three 30-PR pages (90 raw PRs), 200 reviews and 200 comments per PR,

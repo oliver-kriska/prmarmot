@@ -1148,7 +1148,7 @@ impl RootView {
 
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
         let capabilities = self.state.read(cx).transport.capabilities();
-        if !self.filtering() || (capabilities.mergeability && capabilities.reviewer_requests) {
+        if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
             return Vec::new();
         }
         Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)

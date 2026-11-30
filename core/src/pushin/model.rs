@@ -167,8 +167,8 @@ pub fn row(
     };
     row.agent = row
         .author
-        .as_ref()
-        .is_some_and(|author| cfg.agent_authors.contains(author));
+        .as_deref()
+        .is_some_and(|author| cfg.agent_login(author));
     row.bug = row.labels.iter().any(|label| label == "bug");
     if let Some(status) = &details.status {
         row.failed_checks = status

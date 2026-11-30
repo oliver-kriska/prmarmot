@@ -118,6 +118,20 @@ pub struct Filters {
 }
 
 impl Filters {
+    pub fn search(&self) -> Search {
+        let mut chips = Vec::new();
+        if self.stale {
+            chips.push(FilterChip::new(Qualifier::Is, "stale"));
+        }
+        if let Some(agent) = self.agent {
+            chips.push(FilterChip::new(
+                Qualifier::Is,
+                if agent { "agent" } else { "human" },
+            ));
+        }
+        Search::new(self.query.as_deref().unwrap_or_default(), &chips)
+    }
+
     /// What of `--filter` GitHub answers itself, for All open: its `label:`
     /// and `author:` terms, which then cover the whole repository. The other
     /// views load everything they show, so nothing goes to GitHub for them.
@@ -307,7 +321,7 @@ pub fn build(
         .first()
         .map(|row| row.capabilities)
         .unwrap_or_default();
-    let search = filters.query.as_deref().map(Search::query);
+    let search = filters.search();
     let stale = StaleRule {
         now,
         after_days: filters.stale_after_days,
@@ -315,14 +329,9 @@ pub fn build(
     for row in board.rows {
         let mut row_marks = marks_for(&row, attention, &mut snapshots, now);
         row_marks.stale = is_stale(&row, now, filters.stale_after_days);
-        let query_matches = search
-            .as_ref()
-            .is_none_or(|search| search.matches(&row, stale));
         if (filters.changed && !row_marks.changed)
             || (filters.watched && !row_marks.watched)
-            || (filters.stale && !row_marks.stale)
-            || filters.agent.is_some_and(|agent| row.agent != agent)
-            || !query_matches
+            || !search.matches(&row, stale)
         {
             continue;
         }
