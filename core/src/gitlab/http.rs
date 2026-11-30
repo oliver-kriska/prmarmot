@@ -13,7 +13,8 @@ use crate::github::{response::graphql_body, GhError, GithubTransport};
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-fn check_host(host: &str) -> Result<(), GhError> {
+/// Validate a GitLab authority (DNS name and optional port) before using or displaying it.
+pub fn check_host(host: &str) -> Result<(), GhError> {
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
     if name.len() > 253
         || name.split('.').any(|label| {

@@ -12,7 +12,7 @@ use crate::completions::Shell;
 use crate::skill::Agent;
 use crate::until::{parse_duration, Condition};
 use prmarmot_core::github::rate_limit::MIN_REFRESH_SECS;
-use prmarmot_local::config::{AuthMode, ProviderKind};
+use prmarmot_local::config::{self, AuthMode, FileConfig, ProviderKind};
 
 pub const USAGE: &str = "\
 prmarmot-cli — PR Marmot's views for terminals and coding agents
@@ -144,7 +144,7 @@ pub fn usage(provider: ProviderKind) -> String {
     let (host, scope, sign_in) = match provider {
         ProviderKind::Gitlab => (
             "gitlab.com or a self-managed host",
-            "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored PRs or requested reviews).",
+            "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored PRs or requested reviews).\nFor pr and watch --pr, use PROJECT!IID or an HTTPS merge request URL on the configured host.",
             "Use a read_api token, or explicitly select --auth glab for a signed-in glab CLI.\nWith --auth auto and no token, `all --repo GROUP/PROJECT` can read a public project.",
         ),
         ProviderKind::Pushin => (
@@ -385,10 +385,8 @@ pub enum Command {
     Version,
 }
 
-pub fn parse(
-    args: impl IntoIterator<Item = String>,
-    provider: ProviderKind,
-) -> Result<Command, String> {
+pub fn parse(args: impl IntoIterator<Item = String>, file: &FileConfig) -> Result<Command, String> {
+    let provider = file.provider();
     let gitlab = provider == ProviderKind::Gitlab;
     // `--flag=value` is accepted everywhere a value is.
     let mut tokens = Vec::new();
@@ -416,7 +414,7 @@ pub fn parse(
         "auth" => return parse_auth(tokens),
         "skill" => return parse_skill(tokens),
         "completions" => return parse_completions(tokens),
-        "pr" => return parse_pr_command(tokens, provider),
+        "pr" => return parse_pr_command(tokens, file),
         "report" => return parse_report(tokens, provider),
         "watch" => true,
         _ => false,
@@ -578,7 +576,9 @@ pub fn parse(
             mode,
             scope,
             authored,
-            pr,
+            pr: pr
+                .map(|pr| check_pr_host(pr, file, host.as_deref()))
+                .transpose()?,
             until,
             timeout,
             format,
@@ -627,8 +627,9 @@ fn parse_format(word: &str) -> Result<Format, String> {
 /// one PR. `--pr` is accepted too, as `watch` spells it.
 fn parse_pr_command(
     mut tokens: impl Iterator<Item = String>,
-    provider: ProviderKind,
+    file: &FileConfig,
 ) -> Result<Command, String> {
+    let provider = file.provider();
     let gitlab = provider == ProviderKind::Gitlab;
     let mut pr = None;
     let mut format = None;
@@ -665,12 +666,12 @@ fn parse_pr_command(
         }
     }
     let pr = pr.ok_or(if gitlab {
-        "pr needs a pull request: PROJECT!IID"
+        "pr needs a pull request: PROJECT!IID or its merge request URL"
     } else {
         "pr needs a pull request: OWNER/NAME#NUMBER or its URL"
     })?;
     Ok(Command::Pr(PrArgs {
-        pr,
+        pr: check_pr_host(pr, file, host.as_deref())?,
         format,
         no_color,
         host,
@@ -875,22 +876,58 @@ fn pr_reference(gitlab: bool) -> &'static str {
     }
 }
 
-/// `owner/name#123` or `https://github.com/owner/name/pull/123[/…]`.
-fn parse_pr(value: &str, gitlab: bool) -> Result<PrRef, String> {
+/// Check the authority after all flags, including a trailing `--host`, are known.
+/// The URL identifies a PR; it must never select the destination of a credential.
+fn check_pr_host(
+    (pr, authority): (PrRef, Option<String>),
+    file: &FileConfig,
+    cli_host: Option<&str>,
+) -> Result<PrRef, String> {
+    if let Some(authority) = authority {
+        let expected = config::auth_settings(file, cli_host, None, &mut Vec::new()).host;
+        prmarmot_core::gitlab::http::check_host(&expected).map_err(|e| e.to_string())?;
+        if !authority
+            .strip_suffix(":443")
+            .unwrap_or(&authority)
+            .eq_ignore_ascii_case(expected.strip_suffix(":443").unwrap_or(&expected))
+        {
+            return Err(format!("Merge request URL names {authority}, but the configured GitLab host is {expected}."));
+        }
+    }
+    Ok(pr)
+}
+
+/// Short PR reference or a provider-specific URL. Only GitLab binds a URL to its host.
+fn parse_pr(value: &str, gitlab: bool) -> Result<(PrRef, Option<String>), String> {
     let invalid = || {
         if gitlab {
-            format!("--pr needs PROJECT!IID, got: {value}")
+            "--pr needs PROJECT!IID or an HTTPS merge request URL on the configured GitLab host"
+                .to_owned()
         } else {
             format!("--pr needs OWNER/NAME#NUMBER or a pull request URL, got: {value}")
         }
     };
     let value = value.trim();
+    let mut authority = None;
     let (repo, number) = match value
         .strip_prefix("https://")
         .or_else(|| value.strip_prefix("http://"))
     {
-        Some(_) if gitlab => {
-            return Err("Use a GitLab project!IID reference on the configured host".into())
+        Some(rest) if gitlab => {
+            let path = rest.split(['?', '#']).next().unwrap_or_default();
+            let (host, path) = path.split_once('/').ok_or_else(invalid)?;
+            if !value.starts_with("https://")
+                || prmarmot_core::gitlab::http::check_host(host).is_err()
+            {
+                return Err(invalid());
+            }
+            let (repo, suffix) = path.split_once("/-/merge_requests/").ok_or_else(invalid)?;
+            let iid = suffix.split('/').next().unwrap_or_default();
+            if !iid.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            authority = Some(host.to_owned());
+            (repo.to_owned(), iid)
         }
         Some(rest) => {
             let parts: Vec<&str> = rest.split(['/', '?', '#']).collect();
@@ -915,7 +952,7 @@ fn parse_pr(value: &str, gitlab: bool) -> Result<PrRef, String> {
         .filter(|number| *number > 0)
         .ok_or_else(invalid)?;
     let repo = parse_repo(&repo, gitlab, false).map_err(|_| invalid())?;
-    Ok(PrRef { repo, number })
+    Ok((PrRef { repo, number }, authority))
 }
 
 fn parse_pages(value: &str) -> Result<u8, String> {
@@ -953,13 +990,16 @@ mod tests {
     fn parse_str(line: &str) -> Result<Command, String> {
         parse(
             line.split_whitespace().map(str::to_owned),
-            ProviderKind::Github,
+            &FileConfig::default(),
         )
     }
 
     /// For arguments that contain spaces, which `parse_str` would split.
     fn argv(words: &[&str]) -> Result<Command, String> {
-        parse(words.iter().map(|w| (*w).to_owned()), ProviderKind::Github)
+        parse(
+            words.iter().map(|w| (*w).to_owned()),
+            &FileConfig::default(),
+        )
     }
 
     fn view(line: &str) -> ViewArgs {
@@ -1144,15 +1184,16 @@ mod tests {
 
     #[test]
     fn nested_project_and_group_scopes_are_gitlab_only() {
+        let gitlab = FileConfig::from_toml_str("[auth]\nprovider='gitlab'").unwrap();
         let args =
-            |line: &str, provider| parse(line.split_whitespace().map(str::to_owned), provider);
+            |line: &str, file: &FileConfig| parse(line.split_whitespace().map(str::to_owned), file);
         for line in [
             "all --repo group/sub/project",
             "review --repo group:org/sub/team",
             "pr group/sub/project!7",
         ] {
-            assert!(args(line, ProviderKind::Gitlab).is_ok(), "{line}");
-            assert!(args(line, ProviderKind::Github).is_err(), "{line}");
+            assert!(args(line, &gitlab).is_ok(), "{line}");
+            assert!(args(line, &FileConfig::default()).is_err(), "{line}");
         }
         for line in [
             "all --repo group:org/sub",
@@ -1160,7 +1201,39 @@ mod tests {
             "pr org/sub/proj!0",
             "pr https://other.invalid/org/sub/proj/-/merge_requests/7",
         ] {
-            assert!(args(line, ProviderKind::Gitlab).is_err(), "{line}");
+            assert!(args(line, &gitlab).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn pr_and_watch_resolve_gitlab_urls_only_on_the_selected_host() {
+        let file =
+            FileConfig::from_toml_str("[auth]\nprovider='gitlab'\nhost='forge.example'").unwrap();
+        let parse = |line: &str| parse(line.split_whitespace().map(str::to_owned), &file);
+        for command in ["pr", "watch --pr"] {
+            let good = format!("{command} https://FORGE.example:8443/group/sub/project/-/merge_requests/19/diffs#note_4 --host forge.example:8443");
+            let reference = match parse(&good).unwrap() {
+                Command::Pr(args) => args.pr,
+                Command::Watch(args) => args.pr.unwrap(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                reference,
+                PrRef {
+                    repo: "group/sub/project".into(),
+                    number: 19
+                }
+            );
+            let wrong = format!("{command} https://other.example/group/sub/project/-/merge_requests/19 --host forge.example:8443");
+            let error = parse(&wrong).unwrap_err();
+            assert!(error.contains("other.example") && error.contains("forge.example:8443"));
+            for url in [
+                "http://forge.example/g/p/-/merge_requests/1",
+                "https://forge.example/g/p/-/merge_requests/0",
+                "https://forge.example/g/p#/-/merge_requests/1",
+            ] {
+                assert!(parse(&format!("{command} {url} --host forge.example")).is_err());
+            }
         }
     }
 

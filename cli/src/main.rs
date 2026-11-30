@@ -48,10 +48,10 @@ type ConfigFile = Result<config::FileConfig, String>;
 
 fn main() -> ExitCode {
     let file = config::try_load();
-    let provider = file
-        .as_ref()
-        .map_or(config::ProviderKind::Github, config::FileConfig::provider);
-    match args::parse(std::env::args().skip(1), provider) {
+    let fallback = config::FileConfig::default();
+    let config = file.as_ref().unwrap_or(&fallback);
+    let provider = config.provider();
+    match args::parse(std::env::args().skip(1), config) {
         Err(message) => {
             eprintln!("prmarmot-cli: {message}\nRun `prmarmot-cli --help` for usage.");
             ExitCode::from(EXIT_USAGE)
