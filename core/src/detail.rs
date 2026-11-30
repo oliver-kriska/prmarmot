@@ -256,18 +256,22 @@ pub fn detail_fields(
             unresolved_text(row),
         ),
     ];
-    if let Some(checks) = row.checks {
+    let checks = match (row.checks, crate::board::failed_checks_text(row)) {
+        (Some(counts), Some(names)) => Some((
+            "Checks",
+            format!("{} — failed: {names}", checks_text(counts)),
+        )),
+        (Some(counts), None) => Some(("Checks", checks_text(counts))),
+        (None, Some(names)) if row.capabilities != crate::provider::Capabilities::GITHUB => {
+            Some(("Failed checks", names))
+        }
+        (None, _) => None,
+    };
+    if let Some((label, value)) = checks {
         fields.push(DetailField {
             // The failed checks' names can open their runs.
             links: failed_check_links(row),
-            ..field(
-                DetailKind::Checks,
-                Some("Checks"),
-                match crate::board::failed_checks_text(row) {
-                    Some(names) => format!("{} — failed: {names}", checks_text(checks)),
-                    None => checks_text(checks),
-                },
-            )
+            ..field(DetailKind::Checks, Some(label), value)
         });
     }
     fields.extend([
@@ -668,6 +672,21 @@ mod tests {
                 .all(|item| item.links.is_empty()),
             "no other line opens anything"
         );
+
+        pr.checks = None;
+        assert!(
+            !detail_items(&pr, Mode::Review, now(), 0)
+                .iter()
+                .any(|item| item.kind == DetailKind::Checks),
+            "keep GitHub's partial-rollup output"
+        );
+        pr.capabilities = crate::provider::Capabilities::GITLAB;
+        let jobs = detail_items(&pr, Mode::Review, now(), 0)
+            .into_iter()
+            .find(|item| item.kind == DetailKind::Checks)
+            .expect("failed runs do not need an aggregate");
+        assert_eq!(jobs.text, "Failed checks: lint, test (macOS)");
+        assert_eq!(jobs.links, checks.links);
     }
 
     #[test]
