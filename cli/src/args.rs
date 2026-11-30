@@ -324,7 +324,7 @@ pub enum Command {
     Version,
 }
 
-pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+pub fn parse(args: impl IntoIterator<Item = String>, gitlab: bool) -> Result<Command, String> {
     // `--flag=value` is accepted everywhere a value is.
     let mut tokens = Vec::new();
     for arg in args {
@@ -351,8 +351,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         "auth" => return parse_auth(tokens),
         "skill" => return parse_skill(tokens),
         "completions" => return parse_completions(tokens),
-        "pr" => return parse_pr_command(tokens),
-        "report" => return parse_report(tokens),
+        "pr" => return parse_pr_command(tokens, gitlab),
+        "report" => return parse_report(tokens, gitlab),
         "watch" => true,
         _ => false,
     };
@@ -399,7 +399,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     while let Some(flag) = tokens.next() {
         let mut value = |name: &str| tokens.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
-            "--repo" => scope = Some(BoardScope::Repository(parse_repo(&value("--repo")?)?)),
+            "--repo" => {
+                scope = Some(BoardScope::Repository(parse_repo(
+                    &value("--repo")?,
+                    gitlab,
+                    mode != Mode::AllOpen,
+                )?))
+            }
             "--all-repos" => scope = Some(BoardScope::AllRepositories),
             "--authored" if mode == Mode::Authored => authored = true,
             "--authored" => {
@@ -441,7 +447,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--interval" if watch => interval_secs = Some(parse_interval(&value("--interval")?)?),
             "--events" if watch => max_events = Some(parse_events(&value("--events")?)?),
-            "--pr" if watch => pr = Some(parse_pr(&value("--pr")?)?),
+            "--pr" if watch => pr = Some(parse_pr(&value("--pr")?, gitlab)?),
             "--pr" => return Err("--pr applies to `watch`".into()),
             "--until" if watch => {
                 let words = value("--until")?;
@@ -547,7 +553,10 @@ fn parse_format(word: &str) -> Result<Format, String> {
 
 /// `pr OWNER/NAME#N` (or the PR's URL), with the view options that apply to
 /// one PR. `--pr` is accepted too, as `watch` spells it.
-fn parse_pr_command(mut tokens: impl Iterator<Item = String>) -> Result<Command, String> {
+fn parse_pr_command(
+    mut tokens: impl Iterator<Item = String>,
+    gitlab: bool,
+) -> Result<Command, String> {
     let mut pr = None;
     let mut format = None;
     let mut no_color = false;
@@ -570,13 +579,16 @@ fn parse_pr_command(mut tokens: impl Iterator<Item = String>) -> Result<Command,
             }
             "--pr" => {
                 let value = tokens.next().ok_or("--pr needs a value")?;
-                pr = Some(parse_pr(&value)?);
+                pr = Some(parse_pr(&value, gitlab)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option for `pr`: {other}"))
             }
             other if pr.is_none() => {
-                pr = Some(parse_pr(other).map_err(|error| error.replace("--pr needs", "pr needs"))?)
+                pr = Some(
+                    parse_pr(other, gitlab)
+                        .map_err(|error| error.replace("--pr needs", "pr needs"))?,
+                )
             }
             other => return Err(format!("unexpected argument: {other}")),
         }
@@ -593,7 +605,7 @@ fn parse_pr_command(mut tokens: impl Iterator<Item = String>) -> Result<Command,
 
 /// `report [--since 1d] [--repo OWNER/NAME | --all-repos]` with the output
 /// options of a view.
-fn parse_report(mut tokens: impl Iterator<Item = String>) -> Result<Command, String> {
+fn parse_report(mut tokens: impl Iterator<Item = String>, gitlab: bool) -> Result<Command, String> {
     let mut since = Since::DEFAULT;
     let mut scope = None;
     let mut format = None;
@@ -608,7 +620,7 @@ fn parse_report(mut tokens: impl Iterator<Item = String>) -> Result<Command, Str
             }
             "--repo" => {
                 let word = tokens.next().ok_or("--repo needs a value")?;
-                scope = Some(BoardScope::Repository(parse_repo(&word)?));
+                scope = Some(BoardScope::Repository(parse_repo(&word, gitlab, true)?));
             }
             "--all-repos" => scope = Some(BoardScope::AllRepositories),
             "-f" | "--format" => {
@@ -750,8 +762,17 @@ fn command_name(mode: Mode) -> &'static str {
     }
 }
 
-fn parse_repo(value: &str) -> Result<String, String> {
+fn parse_repo(value: &str, gitlab: bool, allow_group: bool) -> Result<String, String> {
     let repo = value.trim();
+    if gitlab {
+        let valid = match repo.strip_prefix("group:") {
+            Some(group) => allow_group && prmarmot_core::gitlab::valid_group_path(group),
+            None => prmarmot_core::gitlab::valid_project_path(repo),
+        };
+        return valid
+            .then(|| repo.to_owned())
+            .ok_or_else(|| format!("Invalid GitLab project or group scope: {value}"));
+    }
     match repo.split_once('/') {
         Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
             Ok(repo.to_owned())
@@ -761,13 +782,16 @@ fn parse_repo(value: &str) -> Result<String, String> {
 }
 
 /// `owner/name#123` or `https://github.com/owner/name/pull/123[/…]`.
-fn parse_pr(value: &str) -> Result<PrRef, String> {
+fn parse_pr(value: &str, gitlab: bool) -> Result<PrRef, String> {
     let invalid = || format!("--pr needs OWNER/NAME#NUMBER or a pull request URL, got: {value}");
     let value = value.trim();
     let (repo, number) = match value
         .strip_prefix("https://")
         .or_else(|| value.strip_prefix("http://"))
     {
+        Some(_) if gitlab => {
+            return Err("Use a GitLab project!IID reference on the configured host".into())
+        }
         Some(rest) => {
             let parts: Vec<&str> = rest.split(['/', '?', '#']).collect();
             match parts.as_slice() {
@@ -776,7 +800,12 @@ fn parse_pr(value: &str) -> Result<PrRef, String> {
             }
         }
         None => {
-            let (repo, number) = value.split_once('#').ok_or_else(invalid)?;
+            let (repo, number) = if gitlab {
+                value.rsplit_once(['#', '!'])
+            } else {
+                value.split_once('#')
+            }
+            .ok_or_else(invalid)?;
             (repo.to_owned(), number)
         }
     };
@@ -785,7 +814,7 @@ fn parse_pr(value: &str) -> Result<PrRef, String> {
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(invalid)?;
-    let repo = parse_repo(&repo).map_err(|_| invalid())?;
+    let repo = parse_repo(&repo, gitlab, false).map_err(|_| invalid())?;
     Ok(PrRef { repo, number })
 }
 
@@ -822,12 +851,12 @@ mod tests {
     use super::*;
 
     fn parse_str(line: &str) -> Result<Command, String> {
-        parse(line.split_whitespace().map(str::to_owned))
+        parse(line.split_whitespace().map(str::to_owned), false)
     }
 
     /// For arguments that contain spaces, which `parse_str` would split.
     fn argv(words: &[&str]) -> Result<Command, String> {
-        parse(words.iter().map(|w| (*w).to_owned()))
+        parse(words.iter().map(|w| (*w).to_owned()), false)
     }
 
     fn view(line: &str) -> ViewArgs {
@@ -990,6 +1019,27 @@ mod tests {
                 parse_str(line).unwrap_err(),
                 "--authored applies to `mine`, not `review`"
             );
+        }
+    }
+
+    #[test]
+    fn nested_project_and_group_scopes_are_gitlab_only() {
+        let args = |line: &str, gitlab| parse(line.split_whitespace().map(str::to_owned), gitlab);
+        for line in [
+            "all --repo group/sub/project",
+            "review --repo group:org/sub/team",
+            "pr group/sub/project!7",
+        ] {
+            assert!(args(line, true).is_ok(), "{line}");
+            assert!(args(line, false).is_err(), "{line}");
+        }
+        for line in [
+            "all --repo group:org/sub",
+            "all --repo org/../else",
+            "pr org/sub/proj!0",
+            "pr https://other.invalid/org/sub/proj/-/merge_requests/7",
+        ] {
+            assert!(args(line, true).is_err(), "{line}");
         }
     }
 

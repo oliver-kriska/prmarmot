@@ -644,6 +644,15 @@ pub(crate) fn namespaced_path(prefix: &str, namespace: &SnapshotNamespace) -> Pa
             })
             .collect::<String>()
     };
+    if let Some(host) = namespace.host.strip_prefix("gitlab/") {
+        // '+' cannot occur in a sanitized component. Besides separating the
+        // providers this keeps (a-b, c) distinct from (a, b-c).
+        return crate::config::state_root().join(format!(
+            "{prefix}-gitlab+{}+{}.json",
+            safe(host),
+            safe(&namespace.account)
+        ));
+    }
     crate::config::state_root().join(format!(
         "{prefix}-{}-{}.json",
         safe(&namespace.host),
@@ -756,6 +765,14 @@ mod tests {
         for mode in [Mode::Authored, Mode::Review] {
             assert!(rows.iter().all(|row| state.observes(mode, row)), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn provider_and_host_account_boundaries_survive_filename_sanitizing() {
+        let path = |host, account| state_path(&SnapshotNamespace::new(host, account));
+        assert_ne!(path("gitlab/lab", "a-b"), path("gitlab/lab-a", "b"));
+        assert_ne!(path("gitlab/lab", "me"), path("gitlab-lab", "me"));
+        assert_ne!(path("gitlab/lab", "me"), path("lab", "me"));
     }
 
     #[test]

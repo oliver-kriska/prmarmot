@@ -612,7 +612,7 @@ fn board_rules(file: &FileConfig, env: &EnvOverrides, warnings: &mut Vec<String>
     if !file.default_reviewers.is_empty() {
         config.default_reviewers = file.default_reviewers.clone();
     }
-    config.repo_reviewers = repo_reviewers(&file.repo_reviewers, warnings);
+    config.repo_reviewers = repo_reviewers(file, warnings);
     match file.stale_after_days {
         Some(0) => warnings.push("ignoring stale_after_days = 0: use 1 or more".into()),
         Some(days) => config.stale_after_days = days,
@@ -656,18 +656,20 @@ fn pattern_warning(pattern: &str, error: &str) -> String {
 
 /// `[repo_reviewers]` with keys lowercased and checked to be `owner` or
 /// `owner/name`, and blank usernames dropped.
-fn repo_reviewers(
-    entries: &BTreeMap<String, Vec<String>>,
-    warnings: &mut Vec<String>,
-) -> BTreeMap<String, Vec<String>> {
+fn repo_reviewers(file: &FileConfig, warnings: &mut Vec<String>) -> BTreeMap<String, Vec<String>> {
     let mut resolved = BTreeMap::new();
-    for (key, reviewers) in entries {
+    let gitlab = file.provider() == ProviderKind::Gitlab;
+    for (key, reviewers) in &file.repo_reviewers {
         let key = key.trim().to_ascii_lowercase();
         let segments: Vec<&str> = key.split('/').collect();
-        let valid = segments.len() <= 2
-            && segments
-                .iter()
-                .all(|segment| !segment.is_empty() && !segment.contains(char::is_whitespace));
+        let valid = if gitlab {
+            prmarmot_core::gitlab::valid_group_path(&key)
+        } else {
+            segments.len() <= 2
+                && segments
+                    .iter()
+                    .all(|segment| !segment.is_empty() && !segment.contains(char::is_whitespace))
+        };
         if !valid {
             warnings.push(format!(
                 "ignoring [repo_reviewers] key {key:?}: use \"owner\" or \"owner/name\""
@@ -704,6 +706,8 @@ pub enum AuthMode {
     Auto,
     /// The `gh` CLI owns authentication (the original behaviour).
     Gh,
+    /// Use the GitLab CLI's login for the selected GitLab host.
+    Glab,
     /// A device-flow token stored by `prmarmot-cli auth login`.
     Device,
     /// A pasted personal access token: `PRMARMOT_TOKEN`, else the stored one.
@@ -715,6 +719,7 @@ impl AuthMode {
         match word.trim().to_ascii_lowercase().as_str() {
             "auto" | "" => Some(Self::Auto),
             "gh" | "cli" => Some(Self::Gh),
+            "glab" => Some(Self::Glab),
             "device" | "oauth" => Some(Self::Device),
             "token" | "pat" => Some(Self::Token),
             _ => None,
@@ -725,6 +730,7 @@ impl AuthMode {
         match self {
             Self::Auto => "auto",
             Self::Gh => "gh",
+            Self::Glab => "glab",
             Self::Device => "device",
             Self::Token => "token",
         }
@@ -738,9 +744,39 @@ impl AuthMode {
 pub enum ProviderKind {
     #[default]
     Github,
+    Gitlab,
     Pushin,
     /// Fail closed: a misspelling must not send a token to another provider.
     Unsupported,
+}
+
+impl ProviderKind {
+    pub fn token_env(self) -> &'static str {
+        match self {
+            Self::Gitlab => "PRMARMOT_GITLAB_TOKEN",
+            Self::Pushin => "PRMARMOT_PUSHIN_TOKEN",
+            _ => "PRMARMOT_TOKEN",
+        }
+    }
+
+    /// Preserve existing GitHub cache paths. GitLab state must not be shared
+    /// even when an installation uses the same host and account name.
+    pub fn state_host(self, host: &str) -> String {
+        if self == Self::Gitlab {
+            format!("gitlab/{host}")
+        } else {
+            host.to_owned()
+        }
+    }
+
+    pub fn pr_url(self, host: &str, repo: &str, number: u64) -> String {
+        let path = if self == Self::Gitlab {
+            "-/merge_requests"
+        } else {
+            "pull"
+        };
+        format!("https://{host}/{repo}/{path}/{number}")
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -780,6 +816,8 @@ impl AuthSettings {
     pub fn token_namespace(&self) -> String {
         match self.provider {
             ProviderKind::Github => self.host.clone(),
+            // '/' cannot occur in a canonical GitHub host, even with a port.
+            ProviderKind::Gitlab => self.provider.state_host(&self.host),
             ProviderKind::Pushin => format!("pushin:{}", self.host),
             ProviderKind::Unsupported => "unsupported".into(),
         }
@@ -796,6 +834,16 @@ impl AuthSettings {
     /// or none) follows the new host; one the user configured is kept.
     pub fn for_host(&self, host: &str) -> AuthSettings {
         use prmarmot_core::github::device_flow::{default_client_id, PLACEHOLDER_CLIENT_ID};
+        if self.provider == ProviderKind::Gitlab {
+            let host = gitlab_host(host);
+            return AuthSettings {
+                inline_token: (host == self.host)
+                    .then(|| self.inline_token.clone())
+                    .flatten(),
+                host,
+                ..self.clone()
+            };
+        }
         let host = prmarmot_core::github::normalize_host(host);
         let inherited = self.client_id_is_placeholder()
             || default_client_id(&self.host) == Some(self.client_id.as_str());
@@ -814,6 +862,17 @@ impl AuthSettings {
     }
 }
 
+// Preserve the actual host (including an api. subdomain). Leave malformed
+// names intact for the transport to reject, never strip userinfo or a path.
+fn gitlab_host(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("https://")
+        .unwrap_or(&lower)
+        .trim_end_matches('/')
+        .into()
+}
+
 /// Resolve `[auth]`. `cli_host` and `cli_mode` come from flags and win;
 /// then the environment; then the file.
 pub fn auth_settings(
@@ -829,18 +888,11 @@ pub fn auth_settings(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let provider = match section.provider.as_deref().unwrap_or("github") {
-        "github" => ProviderKind::Github,
-        "pushin" => ProviderKind::Pushin,
-        _ => {
-            warnings.push("unsupported [auth] provider; sign-in is disabled".into());
-            ProviderKind::Unsupported
-        }
-    };
-    let host = cli_host
-        .map(str::to_owned)
-        .filter(|host| !host.trim().is_empty())
-        .or_else(|| env("PRMARMOT_HOST"))
+    let provider = file.provider();
+    if provider == ProviderKind::Unsupported {
+        warnings.push("unsupported [auth] provider; sign-in is disabled".into());
+    }
+    let configured_host = env("PRMARMOT_HOST")
         // GH_HOST is what `gh` itself reads; honouring it keeps one setting
         // for both front doors.
         .or_else(|| {
@@ -850,19 +902,22 @@ pub fn auth_settings(
         })
         .or_else(|| section.host.clone())
         .unwrap_or_else(|| {
-            if provider == ProviderKind::Pushin {
-                "pushin.eu"
-            } else {
-                "github.com"
+            match provider {
+                ProviderKind::Pushin => "pushin.eu",
+                ProviderKind::Gitlab => "gitlab.com",
+                _ => "github.com",
             }
             .into()
         });
+    let host = cli_host
+        .filter(|host| !host.trim().is_empty())
+        .unwrap_or(&configured_host);
     let client_id = env("PRMARMOT_CLIENT_ID")
         .or_else(|| section.client_id.clone())
         .filter(|id| !id.trim().is_empty())
         // github.com uses PR Marmot's own registration unless the file names
         // another; a GHES host has to bring its own.
-        .or_else(|| prmarmot_core::github::device_flow::default_client_id(&host).map(str::to_owned))
+        .or_else(|| prmarmot_core::github::device_flow::default_client_id(host).map(str::to_owned))
         .unwrap_or_else(|| prmarmot_core::github::device_flow::PLACEHOLDER_CLIENT_ID.to_owned());
     let word_mode = |word: Option<String>, source: &str, warnings: &mut Vec<String>| {
         word.and_then(|word| match AuthMode::parse(&word) {
@@ -892,17 +947,22 @@ pub fn auth_settings(
             }
         })
         .unwrap_or_default();
+    let inline_token = match provider {
+        ProviderKind::Gitlab if gitlab_host(host) != gitlab_host(&configured_host) => None,
+        ProviderKind::Unsupported => None,
+        _ => env(provider.token_env()),
+    };
     AuthSettings {
         provider,
-        host: prmarmot_core::github::normalize_host(&host),
+        host: if provider == ProviderKind::Gitlab {
+            gitlab_host(host)
+        } else {
+            prmarmot_core::github::normalize_host(host)
+        },
         client_id,
         mode,
         store,
-        inline_token: env(if provider == ProviderKind::Pushin {
-            "PRMARMOT_PUSHIN_TOKEN"
-        } else {
-            "PRMARMOT_TOKEN"
-        }),
+        inline_token,
     }
 }
 
@@ -1076,7 +1136,7 @@ mod tests {
         )
         .unwrap();
         let mut warnings = Vec::new();
-        let resolved = repo_reviewers(&file.repo_reviewers, &mut warnings);
+        let resolved = repo_reviewers(&file, &mut warnings);
         assert_eq!(
             resolved.keys().collect::<Vec<_>>(),
             ["acme", "acme/api", "quiet/repo"]
@@ -1273,6 +1333,15 @@ store = 'vault'",
 }
 
 impl FileConfig {
+    pub fn provider(&self) -> ProviderKind {
+        match self.auth.as_ref().and_then(|a| a.provider.as_deref()) {
+            None | Some("github") => ProviderKind::Github,
+            Some("gitlab") => ProviderKind::Gitlab,
+            Some("pushin") => ProviderKind::Pushin,
+            Some(_) => ProviderKind::Unsupported,
+        }
+    }
+
     /// The whole config as TOML text.
     ///
     /// The desktop edits `config.toml` in place with `toml_edit`, which keeps

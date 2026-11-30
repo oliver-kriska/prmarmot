@@ -1,0 +1,290 @@
+//! Blocking, read-only GitLab GraphQL. Preserve partial GraphQL errors for the
+//! provider: only it knows whether an unavailable field was optional.
+
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::github::{response::graphql_body, GhError, GithubTransport};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn check_host(host: &str) -> Result<(), GhError> {
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    if name.len() > 253
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || (host.contains(':')
+            && (!port.bytes().all(|b| b.is_ascii_digit())
+                || !port.parse::<u16>().is_ok_and(|p| p != 0)))
+    {
+        Err(GhError::Network("Invalid GitLab hostname".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_query(query: &str) -> Result<(), GhError> {
+    if query.trim_start().starts_with("query") || query.trim_start().starts_with('{') {
+        Ok(())
+    } else {
+        Err(GhError::Network("Expected a read-only GitLab query".into()))
+    }
+}
+
+pub struct HttpTransport {
+    agent: ureq::Agent,
+    url: String,
+    token: Option<String>,
+}
+
+impl HttpTransport {
+    pub fn new(host: &str, token: Option<String>, user_agent: &str) -> Result<Self, GhError> {
+        check_host(host)?;
+        if token.as_ref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(GhError::GitlabNotAuthenticated);
+        }
+        // The local fixture server alone is plaintext. Never follow a redirect
+        // carrying credentials, even to another subdomain of the same host.
+        let scheme = if host.starts_with("127.0.0.1:") {
+            "http"
+        } else {
+            "https"
+        };
+        Ok(Self {
+            agent: ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(TIMEOUT))
+                .user_agent(user_agent)
+                .build()
+                .new_agent(),
+            url: format!("{scheme}://{host}/api/graphql"),
+            token,
+        })
+    }
+}
+
+impl GithubTransport for HttpTransport {
+    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.graphql_with_ids(query, vars, &[])
+    }
+
+    fn graphql_with_ids(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        ids: &[String],
+    ) -> Result<Value, GhError> {
+        check_query(query)?;
+        let mut req = self
+            .agent
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut res = req
+            .send(graphql_body(query, vars, ids).to_string().as_str())
+            .map_err(|e| match e {
+                ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
+                _ => GhError::Network("GitLab request failed".into()),
+            })?;
+        let status = res.status().as_u16();
+        check_status(status, |k| {
+            res.headers().get(k)?.to_str().ok()?.parse().ok()
+        })?;
+        let body = res
+            .body_mut()
+            .with_config()
+            .limit(MAX_BYTES as u64)
+            .read_to_vec()
+            .map_err(|_| GhError::Network("Could not read GitLab response".into()))?;
+        response_body(status, &body)
+    }
+}
+
+/// `glab` keeps and refreshes its own host-specific credential. Never ask for
+/// it, inherit a different CLI's token, or consult the current repository.
+pub struct GlabTransport(String);
+
+impl GlabTransport {
+    pub fn new(host: &str) -> Result<Self, GhError> {
+        check_host(host)?;
+        Ok(Self(host.into()))
+    }
+}
+
+impl GithubTransport for GlabTransport {
+    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.graphql_with_ids(query, vars, &[])
+    }
+
+    fn graphql_with_ids(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        ids: &[String],
+    ) -> Result<Value, GhError> {
+        check_query(query)?;
+        let mut cmd = Command::new("glab");
+        cmd.current_dir("/")
+            .args(["api", "graphql", "--hostname", &self.0, "--include", "-f"])
+            .arg(format!("query={query}"));
+        for key in [
+            "GITLAB_TOKEN",
+            "OAUTH_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "CI_JOB_TOKEN",
+            "GITLAB_HOST",
+            "GITLAB_URI",
+            "GL_HOST",
+            "GITLAB_REPO",
+            "GITLAB_API_HOST",
+            "GITLAB_SUBFOLDER",
+            "API_PROTOCOL",
+            "GLAB_API_PROTOCOL",
+            "GLAB_SKIP_TLS_VERIFY",
+            "SKIP_TLS_VERIFY",
+            "GLAB_DEBUG_HTTP",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("NO_COLOR", "1")
+            .env("GLAB_COLOR", "never")
+            .env("GLAB_NO_PROMPT", "true")
+            .env("GLAB_ENABLE_CI_AUTOLOGIN", "false")
+            .env("GLAB_CHECK_UPDATE", "false")
+            .env("GLAB_SEND_TELEMETRY", "false");
+        for (k, v) in vars {
+            cmd.arg("-f").arg(format!("{k}={v}"));
+        }
+        if !ids.is_empty() {
+            cmd.arg("-F")
+                .arg(format!("tracked={}", serde_json::json!(ids)));
+        }
+        let output = crate::process::run_bounded(&mut cmd, TIMEOUT, MAX_BYTES, true)
+            .map_err(|_| {
+                GhError::Network("Could not run glab; check it is installed on PATH".into())
+            })?
+            .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
+        if output.stdout.len() >= MAX_BYTES {
+            return Err(GhError::Parse("glab response exceeds size limit".into()));
+        }
+        // glab --include writes a status line, headers and body to stdout even
+        // when it exits 1 for GraphQL field errors. stderr is not a protocol.
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| GhError::Parse("invalid glab output".into()))?;
+        let (headers, body) = text
+            .split_once("\r\n\r\n")
+            .or_else(|| text.split_once("\n\n"))
+            .ok_or_else(|| {
+                GhError::Network(
+                    "glab could not reach GitLab; check its login for this host".into(),
+                )
+            })?;
+        let status = headers
+            .strip_prefix("HTTP/")
+            .and_then(|s| s.lines().next()?.split_whitespace().nth(1)?.parse().ok())
+            .ok_or_else(|| GhError::Parse("missing glab response status".into()))?;
+        check_status(status, |key| {
+            headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .and_then(|(_, v)| v.trim().parse().ok())
+        })?;
+        response_body(status, body.as_bytes())
+    }
+}
+
+fn check_status(status: u16, header: impl Fn(&str) -> Option<u64>) -> Result<(), GhError> {
+    match status {
+        200..=299 | 400 | 422 => Ok(()),
+        401 => Err(GhError::GitlabNotAuthenticated),
+        429 => Err(GhError::RateLimited {
+            reset_epoch: header("ratelimit-reset"),
+            retry_after_secs: header("retry-after"),
+        }),
+        _ => Err(http_error(status)),
+    }
+}
+
+fn http_error(status: u16) -> GhError {
+    GhError::Http {
+        status,
+        message: format!("GitLab refused the request (HTTP {status})"),
+    }
+}
+
+fn response_body(status: u16, body: &[u8]) -> Result<Value, GhError> {
+    let parsed = serde_json::from_slice::<Value>(body);
+    if matches!(status, 400 | 422)
+        && !parsed
+            .as_ref()
+            .is_ok_and(|v| v["errors"].as_array().is_some_and(|errs| !errs.is_empty()))
+    {
+        return Err(http_error(status));
+    }
+    parsed.map_err(|_| GhError::Parse("invalid GitLab response JSON".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn graphql_keeps_field_errors_and_the_server_status_distinct() {
+        let body = serde_json::json!({"data": {"project": null}, "errors": [{
+            "message": "Unknown field", "path": ["project", "stack"],
+            "extensions": {"code": "undefinedField", "fieldName": "stack"}
+        }]});
+        for status in [200, 400, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let transport =
+                HttpTransport::new(&listener.local_addr().unwrap().to_string(), None, "test")
+                    .unwrap();
+            let reply = body.to_string();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                }
+                let len = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse()
+                    .unwrap();
+                reader.read_exact(&mut vec![0; len]).unwrap();
+                assert!(headers.starts_with("POST /api/graphql HTTP/"));
+                assert!(!headers.to_lowercase().contains("authorization:"));
+                write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            });
+            let response = transport.graphql("query { metadata { version } }", &[]);
+            if status == 503 {
+                assert!(matches!(response, Err(GhError::Http { status: 503, .. })));
+            } else {
+                assert_eq!(response.unwrap(), body);
+            }
+            server.join().unwrap();
+        }
+    }
+}

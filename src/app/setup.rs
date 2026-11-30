@@ -6,12 +6,16 @@ use super::*;
 impl RootView {
     pub(super) fn render_setup(&self, setup: SetupStatus, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let gitlab =
+            self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab;
         // Not signed in: the sign-in screen takes over, with the GitHub CLI
         // route offered underneath for people who already use it.
-        if matches!(
-            setup,
-            SetupStatus::MissingGh | SetupStatus::NotAuthenticated
-        ) {
+        if !gitlab
+            && matches!(
+                setup,
+                SetupStatus::MissingGh | SetupStatus::NotAuthenticated
+            )
+        {
             return v_flex()
                 .size_full()
                 .items_center()
@@ -58,6 +62,14 @@ impl RootView {
                 .into_any_element();
         }
         let (title, detail) = match &setup {
+            SetupStatus::Checking if gitlab => ("Checking sign-in…".into(), String::new()),
+            SetupStatus::Failed(message) | SetupStatus::Network(message) if gitlab => {
+                ("Could not open the board".into(), message.clone())
+            }
+            SetupStatus::MissingGh | SetupStatus::NotAuthenticated if gitlab => (
+                "Sign-in required".into(),
+                prmarmot_core::github::GhError::GitlabNotAuthenticated.to_string(),
+            ),
             SetupStatus::Checking => (
                 "Checking your GitHub sign-in…".to_owned(),
                 "PR Marmot uses your GitHub CLI login when you have one, or a token you sign in \

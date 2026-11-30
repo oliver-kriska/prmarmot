@@ -30,12 +30,13 @@ pub struct Setup {
 }
 
 pub fn setup(
+    file: crate::ConfigFile,
     cli_scope: Option<BoardScope>,
     cli_host: Option<&str>,
     cli_auth: Option<AuthMode>,
 ) -> Setup {
     let mut warnings = Vec::new();
-    let file = config::try_load().unwrap_or_else(|warning| {
+    let file = file.unwrap_or_else(|warning| {
         warnings.push(warning);
         FileConfig::default()
     });
@@ -58,11 +59,13 @@ pub fn setup(
 
 /// Open the GitHub connection this setup asks for: the `gh` CLI, or direct
 /// HTTPS with a token this machine stored.
-pub fn connect(setup: &Setup) -> Result<Session, GhError> {
-    session::connect(
-        &setup.auth,
-        &session::user_agent("prmarmot-cli", env!("CARGO_PKG_VERSION")),
-    )
+pub fn connect(setup: &Setup, public_project: bool) -> Result<Session, GhError> {
+    let agent = session::user_agent("prmarmot-cli", env!("CARGO_PKG_VERSION"));
+    if public_project {
+        session::connect_project_board(&setup.auth, &agent)
+    } else {
+        session::connect(&setup.auth, &agent)
+    }
 }
 
 /// The app's attention file for this account, loaded for reading only.
@@ -366,7 +369,7 @@ pub fn pr_detail(
     fetched: prmarmot_core::board::TrackedFetch,
     repo: &str,
     number: u64,
-    host: &str,
+    fallback_url: String,
     attention: &AttentionState,
     viewer: String,
     stale_after_days: u64,
@@ -387,10 +390,7 @@ pub fn pr_detail(
             marks
         })
         .unwrap_or_default();
-    let url = row.as_ref().map_or_else(
-        || format!("https://{host}/{repo}/pull/{number}"),
-        |row| row.url.clone(),
-    );
+    let url = row.as_ref().map_or(fallback_url, |row| row.url.clone());
     PrDetail {
         repo: repo.to_owned(),
         number,

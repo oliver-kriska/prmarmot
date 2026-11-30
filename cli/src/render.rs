@@ -1634,7 +1634,7 @@ mod tests {
             fetched,
             "acme/widgets",
             10,
-            "github.com",
+            "https://github.com/acme/widgets/pull/10".into(),
             &attention,
             "me".into(),
             prmarmot_core::pickup::DEFAULT_STALE_AFTER_DAYS,

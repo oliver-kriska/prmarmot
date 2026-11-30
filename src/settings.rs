@@ -118,7 +118,7 @@ fn assumed_account(
         return None;
     }
     let how = match via {
-        Connection::GhCli => return None,
+        Connection::GhCli | Connection::Glab | Connection::Anonymous => return None,
         Connection::Device => "signed in with GitHub",
         Connection::Token => "a personal access token",
     };
@@ -135,15 +135,14 @@ fn assumed_account(
 fn account_detail(
     live: Option<(Connection, &str)>,
     stored: Option<&StoredAccount>,
-    inline: bool,
+    inline: Option<&str>,
     host: &str,
 ) -> String {
+    if let (Some((Connection::Token, login)), Some(variable)) = (live, inline) {
+        return format!("Using the token from {variable} as {login}.");
+    }
     match (live, stored) {
-        // PRMARMOT_TOKEN comes before anything stored, so a stored token
-        // beside it isn't the one in use.
-        (Some((Connection::Token, login)), _) if inline => {
-            format!("Using the token from PRMARMOT_TOKEN as {login}.")
-        }
+        (Some((Connection::Glab, login)), _) => format!("Using the glab login as {login}."),
         (Some((Connection::GhCli, login)), None) => {
             format!("Using your GitHub CLI login as {login}.")
         }
@@ -591,7 +590,10 @@ impl SettingsView {
                 .as_ref()
                 .map(|(via, login)| (*via, login.as_str())),
             self.account.as_ref(),
-            self.auth.inline_token.is_some(),
+            self.auth
+                .inline_token
+                .as_ref()
+                .map(|_| self.auth.provider.token_env()),
             &self.auth.host,
         );
         v_flex()
@@ -646,11 +648,17 @@ impl SettingsView {
                     }
                     _ => "Signed out on this Mac.",
                 };
-                self.account_message = Some(format!(
-                    "{what} To revoke PR Marmot's access at GitHub, visit \
+                self.account_message = Some(
+                    if self.auth.provider == prmarmot_local::config::ProviderKind::Gitlab {
+                        "Removed the stored token on this Mac, not the token on GitLab.".into()
+                    } else {
+                        format!(
+                            "{what} To revoke PR Marmot's access at GitHub, visit \
                      https://{}/settings/applications.",
-                    self.auth.host
-                ));
+                            self.auth.host
+                        )
+                    },
+                );
             }
             Err(error) => self.account_message = Some(error.to_string()),
         }
@@ -1293,10 +1301,10 @@ mod tests {
         };
         let gh = Some((Connection::GhCli, "octo"));
         assert_eq!(
-            account_detail(gh, None, false, "github.com"),
+            account_detail(gh, None, None, "github.com"),
             "Using your GitHub CLI login as octo."
         );
-        let both = account_detail(gh, Some(&stored), false, "github.com");
+        let both = account_detail(gh, Some(&stored), None, "github.com");
         assert!(
             both.starts_with("Using your GitHub CLI login as octo."),
             "{both}"
@@ -1307,22 +1315,23 @@ mod tests {
             account_detail(
                 Some((Connection::Device, "octo")),
                 Some(&stored),
-                false,
+                None,
                 "github.com"
             ),
             "Using a stored token as octo (signed in with GitHub). Token in the macOS keychain."
         );
         assert_eq!(
-            account_detail(None, None, false, "ghe.acme.test"),
+            account_detail(None, None, None, "ghe.acme.test"),
             "Not signed in to ghe.acme.test."
         );
         let token = Some((Connection::Token, "octo"));
-        assert!(account_detail(token, None, true, "github.com").contains("PRMARMOT_TOKEN"));
+        let inline = Some("PRMARMOT_TOKEN");
+        assert!(account_detail(token, None, inline, "github.com").contains("PRMARMOT_TOKEN"));
         assert_eq!(
-            account_detail(token, Some(&stored), true, "github.com"),
+            account_detail(token, Some(&stored), inline, "github.com"),
             "Using the token from PRMARMOT_TOKEN as octo."
         );
-        assert!(account_detail(token, None, false, "github.com").contains("sign in again"));
+        assert!(account_detail(token, None, None, "github.com").contains("sign in again"));
     }
 
     #[test]

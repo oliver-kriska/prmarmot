@@ -2,6 +2,8 @@
 //! personal: "available" has meaning inside a project or group, not across
 //! every public project a GitLab user can see.
 
+#[cfg(feature = "http")]
+pub mod http;
 mod model;
 mod query;
 
@@ -265,7 +267,7 @@ impl GitlabProvider {
                     Some(path) => invalid(&format!(
                         "project or group {path} was not found or is inaccessible"
                     )),
-                    None => GhError::NotAuthenticated,
+                    None => GhError::GitlabNotAuthenticated,
                 });
             }
             let prs = &body["data"]["scope"]["prs"];
@@ -402,7 +404,7 @@ impl Provider for GitlabProvider {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or(GhError::NotAuthenticated)
+            .ok_or(GhError::GitlabNotAuthenticated)
     }
 
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError> {
@@ -425,7 +427,7 @@ impl Provider for GitlabProvider {
             return Err(GhError::NeedsRepository);
         }
         if mode != Mode::AllOpen && me.is_empty() {
-            return Err(GhError::NotAuthenticated);
+            return Err(GhError::GitlabNotAuthenticated);
         }
         if let Some(path) = scope.repository() {
             if let Some(group) = path.strip_prefix("group:") {

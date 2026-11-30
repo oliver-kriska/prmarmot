@@ -23,8 +23,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use prmarmot_core::github::device_flow::{DeviceFlow, TokenSet};
-use prmarmot_core::github::{normalize_host, AuthTransport, GhError, TokenSource};
+use prmarmot_core::github::{AuthTransport, GhError, TokenSource};
 use serde::{Deserialize, Serialize};
+
+/// GitHub's historical account keys are normalized hostnames. A GitLab key
+/// contains a provider separator which cannot appear in a canonical hostname.
+fn normalize_host(key: &str) -> String {
+    if key.starts_with("gitlab/") {
+        key.to_owned()
+    } else {
+        prmarmot_core::github::normalize_host(key)
+    }
+}
 
 /// Keychain service name, and the file name under the state directory.
 pub const KEYCHAIN_SERVICE: &str = "dev.prmarmot.auth";
@@ -553,6 +563,23 @@ mod tests {
         assert_eq!(store.load("github.com").unwrap(), None);
         // Deleting what is not there is not an error.
         store.delete("github.com").unwrap();
+    }
+
+    #[test]
+    fn gitlab_accounts_do_not_alias_github_or_an_api_subdomain() {
+        let (store, _dir) = temp_store();
+        for key in [
+            "example.test",
+            "gitlab/example.test",
+            "gitlab/api.example.test",
+        ] {
+            store.save(&StoredAuth::pat(key, key)).unwrap();
+        }
+        store.delete("gitlab/example.test").unwrap();
+        assert!(store.load("gitlab/example.test").unwrap().is_none());
+        for key in ["example.test", "gitlab/api.example.test"] {
+            assert_eq!(store.load(key).unwrap().unwrap().token.access_token, key);
+        }
     }
 
     #[test]

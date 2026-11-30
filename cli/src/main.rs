@@ -44,19 +44,25 @@ const EXIT_UNMET: u8 = 5;
 /// `watch --timeout` passed first.
 const EXIT_TIMED_OUT: u8 = 6;
 
+type ConfigFile = Result<config::FileConfig, String>;
+
 fn main() -> ExitCode {
-    match args::parse(std::env::args().skip(1)) {
+    let file = config::try_load();
+    let gitlab = file
+        .as_ref()
+        .is_ok_and(|f| f.provider() == config::ProviderKind::Gitlab);
+    match args::parse(std::env::args().skip(1), gitlab) {
         Err(message) => {
             eprintln!("prmarmot-cli: {message}\nRun `prmarmot-cli --help` for usage.");
             ExitCode::from(EXIT_USAGE)
         }
         Ok(Command::Help) => print(args::USAGE),
         Ok(Command::Version) => print(&format!("prmarmot-cli {}", env!("CARGO_PKG_VERSION"))),
-        Ok(Command::View(args)) => run_view(args),
-        Ok(Command::Watch(args)) => run_watch(args),
-        Ok(Command::Pr(args)) => run_pr(args),
-        Ok(Command::Report(args)) => run_report(args),
-        Ok(Command::Auth(action, options)) => run_auth(action, options),
+        Ok(Command::View(args)) => run_view(file, args),
+        Ok(Command::Watch(args)) => run_watch(file, args),
+        Ok(Command::Pr(args)) => run_pr(file, args),
+        Ok(Command::Report(args)) => run_report(file, args),
+        Ok(Command::Auth(action, options)) => run_auth(file, action, options),
         Ok(Command::Skill(SkillAction::Show)) => print(skill::SKILL_MD),
         Ok(Command::Completions(shell)) => print(shell.script()),
         Ok(Command::Skill(SkillAction::Install { dir, agent, force })) => {
@@ -65,8 +71,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_auth(action: auth::Action, options: auth::Options) -> ExitCode {
-    match auth::run(action, options, env!("CARGO_PKG_VERSION")) {
+fn run_auth(file: ConfigFile, action: auth::Action, options: auth::Options) -> ExitCode {
+    match auth::run(file, action, options, env!("CARGO_PKG_VERSION")) {
         auth::Outcome::Ok => ExitCode::SUCCESS,
         auth::Outcome::NotSignedIn => ExitCode::from(EXIT_AUTH),
         auth::Outcome::Failed(error) => fail(&error),
@@ -135,9 +141,10 @@ fn print(text: &str) -> ExitCode {
 
 fn exit_code_for(error: &GhError) -> u8 {
     match error {
-        GhError::NotInstalled | GhError::NotAuthenticated | GhError::PushinTokenRejected => {
-            EXIT_AUTH
-        }
+        GhError::NotInstalled
+        | GhError::NotAuthenticated
+        | GhError::PushinTokenRejected
+        | GhError::GitlabNotAuthenticated => EXIT_AUTH,
         GhError::NeedsRepository => EXIT_USAGE,
         GhError::RateLimited { .. } => EXIT_RATE_LIMITED,
         _ => EXIT_GITHUB,
@@ -152,41 +159,49 @@ fn fail(error: &GhError) -> ExitCode {
 }
 
 fn setup(
+    file: ConfigFile,
     cli_scope: Option<prmarmot_core::board::BoardScope>,
     cli_host: Option<&str>,
     cli_auth: Option<config::AuthMode>,
 ) -> view::Setup {
-    let setup = view::setup(cli_scope, cli_host, cli_auth);
+    let setup = view::setup(file, cli_scope, cli_host, cli_auth);
     for warning in &setup.warnings {
         eprintln!("prmarmot-cli: {warning}");
     }
     setup
 }
 
-fn connect(setup: &view::Setup) -> Result<(Session, String), GhError> {
-    let session = view::connect(setup)?;
-    let login = session.login_cached()?;
+fn connect(setup: &view::Setup, public_project: bool) -> Result<(Session, String), GhError> {
+    let session = view::connect(setup, public_project)?;
+    let login = if session.connection == prmarmot_local::session::Connection::Anonymous {
+        String::new()
+    } else {
+        session.login_cached()?
+    };
     Ok((session, login))
 }
 
 fn resolve(
+    file: ConfigFile,
     cli_scope: Option<prmarmot_core::board::BoardScope>,
     cli_host: Option<&str>,
     cli_auth: Option<config::AuthMode>,
 ) -> Result<(view::Setup, Session, String), GhError> {
-    let setup = setup(cli_scope, cli_host, cli_auth);
-    let (session, login) = connect(&setup)?;
+    let setup = setup(file, cli_scope, cli_host, cli_auth);
+    let (session, login) = connect(&setup, false)?;
     Ok((setup, session, login))
 }
 
-fn run_view(args: ViewArgs) -> ExitCode {
-    let mut setup = setup(args.scope.clone(), args.host.as_deref(), args.auth);
+fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
+    let mut setup = setup(file, args.scope.clone(), args.host.as_deref(), args.auth);
     // All open is one repository's PRs; say so before asking GitHub anything.
     if args.mode == Mode::AllOpen && setup.scope.is_all() {
         eprintln!("prmarmot-cli: {}", view::all_open_needs_repository());
         return ExitCode::from(EXIT_USAGE);
     }
-    let (session, login) = match connect(&setup) {
+    let public_project =
+        args.mode == Mode::AllOpen && args.scope.as_ref().and_then(|s| s.repository()).is_some();
+    let (session, login) = match connect(&setup, public_project) {
         Ok(connected) => connected,
         Err(error) => return fail(&error),
     };
@@ -201,13 +216,10 @@ fn run_view(args: ViewArgs) -> ExitCode {
     };
     // A view GitHub could not answer at full pages in the last hour starts at
     // small ones, as it would in the app, instead of paying the timeout again.
-    let small_pages_key = view::small_pages_key(
-        &setup.auth.host,
-        &login,
-        &setup.scope,
-        args.mode,
-        args.authored,
-    );
+    let state_host = setup.auth.provider.state_host(&setup.auth.host);
+    let anonymous = session.connection == prmarmot_local::session::Connection::Anonymous;
+    let small_pages_key =
+        view::small_pages_key(&state_host, &login, &setup.scope, args.mode, args.authored);
     let now = Utc::now().timestamp();
     let fetched = view::fetch(
         session.provider(),
@@ -217,20 +229,26 @@ fn run_view(args: ViewArgs) -> ExitCode {
         &setup.board,
         &filters.remote(args.mode),
         args.pages,
-        prmarmot_local::small_pages::remembered(&small_pages_key, now),
+        !anonymous && prmarmot_local::small_pages::remembered(&small_pages_key, now),
     );
     let gave_up = match &fetched {
         Ok(fetch) => fetch.pagination.small_pages(),
         Err(error) => error.is_query_timeout(),
     };
-    if gave_up {
+    if gave_up && !anonymous {
         prmarmot_local::small_pages::remember(&small_pages_key, now);
     }
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
         Err(error) => return fail(&error),
     };
-    let attention = view::attention(&setup.auth.host, &login);
+    let attention = if anonymous {
+        prmarmot_local::attention_state::AttentionState::empty(
+            prmarmot_core::attention::SnapshotNamespace::new(state_host, ""),
+        )
+    } else {
+        view::attention(&state_host, &login)
+    };
     // GitHub reports mergeability as UNKNOWN while it recomputes; show the
     // conflict the app saw last instead of a momentarily clean PR.
     carry_forward_conflicts(
@@ -272,9 +290,9 @@ fn run_view(args: ViewArgs) -> ExitCode {
     print(&text)
 }
 
-fn run_watch(args: WatchArgs) -> ExitCode {
+fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
     let (mut setup, session, login) =
-        match resolve(args.scope.clone(), args.host.as_deref(), args.auth) {
+        match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
             Err(error) => return fail(&error),
         };
@@ -293,6 +311,7 @@ fn run_watch(args: WatchArgs) -> ExitCode {
     };
     let watch_session = watch::Session {
         transport: session.provider_arc(),
+        provider: setup.auth.provider,
         host: setup.auth.host.clone(),
         viewer: login,
         // A followed PR is classified as in Involving me, whatever the mode word.
@@ -325,8 +344,8 @@ fn run_watch(args: WatchArgs) -> ExitCode {
 
 /// `prmarmot-cli pr OWNER/NAME#N`: resolve the id, fetch that one PR the way
 /// `watch --pr` does, and print it in full.
-fn run_pr(args: PrArgs) -> ExitCode {
-    let (setup, session, login) = match resolve(None, args.host.as_deref(), args.auth) {
+fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
+    let (setup, session, login) = match resolve(file, None, args.host.as_deref(), args.auth) {
         Ok(resolved) => resolved,
         Err(error) => return fail(&error),
     };
@@ -345,7 +364,7 @@ fn run_pr(args: PrArgs) -> ExitCode {
         },
         Err(error) => return fail(&error),
     };
-    let attention = view::attention(&setup.auth.host, &login);
+    let attention = view::attention(&setup.auth.provider.state_host(&setup.auth.host), &login);
     for tracked in &mut fetched.tracked {
         if let Some(row) = tracked.row.as_mut() {
             carry_forward_conflicts(
@@ -361,7 +380,10 @@ fn run_pr(args: PrArgs) -> ExitCode {
         fetched,
         &args.pr.repo,
         args.pr.number,
-        &setup.auth.host,
+        setup
+            .auth
+            .provider
+            .pr_url(&setup.auth.host, &args.pr.repo, args.pr.number),
         &attention,
         login,
         setup.board.stale_after_days,
@@ -391,9 +413,9 @@ fn run_pr(args: PrArgs) -> ExitCode {
 
 /// `prmarmot-cli report --since`: one report request (merged, opened) and
 /// one board fetch of your open PRs (still needs you), then one document.
-fn run_report(args: ReportArgs) -> ExitCode {
+fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     let (mut setup, session, login) =
-        match resolve(args.scope.clone(), args.host.as_deref(), args.auth) {
+        match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
             Err(error) => return fail(&error),
         };
@@ -407,8 +429,9 @@ fn run_report(args: ReportArgs) -> ExitCode {
         Ok(report) => report,
         Err(error) => return fail(&error),
     };
+    let state_host = setup.auth.provider.state_host(&setup.auth.host);
     let small_pages_key =
-        view::small_pages_key(&setup.auth.host, &login, &setup.scope, Mode::Authored, true);
+        view::small_pages_key(&state_host, &login, &setup.scope, Mode::Authored, true);
     let fetched = view::fetch(
         transport,
         Mode::Authored,
@@ -430,7 +453,7 @@ fn run_report(args: ReportArgs) -> ExitCode {
         Ok(fetch) => fetch,
         Err(error) => return fail(&error),
     };
-    let attention = view::attention(&setup.auth.host, &login);
+    let attention = view::attention(&state_host, &login);
     carry_forward_conflicts(
         &mut board.rows,
         |id| attention.snapshots.last_conflict(id),

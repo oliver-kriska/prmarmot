@@ -634,6 +634,7 @@ pub enum Output {
 
 pub struct Session {
     pub transport: Arc<dyn Provider>,
+    pub provider: prmarmot_local::config::ProviderKind,
     pub host: String,
     pub viewer: String,
     pub mode: Mode,
@@ -742,7 +743,7 @@ fn fetch_pull_request(
         id: id.to_owned(),
         repo: pr.repo.clone(),
         number: pr.number,
-        url: format!("https://{}/{}/pull/{}", session.host, pr.repo, pr.number),
+        url: session.provider.pr_url(&session.host, &pr.repo, pr.number),
         title: String::new(),
         included: true,
     };
@@ -822,8 +823,9 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
         until: &session.until,
         timeout: session.timeout,
     };
+    let state_host = session.provider.state_host(&session.host);
     let mut engine = WatchEngine::new(
-        SnapshotNamespace::new(session.host.clone(), session.viewer.clone()),
+        SnapshotNamespace::new(state_host.clone(), session.viewer.clone()),
         session.filter,
     );
     // `--pr`: resolve the node id once; each poll is then one small request.
@@ -840,7 +842,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
             "id": id,
             "repo": pr.repo,
             "number": pr.number,
-            "url": format!("https://{}/{}/pull/{}", session.host, pr.repo, pr.number),
+            "url": session.provider.pr_url(&session.host, &pr.repo, pr.number),
             "title": "",
         })
     });
@@ -850,7 +852,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
     // Once GitHub gave up on a full page, later polls ask for the smaller one;
     // so does the first, when a run in the last hour already found that out.
     let small_pages_key = view::small_pages_key(
-        &session.host,
+        &state_host,
         &session.viewer,
         &session.scope,
         session.mode,
@@ -858,15 +860,15 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
     );
     let mut small_pages =
         followed.is_none() && small_pages::remembered(&small_pages_key, Utc::now().timestamp());
-    let mut attention = view::attention(&session.host, &session.viewer);
-    let mut attention_stamp = view::attention_stamp(&session.host, &session.viewer);
+    let mut attention = view::attention(&state_host, &session.viewer);
+    let mut attention_stamp = view::attention_stamp(&state_host, &session.viewer);
     loop {
         let now = Utc::now();
         // Watches and snoozes change in the app meanwhile: read the file
         // again whenever it was written since.
-        let stamp = view::attention_stamp(&session.host, &session.viewer);
+        let stamp = view::attention_stamp(&state_host, &session.viewer);
         if stamp.is_none() || stamp != attention_stamp {
-            attention = view::attention(&session.host, &session.viewer);
+            attention = view::attention(&state_host, &session.viewer);
             attention_stamp = stamp;
         }
         let fetched = match &followed {
@@ -981,7 +983,8 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
             Err(
                 error @ (GhError::NotInstalled
                 | GhError::NotAuthenticated
-                | GhError::PushinTokenRejected),
+                | GhError::PushinTokenRejected
+                | GhError::GitlabNotAuthenticated),
             ) => {
                 return Stop::Failed(error);
             }
@@ -1778,6 +1781,7 @@ mod tests {
     fn session(transport: &Script, pr: Option<PrRef>, max_events: Option<u64>) -> Session {
         Session {
             transport: Arc::new(GithubProvider::new(Arc::new(transport.clone()), None)),
+            provider: prmarmot_local::config::ProviderKind::Github,
             // No attention state exists for this host, so none is read.
             host: "loop-test.invalid".into(),
             viewer: "me".into(),

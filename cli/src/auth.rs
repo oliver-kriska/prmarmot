@@ -41,9 +41,9 @@ pub enum Outcome {
     Failed(GhError),
 }
 
-pub fn run(action: Action, options: Options, version: &str) -> Outcome {
+pub fn run(file: crate::ConfigFile, action: Action, options: Options, version: &str) -> Outcome {
     let mut warnings = Vec::new();
-    let file = config::try_load().unwrap_or_else(|warning| {
+    let file = file.unwrap_or_else(|warning| {
         warnings.push(warning);
         config::FileConfig::default()
     });
@@ -67,7 +67,7 @@ pub fn run(action: Action, options: Options, version: &str) -> Outcome {
 }
 
 fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
-    let token = match read_token_from_stdin() {
+    let token = match read_token_from_stdin(settings.provider) {
         Ok(token) => token,
         Err(message) => {
             eprintln!("prmarmot-cli: {message}");
@@ -82,9 +82,12 @@ fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
     store(settings, &stored, &login, "a personal access token")
 }
 
-fn read_token_from_stdin() -> Result<String, String> {
+fn read_token_from_stdin(provider: ProviderKind) -> Result<String, String> {
     let mut stdin = std::io::stdin();
     if stdin.is_terminal() {
+        if provider == ProviderKind::Gitlab {
+            return Err("--with-token reads a GitLab read_api token from standard input".into());
+        }
         return Err("--with-token reads the token from standard input, e.g. \
              `gh auth token | prmarmot-cli auth login --with-token`"
             .into());
@@ -101,6 +104,9 @@ fn read_token_from_stdin() -> Result<String, String> {
 }
 
 fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
+    if settings.provider == ProviderKind::Gitlab {
+        return Outcome::Failed(GhError::GitlabNotAuthenticated);
+    }
     if settings.provider != ProviderKind::Github {
         eprintln!("Pushin has no device flow; use `prmarmot-cli auth login --with-token`.");
         return Outcome::NotSignedIn;
@@ -199,6 +205,17 @@ fn store(settings: &AuthSettings, stored: &StoredAuth, login: &str, how: &str) -
 }
 
 fn status(settings: &AuthSettings, agent: &str) -> Outcome {
+    if settings.provider == ProviderKind::Gitlab {
+        return match session::connect(settings, agent)
+            .and_then(|s| Ok((s.login()?, s.connection.word())))
+        {
+            Ok((login, via)) => {
+                println!("{}: signed in as {login} via {via}.", settings.host);
+                Outcome::Ok
+            }
+            Err(error) => Outcome::Failed(error),
+        };
+    }
     if settings.provider == ProviderKind::Pushin {
         return match session::connect(settings, agent).and_then(|session| session.login()) {
             Ok(login) => {
@@ -221,7 +238,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
     let kind = stored.as_ref().map(|stored| stored.kind);
     let gh = match settings.mode {
         AuthMode::Auto | AuthMode::Gh => session::gh_login(&settings.host),
-        AuthMode::Token | AuthMode::Device => GhLogin::SignedOut,
+        AuthMode::Token | AuthMode::Device | AuthMode::Glab => GhLogin::SignedOut,
     };
     match session::sign_in_used(settings.mode, gh, kind, supplied.is_some()) {
         Some(SignIn::Supplied) => {
@@ -321,6 +338,10 @@ fn logout(settings: &AuthSettings) -> Outcome {
         return Outcome::Failed(error.into());
     }
     println!("Removed the stored token for {}.", settings.host);
+    if settings.provider == ProviderKind::Gitlab {
+        println!("This removed the local copy, not the token on GitLab or the glab login.");
+        return Outcome::Ok;
+    }
     if settings.provider == ProviderKind::Pushin {
         println!("This removed the local copy, not the token on Pushin.");
         return Outcome::Ok;

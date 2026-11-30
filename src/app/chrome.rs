@@ -428,9 +428,9 @@ impl RootView {
         // "Loading…"); otherwise the queue-specific sync line. Static text only
         // — a spinner would defeat the idle-GPU half of the spike gate.
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
-            ("Checking GitHub CLI…".to_owned(), theme.muted_foreground)
+            ("Checking sign-in…".to_owned(), theme.muted_foreground)
         } else if state.setup != SetupStatus::Ready {
-            ("GitHub setup required".to_owned(), theme.warning)
+            ("Setup required".to_owned(), theme.warning)
         } else if let Some(err) = state.error_text() {
             (err, theme.danger)
         } else if let Some(paused) = state.pause_text() {

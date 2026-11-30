@@ -23,6 +23,8 @@ use crate::config::{AuthMode, AuthSettings, ProviderKind};
 pub enum Connection {
     /// `gh api graphql`, with `gh` owning the token.
     GhCli,
+    Glab,
+    Anonymous,
     /// Direct HTTPS with a device-flow token stored on this machine.
     Device,
     /// Direct HTTPS with a personal access token.
@@ -33,6 +35,8 @@ impl Connection {
     pub fn word(self) -> &'static str {
         match self {
             Self::GhCli => "gh",
+            Self::Glab => "glab",
+            Self::Anonymous => "anonymous",
             Self::Device => "device",
             Self::Token => "token",
         }
@@ -41,7 +45,7 @@ impl Connection {
     /// True when the token came from `PRMARMOT_TOKEN` or the token store
     /// rather than from `gh`, i.e. `gh` need not be installed at all.
     pub fn is_direct(self) -> bool {
-        !matches!(self, Self::GhCli)
+        !matches!(self, Self::GhCli | Self::Glab)
     }
 }
 
@@ -180,6 +184,7 @@ pub fn sign_in_used(
     supplied: bool,
 ) -> Option<SignIn> {
     match mode {
+        AuthMode::Glab => None,
         AuthMode::Gh => Some(SignIn::GhCli),
         AuthMode::Token if supplied => Some(SignIn::Supplied),
         AuthMode::Token => stored.map(|_| SignIn::Stored),
@@ -211,6 +216,7 @@ fn connect_with(
     gh: impl FnOnce() -> GhLogin,
 ) -> Result<Session, GhError> {
     match settings.provider {
+        ProviderKind::Gitlab => return gitlab_session(settings, store, user_agent, false),
         ProviderKind::Pushin => return pushin_session(settings, store, user_agent),
         ProviderKind::Unsupported => {
             return Err(GhError::Network("Unsupported [auth] provider".into()))
@@ -218,6 +224,9 @@ fn connect_with(
         ProviderKind::Github => {}
     }
     match settings.mode {
+        AuthMode::Glab => Err(GhError::Network(
+            "glab requires [auth] provider = \"gitlab\"".into(),
+        )),
         AuthMode::Gh => Ok(gh_session(settings)),
         AuthMode::Token => direct_session(settings, store, user_agent, TokenNeed::Any),
         AuthMode::Device => direct_session(settings, store, user_agent, TokenNeed::Device),
@@ -248,6 +257,83 @@ fn connect_with(
             }
         }
     }
+}
+
+/// Only a CLI All open view for an explicitly named GitLab project opts in to
+/// unauthenticated reads. Missing credentials are distinct from a failed lookup
+/// or a rejected token; neither failure ever retries without a credential.
+pub fn connect_project_board(
+    settings: &AuthSettings,
+    user_agent: &str,
+) -> Result<Session, GhError> {
+    if settings.provider == ProviderKind::Gitlab {
+        gitlab_session(
+            settings,
+            token_store(settings.store).as_ref(),
+            user_agent,
+            true,
+        )
+    } else {
+        connect(settings, user_agent)
+    }
+}
+
+fn gitlab_session(
+    settings: &AuthSettings,
+    store: &dyn TokenStore,
+    user_agent: &str,
+    public: bool,
+) -> Result<Session, GhError> {
+    use prmarmot_core::gitlab::{http, GitlabProvider};
+    let (transport, connection): (Arc<dyn GithubTransport>, _) = match settings.mode {
+        AuthMode::Glab => (
+            Arc::new(http::GlabTransport::new(&settings.host)?),
+            Connection::Glab,
+        ),
+        AuthMode::Auto | AuthMode::Token => {
+            let token = match &settings.inline_token {
+                Some(token) => Some(token.clone()),
+                None => match store.load(&settings.token_namespace())? {
+                    Some(stored)
+                        if stored.kind == TokenKind::Token
+                            && stored.host == settings.token_namespace() =>
+                    {
+                        Some(stored.token.access_token)
+                    }
+                    Some(_) => {
+                        return Err(GhError::Storage(
+                            "Invalid credential in GitLab token store".into(),
+                        ))
+                    }
+                    None if public && settings.mode == AuthMode::Auto => None,
+                    None => return Err(GhError::GitlabNotAuthenticated),
+                },
+            };
+            let connection = if token.is_some() {
+                Connection::Token
+            } else {
+                Connection::Anonymous
+            };
+            (
+                Arc::new(http::HttpTransport::new(&settings.host, token, user_agent)?),
+                connection,
+            )
+        }
+        _ => {
+            return Err(GhError::Network(
+                "GitLab accepts a read_api token or explicit glab mode".into(),
+            ))
+        }
+    };
+    Ok(Session {
+        provider: Arc::new(GitlabProvider::new(transport)),
+        connection,
+        host: settings.host.clone(),
+        // Check the PAT on this run, even when the store remembers a login:
+        // some GitLab installations serve public project reads anonymously.
+        stored_login: None,
+        fine_grained_token: false,
+    })
 }
 
 fn pushin_session(
@@ -392,6 +478,12 @@ pub fn probe_login(
         ProviderKind::Github => {
             prmarmot_core::github::viewer_login(&probe_transport(&settings.host, token, user_agent))
         }
+        ProviderKind::Gitlab => {
+            use prmarmot_core::gitlab::{http, GitlabProvider};
+            let transport =
+                http::HttpTransport::new(&settings.host, Some(token.into()), user_agent)?;
+            GitlabProvider::new(Arc::new(transport)).viewer_login(false)
+        }
         ProviderKind::Pushin => {
             use prmarmot_core::pushin::{http, PushinProvider};
             let transport = http::HttpTransport::new(
@@ -506,6 +598,47 @@ mod tests {
         assert!(connect(&settings, &device).is_err());
         let pat = Holds(StoredAuth::pat(&settings.token_namespace(), "fixture-only"));
         assert!(connect(&settings, &pat).is_ok());
+    }
+
+    #[test]
+    fn gitlab_does_not_change_identity_or_fall_back_on_a_missing_credential() {
+        let mut settings = settings(AuthMode::Auto, None);
+        settings.provider = ProviderKind::Gitlab;
+        settings.host = "git.example.test".into();
+        let open = |settings: &AuthSettings, store: &dyn TokenStore| {
+            connect_with(settings, "test", store, || {
+                panic!("GitLab must not probe gh")
+            })
+        };
+        assert_eq!(
+            open(&settings, &Empty).err(),
+            Some(GhError::GitlabNotAuthenticated)
+        );
+        let public = |settings: &AuthSettings, store: &dyn TokenStore| {
+            gitlab_session(settings, store, "test", true).map(|s| s.connection)
+        };
+        assert_eq!(public(&settings, &Empty), Ok(Connection::Anonymous));
+        let foreign = Holds(StoredAuth::pat(&settings.host, "same-host-github-token"));
+        assert!(matches!(
+            public(&settings, &foreign),
+            Err(GhError::Storage(_))
+        ));
+        let stored = Holds(StoredAuth::pat(&settings.token_namespace(), "gitlab-pat"));
+        assert_eq!(public(&settings, &stored), Ok(Connection::Token));
+        settings.mode = AuthMode::Token;
+        assert_eq!(
+            public(&settings, &Empty),
+            Err(GhError::GitlabNotAuthenticated)
+        );
+        for mode in [AuthMode::Gh, AuthMode::Device] {
+            settings.mode = mode;
+            assert!(public(&settings, &stored).is_err());
+        }
+        settings.mode = AuthMode::Glab;
+        assert_eq!(
+            open(&settings, &stored).unwrap().connection,
+            Connection::Glab
+        );
     }
 
     #[test]

@@ -149,7 +149,8 @@ impl ConfiguredConnector {
 impl Connector for ConfiguredConnector {
     fn connect(&self) -> Result<Connection, GhError> {
         *self.remembered_session() = None;
-        let session = Arc::new(self.open()?);
+        let settings = self.settings();
+        let session = Arc::new(session::connect(&settings, &self.user_agent)?);
         // The login remembered at sign-in, or `gh`'s ten-minute cache of it,
         // so the first board need not wait for a request. A token that
         // stopped working fails on the board request and opens the sign-in
@@ -162,7 +163,7 @@ impl Connector for ConfiguredConnector {
         let connection = Connection {
             login,
             transport: session.provider_arc(),
-            host: session.host.clone(),
+            host: settings.provider.state_host(&session.host),
             via: session.connection,
             token_reach_hint,
             login_remembered: session.stored_login.is_some(),
@@ -732,7 +733,9 @@ impl AppState {
                         }
                     }
                     Err(GhError::NotInstalled) => state.setup = SetupStatus::MissingGh,
-                    Err(GhError::NotAuthenticated) => state.setup = SetupStatus::NotAuthenticated,
+                    Err(GhError::NotAuthenticated | GhError::GitlabNotAuthenticated) => {
+                        state.setup = SetupStatus::NotAuthenticated
+                    }
                     Err(
                         GhError::Network(message)
                         | GhError::Timeout(message)
@@ -881,7 +884,7 @@ impl AppState {
                         state.cache.clear();
                         state.reset_and_refetch(cx);
                     }
-                    Err(GhError::NotAuthenticated) => {
+                    Err(GhError::NotAuthenticated | GhError::GitlabNotAuthenticated) => {
                         state.setup = SetupStatus::NotAuthenticated;
                         cx.notify();
                     }
@@ -1500,7 +1503,9 @@ impl AppState {
                 self.backoff_until = Some(now + wait);
                 self.pause_reason = PauseReason::RateLimited;
             }
-            GhError::NotAuthenticated => self.setup = SetupStatus::NotAuthenticated,
+            GhError::NotAuthenticated | GhError::GitlabNotAuthenticated => {
+                self.setup = SetupStatus::NotAuthenticated
+            }
             error => {
                 if error.is_query_timeout() {
                     // GitHub gave up even on the small page: the next try

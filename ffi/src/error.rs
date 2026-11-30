@@ -62,7 +62,9 @@ impl From<GhError> for FfiError {
             };
         }
         match error {
-            GhError::NotAuthenticated | GhError::PushinTokenRejected => Self::NotAuthenticated,
+            GhError::NotAuthenticated
+            | GhError::PushinTokenRejected
+            | GhError::GitlabNotAuthenticated => Self::NotAuthenticated,
             // `gh` is a desktop concept. On iPad there is no CLI to install,
             // so a missing one can only mean "you are not signed in".
             GhError::NotInstalled => Self::NotAuthenticated,

@@ -93,6 +93,10 @@ impl OnboardingView {
         }
     }
 
+    pub fn provider(&self) -> prmarmot_local::config::ProviderKind {
+        self.settings.provider
+    }
+
     fn user_agent(&self) -> String {
         session::user_agent("prmarmot", env!("CARGO_PKG_VERSION"))
     }
