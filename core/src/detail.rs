@@ -12,8 +12,9 @@
 
 use chrono::{DateTime, FixedOffset, Utc};
 
-use crate::board::{strip_note_glyphs, BoardRow, CheckCounts, Mode, ReviewVerdict};
+use crate::board::{BoardRow, CheckCounts, Mode, ReviewVerdict};
 use crate::pickup::{wait_label, waiting_secs};
+use crate::provider::RequestNoun;
 use crate::size::ChangeSize;
 
 /// "Small · 42 changed lines in 3 files (+40 −2)".
@@ -132,10 +133,22 @@ pub fn detail_lines(
     now: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> Vec<String> {
-    detail_items(row, mode, now, tz_offset_secs)
-        .into_iter()
-        .map(|item| item.text)
-        .collect()
+    RequestNoun::Pull.detail_lines(row, mode, now, tz_offset_secs)
+}
+
+impl RequestNoun {
+    pub fn detail_lines(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+    ) -> Vec<String> {
+        self.detail_items(row, mode, now, tz_offset_secs)
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
 }
 
 /// A page a Details line can open: a failed check's run, named as the
@@ -166,29 +179,43 @@ pub fn detail_items(
     now: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> Vec<DetailItem> {
-    let fields = detail_fields(row, mode, now, tz_offset_secs);
-    let mut lines: Vec<DetailItem> = Vec::with_capacity(fields.len());
-    for field in fields {
-        let text = match (field.kind, field.label) {
-            (DetailKind::Waiting, _) => format!("Waiting for a reviewer for {}", field.value),
-            (DetailKind::Stack, Some(label)) => format!("{label} {}", field.value),
-            (_, Some(label)) => format!("{label}: {}", field.value),
-            (_, None) => field.value,
-        };
-        // Author, CI and the open threads share one line.
-        match lines.last_mut() {
-            Some(facts) if facts.kind == DetailKind::Facts && field.kind == DetailKind::Facts => {
-                facts.text.push_str(" · ");
-                facts.text.push_str(&text);
+    RequestNoun::Pull.detail_items(row, mode, now, tz_offset_secs)
+}
+
+impl RequestNoun {
+    pub fn detail_items(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+    ) -> Vec<DetailItem> {
+        let fields = self.detail_fields(row, mode, now, tz_offset_secs);
+        let mut lines: Vec<DetailItem> = Vec::with_capacity(fields.len());
+        for field in fields {
+            let text = match (field.kind, field.label) {
+                (DetailKind::Waiting, _) => format!("Waiting for a reviewer for {}", field.value),
+                (DetailKind::Stack, Some(label)) => format!("{label} {}", field.value),
+                (_, Some(label)) => format!("{label}: {}", field.value),
+                (_, None) => field.value,
+            };
+            // Author, CI and the open threads share one line.
+            match lines.last_mut() {
+                Some(facts)
+                    if facts.kind == DetailKind::Facts && field.kind == DetailKind::Facts =>
+                {
+                    facts.text.push_str(" · ");
+                    facts.text.push_str(&text);
+                }
+                _ => lines.push(DetailItem {
+                    kind: field.kind,
+                    text,
+                    links: field.links,
+                }),
             }
-            _ => lines.push(DetailItem {
-                kind: field.kind,
-                text,
-                links: field.links,
-            }),
         }
+        lines
     }
-    lines
 }
 
 /// One fact of the Details panel as a label and a value, for a panel that
@@ -228,176 +255,189 @@ pub fn detail_fields(
     now: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> Vec<DetailField> {
-    let field = |kind, label, value: String| DetailField {
-        kind,
-        label,
-        value,
-        standing: matches!(
+    RequestNoun::Pull.detail_fields(row, mode, now, tz_offset_secs)
+}
+
+impl RequestNoun {
+    pub fn detail_fields(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+    ) -> Vec<DetailField> {
+        let prefix = self.prefix();
+        let field = |kind, label, value: String| DetailField {
             kind,
-            DetailKind::Facts | DetailKind::Checks | DetailKind::Waiting | DetailKind::Size
-        ),
-        links: Vec::new(),
-    };
-    let mut fields = vec![
-        field(DetailKind::Note, None, strip_note_glyphs(&row.note)),
-        DetailField {
-            // One of the facts, but it says who, not how the PR stands.
-            standing: false,
-            ..field(
-                DetailKind::Facts,
-                Some("Author"),
-                row.author.as_deref().unwrap_or("unknown").to_owned(),
-            )
-        },
-        field(DetailKind::Facts, Some("CI"), row.ci.as_str().to_owned()),
-        field(
-            DetailKind::Facts,
-            Some("Unresolved comments"),
-            unresolved_text(row),
-        ),
-    ];
-    let checks = match (row.checks, crate::board::failed_checks_text(row)) {
-        (Some(counts), Some(names)) => Some((
-            "Checks",
-            format!("{} — failed: {names}", checks_text(counts)),
-        )),
-        (Some(counts), None) => Some(("Checks", checks_text(counts))),
-        (None, Some(names)) if row.capabilities != crate::provider::Capabilities::GITHUB => {
-            Some(("Failed checks", names))
-        }
-        (None, _) => None,
-    };
-    if let Some((label, value)) = checks {
-        fields.push(DetailField {
-            // The failed checks' names can open their runs.
-            links: failed_check_links(row),
-            ..field(DetailKind::Checks, Some(label), value)
-        });
-    }
-    fields.extend([
-        field(
-            DetailKind::RequestedReviewers,
-            Some("Requested reviewers"),
-            if !row.capabilities.reviewer_requests {
-                "unavailable from this provider".into()
-            } else if row.requested.is_empty() {
-                "none".into()
-            } else {
-                row.requested.join(", ")
-            },
-        ),
-        field(
-            DetailKind::Reviews,
-            Some("Reviews"),
-            if row.reviews.is_empty() {
-                "none".into()
-            } else {
-                row.reviews
-                    .iter()
-                    .map(|review| {
-                        format!(
-                            "{} — {}",
-                            review.login.as_deref().unwrap_or("deleted user"),
-                            review_state_words(&review.state)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        ),
-    ]);
-    if let Some(review) = row
-        .my_review
-        .as_ref()
-        .filter(|review| shows_your_review(mode, review))
-        .and_then(my_review_text)
-    {
-        fields.push(field(
-            DetailKind::YourReview,
-            Some("Your review"),
-            match crate::board::commits_since_review_text(row) {
-                Some(since) => format!("{review} — {since}"),
-                None => review.to_owned(),
-            },
-        ));
-    }
-    // Like the Note's "· 4d", with the start in the reader's time zone.
-    let since = row
-        .waiting_since
-        .as_deref()
-        .and_then(|since| DateTime::parse_from_rfc3339(since).ok());
-    if let (Some(secs), Some(since)) = (waiting_secs(row, now), since) {
-        let zone = FixedOffset::east_opt(tz_offset_secs).unwrap_or_else(|| {
-            FixedOffset::east_opt(0).expect("UTC is always a valid fixed offset")
-        });
-        fields.push(field(
-            DetailKind::Waiting,
-            Some("Waiting"),
-            format!(
-                "{} (since {})",
-                wait_label(secs),
-                since.with_timezone(&zone).format("%Y-%m-%d %H:%M")
+            label,
+            value,
+            standing: matches!(
+                kind,
+                DetailKind::Facts | DetailKind::Checks | DetailKind::Waiting | DetailKind::Size
             ),
-        ));
-    }
-    if let Some(size) = row.size {
-        fields.push(field(DetailKind::Size, Some("Size"), size_text(size)));
-    }
-    if !row.labels.is_empty() {
-        fields.push(field(
-            DetailKind::Labels,
-            Some("Labels"),
-            row.labels.join(", "),
-        ));
-    }
-    if let Some(issue) = &row.issue {
-        fields.push(field(DetailKind::Issue, Some("Issue"), issue.clone()));
-    }
-    if let Some(parent) = row.base_pr.filter(|parent| {
-        row.stack
-            .as_ref()
-            .and_then(|s| s.branch)
-            .and_then(|b| b.parent)
-            != Some(*parent)
-    }) {
-        fields.push(field(
-            DetailKind::Stack,
-            Some("Based on"),
-            format!("#{parent}"),
-        ));
-    }
-    if let Some(stack) = &row.stack {
-        fields.push(field(
-            DetailKind::Stack,
-            Some(if stack.branch.is_some() {
-                "Branch tree"
-            } else {
-                "Stack"
-            }),
-            if let Some(layer) = stack.branch {
-                let relation = layer.parent.map_or_else(
-                    || "Root among loaded PRs".into(),
-                    |parent| format!("Based on #{parent}"),
-                );
-                format!(
-                    "#{} · {relation} · Base: {}",
-                    stack.number, stack.base_ref_name
-                )
-            } else {
-                format!(
-                    "#{} · Layer {} of {} · Base: {}",
-                    stack.number,
-                    stack
-                        .position
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    stack.size,
-                    stack.base_ref_name
+            links: Vec::new(),
+        };
+        let mut fields = vec![
+            field(DetailKind::Note, None, self.plain_note(row)),
+            DetailField {
+                // One of the facts, but it says who, not how the PR stands.
+                standing: false,
+                ..field(
+                    DetailKind::Facts,
+                    Some("Author"),
+                    row.author.as_deref().unwrap_or("unknown").to_owned(),
                 )
             },
-        ));
+            field(DetailKind::Facts, Some("CI"), row.ci.as_str().to_owned()),
+            field(
+                DetailKind::Facts,
+                Some("Unresolved comments"),
+                unresolved_text(row),
+            ),
+        ];
+        let checks = match (row.checks, crate::board::failed_checks_text(row)) {
+            (Some(counts), Some(names)) => Some((
+                "Checks",
+                format!("{} — failed: {names}", checks_text(counts)),
+            )),
+            (Some(counts), None) => Some(("Checks", checks_text(counts))),
+            (None, Some(names)) if row.capabilities != crate::provider::Capabilities::GITHUB => {
+                Some(("Failed checks", names))
+            }
+            (None, _) => None,
+        };
+        if let Some((label, value)) = checks {
+            fields.push(DetailField {
+                // The failed checks' names can open their runs.
+                links: failed_check_links(row),
+                ..field(DetailKind::Checks, Some(label), value)
+            });
+        }
+        fields.extend([
+            field(
+                DetailKind::RequestedReviewers,
+                Some("Requested reviewers"),
+                if !row.capabilities.reviewer_requests {
+                    "unavailable from this provider".into()
+                } else if row.requested.is_empty() {
+                    "none".into()
+                } else {
+                    row.requested.join(", ")
+                },
+            ),
+            field(
+                DetailKind::Reviews,
+                Some("Reviews"),
+                if row.reviews.is_empty() {
+                    "none".into()
+                } else {
+                    row.reviews
+                        .iter()
+                        .map(|review| {
+                            format!(
+                                "{} — {}",
+                                review.login.as_deref().unwrap_or("deleted user"),
+                                review_state_words(&review.state)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ),
+        ]);
+        if let Some(review) = row
+            .my_review
+            .as_ref()
+            .filter(|review| shows_your_review(mode, review))
+            .and_then(my_review_text)
+        {
+            fields.push(field(
+                DetailKind::YourReview,
+                Some("Your review"),
+                match crate::board::commits_since_review_text(row) {
+                    Some(since) => format!("{review} — {since}"),
+                    None => review.to_owned(),
+                },
+            ));
+        }
+        // Like the Note's "· 4d", with the start in the reader's time zone.
+        let since = row
+            .waiting_since
+            .as_deref()
+            .and_then(|since| DateTime::parse_from_rfc3339(since).ok());
+        if let (Some(secs), Some(since)) = (waiting_secs(row, now), since) {
+            let zone = FixedOffset::east_opt(tz_offset_secs).unwrap_or_else(|| {
+                FixedOffset::east_opt(0).expect("UTC is always a valid fixed offset")
+            });
+            fields.push(field(
+                DetailKind::Waiting,
+                Some("Waiting"),
+                format!(
+                    "{} (since {})",
+                    wait_label(secs),
+                    since.with_timezone(&zone).format("%Y-%m-%d %H:%M")
+                ),
+            ));
+        }
+        if let Some(size) = row.size {
+            fields.push(field(DetailKind::Size, Some("Size"), size_text(size)));
+        }
+        if !row.labels.is_empty() {
+            fields.push(field(
+                DetailKind::Labels,
+                Some("Labels"),
+                row.labels.join(", "),
+            ));
+        }
+        if let Some(issue) = &row.issue {
+            fields.push(field(DetailKind::Issue, Some("Issue"), issue.clone()));
+        }
+        if let Some(parent) = row.base_pr.filter(|parent| {
+            row.stack
+                .as_ref()
+                .and_then(|s| s.branch)
+                .and_then(|b| b.parent)
+                != Some(*parent)
+        }) {
+            fields.push(field(
+                DetailKind::Stack,
+                Some("Based on"),
+                format!("{prefix}{parent}"),
+            ));
+        }
+        if let Some(stack) = &row.stack {
+            fields.push(field(
+                DetailKind::Stack,
+                Some(if stack.branch.is_some() {
+                    "Branch tree"
+                } else {
+                    "Stack"
+                }),
+                if let Some(layer) = stack.branch {
+                    let relation = layer.parent.map_or_else(
+                        || format!("Root among loaded {}s", self.short()),
+                        |parent| format!("Based on {prefix}{parent}"),
+                    );
+                    format!(
+                        "{prefix}{} · {relation} · Base: {}",
+                        stack.number, stack.base_ref_name
+                    )
+                } else {
+                    format!(
+                        "#{} · Layer {} of {} · Base: {}",
+                        stack.number,
+                        stack
+                            .position
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        stack.size,
+                        stack.base_ref_name
+                    )
+                },
+            ));
+        }
+        fields
     }
-    fields
 }
 
 /// "Attention: changed · watched" — the Details panel's line about this PR's
@@ -422,23 +462,48 @@ pub fn copy_items(
     now: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> Vec<(&'static str, String)> {
-    vec![
-        ("Copy PR URL", row.url.clone()),
-        ("Copy PR number", format!("#{}", row.number)),
-        ("Copy PR reference", format!("{}#{}", row.repo, row.number)),
-        ("Copy title", row.title.clone()),
-        (
-            "Copy all details",
-            format!(
-                "{}#{} {}\n{}\n\n{}",
-                row.repo,
-                row.number,
-                row.title,
-                row.url,
-                detail_text(row, mode, now, tz_offset_secs)
+    RequestNoun::Pull.copy_items(row, mode, now, tz_offset_secs)
+}
+
+impl RequestNoun {
+    pub fn detail_text(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+    ) -> String {
+        self.detail_lines(row, mode, now, tz_offset_secs).join("\n")
+    }
+
+    pub fn copy_items(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+    ) -> Vec<(&'static str, String)> {
+        let number = format!("{}{}", self.prefix(), row.number);
+        let reference = format!("{}{number}", row.repo);
+        vec![
+            (self.choose("Copy PR URL", "Copy MR URL"), row.url.clone()),
+            (self.choose("Copy PR number", "Copy MR number"), number),
+            (
+                self.choose("Copy PR reference", "Copy MR reference"),
+                reference.clone(),
             ),
-        ),
-    ]
+            ("Copy title", row.title.clone()),
+            (
+                "Copy all details",
+                format!(
+                    "{reference} {}\n{}\n\n{}",
+                    row.title,
+                    row.url,
+                    self.detail_text(row, mode, now, tz_offset_secs)
+                ),
+            ),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -821,5 +886,30 @@ mod tests {
         assert!(items[4].1.starts_with(
             "acme/widgets#42 Fix login\nhttps://github.com/acme/widgets/pull/42\n\n⏳ Waiting"
         ));
+    }
+
+    #[test]
+    fn gitlab_copy_formats_the_reference_not_the_title_or_stack_number() {
+        let mut mr = row();
+        mr.title = "PR Marmot fixes #12".into();
+        mr.url = "https://gitlab.example/acme/widgets/-/merge_requests/42".into();
+        mr.base_pr = Some(8);
+        mr.stack = Some(StackInfo {
+            number: 1,
+            position: Some(2),
+            size: 2,
+            base_ref_name: "feature/PR-9".into(),
+            branch: None,
+        });
+        let items = RequestNoun::Merge.copy_items(&mr, Mode::Review, now(), 0);
+        assert_eq!(items[0], ("Copy MR URL", mr.url.clone()));
+        assert_eq!(items[1], ("Copy MR number", "!42".into()));
+        assert_eq!(items[2], ("Copy MR reference", "acme/widgets!42".into()));
+        assert!(items[4]
+            .1
+            .starts_with("acme/widgets!42 PR Marmot fixes #12\n"));
+        assert!(items[4]
+            .1
+            .contains("Based on !8\nStack #1 · Layer 2 of 2 · Base: feature/PR-9"));
     }
 }

@@ -25,6 +25,7 @@ use gpui::{
 };
 use prmarmot_core::board::{BoardConfig, BoardScope, Mode};
 use prmarmot_core::github::provider::GithubProvider;
+use prmarmot_core::provider::RequestNoun;
 use prmarmot_local::updates;
 
 use crate::app::RootView;
@@ -39,7 +40,7 @@ const APPLICATION_NAME: &str = "prmarmot";
 
 gpui::actions!(prmarmot, [Quit]);
 
-fn install_app_menu(cx: &mut App) {
+fn install_app_menu(cx: &mut App, noun: RequestNoun) {
     let macos = cfg!(target_os = "macos");
     cx.bind_keys([
         KeyBinding::new(if macos { "cmd-q" } else { "ctrl-q" }, Quit, None),
@@ -106,7 +107,12 @@ fn install_app_menu(cx: &mut App) {
         async {}
     })
     .detach();
-    set_app_menus(cx, Mode::Authored, true, "Involving me");
+    set_app_menus(
+        cx,
+        Mode::Authored,
+        true,
+        noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
+    );
 }
 
 /// The menu bar. The View menu names the first view as the window does
@@ -253,11 +259,18 @@ fn main() {
         eprintln!("prmarmot: could not migrate existing data: {error}");
         std::process::exit(1);
     }
+    let (file, config_warnings) = config::ConfigWarnings::load();
+    // Resolve the configured provider even if cache protection prevents launch.
+    let mut auth_warnings = Vec::new();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut auth_warnings);
+    let noun = auth.provider.noun();
     if let Err(error) = config::secure_state_files(&prmarmot_local::config::state_root()) {
-        eprintln!("prmarmot: could not protect cached PR data: {error}");
+        eprintln!(
+            "prmarmot: could not protect cached {} data: {error}",
+            noun.short()
+        );
         std::process::exit(1);
     }
-    let (file, config_warnings) = config::ConfigWarnings::load();
     // --review/--all-open > persisted `view` in config > authored.
     let mode = mode_arg.unwrap_or(match file.view.as_deref() {
         Some("review") => Mode::Review,
@@ -268,16 +281,9 @@ fn main() {
     let env = prmarmot_local::config::EnvOverrides::current();
     let scope = config::resolve_scope(scope_arg, env.repo, env.scope.as_deref(), &file);
     let config = board_config(&file);
-    // How this run gets a token: a token stored by PR Marmot, else `gh`.
-    // Re-resolved by the onboarding screen after a sign-in.
-    let auth = {
-        let mut warnings = Vec::new();
-        let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut warnings);
-        for warning in warnings {
-            eprintln!("prmarmot: {warning}");
-        }
-        settings
-    };
+    for warning in auth_warnings {
+        eprintln!("prmarmot: {warning}");
+    }
 
     // Repo-picker entries: config list with the active repo always present.
     let mut repos = file.repos.clone();
@@ -321,7 +327,7 @@ fn main() {
             // applies its theme.
             cx.set_global(crate::skin::Look::load(look_colors, look_skin));
             cx.activate(true);
-            install_app_menu(cx);
+            install_app_menu(cx, noun);
 
             // Persisted size from the last session, else the default that fits
             // the authored column set (~1430px — at 1280 the Note column, the

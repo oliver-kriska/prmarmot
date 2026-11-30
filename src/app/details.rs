@@ -17,7 +17,7 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let theme = cx.theme();
         let state = self.state.read(cx);
-        let fields = prmarmot_core::detail::detail_fields(
+        let fields = self.noun(cx).detail_fields(
             row,
             mode,
             Utc::now(),
@@ -43,7 +43,7 @@ impl RootView {
                 // The Note: the same tone dot as the table's Note cell, so
                 // the line that explains the row keeps its severity here too.
                 (DetailKind::Note, None) => {
-                    let tone = prmarmot_core::cells::note_presentation(row).tone;
+                    let tone = self.noun(cx).note_presentation(row).tone;
                     let (dot, _) = crate::table::note_tone_colors(tone, theme);
                     rows.push(
                         h_flex()
@@ -187,6 +187,7 @@ impl RootView {
         let table = self.table.read(cx);
         let selected = table.selected_row().and_then(|ix| table.delegate().row(ix));
         let mode = self.state.read(cx).mode;
+        let noun = self.noun(cx);
         let theme = cx.theme();
         let (hover_border, hover_text) = (theme.muted_foreground, theme.foreground);
         let field_rows: Vec<AnyElement> = selected
@@ -197,6 +198,7 @@ impl RootView {
         // right panel, and takes the place of "PR details" in the bottom pane
         // so the short pane keeps room for the facts.
         let heading = selected.map(|row| {
+            let title = format!("{}{}  {}", noun.prefix(), row.number, row.title);
             h_flex()
                 .flex_wrap()
                 .items_center()
@@ -206,11 +208,11 @@ impl RootView {
                     div()
                         .id(SharedString::from(format!("detail-heading-{}", row.id)))
                         .role(gpui::Role::Heading)
-                        .aria_label(format!("#{}  {}", row.number, row.title))
+                        .aria_label(title.clone())
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(SelectableText::new(
                             SharedString::from(format!("detail-title-{}", row.id)),
-                            format!("#{}  {}", row.number, row.title),
+                            title,
                         )),
                 )
                 .when(!row.labels.is_empty(), |heading| {
@@ -273,12 +275,14 @@ impl RootView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().map(|title| match bar_heading {
-                        Some(heading) => title.child(heading),
-                        None if !right => {
-                            title.font_weight(FontWeight::SEMIBOLD).child("PR details")
+                    .child(div().flex_1().min_w_0().map(|title| {
+                        match bar_heading {
+                            Some(heading) => title.child(heading),
+                            None if !right => title
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(noun.choose("PR details", "MR details")),
+                            None => title,
                         }
-                        None => title,
                     }))
                     .when_some(selected, |bar, row| {
                         // The menu reads the row when it opens, so a frame
@@ -292,15 +296,14 @@ impl RootView {
                                 .label("Copy")
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu, _, cx| {
-                                    let items =
-                                        table
-                                            .upgrade()
-                                            .and_then(|table| {
-                                                table.read(cx).delegate().row_by_id(&pr_id).map(
-                                                    |row| crate::table::row_copy_items(row, mode),
-                                                )
+                                    let items = table
+                                        .upgrade()
+                                        .and_then(|table| {
+                                            table.read(cx).delegate().row_by_id(&pr_id).map(|row| {
+                                                crate::table::row_copy_items(row, mode, noun)
                                             })
-                                            .unwrap_or_default();
+                                        })
+                                        .unwrap_or_default();
                                     for (label, text) in items {
                                         let view = view.clone();
                                         menu = menu.item(PopupMenuItem::new(label).on_click(
@@ -362,7 +365,10 @@ impl RootView {
                             .gap_2()
                             .map(|content| match selected {
                                 Some(_) => content.children(content_heading).children(field_rows),
-                                None => content.child("Select a PR to inspect its details."),
+                                None => content.child(noun.choose(
+                                    "Select a PR to inspect its details.",
+                                    "Select an MR to inspect its details.",
+                                )),
                             }),
                     )
                     // When the fields go on below the pane, a fade of the

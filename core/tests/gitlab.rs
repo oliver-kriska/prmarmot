@@ -433,9 +433,17 @@ fn resolve_and_track_use_gids_and_do_not_confuse_missing_with_closed() {
         .collect::<Vec<_>>();
     use TrackedPrStatus::*;
     assert_eq!(statuses, [Open, Merged, Inaccessible, Closed]);
-    assert!(p
+    let invalid = p
         .fetch_tracked_status(&["gid://gitlab/Issue/101".into()])
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        invalid.message_for(p.display_name()),
+        "GraphQL errors: GitLab: invalid or excessive tracked MR identities"
+    );
+    assert_eq!(
+        invalid.stream_message_for(p.display_name()),
+        "GraphQL errors: GitLab: invalid or excessive tracked PR identities"
+    );
 }
 
 #[test]

@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
-use prmarmot_core::attention::{
-    semantic_notice, NoticeKind, Observation, SnapshotNamespace, SnapshotStore,
-};
+use prmarmot_core::attention::{NoticeKind, Observation, SnapshotNamespace, SnapshotStore};
 use prmarmot_core::board::{
     carry_forward_conflicts, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, Mode,
     TrackedPrStatus,
@@ -20,7 +18,7 @@ use prmarmot_core::github::rate_limit::{
     backoff_secs, rate_limited_wait_secs, should_back_off, RateLimitInfo, MIN_REFRESH_SECS,
 };
 use prmarmot_core::github::GhError;
-use prmarmot_core::provider::{Provider, GITHUB_NAME};
+use prmarmot_core::provider::{Provider, RequestNoun, GITHUB_NAME};
 use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::attention_state::AttentionState;
 use serde_json::{json, Value};
@@ -179,7 +177,7 @@ impl WatchEngine {
                             semantic_transition: true,
                         })
                     {
-                        if let Some(notice) = semantic_notice(before.as_ref(), row) {
+                        if let Some(notice) = view.noun.semantic_notice(before.as_ref(), row) {
                             events.push(Event::Changed {
                                 kind: notice.kind,
                                 title: notice.title,
@@ -219,6 +217,7 @@ impl WatchEngine {
 pub struct Context<'a> {
     pub mode: Mode,
     pub scope: &'a BoardScope,
+    pub noun: RequestNoun,
     pub authored_only: bool,
     /// `watch --pr`: the one pull request followed instead of a view.
     pub pr: Option<&'a PrRef>,
@@ -229,10 +228,10 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn title(&self) -> String {
+    fn title(&self, noun: RequestNoun) -> String {
         match self.pr {
-            Some(pr) => format!("{}#{}", pr.repo, pr.number),
-            None => view_title(self.mode, self.scope, self.authored_only).to_owned(),
+            Some(pr) => format!("{}{}{}", pr.repo, noun.prefix(), pr.number),
+            None => view_title(noun, self.mode, self.scope, self.authored_only).to_owned(),
         }
     }
 
@@ -283,7 +282,7 @@ pub fn event_json(
         Event::Ready { count } => {
             let mut ready = json!({
                 "type": "ready",
-                "view": ctx.title(),
+                "view": ctx.title(RequestNoun::Pull),
                 "scope": ctx.scope_json(),
                 "viewer": ctx.viewer,
                 "count": count,
@@ -393,10 +392,11 @@ fn human_duration(secs: u64) -> String {
     }
 }
 
-fn pr_word(pr: &Value) -> String {
+fn pr_word(pr: &Value, noun: RequestNoun) -> String {
     format!(
-        "{}#{}",
+        "{}{}{}",
         clean(pr["repo"].as_str().unwrap_or("?")),
+        noun.prefix(),
         pr["number"].as_u64().unwrap_or(0)
     )
 }
@@ -429,6 +429,7 @@ pub fn event_text(
         &at.with_timezone(&Local).format("%H:%M").to_string(),
     );
     let indent = "       ";
+    let noun = ctx.noun;
     match event {
         Event::Ready { count } => {
             let budget = rate
@@ -444,12 +445,13 @@ pub fn event_text(
                     if let Some(timeout) = ctx.timeout {
                         goal.push_str(&format!(" · for up to {}", human_span(timeout)));
                     }
-                    format!("Watching {}{goal} · every {every}{budget}", ctx.title())
+                    format!("Watching {}{goal} · every {every}{budget}", ctx.title(noun))
                 }
                 None => format!(
-                    "Watching {} · {} · {count} PR{} · every {every}{budget}",
-                    ctx.title(),
+                    "Watching {} · {} · {count} {}{} · every {every}{budget}",
+                    ctx.title(noun),
                     scope_label(ctx.scope),
+                    noun.short(),
                     if *count == 1 { "" } else { "s" },
                 ),
             };
@@ -485,8 +487,8 @@ pub fn event_text(
         Event::Added { pr } => format!(
             "{time}  {} {}  {} · {}\n{indent}{}",
             paint.tone(Tone::Accent, "+"),
-            paint.bold(&clean(&format!("New in {}", ctx.title()))),
-            pr_word(pr),
+            paint.bold(&clean(&format!("New in {}", ctx.title(noun)))),
+            pr_word(pr, noun),
             pr_field(pr, "title"),
             paint.tone(Tone::Muted, &pr_field(pr, "url"))
         ),
@@ -494,19 +496,21 @@ pub fn event_text(
             let (label, tone) = match status {
                 Some(TrackedPrStatus::Merged) => ("Merged".to_owned(), Tone::Success),
                 Some(TrackedPrStatus::Closed) => ("Closed".to_owned(), Tone::Muted),
-                Some(TrackedPrStatus::Open) => {
-                    (format!("Left {} (still open)", ctx.title()), Tone::Muted)
-                }
+                Some(TrackedPrStatus::Open) => (
+                    format!("Left {} (still open)", ctx.title(noun)),
+                    Tone::Muted,
+                ),
                 Some(TrackedPrStatus::Inaccessible) if ctx.pr.is_some() => {
                     ("No longer accessible".to_owned(), Tone::Muted)
                 }
-                _ => (format!("Left {}", ctx.title()), Tone::Muted),
+                _ => (format!("Left {}", ctx.title(noun)), Tone::Muted),
             };
             format!(
-                "{time}  {} {}  {}#{} · {}\n{indent}{}",
+                "{time}  {} {}  {}{}{} · {}\n{indent}{}",
                 paint.tone(tone, "−"),
                 paint.bold(&clean(&label)),
                 clean(&seen.repo),
+                noun.prefix(),
                 seen.number,
                 clean(&seen.title),
                 paint.tone(Tone::Muted, &clean(&seen.url))
@@ -600,7 +604,7 @@ pub fn event_text(
                 "{time}  {} {}  {} · {}\n{indent}{}",
                 paint.tone(tone, glyph),
                 paint.bold(&clean(&label)),
-                pr_word(pr),
+                pr_word(pr, noun),
                 pr_field(pr, "title"),
                 paint.tone(Tone::Muted, &clean(&detail))
             )
@@ -809,9 +813,15 @@ fn emit(
 }
 
 pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop {
+    // The engine formats notices before emission. NDJSON keeps legacy prose.
+    let noun = match session.output {
+        Output::Json => RequestNoun::Pull,
+        Output::Text(_) => session.transport.noun(),
+    };
     let ctx = Context {
         mode: session.mode,
         scope: &session.scope,
+        noun,
         authored_only: session.board.authored_only,
         pr: session.pr.as_ref(),
         viewer: &session.viewer,
@@ -911,6 +921,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                 let mut board = view::build(
                     fetch,
                     session.transport.display_name(),
+                    noun,
                     &attention,
                     session.mode,
                     session.scope.clone(),
@@ -1016,7 +1027,10 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
             }
             Err(error) => (
                 vec![Event::Error {
-                    message: error.message_for(session.transport.display_name()),
+                    message: match session.output {
+                        Output::Json => error.stream_message_for(session.transport.display_name()),
+                        Output::Text(_) => error.message_for(session.transport.display_name()),
+                    },
                     retry_in_secs: session.interval.as_secs(),
                 }],
                 None,
@@ -1272,6 +1286,7 @@ mod tests {
         let ctx = Context {
             mode: Mode::Review,
             scope: &scope,
+            noun: RequestNoun::Pull,
             authored_only: false,
             pr: None,
             viewer: "me",
@@ -1363,6 +1378,7 @@ mod tests {
         let ctx = Context {
             mode: Mode::Authored,
             scope: &scope,
+            noun: RequestNoun::Pull,
             authored_only: false,
             pr: None,
             viewer: "me",
@@ -1443,6 +1459,7 @@ mod tests {
         let ctx = Context {
             mode: Mode::Authored,
             scope: &scope,
+            noun: RequestNoun::Pull,
             authored_only: false,
             pr: Some(&pr),
             viewer: "me",
@@ -1675,6 +1692,7 @@ mod tests {
             let ctx = Context {
                 mode,
                 scope: &scope,
+                noun: RequestNoun::Pull,
                 authored_only: false,
                 pr: pr_ref,
                 viewer: "me",
@@ -1693,6 +1711,7 @@ mod tests {
         let ctx = Context {
             mode: Mode::Authored,
             scope: &BoardScope::AllRepositories,
+            noun: RequestNoun::Pull,
             authored_only: false,
             pr: None,
             viewer: "me",
@@ -1847,6 +1866,71 @@ mod tests {
             .iter()
             .map(|event| event["type"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn gitlab_watch_speaks_mr_but_keeps_legacy_ndjson_prose_and_keys() {
+        use prmarmot_core::gitlab::GitlabProvider;
+        use prmarmot_local::config::ProviderKind;
+
+        let make_session = || {
+            let id = "gid://gitlab/MergeRequest/40";
+            let mr = |head| {
+                json!({"data": {"mr0": {
+                    "id": id, "iid": "7", "webUrl": "https://loop-test.invalid/acme/sub/widgets/-/merge_requests/7",
+                    "title": "Keep PR #9 untouched", "draft": false, "state": "opened",
+                    "createdAt": "2026-09-01T00:00:00Z", "diffHeadSha": head,
+                    "project": {"fullPath": "acme/sub/widgets"}, "author": {"username": "me"}
+                }}})
+            };
+            let script = Script::new(vec![
+                Ok(json!({"data": {"project": {"mergeRequest": {"id": id}}}})),
+                Ok(json!({"data": {"metadata": null}})),
+                Ok(mr("first")),
+                Ok(json!({"data": {}})), // optional size enrichment
+                Ok(mr("second")),
+                Ok(json!({"data": {}})),
+                Ok(json!({"data": {"mr0": {"id": id, "state": "closed"}}})),
+            ]);
+            let mut session = session(
+                &script,
+                Some(PrRef {
+                    repo: "acme/sub/widgets".into(),
+                    number: 7,
+                }),
+                None,
+            );
+            session.transport = Arc::new(GitlabProvider::new(Arc::new(script)));
+            session.provider = ProviderKind::Gitlab;
+            session.until = vec![Condition::Merged];
+            session
+        };
+
+        let mut human = make_session();
+        human.output = Output::Text(Paint::new(false));
+        let mut out = Vec::new();
+        let stop = run(human, &mut out, &mut FakeClock::default());
+        assert!(matches!(stop, Stop::Unmet));
+        let text = String::from_utf8(out).unwrap();
+        for line in [
+            "Watching acme/sub/widgets!7",
+            "Merge request changed  acme/sub/widgets!7 · Keep PR #9 untouched",
+            "Closed  acme/sub/widgets!7 · Keep PR #9 untouched",
+            "Can no longer reach merged  acme/sub/widgets!7 · Keep PR #9 untouched",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+
+        let (_, events, _) = run_script(make_session());
+        assert_eq!(types(&events), ["ready", "changed", "removed", "until"]);
+        assert_eq!(events[0]["view"], "acme/sub/widgets#7");
+        assert_eq!(events[0]["scope"]["type"], "pull_request");
+        assert_eq!(events[1]["title"], "Pull request changed");
+        assert_eq!(
+            events[1]["body"],
+            "acme/sub/widgets #7 · Keep PR #9 untouched"
+        );
+        assert_eq!(events[1]["pr"]["number"], 7);
     }
 
     #[test]

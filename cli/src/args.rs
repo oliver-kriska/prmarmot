@@ -144,7 +144,7 @@ pub fn usage(provider: ProviderKind) -> String {
     let (host, scope, sign_in) = match provider {
         ProviderKind::Gitlab => (
             "gitlab.com or a self-managed host",
-            "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored PRs or requested reviews).\nFor pr and watch --pr, use PROJECT!IID or an HTTPS merge request URL on the configured host.",
+            "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored MRs or requested reviews).\nFor pr and watch --pr, use PROJECT!IID or an HTTPS merge request URL on the configured host.",
             "Auto uses PRMARMOT_GITLAB_TOKEN, then a stored read_api token, then a glab login\nfor this host. Without any of these, `all --repo GROUP/PROJECT` can read a public project.\nUse --auth glab or --auth token to select one sign-in method explicitly.",
         ),
         ProviderKind::Pushin => (
@@ -156,15 +156,16 @@ pub fn usage(provider: ProviderKind) -> String {
     };
     let name = provider.display_name();
     let reference = pr_reference(provider == ProviderKind::Gitlab);
+    let noun = provider.noun().short();
     format!(
         "\
 prmarmot-cli — PR Marmot's views for {name}
 
 Usage:
-  prmarmot-cli mine   [options]          PRs you authored
+  prmarmot-cli mine   [options]          {noun}s you authored
   prmarmot-cli review [options]          Review queue
-  prmarmot-cli all    [options]          Every open PR in one repository
-  prmarmot-cli pr {reference} [options]  One PR in full
+  prmarmot-cli all    [options]          Every open {noun} in one repository
+  prmarmot-cli pr {reference} [options]  One {noun} in full
   prmarmot-cli watch [mine|review] [options]
   prmarmot-cli watch --pr {reference} [--until CONDITION] [--timeout 30m]
   prmarmot-cli auth login --with-token   Read and store a token from standard input
@@ -185,7 +186,7 @@ Views: -f, --format table|markdown|json; --json; --no-color.
   --stale, --agent, --no-agent           Filters depend on the facts {name} supplies
   --sort wait|updated|smallest           Smallest first applies to the review queue
   --pages N                             Load 1–5 pages per queue (default 1)
-  --authored                            With mine: only PRs you authored
+  --authored                            With mine: only {noun}s you authored
 
 Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
   --interval SECONDS                    Poll interval, at least 30 seconds
@@ -424,10 +425,11 @@ pub fn parse(args: impl IntoIterator<Item = String>, file: &FileConfig) -> Resul
             Some(word) if !word.starts_with('-') => {
                 let mode = parse_mode(word)?;
                 if mode == Mode::AllOpen {
+                    let noun = provider.noun().short();
                     return Err(format!(
-                        "watch follows `mine` or `review`, not `{word}`: every open PR in a \
+                        "watch follows `mine` or `review`, not `{word}`: every open {noun} in a \
                          repository would be a stream of notifications. Use `watch --pr \
-                         {}` to follow one PR",
+                         {}` to follow one {noun}",
                         pr_reference(gitlab)
                     ));
                 }
@@ -549,10 +551,10 @@ pub fn parse(args: impl IntoIterator<Item = String>, file: &FileConfig) -> Resul
     }
 
     if pr.is_some() && (scope.is_some() || watched || authored) {
-        return Err(
-            "--pr follows one pull request; drop --repo, --all-repos, --watched, and --authored"
-                .into(),
-        );
+        return Err(format!(
+            "--pr follows one {}; drop --repo, --all-repos, --watched, and --authored",
+            provider.noun().long()
+        ));
     }
 
     if (!until.is_empty() || timeout.is_some()) && pr.is_none() {
@@ -666,7 +668,7 @@ fn parse_pr_command(
         }
     }
     let pr = pr.ok_or(if gitlab {
-        "pr needs a pull request: PROJECT!IID or its merge request URL"
+        "pr needs a merge request: PROJECT!IID or its merge request URL"
     } else {
         "pr needs a pull request: OWNER/NAME#NUMBER or its URL"
     })?;
@@ -1179,7 +1181,28 @@ mod tests {
                 assert!(!help.contains(word), "{word} for {provider:?}");
             }
             assert_eq!(help.contains("glab"), provider == ProviderKind::Gitlab);
+            let noun = if provider == ProviderKind::Gitlab {
+                "MR"
+            } else {
+                "PR"
+            };
+            assert!(help.contains(&format!("{noun}s you authored")));
+            assert!(help.contains(&format!("One {noun} in full")));
         }
+    }
+
+    #[test]
+    fn gitlab_request_errors_use_merge_request_terms() {
+        let gitlab = FileConfig::from_toml_str("[auth]\nprovider='gitlab'").unwrap();
+        let gitlab_error =
+            |line: &str| parse(line.split_whitespace().map(str::to_owned), &gitlab).unwrap_err();
+        assert_eq!(
+            gitlab_error("pr"),
+            "pr needs a merge request: PROJECT!IID or its merge request URL"
+        );
+        assert!(gitlab_error("watch all").contains("every open MR"));
+        assert!(gitlab_error("watch --pr org/sub/project!7 --all-repos")
+            .starts_with("--pr follows one merge request"));
     }
 
     #[test]

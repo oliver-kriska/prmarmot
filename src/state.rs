@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use gpui::{Context, Subscription};
 use prmarmot_core::attention::{
-    semantic_needs_action, semantic_notice, should_notify, watched_status_notice, NotifyCase,
-    ObservationKind, SnapshotNamespace, MAX_SNAPSHOTS,
+    semantic_needs_action, should_notify, NotifyCase, ObservationKind, SnapshotNamespace,
+    MAX_SNAPSHOTS,
 };
 use prmarmot_core::board::{
     carry_forward_conflicts, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope,
@@ -20,7 +20,7 @@ use prmarmot_core::github::access::AccessGaps;
 use prmarmot_core::github::gh_cli::RepoDiscovery;
 use prmarmot_core::github::rate_limit::{rate_limited_wait_secs, RateLimitInfo};
 use prmarmot_core::github::GhError;
-use prmarmot_core::provider::Provider;
+use prmarmot_core::provider::{Provider, RequestNoun};
 use prmarmot_core::search::RemoteFilter;
 use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::board_cache::{self, CachedBoard};
@@ -973,10 +973,16 @@ impl AppState {
     }
 
     pub fn watched_fallback(&self, pr_id: &str) -> Option<(String, String)> {
+        let prefix = self.transport.noun().prefix();
         self.attention.as_ref()?.watch(pr_id).map(|watch| {
             (
                 watch.url.clone(),
-                format!("{}#{} · {}", watch.repo, watch.number, watch.status.word()),
+                format!(
+                    "{}{prefix}{} · {}",
+                    watch.repo,
+                    watch.number,
+                    watch.status.word()
+                ),
             )
         })
     }
@@ -1002,18 +1008,19 @@ impl AppState {
     }
 
     pub fn toggle_watch(&mut self, row: &BoardRow, cx: &mut Context<Self>) -> Option<String> {
+        let prefix = self.transport.noun().prefix();
         let attention = self.attention.as_mut().map(Arc::make_mut)?;
         let was_watched = attention.is_watched(&row.id);
         let evicted = attention.toggle_watch(row);
         let message = if was_watched {
-            format!("Stopped watching #{}", row.number)
+            format!("Stopped watching {prefix}{}", row.number)
         } else if let Some(evicted) = evicted {
             format!(
-                "Watching #{} · evicted {}#{}",
+                "Watching {prefix}{} · evicted {}{prefix}{}",
                 row.number, evicted.repo, evicted.number
             )
         } else {
-            format!("Watching #{}", row.number)
+            format!("Watching {prefix}{}", row.number)
         };
         self.schedule_persist(cx);
         self.generation += 1;
@@ -1414,16 +1421,18 @@ impl AppState {
         let elapsed = slot
             .started
             .map_or(0, |started| started.elapsed().as_secs());
-        Some(prmarmot_core::status::fetch_progress_text_for(
-            self.mode,
-            self.scope.is_all(),
-            step,
-            retry,
-            elapsed,
-            self.last_synced
-                .map(|synced| (Local::now() - synced).num_seconds()),
-            self.transport.display_name(),
-        ))
+        Some(
+            self.transport.noun().fetch_progress_text_for(
+                self.mode,
+                self.scope.is_all(),
+                step,
+                retry,
+                elapsed,
+                self.last_synced
+                    .map(|synced| (Local::now() - synced).num_seconds()),
+                self.transport.display_name(),
+            ),
+        )
     }
 
     /// A refresh's answer: observed, then shown, or kept in the cache when
@@ -1740,9 +1749,12 @@ impl AppState {
             let Some(watch) = attention.watch(&tracked.pr_id) else {
                 continue;
             };
-            if let Some((title, body)) =
-                watched_status_notice(tracked.status, &watch.repo, watch.number, &watch.title)
-            {
+            if let Some((title, body)) = self.transport.noun().watched_status_notice(
+                tracked.status,
+                &watch.repo,
+                watch.number,
+                &watch.title,
+            ) {
                 notices.push((
                     title.to_owned(),
                     body,
@@ -1758,6 +1770,7 @@ impl AppState {
                 pr_id,
                 url,
                 self.attention_preferences.notification_sound,
+                self.transport.noun(),
             );
         }
         if dirty {
@@ -1851,7 +1864,11 @@ impl AppState {
             if !should_notify(&case, row) {
                 continue;
             }
-            if let Some(notice) = semantic_notice(previous.as_ref(), row) {
+            if let Some(notice) = self
+                .transport
+                .noun()
+                .semantic_notice(previous.as_ref(), row)
+            {
                 notices.push((notice.title, notice.body, row.id.clone(), row.url.clone()));
             }
         }
@@ -1862,6 +1879,7 @@ impl AppState {
                 pr_id,
                 url,
                 self.attention_preferences.notification_sound,
+                self.transport.noun(),
             );
         }
         if dirty {
@@ -1987,9 +2005,13 @@ impl AppState {
 /// on the board (the other queue, a filter, a collapsed group, or gone
 /// since): the browser, with a line saying so. Returns the URL to open and
 /// that line. `watched` is `AppState::watched_fallback`'s answer.
-pub fn off_board_click(url: String, watched: Option<(String, String)>) -> (String, String) {
+pub fn off_board_click(
+    url: String,
+    watched: Option<(String, String)>,
+    noun: RequestNoun,
+) -> (String, String) {
     match watched {
-        Some((url, status)) => (url, format!("Watched PR opened · {status}")),
+        Some((url, status)) => (url, format!("Watched {} opened · {status}", noun.short())),
         None => (url, "Opened in the browser: it isn't shown here".into()),
     }
 }
@@ -2034,7 +2056,7 @@ mod tests {
     fn a_notification_for_a_pr_off_the_board_still_opens_it() {
         let url = "https://github.com/acme/widgets/pull/7".to_owned();
         assert_eq!(
-            off_board_click(url.clone(), None),
+            off_board_click(url.clone(), None, RequestNoun::Pull),
             (
                 url.clone(),
                 "Opened in the browser: it isn't shown here".into()
@@ -2044,7 +2066,8 @@ mod tests {
         assert_eq!(
             off_board_click(
                 url.clone(),
-                Some((url.clone(), "acme/widgets#7 · Merged".into()))
+                Some((url.clone(), "acme/widgets#7 · Merged".into())),
+                RequestNoun::Pull,
             ),
             (url, "Watched PR opened · acme/widgets#7 · Merged".into())
         );

@@ -62,6 +62,10 @@ impl RootView {
                 .into_any_element();
         }
         let (title, detail) = match &setup {
+            SetupStatus::Checking if provider.noun() == RequestNoun::Merge => (
+                "Checking your GitLab sign-in…".into(),
+                "PR Marmot uses your GitLab credentials to read merge requests.".into(),
+            ),
             SetupStatus::Checking if !github => ("Checking sign-in…".into(), String::new()),
             SetupStatus::Failed(error) if !github => (
                 "Could not open the board".into(),

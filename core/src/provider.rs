@@ -19,6 +19,38 @@ pub const GITHUB_NAME: &str = "GitHub";
 pub const GITLAB_NAME: &str = "GitLab";
 pub const PUSHIN_NAME: &str = "Pushin";
 
+/// The forge's term for one numbered change, used only for human presentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestNoun {
+    #[default]
+    Pull,
+    Merge,
+}
+
+impl RequestNoun {
+    pub const fn choose(self, pull: &'static str, merge: &'static str) -> &'static str {
+        match self {
+            Self::Pull => pull,
+            Self::Merge => merge,
+        }
+    }
+
+    pub const fn short(self) -> &'static str {
+        self.choose("PR", "MR")
+    }
+
+    pub const fn long(self) -> &'static str {
+        self.choose("pull request", "merge request")
+    }
+
+    pub const fn prefix(self) -> char {
+        match self {
+            Self::Pull => '#',
+            Self::Merge => '!',
+        }
+    }
+}
+
 /// Documented API capabilities, not whether a particular response contained
 /// a fact. An undocumented response header can still be used when present.
 /// Missing fields on old saved GitHub rows retain the historical behavior.
@@ -137,6 +169,10 @@ pub struct RestPagination {
 pub trait Provider: Send + Sync {
     /// Product name for user-facing copy, independent of host or loaded rows.
     fn display_name(&self) -> &'static str;
+
+    fn noun(&self) -> RequestNoun {
+        RequestNoun::Pull
+    }
 
     fn capabilities(&self) -> Capabilities;
 

@@ -8,9 +8,9 @@ use prmarmot_core::attention::{Observation, SnapshotNamespace};
 use prmarmot_core::board::{BoardConfig, BoardFetch, BoardRow, BoardScope, Mode, Tracked};
 use prmarmot_core::github::rate_limit::RateLimitInfo;
 use prmarmot_core::github::GhError;
-use prmarmot_core::layout::{layout_ordered, LayoutItem, SectionOrder, Sort};
+use prmarmot_core::layout::{LayoutItem, SectionOrder, Sort};
 use prmarmot_core::pickup::{is_stale, DEFAULT_STALE_AFTER_DAYS};
-use prmarmot_core::provider::Provider;
+use prmarmot_core::provider::{Provider, RequestNoun};
 use prmarmot_core::search::{
     local_only_terms, take_filter_chips, FilterChip, Qualifier, RemoteFilter, Search, StaleRule,
 };
@@ -175,6 +175,7 @@ pub struct BoardView {
     pub mode: Mode,
     pub scope: BoardScope,
     pub provider_name: &'static str,
+    pub noun: RequestNoun,
     pub capabilities: prmarmot_core::provider::Capabilities,
     pub viewer: String,
     pub generated_at: DateTime<Utc>,
@@ -207,6 +208,16 @@ pub struct BoardView {
 impl BoardView {
     pub fn all_repos(&self) -> bool {
         self.scope.is_all()
+    }
+
+    /// GitLab IIDs are only unique within a project, not within a group.
+    pub fn qualify_references(&self, noun: RequestNoun) -> bool {
+        self.all_repos()
+            || (noun == RequestNoun::Merge
+                && self
+                    .scope
+                    .repository()
+                    .is_some_and(|repo| repo.starts_with("group:")))
     }
 
     /// Rows GitHub returned, before the local filters.
@@ -248,11 +259,11 @@ impl BoardView {
             .collect()
     }
 
-    pub fn layout(&self, show_snoozed: bool) -> Vec<LayoutItem> {
-        layout_ordered(
+    pub fn layout(&self, show_snoozed: bool, noun: RequestNoun) -> Vec<LayoutItem> {
+        noun.layout_ordered(
             &self.rows,
             self.mode,
-            self.all_repos(),
+            self.qualify_references(noun),
             &self.snoozed_ids(),
             show_snoozed,
             self.sort,
@@ -262,10 +273,11 @@ impl BoardView {
 }
 
 /// Why All open refuses to run across all repositories, and how to pick one.
-pub fn all_open_needs_repository() -> String {
+pub fn all_open_needs_repository(noun: RequestNoun) -> String {
+    let repo = noun.choose("OWNER/NAME", "GROUP/PROJECT");
     format!(
-        "{} Pass --repo OWNER/NAME, or set `repo` in ~/.config/prmarmot/config.toml.",
-        prmarmot_core::status::all_open_needs_repository()
+        "{} Pass --repo {repo}, or set `repo` in ~/.config/prmarmot/config.toml.",
+        noun.all_open_needs_repository()
     )
 }
 
@@ -309,6 +321,7 @@ pub fn fetch(
 pub fn build(
     board: BoardFetch,
     provider_name: &'static str,
+    noun: RequestNoun,
     attention: &AttentionState,
     mode: Mode,
     scope: BoardScope,
@@ -349,6 +362,7 @@ pub fn build(
         mode,
         scope,
         provider_name,
+        noun,
         capabilities,
         viewer,
         generated_at: now,
@@ -375,6 +389,7 @@ pub fn build(
 pub struct PrDetail {
     pub repo: String,
     pub number: u64,
+    pub noun: RequestNoun,
     pub url: String,
     pub status: prmarmot_core::board::TrackedPrStatus,
     /// Present whenever GitHub returned the PR, open or not.
@@ -389,6 +404,7 @@ pub struct PrDetail {
 pub fn pr_detail(
     fetched: prmarmot_core::board::TrackedFetch,
     provider: &str,
+    noun: RequestNoun,
     repo: &str,
     number: u64,
     fallback_url: String,
@@ -416,6 +432,7 @@ pub fn pr_detail(
     PrDetail {
         repo: repo.to_owned(),
         number,
+        noun,
         url,
         status,
         row,
@@ -540,6 +557,7 @@ pub mod tests {
         super::build(
             board,
             prmarmot_core::provider::GITHUB_NAME,
+            RequestNoun::Pull,
             attention,
             mode,
             scope,

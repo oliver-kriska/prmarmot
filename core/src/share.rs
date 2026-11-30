@@ -10,7 +10,8 @@
 //! No `@` mentions: GitHub logins are not chat handles, and on GitHub an
 //! `@login` pings the person.
 
-use crate::board::{strip_note_glyphs, BoardRow, Category, Mode, ReviewState};
+use crate::board::{BoardRow, Category, Mode, ReviewState};
+use crate::provider::RequestNoun;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareFormat {
@@ -44,28 +45,40 @@ pub fn share_group(
     mode: Mode,
     format: ShareFormat,
 ) -> SharePayload {
-    let group = Group::new(title, rows, mode);
-    match format {
-        ShareFormat::List => SharePayload {
-            html: Some(group.html_list()),
-            plain: group.plain_list(),
-        },
-        ShareFormat::Markdown => SharePayload {
-            html: None,
-            plain: group.markdown_list(),
-        },
-        ShareFormat::Table => SharePayload {
-            html: Some(group.html_table()),
-            plain: group.markdown_table(),
-        },
-        ShareFormat::Urls => SharePayload {
-            html: None,
-            plain: rows
-                .iter()
-                .map(|row| row.url.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        },
+    RequestNoun::Pull.share_group(title, rows, mode, format)
+}
+
+impl RequestNoun {
+    pub fn share_group(
+        self,
+        title: &str,
+        rows: &[BoardRow],
+        mode: Mode,
+        format: ShareFormat,
+    ) -> SharePayload {
+        let group = Group::new(title, rows, mode, self);
+        match format {
+            ShareFormat::List => SharePayload {
+                html: Some(group.html_list()),
+                plain: group.plain_list(),
+            },
+            ShareFormat::Markdown => SharePayload {
+                html: None,
+                plain: group.markdown_list(),
+            },
+            ShareFormat::Table => SharePayload {
+                html: Some(group.html_table()),
+                plain: group.markdown_table(),
+            },
+            ShareFormat::Urls => SharePayload {
+                html: None,
+                plain: rows
+                    .iter()
+                    .map(|row| row.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+        }
     }
 }
 
@@ -78,6 +91,7 @@ struct Item<'a> {
 
 struct Group<'a> {
     heading: String,
+    noun: RequestNoun,
     /// Shown after the heading when every row is from the same repository;
     /// otherwise each reference carries its own `owner/repo`.
     repo: Option<&'a str>,
@@ -85,7 +99,7 @@ struct Group<'a> {
 }
 
 impl<'a> Group<'a> {
-    fn new(title: &str, rows: &'a [BoardRow], mode: Mode) -> Self {
+    fn new(title: &str, rows: &'a [BoardRow], mode: Mode, noun: RequestNoun) -> Self {
         let repo = rows
             .first()
             .map(|first| first.repo.as_str())
@@ -94,16 +108,18 @@ impl<'a> Group<'a> {
             .iter()
             .map(|row| Item {
                 row,
-                reference: if repo.is_some() {
-                    format!("#{}", row.number)
-                } else {
-                    format!("{}#{}", row.repo, row.number)
-                },
-                context: row_context(row, mode),
+                reference: format!(
+                    "{}{}{}",
+                    if repo.is_some() { "" } else { &row.repo },
+                    noun.prefix(),
+                    row.number
+                ),
+                context: row_context(row, mode, noun),
             })
             .collect();
         Self {
             heading: format!("{title} ({})", rows.len()),
+            noun,
             repo,
             items,
         }
@@ -203,8 +219,9 @@ impl<'a> Group<'a> {
     fn html_table(&self) -> String {
         let issues = self.has_issues();
         let mut out = format!(
-            "<meta charset=\"utf-8\">{}<table><thead><tr><th>PR</th><th>Title</th>{}<th>Status</th></tr></thead><tbody>",
+            "<meta charset=\"utf-8\">{}<table><thead><tr><th>{}</th><th>Title</th>{}<th>Status</th></tr></thead><tbody>",
             self.html_heading(),
+            self.noun.short(),
             if issues { "<th>Issue</th>" } else { "" }
         );
         for item in &self.items {
@@ -232,11 +249,12 @@ impl<'a> Group<'a> {
     fn markdown_table(&self) -> String {
         let issues = self.has_issues();
         let mut out = self.plain_heading(true);
-        out.push_str("\n\n");
+        out.push_str("\n\n| ");
+        out.push_str(self.noun.short());
         if issues {
-            out.push_str("| PR | Title | Issue | Status |\n| --- | --- | --- | --- |");
+            out.push_str(" | Title | Issue | Status |\n| --- | --- | --- | --- |");
         } else {
-            out.push_str("| PR | Title | Status |\n| --- | --- | --- |");
+            out.push_str(" | Title | Status |\n| --- | --- | --- |");
         }
         for item in &self.items {
             out.push_str(&format!(
@@ -263,8 +281,8 @@ impl<'a> Group<'a> {
 /// One short phrase saying why the PR is in this group, without repeating the
 /// group title: who it waits on (awaiting review), what blocks it (needs
 /// action), or who wrote it (review queue, All open).
-fn row_context(row: &BoardRow, mode: Mode) -> String {
-    let note = strip_note_glyphs(&row.note);
+fn row_context(row: &BoardRow, mode: Mode, noun: RequestNoun) -> String {
+    let note = noun.plain_note(row);
     match (mode, row.category) {
         (Mode::Authored, Category::Await) => {
             let mut parts = Vec::new();
@@ -552,6 +570,7 @@ mod tests {
 
     #[test]
     fn context_explains_the_row_without_repeating_the_group() {
+        let row_context = |row: &BoardRow, mode| super::row_context(row, mode, RequestNoun::Pull);
         let mut approved = row(1, Category::Await);
         approved.review_state = ReviewState::Approved;
         approved.reviews = vec![ReviewSummary {

@@ -151,6 +151,26 @@ impl GhError {
     /// With a known alternative forge, keep its HTTP error instead of claiming
     /// GitHub's ten-second cut-off. This changes no retry classification.
     pub fn message_for(&self, provider: &str) -> String {
+        if provider == crate::provider::GITLAB_NAME {
+            match self {
+                Self::NeedsRepository => {
+                    return crate::provider::RequestNoun::Merge
+                        .all_open_needs_repository()
+                        .into()
+                }
+                Self::GraphqlErrors(messages) => {
+                    if let Some(text) = crate::gitlab::human_diagnostic(messages) {
+                        return text;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.stream_message_for(provider)
+    }
+
+    /// The original diagnostic text in a machine-readable watch error event.
+    pub fn stream_message_for(&self, provider: &str) -> String {
         if provider != crate::provider::GITHUB_NAME {
             return match self {
                 Self::Http { message, .. } => message.clone(),

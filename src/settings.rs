@@ -10,7 +10,7 @@ use gpui_component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, Sizable};
 use prmarmot_core::board::{issue_link_problem, IssueLinkField};
-use prmarmot_core::layout::{section_name, section_views, SectionOrder};
+use prmarmot_core::layout::{section_name, SectionOrder};
 
 use prmarmot_local::auth::{token_store, TokenKind};
 use prmarmot_local::config::{AuthSettings, EnvOverrides};
@@ -676,6 +676,7 @@ impl SettingsView {
     fn render_section_order(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let last = self.section_order.kinds().len().saturating_sub(1);
+        let noun = self.auth.provider.noun();
         v_flex()
             .gap_1()
             .child(
@@ -721,7 +722,7 @@ impl SettingsView {
                                     .flex_1()
                                     .text_size(type_size::CAPTION)
                                     .text_color(muted)
-                                    .child(section_views(kind)),
+                                    .child(noun.section_views(kind)),
                             )
                             .child(
                                 Button::new(("settings-section-up", ix))
@@ -815,6 +816,7 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let noun = self.auth.provider.noun();
         let issue_env = self
             .env
             .issue_link
@@ -1111,7 +1113,7 @@ impl Render for SettingsView {
                         form.child(
                             h_flex()
                                 .justify_between()
-                                .child("Notify for every PR entering Needs action")
+                                .child(noun.choose("Notify for every PR entering Needs action", "Notify for every MR entering Needs action"))
                                 .child(
                                     segment(Button::new("settings-notify-all"), self.notify_all_needs_action, cx)
                                         .small()

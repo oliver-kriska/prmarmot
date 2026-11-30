@@ -205,7 +205,10 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     let mut setup = setup(file, args.scope.clone(), args.host.as_deref(), args.auth);
     // All open is one repository's PRs; say so before asking GitHub anything.
     if args.mode == Mode::AllOpen && setup.scope.is_all() {
-        eprintln!("prmarmot-cli: {}", view::all_open_needs_repository());
+        eprintln!(
+            "prmarmot-cli: {}",
+            view::all_open_needs_repository(setup.auth.provider.noun())
+        );
         return ExitCode::from(EXIT_USAGE);
     }
     let public_project =
@@ -280,6 +283,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     let mut board = view::build(
         fetch,
         session.provider().display_name(),
+        session.provider().noun(),
         &attention,
         args.mode,
         setup.scope,
@@ -401,6 +405,7 @@ fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
     let detail = view::pr_detail(
         fetched,
         transport.display_name(),
+        transport.noun(),
         &args.pr.repo,
         args.pr.number,
         setup
@@ -426,8 +431,10 @@ fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
     let printed = print(&text);
     if detail.status == TrackedPrStatus::Inaccessible {
         eprintln!(
-            "prmarmot-cli: {}#{} not found, or this token cannot see it",
-            args.pr.repo, args.pr.number
+            "prmarmot-cli: {}{}{} not found, or this token cannot see it",
+            args.pr.repo,
+            detail.noun.prefix(),
+            args.pr.number
         );
         return ExitCode::from(1);
     }

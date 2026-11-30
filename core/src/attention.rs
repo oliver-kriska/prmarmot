@@ -11,6 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::board::{BoardRow, Category, Ci, ReviewDecision, ReviewVerdict, TrackedPrStatus};
+use crate::provider::RequestNoun;
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 pub const MAX_SNAPSHOTS: usize = 1_000;
@@ -740,75 +741,102 @@ pub fn watched_status_notice(
     number: u64,
     title: &str,
 ) -> Option<(&'static str, String)> {
-    let heading = match status {
-        TrackedPrStatus::Merged => "Watched PR merged",
-        TrackedPrStatus::Closed => "Watched PR closed",
-        TrackedPrStatus::Inaccessible => "Watched PR unavailable",
-        TrackedPrStatus::Open => return None,
-    };
-    Some((heading, format!("{repo} #{number} · {title}")))
+    RequestNoun::Pull.watched_status_notice(status, repo, number, title)
+}
+
+impl RequestNoun {
+    fn notice_reference(self, repo: &str, number: u64) -> String {
+        // Preserve the space in historical PR notices. GitLab's cross-project
+        // reference is a single token, just as it is on the clipboard.
+        format!("{repo}{}{number}", self.choose(" #", "!"))
+    }
+
+    pub fn watched_status_notice(
+        self,
+        status: TrackedPrStatus,
+        repo: &str,
+        number: u64,
+        title: &str,
+    ) -> Option<(&'static str, String)> {
+        let heading = match status {
+            TrackedPrStatus::Merged => self.choose("Watched PR merged", "Watched MR merged"),
+            TrackedPrStatus::Closed => self.choose("Watched PR closed", "Watched MR closed"),
+            TrackedPrStatus::Inaccessible => {
+                self.choose("Watched PR unavailable", "Watched MR unavailable")
+            }
+            TrackedPrStatus::Open => return None,
+        };
+        Some((
+            heading,
+            format!("{} · {title}", self.notice_reference(repo, number)),
+        ))
+    }
 }
 
 /// The one most important thing that changed between `previous` and `row`.
 /// `None` without a previous observation: a first sighting is a baseline.
 pub fn semantic_notice(previous: Option<&Observation>, row: &BoardRow) -> Option<Notice> {
-    let old = &previous?.semantic;
-    let notice = |kind, title: &str, body: String| {
-        Some(Notice {
-            kind,
-            title: title.to_owned(),
-            body,
-        })
-    };
-    if !old.conflict && row.conflict {
-        return notice(
-            NoticeKind::MergeConflict,
-            "Merge conflict",
-            format!(
-                "{} #{} now conflicts with its base branch",
-                row.repo, row.number
-            ),
-        );
-    }
-    if old.review_decision != Some(ReviewDecision::ChangesRequested)
-        && row.review_decision == Some(ReviewDecision::ChangesRequested)
-    {
-        return notice(
-            NoticeKind::ChangesRequested,
-            &format!("Needs you — {}", crate::board::changes_requested_text(row)),
-            format!("{} #{} · {}", row.repo, row.number, row.title),
-        );
-    }
-    if old.head_oid != row.head_oid
-        && row.reviewed_oid.is_some()
-        && row.reviewed_oid != row.head_oid
-    {
-        return notice(
-            NoticeKind::ReviewAgain,
-            "Review again — new commits",
-            match crate::board::commits_since_review_text(row) {
-                Some(since) => format!("{} #{} · {since}", row.repo, row.number),
-                None => format!("{} #{} changed since your review", row.repo, row.number),
-            },
-        );
-    }
-    if old.ci != ObservedCi::Pass && row.ci == Ci::Pass {
-        let approval = if row.review_decision == Some(ReviewDecision::Approved) {
-            " and is approved"
-        } else {
-            ""
+    RequestNoun::Pull.semantic_notice(previous, row)
+}
+
+impl RequestNoun {
+    pub fn semantic_notice(self, previous: Option<&Observation>, row: &BoardRow) -> Option<Notice> {
+        let old = &previous?.semantic;
+        let reference = self.notice_reference(&row.repo, row.number);
+        let notice = |kind, title: &str, body: String| {
+            Some(Notice {
+                kind,
+                title: title.to_owned(),
+                body,
+            })
         };
-        return notice(
-            NoticeKind::CiPassed,
-            "Ready for you — CI passed",
-            format!("{} #{} passed CI{approval}", row.repo, row.number),
-        );
+        if !old.conflict && row.conflict {
+            return notice(
+                NoticeKind::MergeConflict,
+                "Merge conflict",
+                format!("{reference} now conflicts with its base branch"),
+            );
+        }
+        if old.review_decision != Some(ReviewDecision::ChangesRequested)
+            && row.review_decision == Some(ReviewDecision::ChangesRequested)
+        {
+            return notice(
+                NoticeKind::ChangesRequested,
+                &format!("Needs you — {}", crate::board::changes_requested_text(row)),
+                format!("{reference} · {}", row.title),
+            );
+        }
+        if old.head_oid != row.head_oid
+            && row.reviewed_oid.is_some()
+            && row.reviewed_oid != row.head_oid
+        {
+            return notice(
+                NoticeKind::ReviewAgain,
+                "Review again — new commits",
+                match crate::board::commits_since_review_text(row) {
+                    Some(since) => format!("{reference} · {since}"),
+                    None => format!("{reference} changed since your review"),
+                },
+            );
+        }
+        if old.ci != ObservedCi::Pass && row.ci == Ci::Pass {
+            let approval = if row.review_decision == Some(ReviewDecision::Approved) {
+                " and is approved"
+            } else {
+                ""
+            };
+            return notice(
+                NoticeKind::CiPassed,
+                "Ready for you — CI passed",
+                format!("{reference} passed CI{approval}"),
+            );
+        }
+        notice(
+            NoticeKind::Changed,
+            self.choose("Pull request changed", "Merge request changed"),
+            format!("{reference} · {}", row.title),
+        )
     }
-    notice(
-        NoticeKind::Changed,
-        "Pull request changed",
-        format!("{} #{} · {}", row.repo, row.number, row.title),
-    )
 }
 
 /// Which PRs are changed since you looked, watched and snoozed, gathered

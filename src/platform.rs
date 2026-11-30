@@ -297,11 +297,20 @@ impl Platform {
         });
     }
 
-    pub fn notify(&self, title: String, body: String, pr_id: String, url: String, sound: bool) {
+    pub fn notify(
+        &self,
+        title: String,
+        body: String,
+        pr_id: String,
+        url: String,
+        sound: bool,
+        noun: prmarmot_core::provider::RequestNoun,
+    ) {
         let Some(permit) = NotificationPermit::acquire(&self.workers) else {
             return;
         };
         let event_tx = self.event_tx.clone();
+        let open_label = noun.choose("Open pull request", "Open merge request");
         std::thread::spawn(move || {
             let _permit = permit;
             #[cfg(target_os = "macos")]
@@ -328,7 +337,7 @@ impl Platform {
                     .maybe_sound(sound.then_some("default"))
                     .action(mac_usernotifications::Action::button(
                         OPEN_ACTION,
-                        "Open pull request",
+                        open_label,
                     ));
                 // The worker ends once macOS has the notification; the click
                 // is awaited by the UI, not by this thread.
@@ -347,7 +356,7 @@ impl Platform {
                     .appname("PR Marmot")
                     .summary(&title)
                     .body(&body)
-                    .action(OPEN_ACTION, "Open pull request");
+                    .action(OPEN_ACTION, open_label);
                 if sound {
                     notification.sound_name("default");
                 }

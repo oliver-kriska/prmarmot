@@ -12,6 +12,23 @@ use crate::board::{BoardRow, Category, FetchStep, Mode};
 use crate::github::access::AccessGaps;
 use crate::github::query::SMALL_PAGE_SIZE;
 use crate::layout::group_label;
+use crate::provider::RequestNoun;
+
+// Keep the sentence in one place without allocating where callers need static text.
+macro_rules! request_text {
+    ($noun:expr, $before:literal, $after:literal) => {
+        request_text!($noun, $before, "PR", "MR", $after)
+    };
+    ($noun:expr, long, $before:literal, $after:literal) => {
+        request_text!($noun, $before, "pull request", "merge request", $after)
+    };
+    ($noun:expr, $before:literal, $pull:literal, $merge:literal, $after:literal) => {
+        $noun.choose(
+            concat!($before, $pull, $after),
+            concat!($before, $merge, $after),
+        )
+    };
+}
 
 /// Whether a row of this category can count toward the header's "need you",
 /// from the category alone: Needs action in My PRs, Requested from you in the
@@ -105,7 +122,7 @@ pub fn all_open_count(loaded: usize, total: u64, filtered: bool) -> String {
 
 /// The header's count line and the explanation behind it.
 pub fn header_counts(c: &HeaderCounts, badge_name: BadgeName) -> (String, String) {
-    header_counts_for(c, badge_name, crate::provider::GITHUB_NAME, true)
+    RequestNoun::Pull.header_counts(c, badge_name)
 }
 
 pub fn header_counts_for(
@@ -114,91 +131,110 @@ pub fn header_counts_for(
     provider: &str,
     can_load_more: bool,
 ) -> (String, String) {
-    let need_you = match c.need_you {
-        0 => "nothing needs you".to_owned(),
-        1 => "1 needs you".to_owned(),
-        n => format!("{n} need you"),
-    };
-    let total = c.total.filter(|_| c.mode == Mode::AllOpen);
-    let mut line = match total {
-        Some(total) => all_open_count(c.loaded, total, c.filtered),
-        None => format!("{} loaded", c.loaded),
-    };
-    if c.truncated && total.is_none() {
-        line.push_str(" · partial results");
-    }
-    line.push_str(&format!(" · {need_you}"));
-    let followed = (c.followed > 0).then(|| format!("{} watched/snoozed", c.followed));
-    if let Some(followed) = &followed {
-        line.push_str(&format!(" · {followed}"));
+    RequestNoun::Pull.header_counts_for(c, badge_name, provider, can_load_more)
+}
+
+impl RequestNoun {
+    pub fn header_counts(self, c: &HeaderCounts, badge_name: BadgeName) -> (String, String) {
+        self.header_counts_for(c, badge_name, crate::provider::GITHUB_NAME, true)
     }
 
-    let mut tip = match total {
-        Some(total) => {
-            let which = if c.filtered {
-                "match the filter"
-            } else {
-                "are open in this repository"
-            };
-            format!("{} of the {total} PRs that {which} are loaded", c.loaded)
-        }
-        None => format!("{} PRs loaded in this view", c.loaded),
-    };
-    if !c.truncated {
-        tip.push('.');
-    } else if provider != crate::provider::GITHUB_NAME && !can_load_more {
-        tip.push_str(&format!("; these are partial results from {provider}."));
-    } else if total.is_some() {
-        tip.push_str("; Load more fetches the next ones.");
-    } else {
-        tip.push_str(&format!("; {provider} has more (Load more)."));
-    }
-    let todo = group_label(c.mode, Category::Todo, c.all_repos);
-    let action = group_label(c.mode, Category::Action, c.all_repos);
-    let counted = match c.mode {
-        Mode::Authored => format!("your PRs under {action}"),
-        Mode::Review => format!("the PRs under {todo}"),
-        Mode::AllOpen => format!("{todo} and your own PRs under {action}"),
-    };
-    tip.push_str(&format!(
-        "\n{}: {counted}, not counting snoozed ones.",
-        upper_first(&need_you)
-    ));
-    match c.mode {
-        Mode::Review => tip.push_str(" Available to review never counts: nobody asked you."),
-        Mode::Authored | Mode::AllOpen => {}
-    }
-    tip.push_str(&format!(
-        "\n{} shows {}: your PRs that need action plus reviews requested from \
-         you, not counting snoozed ones.",
-        badge_name.words(),
-        c.badge
-    ));
-    if !c.badge_complete {
-        tip.push_str(" Only the views loaded since launch are counted so far.");
-    }
-    if let Some(followed) = followed {
-        let which = if c.followed == 1 {
-            "the PR in this view you watch or snoozed"
-        } else {
-            "the PRs in this view you watch or snoozed"
+    pub fn header_counts_for(
+        self,
+        c: &HeaderCounts,
+        badge_name: BadgeName,
+        provider: &str,
+        can_load_more: bool,
+    ) -> (String, String) {
+        let request = self.short();
+        let need_you = match c.need_you {
+            0 => "nothing needs you".to_owned(),
+            1 => "1 needs you".to_owned(),
+            n => format!("{n} need you"),
         };
-        tip.push_str(&format!("\n{}: {which}.", upper_first(&followed)));
-    }
-    match (c.tracked_loaded, c.tracked_total) {
-        (_, 0) => {}
-        (_, 1) => {
-            tip.push_str("\nEach refresh also checks the PR you watch or snoozed, in any view.")
+        let total = c.total.filter(|_| c.mode == Mode::AllOpen);
+        let mut line = match total {
+            Some(total) => all_open_count(c.loaded, total, c.filtered),
+            None => format!("{} loaded", c.loaded),
+        };
+        if c.truncated && total.is_none() {
+            line.push_str(" · partial results");
         }
-        (loaded, total) if loaded >= total => tip.push_str(&format!(
-            "\nEach refresh also checks all {total} PRs you watch or snoozed, in any view."
+        line.push_str(&format!(" · {need_you}"));
+        let followed = (c.followed > 0).then(|| format!("{} watched/snoozed", c.followed));
+        if let Some(followed) = &followed {
+            line.push_str(&format!(" · {followed}"));
+        }
+
+        let mut tip = match total {
+            Some(total) => {
+                let which = if c.filtered {
+                    "match the filter"
+                } else {
+                    "are open in this repository"
+                };
+                format!(
+                    "{} of the {total} {request}s that {which} are loaded",
+                    c.loaded
+                )
+            }
+            None => format!("{} {request}s loaded in this view", c.loaded),
+        };
+        if !c.truncated {
+            tip.push('.');
+        } else if provider != crate::provider::GITHUB_NAME && !can_load_more {
+            tip.push_str(&format!("; these are partial results from {provider}."));
+        } else if total.is_some() {
+            tip.push_str("; Load more fetches the next ones.");
+        } else {
+            tip.push_str(&format!("; {provider} has more (Load more)."));
+        }
+        let todo = group_label(c.mode, Category::Todo, c.all_repos);
+        let action = group_label(c.mode, Category::Action, c.all_repos);
+        let counted = match c.mode {
+            Mode::Authored => format!("your {request}s under {action}"),
+            Mode::Review => format!("the {request}s under {todo}"),
+            Mode::AllOpen => format!("{todo} and your own {request}s under {action}"),
+        };
+        tip.push_str(&format!(
+            "\n{}: {counted}, not counting snoozed ones.",
+            upper_first(&need_you)
+        ));
+        match c.mode {
+            Mode::Review => tip.push_str(" Available to review never counts: nobody asked you."),
+            Mode::Authored | Mode::AllOpen => {}
+        }
+        tip.push_str(&format!(
+            "\n{} shows {}: your {request}s that need action plus reviews requested from \
+         you, not counting snoozed ones.",
+            badge_name.words(),
+            c.badge
+        ));
+        if !c.badge_complete {
+            tip.push_str(" Only the views loaded since launch are counted so far.");
+        }
+        if let Some(followed) = followed {
+            let plural = if c.followed == 1 { "" } else { "s" };
+            tip.push_str(&format!(
+                "\n{}: the {request}{plural} in this view you watch or snoozed.",
+                upper_first(&followed)
+            ));
+        }
+        match (c.tracked_loaded, c.tracked_total) {
+            (_, 0) => {}
+            (_, 1) => tip.push_str(&format!(
+                "\nEach refresh also checks the {request} you watch or snoozed, in any view."
+            )),
+            (loaded, total) if loaded >= total => tip.push_str(&format!(
+            "\nEach refresh also checks all {total} {request}s you watch or snoozed, in any view."
         )),
-        (loaded, total) => tip.push_str(&format!(
-            "\nEach refresh also checks {loaded} of the {total} PRs you watch or snoozed, \
+            (loaded, total) => tip.push_str(&format!(
+            "\nEach refresh also checks {loaded} of the {total} {request}s you watch or snoozed, \
              in any view, taking turns."
         )),
+        }
+        (line, tip)
     }
-    (line, tip)
 }
 
 pub fn upper_first(text: &str) -> String {
@@ -211,36 +247,22 @@ pub fn upper_first(text: &str) -> String {
 
 /// What every quick-filter tooltip ends with: its count is over every loaded
 /// PR, so a number beside a table the search has emptied is not a mistake.
-pub const QUICK_FILTER_COUNT_NOTE: &str =
-    "The count includes all loaded PRs, including those hidden by your search.";
+pub const QUICK_FILTER_COUNT_NOTE: &str = RequestNoun::Pull.quick_filter_count_note();
 
 /// What a quick filter's tooltip says while it is on. Not "show all": a
 /// search or another filter may still be narrowing the board. No "click":
 /// the iPad reads these sentences to VoiceOver on a touch screen.
 pub const QUICK_FILTER_OFF: &str = "Turn off this filter.";
 
-/// One quick-filter tooltip: the sentence, then [`QUICK_FILTER_COUNT_NOTE`].
-fn quick_filter_tooltip(sentence: &str) -> String {
-    format!("{sentence} {QUICK_FILTER_COUNT_NOTE}")
-}
-
 /// The Changed toggle's tooltip.
 pub fn changed_toggle_tooltip(on: bool, count: usize) -> String {
-    quick_filter_tooltip(match (on, count) {
-        (true, _) => QUICK_FILTER_OFF,
-        (false, 0) => "No loaded PRs changed since you looked.",
-        (false, _) => "Show only PRs changed since you looked.",
-    })
+    RequestNoun::Pull.changed_toggle_tooltip(on, count)
 }
 
 /// The Snoozed toggle's tooltip. Snoozed shows or folds its group rather
 /// than filtering, so it says that.
 pub fn snoozed_toggle_tooltip(on: bool, count: usize) -> String {
-    quick_filter_tooltip(match (on, count) {
-        (true, _) => "Collapse the snoozed PRs.",
-        (false, 0) => "No snoozed PRs here.",
-        (false, _) => "Show the snoozed PRs.",
-    })
+    RequestNoun::Pull.snoozed_toggle_tooltip(on, count)
 }
 
 /// The quick filter that keeps only the rows counted in the header's "need
@@ -258,11 +280,7 @@ pub const APPROVED_TOGGLE_LABEL: &str = "Approved";
 
 /// The Needs you toggle's tooltip. `count` is the header's "need you".
 pub fn needs_you_toggle_tooltip(on: bool, count: usize) -> String {
-    quick_filter_tooltip(match (on, count) {
-        (true, _) => QUICK_FILTER_OFF,
-        (false, 0) => "Nothing loaded here needs you.",
-        (false, _) => "Show only PRs that need you.",
-    })
+    RequestNoun::Pull.needs_you_toggle_tooltip(on, count)
 }
 
 /// What the header's "API 4937/5000" readout means, on hover: GitHub's
@@ -282,36 +300,95 @@ pub fn api_budget_tooltip(remaining: u32, limit: u32) -> String {
 /// The Stale toggle's tooltip: `is:stale`, said in words. `count` is how many
 /// loaded rows have waited `stale_after_days` or longer for a reviewer.
 pub fn stale_toggle_tooltip(on: bool, count: usize, stale_after_days: u64) -> String {
-    let days = match stale_after_days {
-        1 => "a day".to_owned(),
-        n => format!("{n} days"),
-    };
-    quick_filter_tooltip(&match (on, count) {
-        (true, _) => QUICK_FILTER_OFF.to_owned(),
-        (false, 0) => format!("No loaded PR has waited {days} or longer for a reviewer."),
-        (false, _) => format!("Show only PRs waiting {days} or longer for a reviewer."),
-    })
+    RequestNoun::Pull.stale_toggle_tooltip(on, count, stale_after_days)
 }
 
 /// The Agents toggle's tooltip: `is:agent`, said in words. `count` is how
 /// many loaded rows a coding agent or bot opened.
 pub fn agent_toggle_tooltip(on: bool, count: usize) -> String {
-    quick_filter_tooltip(match (on, count) {
-        (true, _) => QUICK_FILTER_OFF,
-        (false, 0) => "No loaded PR was opened by a coding agent or bot.",
-        (false, _) => "Show only PRs opened by a coding agent or bot.",
-    })
+    RequestNoun::Pull.agent_toggle_tooltip(on, count)
 }
 
 /// The Approved toggle's tooltip: `state:approved`, said in words. `count`
 /// is how many loaded rows stand approved, your own approval included
 /// ([`crate::board::effective_review_state`]).
 pub fn approved_toggle_tooltip(on: bool, count: usize) -> String {
-    quick_filter_tooltip(match (on, count) {
-        (true, _) => QUICK_FILTER_OFF,
-        (false, 0) => "No loaded PR is approved.",
-        (false, _) => "Show only approved PRs, your own approvals included.",
-    })
+    RequestNoun::Pull.approved_toggle_tooltip(on, count)
+}
+
+impl RequestNoun {
+    pub const fn quick_filter_count_note(self) -> &'static str {
+        request_text!(
+            self,
+            "The count includes all loaded ",
+            "s, including those hidden by your search."
+        )
+    }
+
+    fn quick_filter_tooltip(self, sentence: &str) -> String {
+        format!("{sentence} {}", self.quick_filter_count_note())
+    }
+
+    pub fn changed_toggle_tooltip(self, on: bool, count: usize) -> String {
+        self.quick_filter_tooltip(match (on, count) {
+            (true, _) => QUICK_FILTER_OFF,
+            (false, 0) => request_text!(self, "No loaded ", "s changed since you looked."),
+            (false, _) => request_text!(self, "Show only ", "s changed since you looked."),
+        })
+    }
+
+    pub fn snoozed_toggle_tooltip(self, on: bool, count: usize) -> String {
+        self.quick_filter_tooltip(match (on, count) {
+            (true, _) => request_text!(self, "Collapse the snoozed ", "s."),
+            (false, 0) => request_text!(self, "No snoozed ", "s here."),
+            (false, _) => request_text!(self, "Show the snoozed ", "s."),
+        })
+    }
+
+    pub fn needs_you_toggle_tooltip(self, on: bool, count: usize) -> String {
+        self.quick_filter_tooltip(match (on, count) {
+            (true, _) => QUICK_FILTER_OFF,
+            (false, 0) => "Nothing loaded here needs you.",
+            (false, _) => request_text!(self, "Show only ", "s that need you."),
+        })
+    }
+
+    pub fn stale_toggle_tooltip(self, on: bool, count: usize, stale_after_days: u64) -> String {
+        let request = self.short();
+        let days = match stale_after_days {
+            1 => "a day".to_owned(),
+            n => format!("{n} days"),
+        };
+        self.quick_filter_tooltip(&match (on, count) {
+            (true, _) => QUICK_FILTER_OFF.to_owned(),
+            (false, 0) => {
+                format!("No loaded {request} has waited {days} or longer for a reviewer.")
+            }
+            (false, _) => format!("Show only {request}s waiting {days} or longer for a reviewer."),
+        })
+    }
+
+    pub fn agent_toggle_tooltip(self, on: bool, count: usize) -> String {
+        self.quick_filter_tooltip(match (on, count) {
+            (true, _) => QUICK_FILTER_OFF,
+            (false, 0) => {
+                request_text!(self, "No loaded ", " was opened by a coding agent or bot.")
+            }
+            (false, _) => request_text!(self, "Show only ", "s opened by a coding agent or bot."),
+        })
+    }
+
+    pub fn approved_toggle_tooltip(self, on: bool, count: usize) -> String {
+        self.quick_filter_tooltip(match (on, count) {
+            (true, _) => QUICK_FILTER_OFF,
+            (false, 0) => request_text!(self, "No loaded ", " is approved."),
+            (false, _) => request_text!(
+                self,
+                "Show only approved ",
+                "s, your own approvals included."
+            ),
+        })
+    }
 }
 
 /// The sync status's hover text, after the status itself: what Details and
@@ -326,16 +403,29 @@ pub const REFRESH_NOTE: &str =
 
 /// The blue marker's hover text: what changed, and how to clear it.
 pub fn changed_marker_tooltip(changes: &[String]) -> String {
-    changed_marker_tooltip_for(changes, crate::provider::GITHUB_NAME)
+    RequestNoun::Pull.changed_marker_tooltip(changes)
 }
 
 pub fn changed_marker_tooltip_for(changes: &[String], provider: &str) -> String {
-    let what = if changes.is_empty() {
-        format!("Changed on {provider}")
-    } else {
-        changes.join(" · ")
-    };
-    format!("Changed since you last selected it: {what}. Select the PR to clear.")
+    RequestNoun::Pull.changed_marker_tooltip_for(changes, provider)
+}
+
+impl RequestNoun {
+    pub fn changed_marker_tooltip(self, changes: &[String]) -> String {
+        self.changed_marker_tooltip_for(changes, crate::provider::GITHUB_NAME)
+    }
+
+    pub fn changed_marker_tooltip_for(self, changes: &[String], provider: &str) -> String {
+        let what = if changes.is_empty() {
+            format!("Changed on {provider}")
+        } else {
+            changes.join(" · ")
+        };
+        format!(
+            "Changed since you last selected it: {what}. Select the {} to clear.",
+            self.short()
+        )
+    }
 }
 
 /// "just now", "3m ago", "2h 15m ago".
@@ -408,41 +498,44 @@ pub fn query_timeout_text() -> &'static str {
 /// `None` when it read everything. The rows still show; this says why some of
 /// their CI reads "hidden" and what would show it.
 pub fn access_notice(gaps: &AccessGaps) -> Option<String> {
-    let pull_requests = |n: usize| match n {
-        1 => "1 pull request".to_owned(),
-        n => format!("{n} pull requests"),
-    };
-    let mut refused = Vec::new();
-    if gaps.ci > 0 {
-        refused.push(format!("CI on {}", pull_requests(gaps.ci)));
-    }
-    if gaps.teams > 0 {
-        refused.push(format!(
-            "which teams were asked to review {}",
-            pull_requests(gaps.teams)
-        ));
-    }
-    if gaps.other > 0 {
-        refused.push(format!("some details of {}", pull_requests(gaps.other)));
-    }
-    if gaps.pull_requests > 0 {
-        refused.push(format!("{} at all", pull_requests(gaps.pull_requests)));
-    }
-    let (last, rest) = refused.split_last()?;
-    let what = if rest.is_empty() {
-        last.clone()
-    } else {
-        format!("{} and {last}", rest.join(", "))
-    };
-    let remedy = if gaps.ci > 0 {
-        " Fine-grained tokens never see check runs; a classic token with repo and read:org does."
-    } else if gaps.teams > 0 {
-        " A classic token with read:org sees them, as does a fine-grained token with the \
+    RequestNoun::Pull.access_notice(gaps)
+}
+
+impl RequestNoun {
+    pub fn access_notice(self, gaps: &AccessGaps) -> Option<String> {
+        let requests = |count| counted_requests(count, self.long());
+        let mut refused = Vec::new();
+        if gaps.ci > 0 {
+            refused.push(format!("CI on {}", requests(gaps.ci)));
+        }
+        if gaps.teams > 0 {
+            refused.push(format!(
+                "which teams were asked to review {}",
+                requests(gaps.teams)
+            ));
+        }
+        if gaps.other > 0 {
+            refused.push(format!("some details of {}", requests(gaps.other)));
+        }
+        if gaps.pull_requests > 0 {
+            refused.push(format!("{} at all", requests(gaps.pull_requests)));
+        }
+        let (last, rest) = refused.split_last()?;
+        let what = if rest.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", rest.join(", "))
+        };
+        let remedy = if gaps.ci > 0 {
+            " Fine-grained tokens never see check runs; a classic token with repo and read:org does."
+        } else if gaps.teams > 0 {
+            " A classic token with read:org sees them, as does a fine-grained token with the \
          organization's Members: read."
-    } else {
-        ""
-    };
-    Some(format!("This token can't read {what}.{remedy}"))
+        } else {
+            ""
+        };
+        Some(format!("This token can't read {what}.{remedy}"))
+    }
 }
 
 /// What a fine-grained token reaches, for the sign-in screen and the docs.
@@ -483,10 +576,17 @@ pub fn pasted_token_reach_notice() -> &'static str {
 /// than the bottom of the list, so without this sentence nothing on screen
 /// says where they went, or that a page brought none.
 pub fn loaded_more_text(added: usize) -> String {
-    match added {
-        0 => "The next page added no PRs to this view".to_owned(),
-        1 => "1 more PR loaded, sorted into its section".to_owned(),
-        n => format!("{n} more PRs loaded, sorted into their sections"),
+    RequestNoun::Pull.loaded_more_text(added)
+}
+
+impl RequestNoun {
+    pub fn loaded_more_text(self, added: usize) -> String {
+        let request = self.short();
+        match added {
+            0 => format!("The next page added no {request}s to this view"),
+            1 => format!("1 more {request} loaded, sorted into its section"),
+            n => format!("{n} more {request}s loaded, sorted into their sections"),
+        }
     }
 }
 
@@ -495,11 +595,9 @@ pub fn loaded_more_text(added: usize) -> String {
 /// selection of a hundred rows is a copy, not a hundred tabs.
 pub const MAX_OPEN_TOGETHER: usize = 10;
 
-fn prs(count: usize) -> String {
-    match count {
-        1 => "1 PR".to_owned(),
-        n => format!("{n} PRs"),
-    }
+fn counted_requests(count: usize, singular: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {singular}{plural}")
 }
 
 /// The footer while several rows are selected: "3 selected".
@@ -524,21 +622,35 @@ pub enum SelectionDone {
 }
 
 pub fn selection_done_text(done: SelectionDone) -> String {
-    selection_done_text_for(done, crate::provider::GITHUB_NAME)
+    RequestNoun::Pull.selection_done_text(done)
 }
 
 pub fn selection_done_text_for(done: SelectionDone, provider: &str) -> String {
-    match done {
-        SelectionDone::Opened { opened, selected } if opened < selected => {
-            format!("Opened the first {opened} of {selected} PRs on {provider}")
+    RequestNoun::Pull.selection_done_text_for(done, provider)
+}
+
+impl RequestNoun {
+    pub fn selection_done_text(self, done: SelectionDone) -> String {
+        self.selection_done_text_for(done, crate::provider::GITHUB_NAME)
+    }
+
+    pub fn selection_done_text_for(self, done: SelectionDone, provider: &str) -> String {
+        let request = self.short();
+        let requests = |count| counted_requests(count, request);
+        match done {
+            SelectionDone::Opened { opened, selected } if opened < selected => {
+                format!("Opened the first {opened} of {selected} {request}s on {provider}")
+            }
+            SelectionDone::Opened { opened, .. } => {
+                format!("Opened {} on {provider}", requests(opened))
+            }
+            SelectionDone::UrlsCopied(1) => format!("{request} URL copied"),
+            SelectionDone::UrlsCopied(n) => format!("{n} {request} URLs copied"),
+            SelectionDone::Watching(n) => format!("Watching {}", requests(n)),
+            SelectionDone::Unwatched(n) => format!("Stopped watching {}", requests(n)),
+            SelectionDone::Snoozed(n) => format!("Snoozed {}", requests(n)),
+            SelectionDone::SnoozesCancelled(n) => format!("Snooze cancelled for {}", requests(n)),
         }
-        SelectionDone::Opened { opened, .. } => format!("Opened {} on {provider}", prs(opened)),
-        SelectionDone::UrlsCopied(1) => "PR URL copied".to_owned(),
-        SelectionDone::UrlsCopied(n) => format!("{n} PR URLs copied"),
-        SelectionDone::Watching(n) => format!("Watching {}", prs(n)),
-        SelectionDone::Unwatched(n) => format!("Stopped watching {}", prs(n)),
-        SelectionDone::Snoozed(n) => format!("Snoozed {}", prs(n)),
-        SelectionDone::SnoozesCancelled(n) => format!("Snooze cancelled for {}", prs(n)),
     }
 }
 
@@ -546,7 +658,7 @@ pub fn selection_done_text_for(done: SelectionDone, provider: &str) -> String {
 /// one repository's open PRs, and every repository's would be most of GitHub.
 /// The desktop's disabled tab and the error both say it.
 pub fn all_open_needs_repository() -> &'static str {
-    "Pick a repository to see all of its open PRs."
+    RequestNoun::Pull.all_open_needs_repository()
 }
 
 /// All open's line under the filter when part of the filter could not go to
@@ -560,29 +672,41 @@ pub fn all_open_local_filter_notice(
     total: Option<u64>,
     can_load_more: bool,
 ) -> Option<String> {
-    let total = total.filter(|&total| (loaded as u64) < total)?;
-    let (last, rest) = local_terms.split_last()?;
-    let terms = if rest.is_empty() {
-        last.clone()
-    } else {
-        format!("{} and {last}", rest.join(", "))
-    };
-    let mut notice = format!("Only the {loaded} loaded PRs of {total} are checked for {terms}.");
-    if can_load_more {
-        notice.push_str(" Load more to check more.");
+    RequestNoun::Pull.all_open_local_filter_notice(local_terms, loaded, total, can_load_more)
+}
+
+impl RequestNoun {
+    pub fn all_open_needs_repository(self) -> &'static str {
+        request_text!(self, "Pick a repository to see all of its open ", "s.")
     }
-    Some(notice)
+
+    pub fn all_open_local_filter_notice(
+        self,
+        local_terms: &[String],
+        loaded: usize,
+        total: Option<u64>,
+        can_load_more: bool,
+    ) -> Option<String> {
+        let total = total.filter(|&total| (loaded as u64) < total)?;
+        let (last, rest) = local_terms.split_last()?;
+        let terms = if rest.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", rest.join(", "))
+        };
+        let request = self.short();
+        let mut notice =
+            format!("Only the {loaded} loaded {request}s of {total} are checked for {terms}.");
+        if can_load_more {
+            notice.push_str(" Load more to check more.");
+        }
+        Some(notice)
+    }
 }
 
 /// The centered body copy shown before a queue's first rows ever arrive.
 pub fn queue_loading_text(mode: Mode, all_repos: bool) -> &'static str {
-    match (mode, all_repos) {
-        (Mode::Authored, true) => "Loading pull requests involving you…",
-        (Mode::Authored, false) => "Loading your open PRs…",
-        (Mode::Review, _) => "Loading review queue…",
-        (Mode::AllOpen, true) => all_open_needs_repository(),
-        (Mode::AllOpen, false) => "Loading open PRs…",
-    }
+    RequestNoun::Pull.queue_loading_text(mode, all_repos)
 }
 
 /// The view's name: the desktop's switcher, the CLI's heading and its JSON
@@ -590,18 +714,13 @@ pub fn queue_loading_text(mode: Mode, all_repos: bool) -> &'static str {
 /// you and is called Involving me, unless `authored_only` (the CLI's
 /// `--authored`) keeps it to yours.
 pub fn view_title(mode: Mode, all_repos: bool, authored_only: bool) -> &'static str {
-    match mode {
-        Mode::Authored if all_repos && !authored_only => "Involving me",
-        Mode::Authored => "My PRs",
-        Mode::Review => "Review queue",
-        Mode::AllOpen => "All open",
-    }
+    RequestNoun::Pull.view_title(mode, all_repos, authored_only)
 }
 
 /// The centered body copy when a queue has loaded and holds nothing:
 /// [`queue_empty`]'s sentence when nothing more can load.
 pub fn queue_empty_text(mode: Mode, all_repos: bool) -> &'static str {
-    queue_empty(mode, all_repos, false).text
+    RequestNoun::Pull.queue_empty_text(mode, all_repos)
 }
 
 /// What an empty board offers to do about being empty.
@@ -638,13 +757,7 @@ pub struct QueueEmpty {
 /// already have a reviewer, so one page can hold none of them while the next
 /// does.
 pub fn queue_empty(mode: Mode, all_repos: bool, can_load_more: bool) -> QueueEmpty {
-    queue_empty_for(
-        mode,
-        all_repos,
-        can_load_more,
-        crate::provider::Capabilities::GITHUB,
-        false,
-    )
+    RequestNoun::Pull.queue_empty(mode, all_repos, can_load_more)
 }
 
 /// What this provider actually looked for, even when there is no first row
@@ -656,41 +769,113 @@ pub fn queue_empty_for(
     caps: crate::provider::Capabilities,
     personal_connections_only: bool,
 ) -> QueueEmpty {
-    let text = match (mode, all_repos) {
-        (Mode::Review, _) if can_load_more => {
-            return QueueEmpty {
-                text: "Nothing in the PRs loaded so far needs your review.",
-                action: Some(EmptyAction::LoadMore),
+    RequestNoun::Pull.queue_empty_for(
+        mode,
+        all_repos,
+        can_load_more,
+        caps,
+        personal_connections_only,
+    )
+}
+
+impl RequestNoun {
+    pub fn queue_loading_text(self, mode: Mode, all_repos: bool) -> &'static str {
+        match (mode, all_repos) {
+            (Mode::Authored, true) if self == Self::Pull => "Loading pull requests involving you…",
+            (Mode::Authored, _) => request_text!(self, "Loading your open ", "s…"),
+            (Mode::Review, _) => "Loading review queue…",
+            (Mode::AllOpen, true) => self.all_open_needs_repository(),
+            (Mode::AllOpen, false) => request_text!(self, "Loading open ", "s…"),
+        }
+    }
+
+    pub fn view_title(self, mode: Mode, all_repos: bool, authored_only: bool) -> &'static str {
+        match mode {
+            Mode::Authored if all_repos && !authored_only => "Involving me",
+            Mode::Authored => request_text!(self, "My ", "s"),
+            Mode::Review => "Review queue",
+            Mode::AllOpen => "All open",
+        }
+    }
+
+    pub fn queue_empty_text(self, mode: Mode, all_repos: bool) -> &'static str {
+        self.queue_empty(mode, all_repos, false).text
+    }
+
+    pub fn queue_empty(self, mode: Mode, all_repos: bool, can_load_more: bool) -> QueueEmpty {
+        self.queue_empty_for(
+            mode,
+            all_repos,
+            can_load_more,
+            crate::provider::Capabilities::GITHUB,
+            false,
+        )
+    }
+
+    pub fn queue_empty_for(
+        self,
+        mode: Mode,
+        all_repos: bool,
+        can_load_more: bool,
+        caps: crate::provider::Capabilities,
+        personal_connections_only: bool,
+    ) -> QueueEmpty {
+        let authored_empty = request_text!(self, "You have no open ", "s");
+        let text = match (mode, all_repos) {
+            (Mode::Review, _) if can_load_more => {
+                return QueueEmpty {
+                    text: request_text!(
+                        self,
+                        "Nothing in the ",
+                        "s loaded so far needs your review."
+                    ),
+                    action: Some(EmptyAction::LoadMore),
+                }
             }
-        }
-        (Mode::Review, _) if !caps.reviewer_requests => {
-            "No review-request notifications or PRs available for a first review were found."
-        }
-        (Mode::Review, true) if personal_connections_only => "No one has asked for your review.",
-        (Mode::Authored, true) if personal_connections_only => "You have no open PRs",
-        (Mode::Review, false) => {
-            return QueueEmpty {
-                text: "No one has asked for your review, and no open PR here is waiting for a \
-                       reviewer.",
-                action: Some(EmptyAction::ShowAllRepositories),
+            (Mode::Review, _) if !caps.reviewer_requests => {
+                request_text!(
+                    self,
+                    "No review-request notifications or ",
+                    "s available for a first review were found."
+                )
             }
-        }
-        (Mode::Review, true) => {
-            "No one has asked for your review, and no PR involving you is waiting for a reviewer."
-        }
-        (Mode::Authored, true) => "No open pull requests involve you",
-        (Mode::Authored, false) => "You have no open PRs",
-        (Mode::AllOpen, true) => all_open_needs_repository(),
-        (Mode::AllOpen, false) => "No open PRs in this repository",
-    };
-    QueueEmpty { text, action: None }
+            (Mode::Review, true) if personal_connections_only => {
+                "No one has asked for your review."
+            }
+            (Mode::Authored, true) if personal_connections_only => authored_empty,
+            (Mode::Review, false) => {
+                return QueueEmpty {
+                    text: request_text!(
+                        self,
+                        "No one has asked for your review, and no open ",
+                        " here is waiting for a reviewer."
+                    ),
+                    action: Some(EmptyAction::ShowAllRepositories),
+                }
+            }
+            (Mode::Review, true) => {
+                request_text!(
+                    self,
+                    "No one has asked for your review, and no ",
+                    " involving you is waiting for a reviewer."
+                )
+            }
+            (Mode::Authored, true) => request_text!(self, long, "No open ", "s involve you"),
+            (Mode::Authored, false) => authored_empty,
+            (Mode::AllOpen, true) => self.all_open_needs_repository(),
+            (Mode::AllOpen, false) => {
+                request_text!(self, "No open ", "s in this repository")
+            }
+        };
+        QueueEmpty { text, action: None }
+    }
 }
 
 /// The empty body when the search matched none of the loaded PRs and GitHub
 /// may have more: a statement about what is loaded, not about the
 /// repository. `filter` is the search as the reader wrote it.
 pub fn no_loaded_match_text(filter: &str) -> String {
-    format!("No loaded PRs match {filter} — clear the search or load more.")
+    RequestNoun::Pull.no_loaded_match_text(filter)
 }
 
 /// Why fetching waits.
@@ -744,17 +929,11 @@ pub fn unavailable_filter_text(terms: &[&str]) -> Option<String> {
 }
 
 /// Empty search result when the absence of a confirmed match isn't a clear board.
-pub const NO_CONFIRMED_CONFLICT_TEXT: &str =
-    "No loaded PR has a confirmed conflict matching the filter.";
+pub const NO_CONFIRMED_CONFLICT_TEXT: &str = RequestNoun::Pull.no_confirmed_conflict_text();
 
 /// Explain why an unchecked PR isn't listed, including when a known conflict is.
 pub fn unknown_conflict_notice(count: usize) -> Option<String> {
-    (count > 0).then(|| {
-        format!(
-            "is:conflict excludes {} with unknown conflict status.",
-            prs(count)
-        )
-    })
+    RequestNoun::Pull.unknown_conflict_notice(count)
 }
 
 /// All open's empty body when GitHub answered the whole filter, or every open
@@ -762,7 +941,7 @@ pub fn unknown_conflict_notice(count: usize) -> Option<String> {
 /// about what happens to be loaded. `filter` is the search as the reader
 /// wrote it.
 pub fn all_open_no_match_text(filter: &str) -> String {
-    format!("No open PRs in this repository match {filter}.")
+    RequestNoun::Pull.all_open_no_match_text(filter)
 }
 
 /// The status line specific to the active queue. Keeps the "synced Xm ago"
@@ -774,18 +953,61 @@ pub fn queue_sync_text(
     syncing: bool,
     synced_secs_ago: Option<i64>,
 ) -> String {
-    match (syncing, synced_secs_ago) {
-        (_, None) => queue_loading_text(mode, all_repos).to_string(),
-        (true, Some(secs)) => {
-            let verb = match (mode, all_repos) {
-                (Mode::Authored, true) => "Updating involving PRs…",
-                (Mode::Authored, false) => "Updating your PRs…",
-                (Mode::Review, _) => "Updating review queue…",
-                (Mode::AllOpen, _) => "Updating open PRs…",
-            };
-            format!("{verb} · synced {}", relative(secs))
+    RequestNoun::Pull.queue_sync_text(mode, all_repos, syncing, synced_secs_ago)
+}
+
+impl RequestNoun {
+    pub const fn no_confirmed_conflict_text(self) -> &'static str {
+        request_text!(
+            self,
+            "No loaded ",
+            " has a confirmed conflict matching the filter."
+        )
+    }
+
+    pub fn unknown_conflict_notice(self, count: usize) -> Option<String> {
+        (count > 0).then(|| {
+            format!(
+                "is:conflict excludes {} with unknown conflict status.",
+                counted_requests(count, self.short())
+            )
+        })
+    }
+
+    pub fn no_loaded_match_text(self, filter: &str) -> String {
+        let request = self.short();
+        format!("No loaded {request}s match {filter} — clear the search or load more.")
+    }
+
+    pub fn all_open_no_match_text(self, filter: &str) -> String {
+        let request = self.short();
+        format!("No open {request}s in this repository match {filter}.")
+    }
+
+    pub fn queue_sync_text(
+        self,
+        mode: Mode,
+        all_repos: bool,
+        syncing: bool,
+        synced_secs_ago: Option<i64>,
+    ) -> String {
+        match (syncing, synced_secs_ago) {
+            (_, None) => self.queue_loading_text(mode, all_repos).to_string(),
+            (true, Some(secs)) => {
+                let what = match (mode, all_repos) {
+                    (Mode::Authored, true) if self == Self::Pull => "involving PRs",
+                    (Mode::Authored, _) => request_text!(self, "your ", "s"),
+                    (Mode::Review, _) => "review queue",
+                    (Mode::AllOpen, _) => self.open_requests(),
+                };
+                format!("Updating {what}… · synced {}", relative(secs))
+            }
+            (false, Some(secs)) => format!("synced {}", relative(secs)),
         }
-        (false, Some(secs)) => format!("synced {}", relative(secs)),
+    }
+
+    fn open_requests(self) -> &'static str {
+        request_text!(self, "open ", "s")
     }
 }
 
@@ -802,14 +1024,13 @@ pub fn fetch_progress_text(
     elapsed_secs: u64,
     synced_secs_ago: Option<i64>,
 ) -> String {
-    fetch_progress_text_for(
+    RequestNoun::Pull.fetch_progress_text(
         mode,
         all_repos,
         step,
         retry,
         elapsed_secs,
         synced_secs_ago,
-        crate::provider::GITHUB_NAME,
     )
 }
 
@@ -822,52 +1043,101 @@ pub fn fetch_progress_text_for(
     synced_secs_ago: Option<i64>,
     provider: &str,
 ) -> String {
-    let verb = if synced_secs_ago.is_some() {
-        "Updating"
-    } else {
-        "Loading"
-    };
-    let doing = match step {
-        FetchStep::Search | FetchStep::ReviewRequested | FetchStep::MorePages { .. } if retry => {
-            if provider == crate::provider::GITHUB_NAME {
-                format!("GitHub took too long; asking for {SMALL_PAGE_SIZE} PRs at a time")
-            } else {
-                format!("{provider} took too long; asking for fewer PRs at a time")
-            }
-        }
-        FetchStep::Search => {
-            let what = match (mode, all_repos) {
-                (Mode::Authored, true) => "pull requests involving you",
-                (Mode::Authored, false) => "your open PRs",
-                (Mode::Review, _) => "review queue",
-                (Mode::AllOpen, _) => "open PRs",
-            };
-            format!("{verb} {what}")
-        }
-        FetchStep::ReviewRequested => format!("{verb} review requests (1 of 2)"),
-        FetchStep::ReviewAvailable => format!("{verb} PRs available to review (2 of 2)"),
-        FetchStep::MorePages { loaded, total } => {
-            let count = match total {
-                Some(total) => format!("{loaded} of {total}"),
-                None => loaded.to_string(),
-            };
-            if synced_secs_ago.is_some() {
-                format!("Updating ({count} PRs so far)")
-            } else {
-                format!("Loading more PRs ({count} so far)")
-            }
-        }
-        FetchStep::Turns => "Checking who answered last on open threads".to_owned(),
-    };
-    let mut text = if elapsed_secs == 0 {
-        format!("{doing}…")
-    } else {
-        format!("{doing}… {elapsed_secs} s")
-    };
-    if let Some(secs) = synced_secs_ago {
-        text.push_str(&format!(" · synced {}", relative(secs)));
+    RequestNoun::Pull.fetch_progress_text_for(
+        mode,
+        all_repos,
+        step,
+        retry,
+        elapsed_secs,
+        synced_secs_ago,
+        provider,
+    )
+}
+
+impl RequestNoun {
+    pub fn fetch_progress_text(
+        self,
+        mode: Mode,
+        all_repos: bool,
+        step: FetchStep,
+        retry: bool,
+        elapsed_secs: u64,
+        synced_secs_ago: Option<i64>,
+    ) -> String {
+        self.fetch_progress_text_for(
+            mode,
+            all_repos,
+            step,
+            retry,
+            elapsed_secs,
+            synced_secs_ago,
+            crate::provider::GITHUB_NAME,
+        )
     }
-    text
+
+    #[allow(clippy::too_many_arguments)] // The provider-aware method keeps the existing arguments.
+    pub fn fetch_progress_text_for(
+        self,
+        mode: Mode,
+        all_repos: bool,
+        step: FetchStep,
+        retry: bool,
+        elapsed_secs: u64,
+        synced_secs_ago: Option<i64>,
+        provider: &str,
+    ) -> String {
+        let request = self.short();
+        let verb = if synced_secs_ago.is_some() {
+            "Updating"
+        } else {
+            "Loading"
+        };
+        let doing = match step {
+            FetchStep::Search | FetchStep::ReviewRequested | FetchStep::MorePages { .. }
+                if retry =>
+            {
+                if provider == crate::provider::GITHUB_NAME {
+                    format!(
+                        "GitHub took too long; asking for {SMALL_PAGE_SIZE} {request}s at a time"
+                    )
+                } else {
+                    format!("{provider} took too long; asking for fewer {request}s at a time")
+                }
+            }
+            FetchStep::Search => {
+                let what = match (mode, all_repos) {
+                    (Mode::Authored, true) if self == Self::Pull => "pull requests involving you",
+                    (Mode::Authored, _) => request_text!(self, "your open ", "s"),
+                    (Mode::Review, _) => "review queue",
+                    (Mode::AllOpen, _) => self.open_requests(),
+                };
+                format!("{verb} {what}")
+            }
+            FetchStep::ReviewRequested => format!("{verb} review requests (1 of 2)"),
+            FetchStep::ReviewAvailable => format!("{verb} {request}s available to review (2 of 2)"),
+            FetchStep::MorePages { loaded, total } => {
+                let count = match total {
+                    Some(total) => format!("{loaded} of {total}"),
+                    None => loaded.to_string(),
+                };
+                if synced_secs_ago.is_some() {
+                    format!("Updating ({count} {request}s so far)")
+                } else {
+                    format!("Loading more {request}s ({count} so far)")
+                }
+            }
+            FetchStep::Turns => "Checking who answered last on open threads".to_owned(),
+        };
+        let mut text = if elapsed_secs == 0 {
+            format!("{doing}…")
+        } else {
+            format!("{doing}… {elapsed_secs} s")
+        };
+        if let Some(secs) = synced_secs_ago {
+            text.push_str(&format!(" · synced {}", relative(secs)));
+        }
+        text
+    }
 }
 
 /// A visible warning once the displayed snapshot is at least one configured
@@ -889,6 +1159,93 @@ pub fn stale_board_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{Capabilities, GITLAB_NAME, PUSHIN_NAME};
+
+    #[test]
+    fn merge_request_status_has_static_copy_and_keeps_the_empty_queue_action() {
+        let noun = RequestNoun::Merge;
+        let title: &'static str = noun.view_title(Mode::Authored, true, true);
+        assert_eq!(title, "My MRs");
+        assert_eq!(
+            noun.queue_sync_text(Mode::Authored, true, false, None),
+            "Loading your open MRs…"
+        );
+        assert_eq!(
+            noun.queue_empty_for(Mode::Review, true, true, Capabilities::GITLAB, true),
+            QueueEmpty {
+                text: "Nothing in the MRs loaded so far needs your review.",
+                action: Some(EmptyAction::LoadMore),
+            }
+        );
+        assert_eq!(
+            noun.no_confirmed_conflict_text(),
+            "No loaded MR has a confirmed conflict matching the filter."
+        );
+        assert_eq!(noun.unknown_conflict_notice(0), None);
+        assert_eq!(
+            noun.unknown_conflict_notice(1).as_deref(),
+            Some("is:conflict excludes 1 MR with unknown conflict status.")
+        );
+        assert_eq!(
+            noun.unknown_conflict_notice(3).as_deref(),
+            Some("is:conflict excludes 3 MRs with unknown conflict status.")
+        );
+    }
+
+    #[test]
+    fn merge_request_copy_does_not_rewrite_interpolated_text() {
+        let noun = RequestNoun::Merge;
+        let filter = "label:PRs \"pull request #23\"";
+        assert_eq!(
+            noun.all_open_no_match_text(filter),
+            "No open MRs in this repository match label:PRs \"pull request #23\"."
+        );
+        assert_eq!(
+            noun.changed_marker_tooltip_for(&["New PRs from #23".into()], GITLAB_NAME),
+            "Changed since you last selected it: New PRs from #23. Select the MR to clear."
+        );
+        assert_eq!(
+            noun.selection_done_text_for(
+                SelectionDone::Opened {
+                    opened: 1,
+                    selected: 1
+                },
+                "PR Tools",
+            ),
+            "Opened 1 MR on PR Tools"
+        );
+        assert_eq!(
+            noun.changed_toggle_tooltip(false, 2),
+            "Show only MRs changed since you looked. The count includes all loaded MRs, including those hidden by your search."
+        );
+        assert_eq!(
+            noun.access_notice(&AccessGaps { other: 2, pull_requests: 1, ..Default::default() }).as_deref(),
+            Some("This token can't read some details of 2 merge requests and 1 merge request at all.")
+        );
+    }
+
+    #[test]
+    fn fetch_retry_changes_only_the_request_noun_not_the_provider_behavior() {
+        let retry = |noun: RequestNoun, provider| {
+            noun.fetch_progress_text_for(
+                Mode::AllOpen,
+                false,
+                FetchStep::Search,
+                true,
+                7,
+                Some(180),
+                provider,
+            )
+        };
+        assert_eq!(
+            retry(RequestNoun::Merge, GITLAB_NAME),
+            "GitLab took too long; asking for fewer MRs at a time… 7 s · synced 3m ago"
+        );
+        assert_eq!(
+            retry(RequestNoun::Pull, PUSHIN_NAME),
+            "Pushin took too long; asking for fewer PRs at a time… 7 s · synced 3m ago"
+        );
+    }
 
     #[test]
     fn a_selection_s_footer_says_what_happened_and_counts_in_prs() {

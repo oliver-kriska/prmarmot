@@ -32,6 +32,33 @@ const MAX_TURNS: usize = 8;
 const MAX_TRACKED_ROWS: usize = 20;
 const MAX_TRACKED: usize = 100;
 
+// These fixed diagnostics predate MR wording and can appear in event@1 JSON.
+// Keep the original error for the stream; localize only these complete messages
+// for people, never search-and-replace in arbitrary server errors or user data.
+const CONNECTION_NODES: &str = "missing PR connection nodes";
+const TRACKED_IDS: &str = "invalid or excessive tracked PR identities";
+const TRACKED_ALIAS: &str = "missing tracked PR alias";
+const TRACKED_ID: &str = "tracked PR returned a different identity";
+const TRACKED_STATE: &str = "unrecognized tracked PR state";
+const ROW_NUMBER: &str = "invalid PR number";
+const ROW_ID: &str = "invalid PR identity or webUrl";
+
+pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
+    let [message] = messages else { return None };
+    let reason = message.strip_prefix("GitLab: ")?;
+    matches!(
+        reason,
+        CONNECTION_NODES
+            | TRACKED_IDS
+            | TRACKED_ALIAS
+            | TRACKED_ID
+            | TRACKED_STATE
+            | ROW_NUMBER
+            | ROW_ID
+    )
+    .then(|| format!("GraphQL errors: GitLab: {}", reason.replace("PR", "MR")))
+}
+
 fn invalid(message: &str) -> GhError {
     GhError::GraphqlErrors(vec![format!("GitLab: {message}")])
 }
@@ -302,7 +329,7 @@ impl GitlabProvider {
             let prs = &body["data"]["scope"]["prs"];
             let nodes = prs["nodes"]
                 .as_array()
-                .ok_or_else(|| invalid("missing PR connection nodes"))?;
+                .ok_or_else(|| invalid(CONNECTION_NODES))?;
             let more = prs["pageInfo"]["hasNextPage"]
                 .as_bool()
                 .ok_or_else(|| invalid("missing pageInfo"))?;
@@ -373,7 +400,7 @@ impl GitlabProvider {
         if ids.len() > if full { MAX_TRACKED_ROWS } else { MAX_TRACKED }
             || ids.iter().any(|id| !valid_gid(id))
         {
-            return Err(invalid("invalid or excessive tracked PR identities"));
+            return Err(invalid(TRACKED_IDS));
         }
         let mut rows = Vec::new();
         let mut sources = Vec::new();
@@ -389,16 +416,14 @@ impl GitlabProvider {
             for (i, id) in ids.iter().enumerate() {
                 let mr = body["data"]
                     .get_mut(format!("mr{i}"))
-                    .ok_or_else(|| invalid("missing tracked PR alias"))?;
+                    .ok_or_else(|| invalid(TRACKED_ALIAS))?;
                 let status = match mr["state"].as_str() {
                     _ if mr.is_null() => TrackedPrStatus::Inaccessible,
-                    _ if mr["id"].as_str() != Some(*id) => {
-                        return Err(invalid("tracked PR returned a different identity"))
-                    }
+                    _ if mr["id"].as_str() != Some(*id) => return Err(invalid(TRACKED_ID)),
                     Some("opened") => TrackedPrStatus::Open,
                     Some("closed") => TrackedPrStatus::Closed,
                     Some("merged") => TrackedPrStatus::Merged,
-                    _ => return Err(invalid("unrecognized tracked PR state")),
+                    _ => return Err(invalid(TRACKED_STATE)),
                 };
                 if full && status == TrackedPrStatus::Open {
                     rows.push(model::row(mr, Search::AllOpen, me, cfg, fields)?);
@@ -431,6 +456,10 @@ impl GitlabProvider {
 impl Provider for GitlabProvider {
     fn display_name(&self) -> &'static str {
         crate::provider::GITLAB_NAME
+    }
+
+    fn noun(&self) -> crate::provider::RequestNoun {
+        crate::provider::RequestNoun::Merge
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -592,7 +621,7 @@ impl Provider for GitlabProvider {
 
     fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError> {
         if !valid_project_path(repo) || number == 0 {
-            return Err(invalid("invalid project or PR number"));
+            return Err(invalid("invalid project or MR number"));
         }
         let body = checked(self.transport.graphql(
             query::RESOLVE,
@@ -603,9 +632,9 @@ impl Provider for GitlabProvider {
             .and_then(Value::as_str)
         {
             Some(id) if valid_gid(id) => Ok(id.to_owned()),
-            Some(_) => Err(invalid("invalid PR global id")),
+            Some(_) => Err(invalid("invalid MR global id")),
             None => Err(invalid(&format!(
-                "PR {repo}#{number} was not found or is inaccessible"
+                "MR {repo}!{number} was not found or is inaccessible"
             ))),
         }
     }

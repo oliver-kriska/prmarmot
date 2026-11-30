@@ -50,14 +50,14 @@ pub(super) fn row(
         .parse::<u64>()
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("invalid PR number"))?;
+        .ok_or_else(|| invalid(super::ROW_NUMBER))?;
     let repo = mr
         .pointer("/project/fullPath")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("missing project path"))?;
     if !valid_gid(identity.id) || !board::is_web_url(identity.web_url) {
-        return Err(invalid("invalid PR identity or webUrl"));
+        return Err(invalid(super::ROW_ID));
     }
     let (issue, issue_url, title) = board::derive_title(&identity.title, cfg);
     let author = string(&mr["author"]["username"]);

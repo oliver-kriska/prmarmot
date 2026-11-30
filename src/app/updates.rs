@@ -366,7 +366,8 @@ impl RootView {
         // Core words the notice; the board below is still right, so it is
         // muted, not an error, and cannot be dismissed while it stays true.
         let state = self.state.read(cx);
-        let access_notice = prmarmot_core::status::access_notice(&state.access);
+        let noun = self.noun(cx);
+        let access_notice = noun.access_notice(&state.access);
         let reach_notice = state
             .token_reach_hint
             .then(|| prmarmot_core::status::pasted_token_reach_notice().to_owned());
@@ -380,7 +381,7 @@ impl RootView {
                 .total
                 .is_some_and(|total| (state.rows.len() as u64) < total))
         .then(|| {
-            all_open_local_filter_notice(
+            noun.all_open_local_filter_notice(
                 &local_only_terms(&self.filter_text, &self.filter_chips, &state.rows_filter),
                 state.rows.len(),
                 state.total,
@@ -399,9 +400,7 @@ impl RootView {
                     .chain(reach_notice)
                     .chain(filter_notice)
                     .chain(unavailable_notice)
-                    .chain(prmarmot_core::status::unknown_conflict_notice(
-                        self.excluded_unknown_conflicts,
-                    ))
+                    .chain(noun.unknown_conflict_notice(self.excluded_unknown_conflicts))
                     .enumerate()
                     .map(|(index, notice)| {
                         let tooltip = notice.clone();

@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use crate::board::{BoardRow, Category, Ci, Mode, ReviewState, ReviewVerdict};
 use crate::cells::unresolved_fact;
 use crate::pickup::{wait_label, waiting_secs};
+use crate::provider::RequestNoun;
 use crate::size::{ChangeSize, SizeBand};
 use crate::status::row_needs_you;
 
@@ -142,19 +143,35 @@ pub fn layout_ordered(
     sort: Sort,
     sections: &SectionOrder,
 ) -> Vec<LayoutItem> {
-    let collapsed: &[SectionKind] = if show_snoozed {
-        &[]
-    } else {
-        &[SectionKind::Snoozed]
-    };
-    layout_collapsible(rows, mode, all_repos, snoozed, collapsed, sort, sections)
+    RequestNoun::Pull.layout_ordered(rows, mode, all_repos, snoozed, show_snoozed, sort, sections)
+}
+
+impl RequestNoun {
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_ordered(
+        self,
+        rows: &[BoardRow],
+        mode: Mode,
+        all_repos: bool,
+        snoozed: &HashSet<String>,
+        show_snoozed: bool,
+        sort: Sort,
+        sections: &SectionOrder,
+    ) -> Vec<LayoutItem> {
+        let collapsed: &[SectionKind] = if show_snoozed {
+            &[]
+        } else {
+            &[SectionKind::Snoozed]
+        };
+        self.layout_collapsible(rows, mode, all_repos, snoozed, collapsed, sort, sections)
+    }
 }
 
 /// [`layout_ordered`], where any top-level section in `collapsed` (Snoozed
 /// included) keeps its header and its `members` but emits no rows. A section
 /// that is not in `collapsed` is expanded, Snoozed too.
-pub fn layout_collapsible<'a>(
-    rows: &'a [BoardRow],
+pub fn layout_collapsible(
+    rows: &[BoardRow],
     mode: Mode,
     all_repos: bool,
     snoozed: &HashSet<String>,
@@ -162,169 +179,191 @@ pub fn layout_collapsible<'a>(
     sort: Sort,
     sections: &SectionOrder,
 ) -> Vec<LayoutItem> {
-    let mut display = Vec::with_capacity(rows.len() + 4);
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    let mut snoozed_order: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&ix| snoozed.contains(&rows[ix].id))
-        .collect();
-    if sort == Sort::Updated {
-        snoozed_order.sort_by_key(|&ix| recency(&rows[ix]));
-    }
-    order.retain(|&ix| !snoozed.contains(&rows[ix].id));
-    let key = |row: &'a BoardRow| {
-        let kind = section_kind(mode, row);
-        let section = sections.rank(kind);
-        let approved_action = matches!(mode, Mode::Authored | Mode::AllOpen)
-            && row.category == Category::Action
-            && row.review_state == ReviewState::Approved;
-        // Where a section is about getting picked up, the longest wait leads
-        // and rows that are not waiting follow in their incoming order.
-        let picked_up_by_wait = matches!(
-            kind,
-            SectionKind::Category(Category::Todo | Category::Available | Category::Await)
-        );
-        let wait = row.waiting_since.as_deref().filter(|_| picked_up_by_wait);
-        let by_size = sort == Sort::Smallest
-            && mode == Mode::Review
-            && matches!(row.category, Category::Todo | Category::Available);
-        // Without the size sort every row ties here; with it, rows without a
-        // size go last.
-        let size = row.size.filter(|_| by_size);
-        let size = (
-            by_size && size.is_none(),
-            size.map(ChangeSize::band),
-            size.map(ChangeSize::lines),
-        );
-        // Without the update sort every row ties here, and a stack takes
-        // the place of its first member in this order.
-        let recent = if sort == Sort::Updated {
-            recency(row)
-        } else {
-            (false, std::cmp::Reverse(None))
-        };
-        (
-            section,
-            recent,
-            !approved_action,
-            size,
-            wait.is_none(),
-            wait,
-        )
-    };
-    order.sort_by(|&a, &b| key(&rows[a]).cmp(&key(&rows[b])));
-    let mut i = 0;
-    while i < order.len() {
-        let kind = section_kind(mode, &rows[order[i]]);
-        let start = i;
-        while i < order.len() && section_kind(mode, &rows[order[i]]) == kind {
-            i += 1;
-        }
-        display.push(LayoutItem::Header {
-            kind,
-            label: match kind {
-                SectionKind::Category(Category::Todo)
-                    if !rows[order[start]].capabilities.reviewer_requests =>
-                {
-                    "Review-request notifications"
-                }
-                SectionKind::Category(Category::Available)
-                    if !rows[order[start]].capabilities.reviewer_requests =>
-                {
-                    "No submitted review"
-                }
-                SectionKind::Approved => "Approved",
-                SectionKind::Category(cat) => group_label(mode, cat, all_repos),
-                SectionKind::Stack | SectionKind::Snoozed => "Other",
-            }
-            .into(),
-            count: Some(i - start),
-            detail: None,
-            members: Vec::new(),
-        });
-        let header_ix = display.len() - 1;
-        let mut emitted = HashSet::new();
-        for &j in &order[start..i] {
-            if let Some(stack) = &rows[j].stack {
-                if !emitted.insert((&rows[j].repo, stack.number, stack.branch.is_some())) {
-                    continue;
-                }
-                let mut members: Vec<usize> = order[start..i]
-                    .iter()
-                    .copied()
-                    .filter(|&k| {
-                        rows[k].repo == rows[j].repo
-                            && rows[k].stack.as_ref().is_some_and(|s| {
-                                s.number == stack.number
-                                    && s.branch.is_some() == stack.branch.is_some()
-                            })
-                    })
-                    .collect();
-                members.sort_by_key(|&k| {
-                    rows[k]
-                        .stack
-                        .as_ref()
-                        .and_then(|s| s.position)
-                        .unwrap_or(u64::MAX)
-                });
-                let name = if stack.branch.is_some() {
-                    "Branch tree"
-                } else {
-                    "Stack"
-                };
-                let unit = if stack.branch.is_some() {
-                    "loaded PRs"
-                } else {
-                    "layers"
-                };
-                display.push(LayoutItem::Header {
-                    kind: SectionKind::Stack,
-                    label: if all_repos {
-                        format!("{} · {name} #{}", rows[j].repo, stack.number)
-                    } else {
-                        format!("{name} #{}", stack.number)
-                    },
-                    count: None,
-                    detail: Some(if members.len() as u64 == stack.size {
-                        format!("{} {unit}", stack.size)
-                    } else {
-                        format!("{} of {} {unit} shown", members.len(), stack.size)
-                    }),
-                    members: Vec::new(),
-                });
-                display.extend(members.into_iter().map(LayoutItem::Row));
-            } else {
-                display.push(LayoutItem::Row(j));
-            }
-        }
-        let emitted: Vec<usize> = display[header_ix + 1..]
+    RequestNoun::Pull.layout_collapsible(rows, mode, all_repos, snoozed, collapsed, sort, sections)
+}
+
+impl RequestNoun {
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_collapsible<'a>(
+        self,
+        rows: &'a [BoardRow],
+        mode: Mode,
+        all_repos: bool,
+        snoozed: &HashSet<String>,
+        collapsed: &[SectionKind],
+        sort: Sort,
+        sections: &SectionOrder,
+    ) -> Vec<LayoutItem> {
+        let mut display = Vec::with_capacity(rows.len() + 4);
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        let mut snoozed_order: Vec<usize> = order
             .iter()
-            .filter_map(|item| match item {
-                LayoutItem::Row(ix) => Some(*ix),
-                LayoutItem::Header { .. } => None,
-            })
+            .copied()
+            .filter(|&ix| snoozed.contains(&rows[ix].id))
             .collect();
-        if let LayoutItem::Header { members, .. } = &mut display[header_ix] {
-            *members = emitted;
+        if sort == Sort::Updated {
+            snoozed_order.sort_by_key(|&ix| recency(&rows[ix]));
         }
-        if collapsed.contains(&kind) {
-            display.truncate(header_ix + 1);
+        order.retain(|&ix| !snoozed.contains(&rows[ix].id));
+        let key = |row: &'a BoardRow| {
+            let kind = section_kind(mode, row);
+            let section = sections.rank(kind);
+            let approved_action = matches!(mode, Mode::Authored | Mode::AllOpen)
+                && row.category == Category::Action
+                && row.review_state == ReviewState::Approved;
+            // Where a section is about getting picked up, the longest wait leads
+            // and rows that are not waiting follow in their incoming order.
+            let picked_up_by_wait = matches!(
+                kind,
+                SectionKind::Category(Category::Todo | Category::Available | Category::Await)
+            );
+            let wait = row.waiting_since.as_deref().filter(|_| picked_up_by_wait);
+            let by_size = sort == Sort::Smallest
+                && mode == Mode::Review
+                && matches!(row.category, Category::Todo | Category::Available);
+            // Without the size sort every row ties here; with it, rows without a
+            // size go last.
+            let size = row.size.filter(|_| by_size);
+            let size = (
+                by_size && size.is_none(),
+                size.map(ChangeSize::band),
+                size.map(ChangeSize::lines),
+            );
+            // Without the update sort every row ties here, and a stack takes
+            // the place of its first member in this order.
+            let recent = if sort == Sort::Updated {
+                recency(row)
+            } else {
+                (false, std::cmp::Reverse(None))
+            };
+            (
+                section,
+                recent,
+                !approved_action,
+                size,
+                wait.is_none(),
+                wait,
+            )
+        };
+        order.sort_by(|&a, &b| key(&rows[a]).cmp(&key(&rows[b])));
+        let mut i = 0;
+        while i < order.len() {
+            let kind = section_kind(mode, &rows[order[i]]);
+            let start = i;
+            while i < order.len() && section_kind(mode, &rows[order[i]]) == kind {
+                i += 1;
+            }
+            display.push(LayoutItem::Header {
+                kind,
+                label: match kind {
+                    SectionKind::Category(Category::Todo)
+                        if !rows[order[start]].capabilities.reviewer_requests =>
+                    {
+                        "Review-request notifications"
+                    }
+                    SectionKind::Category(Category::Available)
+                        if !rows[order[start]].capabilities.reviewer_requests =>
+                    {
+                        "No submitted review"
+                    }
+                    SectionKind::Approved => "Approved",
+                    SectionKind::Category(cat) => group_label(mode, cat, all_repos),
+                    SectionKind::Stack | SectionKind::Snoozed => "Other",
+                }
+                .into(),
+                count: Some(i - start),
+                detail: None,
+                members: Vec::new(),
+            });
+            let header_ix = display.len() - 1;
+            let mut emitted = HashSet::new();
+            for &j in &order[start..i] {
+                if let Some(stack) = &rows[j].stack {
+                    if !emitted.insert((&rows[j].repo, stack.number, stack.branch.is_some())) {
+                        continue;
+                    }
+                    let mut members: Vec<usize> = order[start..i]
+                        .iter()
+                        .copied()
+                        .filter(|&k| {
+                            rows[k].repo == rows[j].repo
+                                && rows[k].stack.as_ref().is_some_and(|s| {
+                                    s.number == stack.number
+                                        && s.branch.is_some() == stack.branch.is_some()
+                                })
+                        })
+                        .collect();
+                    members.sort_by_key(|&k| {
+                        rows[k]
+                            .stack
+                            .as_ref()
+                            .and_then(|s| s.position)
+                            .unwrap_or(u64::MAX)
+                    });
+                    let name = if stack.branch.is_some() {
+                        "Branch tree"
+                    } else {
+                        "Stack"
+                    };
+                    let unit = if stack.branch.is_some() {
+                        self.choose("loaded PRs", "loaded MRs")
+                    } else {
+                        "layers"
+                    };
+                    // Inferred trees are named after the root request; native stacks have their own number.
+                    let prefix = if stack.branch.is_some() {
+                        self.prefix()
+                    } else {
+                        '#'
+                    };
+                    display.push(LayoutItem::Header {
+                        kind: SectionKind::Stack,
+                        label: if all_repos {
+                            format!("{} · {name} {prefix}{}", rows[j].repo, stack.number)
+                        } else {
+                            format!("{name} {prefix}{}", stack.number)
+                        },
+                        count: None,
+                        detail: Some(if members.len() as u64 == stack.size {
+                            format!("{} {unit}", stack.size)
+                        } else {
+                            format!("{} of {} {unit} shown", members.len(), stack.size)
+                        }),
+                        members: Vec::new(),
+                    });
+                    display.extend(members.into_iter().map(LayoutItem::Row));
+                } else {
+                    display.push(LayoutItem::Row(j));
+                }
+            }
+            let emitted: Vec<usize> = display[header_ix + 1..]
+                .iter()
+                .filter_map(|item| match item {
+                    LayoutItem::Row(ix) => Some(*ix),
+                    LayoutItem::Header { .. } => None,
+                })
+                .collect();
+            if let LayoutItem::Header { members, .. } = &mut display[header_ix] {
+                *members = emitted;
+            }
+            if collapsed.contains(&kind) {
+                display.truncate(header_ix + 1);
+            }
         }
+        if !snoozed_order.is_empty() {
+            display.push(LayoutItem::Header {
+                kind: SectionKind::Snoozed,
+                label: "Snoozed".into(),
+                count: Some(snoozed_order.len()),
+                detail: None,
+                members: snoozed_order.clone(),
+            });
+            if !collapsed.contains(&SectionKind::Snoozed) {
+                display.extend(snoozed_order.into_iter().map(LayoutItem::Row));
+            }
+        }
+        display
     }
-    if !snoozed_order.is_empty() {
-        display.push(LayoutItem::Header {
-            kind: SectionKind::Snoozed,
-            label: "Snoozed".into(),
-            count: Some(snoozed_order.len()),
-            detail: None,
-            members: snoozed_order.clone(),
-        });
-        if !collapsed.contains(&SectionKind::Snoozed) {
-            display.extend(snoozed_order.into_iter().map(LayoutItem::Row));
-        }
-    }
-    display
 }
 
 /// Which section a row sits in: its category, except that an approved PR
@@ -469,14 +508,23 @@ pub fn section_name(kind: SectionKind) -> &'static str {
 /// Which views show a section, for the line under its name in the Settings
 /// order list: one order covers them all, so the list says where each goes.
 pub fn section_views(kind: SectionKind) -> &'static str {
-    match kind {
-        SectionKind::Approved | SectionKind::Category(Category::Action | Category::Await) => {
-            "My PRs, Involving me, All open"
+    RequestNoun::Pull.section_views(kind)
+}
+
+impl RequestNoun {
+    pub fn section_views(self, kind: SectionKind) -> &'static str {
+        match kind {
+            SectionKind::Approved | SectionKind::Category(Category::Action | Category::Await) => {
+                self.choose("My PRs, Involving me, All open", "My MRs, All open")
+            }
+            SectionKind::Category(Category::Todo) => "Review queue, All open",
+            SectionKind::Category(Category::Available) => self.choose(
+                "Review queue, Involving me, All open",
+                "Review queue, All open",
+            ),
+            SectionKind::Category(Category::Done) => "Review queue",
+            _ => "Every view",
         }
-        SectionKind::Category(Category::Todo) => "Review queue, All open",
-        SectionKind::Category(Category::Available) => "Review queue, Involving me, All open",
-        SectionKind::Category(Category::Done) => "Review queue",
-        _ => "Every view",
     }
 }
 
@@ -549,27 +597,40 @@ pub fn section_explanation_for(
     capabilities: crate::provider::Capabilities,
     provider: &str,
 ) -> Option<String> {
-    if !capabilities.reviewer_requests {
-        match kind {
+    RequestNoun::Pull.section_explanation_for(mode, kind, all_repos, capabilities, provider)
+}
+
+impl RequestNoun {
+    pub fn section_explanation_for(
+        self,
+        mode: Mode,
+        kind: SectionKind,
+        all_repos: bool,
+        capabilities: crate::provider::Capabilities,
+        provider: &str,
+    ) -> Option<String> {
+        let noun = self.short();
+        if !capabilities.reviewer_requests {
+            match kind {
             SectionKind::Category(Category::Todo) => return Some("A review-request notification was found; the API cannot confirm a standing assignment. Future-snoozed notifications are absent.".into()),
-            SectionKind::Category(Category::Available) => return Some("Open PRs by other authors with no submitted review in the complete response. Reviewer requests are unavailable.".into()),
+            SectionKind::Category(Category::Available) => return Some(format!("Open {noun}s by other authors with no submitted review in the complete response. Reviewer requests are unavailable.")),
             SectionKind::Approved => return Some("A submitted approval was found. Mergeability and branch rules are unavailable.".into()),
             _ => {}
         }
-    }
-    // The views that hold other people's PRs next to yours.
-    let mixed = mode == Mode::AllOpen || (mode == Mode::Authored && all_repos);
-    Some(match (mode, kind) {
+        }
+        // The views that hold other people's PRs next to yours.
+        let mixed =
+            mode == Mode::AllOpen || (mode == Mode::Authored && all_repos && self == Self::Pull);
+        Some(match (mode, kind) {
         (_, SectionKind::Approved) => format!(
             "Approved by at least one reviewer, with no changes requested and nothing blocking \
-             it. An approved PR that is blocked stays at the top of {}.",
+             it. An approved {noun} that is blocked stays at the top of {}.",
             group_label(mode, Category::Action, all_repos)
         ),
         (Mode::Authored | Mode::AllOpen, SectionKind::Category(Category::Action)) if mixed => {
-            "Something blocks it: a merge conflict, failing CI, requested changes or \
-             unresolved comments, or no reviewer yet on one of yours. Someone else's PR here \
-             is theirs to fix."
-                .into()
+            format!("Something blocks it: a merge conflict, failing CI, requested changes or \
+             unresolved comments, or no reviewer yet on one of yours. Someone else's {noun} here \
+             is theirs to fix.")
         }
         (Mode::Authored, SectionKind::Category(Category::Action)) => {
             "Your move: a merge conflict, failing CI, requested changes or unresolved comments, \
@@ -592,14 +653,12 @@ pub fn section_explanation_for(
                 .into()
         }
         (Mode::Authored | Mode::AllOpen, SectionKind::Category(Category::Available)) => {
-            "Someone else's PR with nothing blocking it, no reviewer requested and no review \
-             yet. Optional: nobody assigned it to you."
-                .into()
+            format!("Someone else's {noun} with nothing blocking it, no reviewer requested and no review \
+             yet. Optional: nobody assigned it to you.")
         }
         (Mode::Review, SectionKind::Category(Category::Available)) => {
-            "Someone else's PR with no reviewer requested and no review from you. Optional: \
-             nobody assigned it to you."
-                .into()
+            format!("Someone else's {noun} with no reviewer requested and no review from you. Optional: \
+             nobody assigned it to you.")
         }
         (Mode::Review, SectionKind::Category(Category::Done)) => {
             "You already reviewed it. The Note says when new commits came in since.".into()
@@ -614,6 +673,7 @@ pub fn section_explanation_for(
         }
         _ => return None,
     })
+    }
 }
 
 /// Every section a person can collapse: the ones they can order, and Snoozed.

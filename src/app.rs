@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::state::QueueKey;
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use chrono::{Duration as ChronoDuration, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, FocusHandle,
@@ -26,21 +26,18 @@ use gpui_component::{
 };
 use prmarmot_core::board::{BoardRow, BoardScope, Mode};
 use prmarmot_core::layout::{SectionKind, SectionOrder, Sort, COLLAPSIBLE_SECTIONS};
+use prmarmot_core::provider::RequestNoun;
 use prmarmot_core::search::{
     local_only_terms, query_board, BoardQuery, QuickCounts, RemoteFilter, Search,
 };
-use prmarmot_core::status::{
-    all_open_local_filter_notice, all_open_needs_repository, all_open_no_match_text,
-    no_loaded_match_text, unavailable_filter_text,
-};
+use prmarmot_core::status::unavailable_filter_text;
 use prmarmot_local::config::{collapse_view, DetailsPosition, DEFAULT_COLLAPSED};
 
 use crate::design::type_size;
 use crate::state::{AppState, SetupStatus};
 use crate::table::{
-    changed_marker_tooltip, columns_for, label_chip, take_filter_chips, with_filter,
-    BoardTableDelegate, ClickIntent, FilterChip, Qualifier, RowAttention, StaleRule,
-    TableWidthClass,
+    columns_for, label_chip, take_filter_chips, with_filter, BoardTableDelegate, ClickIntent,
+    FilterChip, Qualifier, RowAttention, StaleRule, TableWidthClass,
 };
 use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
@@ -76,10 +73,10 @@ gpui::actions!(
 
 const ALL_REPOS_LABEL: &str = "All repositories";
 
-fn search_placeholder(mode: Mode) -> &'static str {
+fn search_placeholder(mode: Mode, noun: RequestNoun) -> &'static str {
     match mode {
-        Mode::AllOpen => "Filter open PRs…",
-        Mode::Authored | Mode::Review => "Filter loaded PRs…",
+        Mode::AllOpen => noun.choose("Filter open PRs…", "Filter open MRs…"),
+        Mode::Authored | Mode::Review => noun.choose("Filter loaded PRs…", "Filter loaded MRs…"),
     }
 }
 /// Chips (`label:`, `author:`, `repo:`, `is:`) the search box holds at most.
@@ -340,13 +337,22 @@ impl RootView {
         )]);
         let mode = state.read(cx).mode;
         let all_repos = state.read(cx).scope.is_all();
+        let noun = auth.provider.noun();
         // Size the columns to the window the moment we open, so the first frame
         // is already responsive (no default-width flash).
         let initial_width: f32 = window.viewport_size().width.into();
         let initial_class = TableWidthClass::from_width(initial_width);
-        let table = Self::build_table(mode, all_repos, initial_class, initial_width, window, cx);
+        let table = Self::build_table(
+            mode,
+            all_repos,
+            noun,
+            initial_class,
+            initial_width,
+            window,
+            cx,
+        );
         let repo_select = Self::build_repo_select(&state, launch.repos.clone(), window, cx);
-        let search = Self::build_search(mode, window, cx);
+        let search = Self::build_search(mode, noun, window, cx);
 
         // Theme: apply the configured preference, and while in System mode
         // follow macOS appearance changes live.
@@ -519,6 +525,11 @@ impl RootView {
         this.check_for_updates(cx);
         this.start_update_check_loop(cx);
         this
+    }
+
+    fn noun(&self, cx: &App) -> RequestNoun {
+        // The transport starts as a GitHub placeholder until sign-in resolves.
+        self.onboarding.read(cx).provider().noun()
     }
 
     /// Open the search bar with its text selected, so typing replaces it.
@@ -790,11 +801,11 @@ impl RootView {
         let (shown, counts) = query_board(&state.rows, &query, &marks);
         self.counts = counts;
         let provider = state.transport.display_name();
+        let noun = self.noun(cx);
         self.needs_you_danger = state.rows.iter().any(|row| {
             prmarmot_core::status::row_needs_you(row)
                 && !marks.is_snoozed(&row.id)
-                && prmarmot_core::cells::note_presentation(row).tone
-                    == prmarmot_core::cells::Tone::Danger
+                && noun.note_presentation(row).tone == prmarmot_core::cells::Tone::Danger
         });
         let rows: Vec<BoardRow> = shown.into_iter().cloned().collect();
         let mut attention = RowAttention {
@@ -804,9 +815,10 @@ impl RootView {
         for row in &rows {
             if marks.is_changed(&row.id) {
                 let summary = state.change_summary(&row.id);
-                attention
-                    .changed
-                    .insert(row.id.clone(), changed_marker_tooltip(&summary, provider));
+                attention.changed.insert(
+                    row.id.clone(),
+                    noun.changed_marker_tooltip_for(&summary, provider).into(),
+                );
             }
             if marks.is_watched(&row.id) {
                 attention.watched.insert(row.id.clone());
@@ -817,7 +829,7 @@ impl RootView {
         }
         self.visible_count = rows.len();
         let sort = self.sort_here(state);
-        let empty = prmarmot_core::status::queue_empty_for(
+        let empty = noun.queue_empty_for(
             state.mode,
             state.scope.is_all(),
             state.pagination_can_load_more(),
@@ -841,6 +853,7 @@ impl RootView {
         };
         self.table.update(cx, |table, cx| {
             table.delegate_mut().provider = provider;
+            table.delegate_mut().noun = noun;
             table.delegate_mut().set_stale_after_days(stale.after_days);
             table.delegate_mut().set_sort(sort);
             table
@@ -1132,11 +1145,12 @@ impl RootView {
     /// when GitHub answered all of it for these rows, or when nothing is left
     /// to load.
     fn no_match_text(&self, cx: &App) -> String {
+        let noun = self.noun(cx);
         if let Some(text) = unavailable_filter_text(&self.unavailable_filter_terms(cx)) {
             return text;
         }
         if self.excluded_unknown_conflicts > 0 {
-            return prmarmot_core::status::NO_CONFIRMED_CONFLICT_TEXT.into();
+            return noun.no_confirmed_conflict_text().into();
         }
         let s = self.state.read(cx);
         let exact = s.mode == Mode::AllOpen
@@ -1144,9 +1158,9 @@ impl RootView {
                 || local_only_terms(&self.filter_text, &self.filter_chips, &s.rows_filter)
                     .is_empty());
         if exact {
-            all_open_no_match_text(&self.filter_summary())
+            noun.all_open_no_match_text(&self.filter_summary())
         } else {
-            no_loaded_match_text(&self.filter_summary())
+            noun.no_loaded_match_text(&self.filter_summary())
         }
     }
 
@@ -1298,7 +1312,7 @@ impl RootView {
             return;
         }
         if mode == Mode::AllOpen && self.state.read(cx).scope.is_all() {
-            self.show_feedback(all_open_needs_repository(), cx);
+            self.show_feedback(self.noun(cx).all_open_needs_repository(), cx);
             return;
         }
         let scope = self.state.read(cx).scope.clone();
@@ -1646,7 +1660,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         use crate::table::SelectionAction;
-        use prmarmot_core::status::{selection_done_text_for, SelectionDone, MAX_OPEN_TOGETHER};
+        use prmarmot_core::status::{SelectionDone, MAX_OPEN_TOGETHER};
         let rows = self.table.read(cx).delegate().multi_rows();
         if rows.is_empty() {
             return;
@@ -1689,7 +1703,8 @@ impl RootView {
             }
         };
         self.show_feedback(
-            selection_done_text_for(done, self.state.read(cx).transport.display_name()),
+            self.noun(cx)
+                .selection_done_text_for(done, self.state.read(cx).transport.display_name()),
             cx,
         );
     }
@@ -1779,7 +1794,7 @@ impl RootView {
                 SnoozePick::Cancel,
             ));
         }
-        let title = format!("Snooze {} PRs", rows.len());
+        let title = format!("Snooze {} {}s", rows.len(), self.noun(cx).short());
         self.open_snooze_dialog(title, rows, picks, window, cx);
     }
 
@@ -1856,8 +1871,9 @@ impl RootView {
                 });
                 if count > 1 {
                     self.show_feedback(
-                        prmarmot_core::status::selection_done_text(
+                        self.noun(cx).selection_done_text_for(
                             prmarmot_core::status::SelectionDone::Snoozed(count),
+                            self.state.read(cx).transport.display_name(),
                         ),
                         cx,
                     );
@@ -1998,7 +2014,7 @@ impl RootView {
             "y" if !platform => {
                 if let Some(url) = self.selected_row_url(cx) {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
-                    self.show_feedback("PR URL copied", cx);
+                    self.show_feedback(self.noun(cx).choose("PR URL copied", "MR URL copied"), cx);
                 }
             }
             "w" if !platform && table_focused => self.toggle_watch(cx),
@@ -2015,10 +2031,12 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let view = cx.entity().downgrade();
+        let noun = self.noun(cx);
         crate::notification_help::open_notification_help(
             window,
             cx,
             permission,
+            noun,
             move |permission, _, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.notification_help_shown = false;
@@ -2047,7 +2065,7 @@ impl RootView {
         }
         let what = match copy.format {
             ShareFormat::Urls => "URL",
-            _ => "PR",
+            _ => self.noun(cx).short(),
         };
         let how = match copy.format {
             ShareFormat::List if rich => " as a list",
@@ -2185,7 +2203,7 @@ impl RootView {
             if row.title.chars().count() > 44 {
                 title.push('…');
             }
-            format!("Snooze #{} · {title}", row.number)
+            format!("Snooze {}{} · {title}", self.noun(cx).prefix(), row.number)
         };
         let mut picks: Vec<(String, SnoozePick)> = vec![
             (
@@ -2261,7 +2279,7 @@ impl RootView {
             return;
         }
         let watched = self.state.read(cx).watched_fallback(&pr_id);
-        let (url, feedback) = crate::state::off_board_click(url, watched);
+        let (url, feedback) = crate::state::off_board_click(url, watched, self.noun(cx));
         crate::open::open_web_url(cx, &url);
         self.show_feedback_owned(feedback, cx);
     }
@@ -2291,10 +2309,7 @@ impl RootView {
 // The header sentence, the toggle tooltips and the two duration phrasings
 // live in `prmarmot_core::status`, so the iPad shows the same words.
 use prmarmot_core::status::{
-    agent_toggle_tooltip, approved_toggle_tooltip, changed_toggle_tooltip, header_counts_for,
-    loaded_more_text, needs_you_toggle_tooltip, queue_loading_text,
-    queue_sync_text as core_queue_sync_text, relative, snoozed_toggle_tooltip,
-    stale_toggle_tooltip, BadgeName, HeaderCounts, AGENT_TOGGLE_LABEL, APPROVED_TOGGLE_LABEL,
+    relative, BadgeName, HeaderCounts, AGENT_TOGGLE_LABEL, APPROVED_TOGGLE_LABEL,
     NEEDS_YOU_TOGGLE_LABEL, REFRESH_NOTE, STALE_TOGGLE_LABEL, SYNC_STATUS_NOTE,
 };
 
@@ -2344,6 +2359,7 @@ impl RootView {
     fn build_table(
         mode: Mode,
         all_repos: bool,
+        noun: RequestNoun,
         initial_class: TableWidthClass,
         initial_width: f32,
         window: &mut Window,
@@ -2352,6 +2368,7 @@ impl RootView {
         let view = cx.entity().downgrade();
         cx.new(|cx| {
             let mut delegate = BoardTableDelegate::new(mode, all_repos);
+            delegate.noun = noun;
             let group_view = view.clone();
             let empty_view = view.clone();
             let filter_view = view.clone();
@@ -2451,8 +2468,14 @@ impl RootView {
     }
 
     /// The search box: a finished `label:x` becomes a chip, the rest filters.
-    fn build_search(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder(mode)));
+    fn build_search(
+        mode: Mode,
+        noun: RequestNoun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder(mode, noun)));
         cx.subscribe_in(
             &search,
             window,
@@ -2505,8 +2528,9 @@ impl RootView {
             }
             if this.placeholder_mode != mode {
                 this.placeholder_mode = mode;
+                let noun = this.noun(cx);
                 this.search.update(cx, |input, cx| {
-                    input.set_placeholder(search_placeholder(mode), window, cx)
+                    input.set_placeholder(search_placeholder(mode, noun), window, cx)
                 });
             }
             // Discovery waits for the first board (or for the picker to
@@ -2524,7 +2548,7 @@ impl RootView {
                     .loaded_more
                     .filter(|&(landed, _)| landed == generation)
                 {
-                    this.show_feedback(loaded_more_text(added), cx);
+                    this.show_feedback(this.noun(cx).loaded_more_text(added), cx);
                 }
             }
             cx.notify();
@@ -2643,25 +2667,26 @@ impl Render for RootView {
         // reason it's not showing rows — paused for back-off, a first-fetch
         // error, or still loading — never a stale "Loading…" over an error or
         // a premature "empty" over a fetch in flight (critique #6).
-        let body =
-            {
-                let s = self.state.read(cx);
-                if s.setup != SetupStatus::Ready {
-                    BodyState::Setup(s.setup.clone())
-                } else if s.last_synced.is_some() || s.showing_preview() {
-                    // Early rows of a first load stay up when its rest fails;
-                    // the status line says why.
-                    BodyState::Loaded
-                } else if let Some(paused) = s.pause_text() {
-                    BodyState::Paused(paused)
-                } else if let Some(err) = s.error_text() {
-                    BodyState::Failed(format!("Couldn't load — {err}"))
-                } else {
-                    BodyState::Loading(s.fetch_progress_text().unwrap_or_else(|| {
-                        queue_loading_text(s.mode, s.scope.is_all()).to_string()
-                    }))
-                }
-            };
+        let body = {
+            let s = self.state.read(cx);
+            if s.setup != SetupStatus::Ready {
+                BodyState::Setup(s.setup.clone())
+            } else if s.last_synced.is_some() || s.showing_preview() {
+                // Early rows of a first load stay up when its rest fails;
+                // the status line says why.
+                BodyState::Loaded
+            } else if let Some(paused) = s.pause_text() {
+                BodyState::Paused(paused)
+            } else if let Some(err) = s.error_text() {
+                BodyState::Failed(format!("Couldn't load — {err}"))
+            } else {
+                BodyState::Loading(s.fetch_progress_text().unwrap_or_else(|| {
+                    self.noun(cx)
+                        .queue_loading_text(s.mode, s.scope.is_all())
+                        .to_string()
+                }))
+            }
+        };
         let glacier = crate::skin::glacier(cx);
         if glacier && matches!(body, BodyState::Loaded) {
             self.fit_to_content(window, cx);

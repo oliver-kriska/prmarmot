@@ -9,18 +9,14 @@ use prmarmot_core::board::{
     strip_note_glyphs, Blocker, BoardRow, BoardScope, Category, Ci, Mode, QueueProvenance,
 };
 use prmarmot_core::cells;
-use prmarmot_core::detail::detail_lines;
 use prmarmot_core::github::rate_limit::RateLimitInfo;
 use prmarmot_core::github::states::PrState;
 use prmarmot_core::layout::group_label;
-use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, Sort};
+use prmarmot_core::layout::{LayoutItem, SectionKind, Sort};
 use prmarmot_core::pickup::{wait_label, waiting_secs};
-use prmarmot_core::provider::{Capabilities, GITHUB_NAME};
+use prmarmot_core::provider::{Capabilities, RequestNoun, GITHUB_NAME};
 use prmarmot_core::report::ReportPr;
-use prmarmot_core::status::{
-    all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
-    unavailable_filter_text, unknown_conflict_notice,
-};
+use prmarmot_core::status::{all_open_count, unavailable_filter_text};
 use serde_json::{json, Value};
 
 use crate::term::{clean, display_width, fit, truncate, Paint, Tone};
@@ -33,8 +29,13 @@ pub const BOARD_SCHEMA: &str = "prmarmot-cli/board@1";
 /// The app's switcher label (core's [`prmarmot_core::status::view_title`]):
 /// across all repositories the authored search widens to every open PR
 /// involving you, unless `--authored` keeps it to yours.
-pub fn view_title(mode: Mode, scope: &BoardScope, authored_only: bool) -> &'static str {
-    prmarmot_core::status::view_title(mode, scope.is_all(), authored_only)
+pub fn view_title(
+    noun: RequestNoun,
+    mode: Mode,
+    scope: &BoardScope,
+    authored_only: bool,
+) -> &'static str {
+    noun.view_title(mode, scope.is_all(), authored_only)
 }
 
 pub fn mode_key(mode: Mode) -> &'static str {
@@ -70,7 +71,7 @@ fn empty_message(view: &BoardView) -> String {
         return text;
     }
     if view.excluded_unknown_conflicts > 0 {
-        return prmarmot_core::status::NO_CONFIRMED_CONFLICT_TEXT.into();
+        return view.noun.no_confirmed_conflict_text().into();
     }
     // All open: when GitHub answered the whole filter, or every open PR is
     // loaded, nothing matching is a fact about the repository.
@@ -81,23 +82,27 @@ fn empty_message(view: &BoardView) -> String {
             && !flags
             && (!view.truncated || view.local_only_terms().is_empty())
         {
-            return clean(&all_open_no_match_text(query)).into_owned();
+            return clean(&view.noun.all_open_no_match_text(query)).into_owned();
         }
     }
     if view.filtered_out > 0 {
-        return "No PRs match the filter".into();
+        return view
+            .noun
+            .choose("No PRs match the filter", "No MRs match the filter")
+            .into();
     }
     // `--authored` across all repositories is My PRs, not Involving me.
     let widened = view.all_repos() && !(view.mode == Mode::Authored && view.authored_only);
-    queue_empty_for(
-        view.mode,
-        widened,
-        false,
-        view.capabilities,
-        view.authored_only,
-    )
-    .text
-    .into()
+    view.noun
+        .queue_empty_for(
+            view.mode,
+            widened,
+            false,
+            view.capabilities,
+            view.authored_only,
+        )
+        .text
+        .into()
 }
 
 /// All open and the review queue name each PR's author in their own column;
@@ -300,16 +305,18 @@ fn pr_lines(detail: &PrDetail) -> Vec<String> {
                 tracked_status_text(detail.status),
                 group_label(Mode::Authored, row.category, true)
             ));
-            lines.extend(detail_lines(
-                row,
-                Mode::Authored,
-                detail.generated_at,
-                row.waiting_since
-                    .as_deref()
-                    .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
-                    .map(|since| since.with_timezone(&Local).offset().local_minus_utc())
-                    .unwrap_or(0),
-            ));
+            lines.extend(
+                detail.noun.detail_lines(
+                    row,
+                    Mode::Authored,
+                    detail.generated_at,
+                    row.waiting_since
+                        .as_deref()
+                        .and_then(|since| DateTime::parse_from_rfc3339(since).ok())
+                        .map(|since| since.with_timezone(&Local).offset().local_minus_utc())
+                        .unwrap_or(0),
+                ),
+            );
             let mut marks = Vec::new();
             if detail.marks.watched {
                 marks.push("watched".to_owned());
@@ -341,7 +348,12 @@ fn pr_lines(detail: &PrDetail) -> Vec<String> {
 
 /// `prmarmot-cli pr` on a terminal.
 pub fn pr_text(detail: &PrDetail, paint: Paint) -> String {
-    let reference = format!("{}#{}", clean(&detail.repo), detail.number);
+    let reference = format!(
+        "{}{}{}",
+        clean(&detail.repo),
+        detail.noun.prefix(),
+        detail.number
+    );
     let mut out = match &detail.row {
         Some(row) => format!("{}  {}\n", paint.bold(&reference), clean(&row.title)),
         None => format!("{}\n", paint.bold(&reference)),
@@ -357,14 +369,15 @@ pub fn pr_text(detail: &PrDetail, paint: Paint) -> String {
 
 /// `prmarmot-cli pr` piped, or `--format markdown`.
 pub fn pr_markdown(detail: &PrDetail) -> String {
+    let reference = format!(
+        "{}{}{}",
+        md_cell(&detail.repo),
+        detail.noun.prefix(),
+        detail.number
+    );
     let mut out = match &detail.row {
-        Some(row) => format!(
-            "# {}#{} · {}\n",
-            md_cell(&detail.repo),
-            detail.number,
-            md_cell(&row.title)
-        ),
-        None => format!("# {}#{}\n", md_cell(&detail.repo), detail.number),
+        Some(row) => format!("# {reference} · {}\n", md_cell(&row.title)),
+        None => format!("# {reference}\n"),
     };
     out.push_str(&format!("\n<{}>\n\n", clean(&detail.url)));
     for line in pr_lines(detail) {
@@ -697,7 +710,8 @@ pub fn report_text(view: &ReportView, paint: Paint) -> String {
 /// order. Stable keys; additive changes only within `board@1`.
 pub fn board_json(view: &BoardView) -> Value {
     let mut sections = Vec::new();
-    for item in view.layout(false) {
+    // Machine presentation fields retain their original wording, too.
+    for item in view.layout(false, RequestNoun::Pull) {
         if let LayoutItem::Header {
             kind,
             label,
@@ -709,7 +723,7 @@ pub fn board_json(view: &BoardView) -> Value {
             sections.push(json!({
                 "key": kind.key(),
                 "label": label,
-                "explanation": section_explanation_for(view.mode, kind, view.all_repos(),
+                "explanation": RequestNoun::Pull.section_explanation_for(view.mode, kind, view.all_repos(),
                     view.capabilities, view.provider_name),
                 "count": count,
                 "prs": members
@@ -724,7 +738,7 @@ pub fn board_json(view: &BoardView) -> Value {
         "generated_at": view.generated_at.to_rfc3339(),
         "viewer": view.viewer,
         "mode": mode_key(view.mode),
-        "view": view_title(view.mode, &view.scope, view.authored_only),
+        "view": view_title(RequestNoun::Pull, view.mode, &view.scope, view.authored_only),
         "scope": scope_json(&view.scope),
         "sort": view.sort.key(),
         "count": view.rows.len(),
@@ -755,11 +769,11 @@ pub fn board_json(view: &BoardView) -> Value {
 
 // ---- Shared cell text --------------------------------------------------------
 
-fn pr_ref(row: &BoardRow, all_repos: bool) -> String {
+fn pr_ref(row: &BoardRow, all_repos: bool, noun: RequestNoun) -> String {
     if all_repos {
-        format!("{}#{}", row.repo, row.number)
+        format!("{}{}{}", row.repo, noun.prefix(), row.number)
     } else {
-        format!("#{}", row.number)
+        format!("{}{}", noun.prefix(), row.number)
     }
 }
 
@@ -823,8 +837,8 @@ pub struct Note {
     pub text: String,
 }
 
-pub fn note(row: &BoardRow) -> Note {
-    let presentation = cells::note_presentation(row);
+pub fn note(row: &BoardRow, noun: RequestNoun) -> Note {
+    let presentation = noun.note_presentation(row);
     let mut text = presentation.primary;
     if let Some(remedy) = presentation.remedy {
         text.push_str(" — ");
@@ -846,7 +860,7 @@ pub fn note(row: &BoardRow) -> Note {
 /// warns) and, in the review queue and All open, the size band.
 fn note_for(view: &BoardView, ix: usize) -> Note {
     let row = &view.rows[ix];
-    let mut note = note(row);
+    let mut note = note(row, view.noun);
     if let Some(secs) = waiting_secs(row, view.generated_at) {
         note.text
             .push_str(&format!(" · waiting {}", wait_label(secs)));
@@ -885,8 +899,9 @@ fn status_line(view: &BoardView) -> String {
         }
         Some(found) => parts.push(found),
         None => parts.push(format!(
-            "{} PR{}",
+            "{} {}{}",
             view.rows.len(),
+            view.noun.short(),
             if view.rows.len() == 1 { "" } else { "s" }
         )),
     }
@@ -931,7 +946,10 @@ fn filter_line(view: &BoardView) -> Option<String> {
 fn footer_lines(view: &BoardView) -> Vec<String> {
     let mut lines = Vec::new();
     let unavailable = unavailable_terms(view);
-    lines.extend(unknown_conflict_notice(view.excluded_unknown_conflicts));
+    lines.extend(
+        view.noun
+            .unknown_conflict_notice(view.excluded_unknown_conflicts),
+    );
     if !view.rows.is_empty() {
         lines.extend(unavailable_filter_text(&unavailable));
     }
@@ -949,7 +967,7 @@ fn footer_lines(view: &BoardView) -> Vec<String> {
     }
     // The footer already says how to load more, so the notice doesn't.
     if view.mode == Mode::AllOpen && unavailable.is_empty() {
-        lines.extend(all_open_local_filter_notice(
+        lines.extend(view.noun.all_open_local_filter_notice(
             &view.local_only_terms(),
             view.loaded(),
             view.total,
@@ -1013,14 +1031,15 @@ fn md_attention(marks: &Marks) -> String {
 pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
     let mut out = format!(
         "# {} · {}\n\n{}\n",
-        view_title(view.mode, &view.scope, view.authored_only),
+        view_title(view.noun, view.mode, &view.scope, view.authored_only),
         scope_label(&view.scope),
         status_line(view)
     );
     if let Some(filter) = filter_line(view) {
         out.push_str(&format!("\n{filter}\n"));
     }
-    let items = view.layout(show_snoozed);
+    let items = view.layout(show_snoozed, view.noun);
+    let qualify_references = view.qualify_references(view.noun);
     if view.rows.is_empty() {
         out.push_str(&format!("\n_{}_\n", clean(&empty_message(view))));
     }
@@ -1034,7 +1053,8 @@ pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
                 ..
             } if !show_snoozed => {
                 out.push_str(&format!(
-                    "\n_{count} snoozed PR{} hidden — pass `--snoozed` to include {}._\n",
+                    "\n_{count} snoozed {}{} hidden — pass `--snoozed` to include {}._\n",
+                    view.noun.short(),
                     if *count == 1 { "" } else { "s" },
                     if *count == 1 { "it" } else { "them" }
                 ));
@@ -1046,11 +1066,15 @@ pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
                 ..
             } => {
                 out.push_str(&format!("\n## {} ({count})\n\n", clean(label)));
-                out.push_str(if author_mode {
-                    "| PR | Title | Author | CI | Note |\n| --- | --- | --- | --- | --- |\n"
+                let middle = if author_mode {
+                    "Author | CI"
                 } else {
-                    "| PR | Title | CI | Review | Note |\n| --- | --- | --- | --- | --- |\n"
-                });
+                    "CI | Review"
+                };
+                out.push_str(&format!(
+                    "| {} | Title | {middle} | Note |\n| --- | --- | --- | --- | --- |\n",
+                    view.noun.short(),
+                ));
                 table_open = true;
             }
             // A stack or branch tree's sub-header: one row of the open
@@ -1088,7 +1112,7 @@ pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
                 };
                 out.push_str(&format!(
                     "| [{}]({}) | {} | {} | {} |\n",
-                    md_cell(&pr_ref(row, view.all_repos())),
+                    md_cell(&pr_ref(row, qualify_references, view.noun)),
                     clean(&row.url),
                     md_cell(&title),
                     middle,
@@ -1124,13 +1148,14 @@ struct Widths {
 /// way first, then Title down to about a third, and the Note last.
 fn widths(view: &BoardView, items: &[LayoutItem], total: usize) -> Widths {
     let author_mode = author_column(view.mode);
+    let qualify_references = view.qualify_references(view.noun);
     let (mut pr, mut title_need, mut middle_need, mut note_need) = (4, 12, 8, 12);
     for (pos, item) in items.iter().enumerate() {
         let LayoutItem::Row(ix) = item else {
             continue;
         };
         let row = &view.rows[*ix];
-        pr = pr.max(display_width(&pr_ref(row, view.all_repos())));
+        pr = pr.max(display_width(&pr_ref(row, qualify_references, view.noun)));
         title_need = title_need.max(display_width(&title_text(
             row,
             stack_branch(view, items, pos),
@@ -1170,9 +1195,9 @@ fn widths(view: &BoardView, items: &[LayoutItem], total: usize) -> Widths {
 
 /// A PR reference cut to `width` without losing its number: the repository
 /// name gives way ("acme/very-long-na…#12").
-fn fit_pr_ref(row: &BoardRow, all_repos: bool, width: usize) -> String {
-    let full = pr_ref(row, all_repos);
-    let number = format!("#{}", row.number);
+fn fit_pr_ref(row: &BoardRow, all_repos: bool, width: usize, noun: RequestNoun) -> String {
+    let full = pr_ref(row, all_repos, noun);
+    let number = format!("{}{}", noun.prefix(), row.number);
     let room = width.saturating_sub(display_width(&number));
     if display_width(&full) <= width || !all_repos || room < 2 {
         return fit(&full, width);
@@ -1191,7 +1216,12 @@ pub fn table(view: &BoardView, width: usize, paint: Paint, show_snoozed: bool) -
     let mut out = String::new();
     out.push_str(&format!(
         "{} {}\n",
-        paint.bold(view_title(view.mode, &view.scope, view.authored_only)),
+        paint.bold(view_title(
+            view.noun,
+            view.mode,
+            &view.scope,
+            view.authored_only
+        )),
         paint.tone(Tone::Muted, &format!("· {}", status_line(view)))
     ));
     if let Some(filter) = filter_line(view) {
@@ -1204,7 +1234,8 @@ pub fn table(view: &BoardView, width: usize, paint: Paint, show_snoozed: bool) -
         ));
     }
     let author_mode = author_column(view.mode);
-    let items = view.layout(show_snoozed);
+    let items = view.layout(show_snoozed, view.noun);
+    let qualify_references = view.qualify_references(view.noun);
     let w = widths(view, &items, width);
     for (pos, item) in items.iter().enumerate() {
         match item {
@@ -1252,7 +1283,7 @@ pub fn table(view: &BoardView, width: usize, paint: Paint, show_snoozed: bool) -
                     (false, true) => format!("{} ", paint.tone(Tone::Muted, "◎")),
                     (false, false) => "  ".into(),
                 };
-                let pr = fit_pr_ref(row, view.all_repos(), w.pr);
+                let pr = fit_pr_ref(row, qualify_references, w.pr, view.noun);
                 let title = fit(&title_text(row, stack_branch(view, &items, pos)), w.title);
                 let (ci_word, ci_tone) = ci_cell(row.ci);
                 let ci = format!(
@@ -1358,6 +1389,11 @@ mod tests {
             let board = crate::view::build(
                 fetch_of(vec![draft]),
                 name,
+                if name == "GitLab" {
+                    RequestNoun::Merge
+                } else {
+                    RequestNoun::Pull
+                },
                 &attention,
                 Mode::Authored,
                 BoardScope::Repository("acme/widgets".into()),
@@ -1433,6 +1469,40 @@ mod tests {
             Filters::default(),
             Utc.with_ymd_and_hms(2026, 9, 15, 6, 41, 0).unwrap(),
         )
+    }
+
+    #[test]
+    fn gitlab_board_uses_mr_prose_without_changing_json_or_titles() {
+        let mut view = sample_view(Mode::Authored);
+        view.provider_name = "GitLab";
+        view.rows[0].title = "Keep PR #8 in title".into();
+        let legacy_json = board_json(&view);
+
+        view.noun = RequestNoun::Merge;
+        let md = markdown(&view, false);
+        assert!(md.starts_with("# My MRs · acme/widgets\n"), "{md}");
+        assert!(md.contains("| MR | Title | CI | Review | Note |"), "{md}");
+        assert!(
+            md.contains("| [!10](https://github.com/acme/widgets/pull/10) | Keep PR #8 in title |"),
+            "{md}"
+        );
+        assert!(md.contains("1 snoozed MR hidden"), "{md}");
+        assert_eq!(board_json(&view), legacy_json);
+
+        view.scope = BoardScope::Repository("group:acme".into());
+        assert!(markdown(&view, false).contains("[acme/widgets!10]"));
+
+        view.scope = BoardScope::AllRepositories;
+        view.authored_only = true;
+        let text = table(&view, 160, Paint::new(false), false);
+        assert!(
+            text.starts_with("My MRs · all repositories · 5 MRs ·"),
+            "{text}"
+        );
+        assert!(
+            text.contains("acme/widgets!10  Keep PR #8 in title"),
+            "{text}"
+        );
     }
 
     /// All open for acme/widgets: a review asked of you (by bob), someone
@@ -1793,6 +1863,7 @@ mod tests {
         crate::view::pr_detail(
             fetched,
             GITHUB_NAME,
+            RequestNoun::Pull,
             "acme/widgets",
             10,
             "https://github.com/acme/widgets/pull/10".into(),
@@ -1801,6 +1872,30 @@ mod tests {
             prmarmot_core::pickup::DEFAULT_STALE_AFTER_DAYS,
             Utc.with_ymd_and_hms(2026, 9, 11, 12, 0, 0).unwrap(),
         )
+    }
+
+    #[test]
+    fn gitlab_pr_uses_mr_references_in_both_formats_but_not_json() {
+        let mut row = row(10, Category::Action);
+        row.title = "Keep PR #5 as written".into();
+        row.base_pr = Some(5);
+        let mut detail = pr_detail_of(TrackedPrStatus::Open, Some(row));
+        let legacy_json = pr_document_json(&detail);
+        detail.noun = RequestNoun::Merge;
+
+        let text = pr_text(&detail, Paint::new(false));
+        assert!(
+            text.starts_with("acme/widgets!10  Keep PR #5 as written\n"),
+            "{text}"
+        );
+        assert!(text.contains("Based on !5"), "{text}");
+        let md = pr_markdown(&detail);
+        assert!(
+            md.starts_with("# acme/widgets!10 · Keep PR #5 as written\n"),
+            "{md}"
+        );
+        assert!(md.contains("- Based on !5"), "{md}");
+        assert_eq!(pr_document_json(&detail), legacy_json);
     }
 
     #[test]
@@ -2246,8 +2341,14 @@ mod tests {
         for line in table(&view, 90, Paint::new(false), false).lines() {
             assert!(display_width(line) <= 90, "too wide: {line:?}");
         }
-        assert_eq!(fit_pr_ref(&long, true, 20), "oliver-kriska/hea…#7");
-        assert_eq!(display_width(&fit_pr_ref(&long, true, 20)), 20);
+        assert_eq!(
+            fit_pr_ref(&long, true, 20, RequestNoun::Pull),
+            "oliver-kriska/hea…#7"
+        );
+        assert_eq!(
+            fit_pr_ref(&long, true, 20, RequestNoun::Merge),
+            "oliver-kriska/hea…!7"
+        );
     }
 
     #[test]
@@ -2324,7 +2425,7 @@ mod tests {
             Utc::now(),
         );
         let order = |view: &BoardView| -> Vec<u64> {
-            view.layout(false)
+            view.layout(false, view.noun)
                 .iter()
                 .filter_map(|item| match item {
                     LayoutItem::Row(ix) => Some(view.rows[*ix].number),
@@ -2371,7 +2472,7 @@ mod tests {
         assert_eq!(note_for(&view, 0).text, "needs your review · Large");
         assert_eq!(note_for(&view, 2).text, "needs your review · Small");
         let order = |view: &BoardView| -> Vec<u64> {
-            view.layout(false)
+            view.layout(false, view.noun)
                 .iter()
                 .filter_map(|item| match item {
                     LayoutItem::Row(ix) => Some(view.rows[*ix].number),
@@ -2414,10 +2515,11 @@ mod tests {
     fn view_titles_match_the_apps_switcher() {
         let repo = BoardScope::Repository("acme/widgets".into());
         let all = BoardScope::AllRepositories;
-        assert_eq!(view_title(Mode::Authored, &repo, false), "My PRs");
-        assert_eq!(view_title(Mode::Authored, &all, false), "Involving me");
-        assert_eq!(view_title(Mode::Authored, &all, true), "My PRs");
-        assert_eq!(view_title(Mode::Review, &all, false), "Review queue");
+        let title = |mode, scope, authored| view_title(RequestNoun::Pull, mode, scope, authored);
+        assert_eq!(title(Mode::Authored, &repo, false), "My PRs");
+        assert_eq!(title(Mode::Authored, &all, false), "Involving me");
+        assert_eq!(title(Mode::Authored, &all, true), "My PRs");
+        assert_eq!(title(Mode::Review, &all, false), "Review queue");
     }
 
     #[test]
@@ -2429,19 +2531,22 @@ mod tests {
             },
             Blocker::MergeConflict,
         ];
-        let n = note(&pr);
+        let n = note(&pr, RequestNoun::Pull);
         assert_eq!(n.tone, Tone::Danger);
         assert_eq!(n.text, "merge conflict — rebase · reviewers missing");
         pr.blockers = vec![Blocker::NoReviewers {
             suggested: vec!["ann".into(), "ben".into()],
         }];
-        let n = note(&pr);
+        let n = note(&pr, RequestNoun::Pull);
         assert_eq!(n.tone, Tone::Warning);
         assert_eq!(n.text, "assign ann + ben");
         let mut review = row(2, Category::Todo);
         review.conflict = true;
-        assert_eq!(note(&review).tone, Tone::Danger);
-        assert_eq!(note(&row(3, Category::Draft)).tone, Tone::Muted);
+        assert_eq!(note(&review, RequestNoun::Pull).tone, Tone::Danger);
+        assert_eq!(
+            note(&row(3, Category::Draft), RequestNoun::Pull).tone,
+            Tone::Muted
+        );
     }
 
     #[test]
@@ -2450,9 +2555,12 @@ mod tests {
         pr.unresolved = 2;
         pr.unresolved_capped = true;
         pr.blockers = vec![Blocker::UnresolvedComments(2)];
-        assert_eq!(note(&pr).text, "resolve 2+ comments");
+        assert_eq!(note(&pr, RequestNoun::Pull).text, "resolve 2+ comments");
         pr.blockers = vec![Blocker::CiFailing, Blocker::UnresolvedComments(2)];
-        assert_eq!(note(&pr).text, "CI failing · 2+ unresolved");
+        assert_eq!(
+            note(&pr, RequestNoun::Pull).text,
+            "CI failing · 2+ unresolved"
+        );
         let json = pr_json(&pr, &Marks::default());
         assert_eq!(json["unresolved_threads"], 2);
         assert_eq!(json["unresolved_threads_capped"], true);

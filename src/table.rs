@@ -25,14 +25,12 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, ActiveTheme, Sizable};
 use prmarmot_core::board::{BoardRow, Ci, Mode};
 use prmarmot_core::cells::{
-    common_labels, label_order, note_presentation, review_cell, NotePresentation, ReviewCell, Tone,
+    common_labels, label_order, review_cell, NotePresentation, ReviewCell, Tone,
 };
-use prmarmot_core::layout::{
-    layout_collapsible, section_explanation_for, section_summary, LayoutItem, SectionKind,
-    SectionOrder, Sort,
-};
+use prmarmot_core::layout::{section_summary, LayoutItem, SectionKind, SectionOrder, Sort};
 use prmarmot_core::pickup::{is_stale, wait_label, waiting_secs, DEFAULT_STALE_AFTER_DAYS};
-use prmarmot_core::share::{share_group, ShareFormat, SharePayload};
+use prmarmot_core::provider::RequestNoun;
+use prmarmot_core::share::{ShareFormat, SharePayload};
 use prmarmot_core::size::ChangeSize;
 use prmarmot_core::status::EmptyAction;
 use std::cell::{Cell, RefCell};
@@ -713,8 +711,12 @@ pub enum RowAction {
     CancelSnooze,
 }
 
-pub fn row_copy_items(row: &BoardRow, mode: Mode) -> Vec<(&'static str, String)> {
-    prmarmot_core::detail::copy_items(row, mode, Utc::now(), waiting_offset_secs(row))
+pub fn row_copy_items(
+    row: &BoardRow,
+    mode: Mode,
+    noun: RequestNoun,
+) -> Vec<(&'static str, String)> {
+    noun.copy_items(row, mode, Utc::now(), waiting_offset_secs(row))
 }
 
 /// A row's action, by PR id: the row is looked up when it runs, so a frame
@@ -803,6 +805,7 @@ pub struct RowAttention {
 
 pub struct BoardTableDelegate {
     pub provider: &'static str,
+    pub noun: RequestNoun,
     rows: Vec<BoardRow>,
     display: Vec<DisplayRow>,
     /// Bumped with every `rebuild_display`; see `display_version`.
@@ -867,6 +870,7 @@ impl BoardTableDelegate {
         );
         Self {
             provider: prmarmot_core::provider::GITHUB_NAME,
+            noun: RequestNoun::Pull,
             rows: Vec::new(),
             display: Vec::new(),
             display_version: 0,
@@ -1123,8 +1127,8 @@ impl BoardTableDelegate {
         Some(GroupCopy {
             format,
             count: rows.len(),
-            payload: share_group(
-                prmarmot_core::share::SELECTION_TITLE,
+            payload: self.noun.share_group(
+                self.noun.choose("Pull requests", "Merge requests"),
                 &rows,
                 self.mode,
                 format,
@@ -1140,6 +1144,16 @@ impl BoardTableDelegate {
         };
         let rows = self.multi_rows();
         let n = rows.len();
+        let request = self.noun.short();
+        let count = |n| {
+            // Keep the existing Pull menu text, including its plurals.
+            let suffix = if self.noun == RequestNoun::Merge && n == 1 {
+                ""
+            } else {
+                "s"
+            };
+            format!("{n} {request}{suffix}")
+        };
         let unwatched = rows
             .iter()
             .filter(|row| !self.watched.contains(&row.id))
@@ -1155,7 +1169,7 @@ impl BoardTableDelegate {
                 self.provider
             )
         } else {
-            format!("Open {n} PRs on {}", self.provider)
+            format!("Open {n} {request}s on {}", self.provider)
         };
         let mut items: Vec<(String, SelectionAction)> = vec![(open, SelectionAction::Open)];
         items.extend(
@@ -1164,18 +1178,21 @@ impl BoardTableDelegate {
                 .map(|(label, format)| (format!("{label} ({n})"), SelectionAction::Copy(format))),
         );
         if unwatched > 0 {
-            items.push((format!("Watch {unwatched} PRs"), SelectionAction::Watch));
+            items.push((
+                format!("Watch {}", count(unwatched)),
+                SelectionAction::Watch,
+            ));
         }
         if unwatched < n {
             items.push((
-                format!("Unwatch {} PRs", n - unwatched),
+                format!("Unwatch {}", count(n - unwatched)),
                 SelectionAction::Unwatch,
             ));
         }
-        items.push((format!("Snooze {n} PRs…"), SelectionAction::Snooze));
+        items.push((format!("Snooze {n} {request}s…"), SelectionAction::Snooze));
         if snoozed > 0 {
             items.push((
-                format!("Cancel snooze for {snoozed} PRs"),
+                format!("Cancel snooze for {}", count(snoozed)),
                 SelectionAction::CancelSnooze,
             ));
         }
@@ -1203,63 +1220,66 @@ impl BoardTableDelegate {
             .and_then(|ix| self.row(ix))
             .map(|row| row.url.clone());
         let now = Utc::now();
+        let noun = self.noun;
         self.common_labels = if self.mode == Mode::AllOpen {
             common_labels(&self.rows)
         } else {
             Vec::new()
         };
-        self.display = layout_collapsible(
-            &self.rows,
-            self.mode,
-            self.all_repos,
-            &self.snoozed,
-            &self.collapsed,
-            self.sort,
-            &self.sections,
-        )
-        .into_iter()
-        .map(|item| match item {
-            LayoutItem::Row(ix) => DisplayRow::Pr(ix),
-            LayoutItem::Header {
-                kind,
-                label,
-                count,
-                detail,
-                members,
-            } => {
-                let collapsed = count.is_some() && self.collapsed.contains(&kind);
-                DisplayRow::Header {
+        self.display = noun
+            .layout_collapsible(
+                &self.rows,
+                self.mode,
+                self.all_repos,
+                &self.snoozed,
+                &self.collapsed,
+                self.sort,
+                &self.sections,
+            )
+            .into_iter()
+            .map(|item| match item {
+                LayoutItem::Row(ix) => DisplayRow::Pr(ix),
+                LayoutItem::Header {
                     kind,
-                    collapsed,
                     label,
                     count,
-                    explanation: section_explanation_for(
-                        self.mode,
-                        kind,
-                        self.all_repos,
-                        self.rows
-                            .first()
-                            .map(|row| row.capabilities)
-                            .unwrap_or_default(),
-                        self.provider,
-                    )
-                    .map(Into::into),
-                    // Collapsed, a section says what it holds instead.
-                    detail: if collapsed {
-                        section_summary(
-                            self.mode,
-                            kind,
-                            members.iter().filter_map(|&ix| self.rows.get(ix)),
-                            now,
-                        )
-                    } else {
-                        detail
-                    },
+                    detail,
                     members,
+                } => {
+                    let collapsed = count.is_some() && self.collapsed.contains(&kind);
+                    DisplayRow::Header {
+                        kind,
+                        collapsed,
+                        label,
+                        count,
+                        explanation: noun
+                            .section_explanation_for(
+                                self.mode,
+                                kind,
+                                self.all_repos,
+                                self.rows
+                                    .first()
+                                    .map(|row| row.capabilities)
+                                    .unwrap_or_default(),
+                                self.provider,
+                            )
+                            .map(Into::into),
+                        // Collapsed, a section says what it holds instead.
+                        detail: if collapsed {
+                            section_summary(
+                                self.mode,
+                                kind,
+                                members.iter().filter_map(|&ix| self.rows.get(ix)),
+                                now,
+                            )
+                        } else {
+                            detail
+                        },
+                        members,
+                    }
                 }
-            }
-        })
-        .collect();
+            })
+            .collect();
         self.caret = caret_url.and_then(|url| self.display_index_of_url(&url));
     }
 
@@ -1408,7 +1428,7 @@ impl BoardTableDelegate {
         Some(GroupCopy {
             format,
             count: rows.len(),
-            payload: share_group(label, &rows, self.mode, format),
+            payload: self.noun.share_group(label, &rows, self.mode, format),
         })
     }
 }
@@ -1477,12 +1497,6 @@ impl BoardTableDelegate {
             )
             .into_any_element()
     }
-}
-
-/// Tooltip for the blue changed marker: why it is shown, what changed, and
-/// how to clear it.
-pub fn changed_marker_tooltip(changes: &[String], provider: &str) -> SharedString {
-    prmarmot_core::status::changed_marker_tooltip_for(changes, provider).into()
 }
 
 /// The theme colour for one of core's tones. Core decides *which* tone a cell
@@ -1568,6 +1582,7 @@ impl BoardTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> AnyElement {
         let row = &self.rows[at];
+        let noun = self.noun;
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         // Draft rows dim their text — inactive, not merely different.
@@ -1581,7 +1596,7 @@ impl BoardTableDelegate {
             .cursor_pointer()
             .text_color(if dim { muted } else { theme.link })
             .hover(|this| this.underline())
-            .child(format!("#{}", row.number))
+            .child(format!("{}{}", self.noun.prefix(), row.number))
             // Stop the click bubbling to the row (which would also open
             // the PR / start a double-click) and open only on a single
             // click — the gpui-component `Link` pattern (critique #3).
@@ -1647,9 +1662,9 @@ impl BoardTableDelegate {
                     .text_color(ink)
                     .hover(|style| style.bg(theme.muted).text_color(theme.foreground))
                     .aria_label(if watched {
-                        format!("Unwatch #{}", row.number)
+                        format!("Unwatch {}{}", self.noun.prefix(), row.number)
                     } else {
-                        format!("Watch #{}", row.number)
+                        format!("Watch {}{}", self.noun.prefix(), row.number)
                     })
                     .child(
                         gpui::svg()
@@ -1659,9 +1674,9 @@ impl BoardTableDelegate {
                     )
                     .tooltip(move |window, cx| {
                         Tooltip::new(if watched {
-                            "Unwatch PR · w"
+                            noun.choose("Unwatch PR · w", "Unwatch MR · w")
                         } else {
-                            "Watch PR · w"
+                            noun.choose("Watch PR · w", "Watch MR · w")
                         })
                         .build(window, cx)
                     })
@@ -2051,7 +2066,7 @@ impl BoardTableDelegate {
         };
         let stack_prefix = row.stack.as_ref().map(|s| {
             full.push('\n');
-            full.push_str(&prmarmot_core::cells::stack_hover_for(s, self.provider));
+            full.push_str(&self.noun.stack_hover_for(s, self.provider));
             prmarmot_core::cells::stack_prefix(s, self.stack_ends_at(row_ix))
         });
         // Glacier sets the title a step bolder, and measures it so.
@@ -2298,7 +2313,7 @@ impl BoardTableDelegate {
             remedy,
             context,
             mut tooltip,
-        } = note_presentation(row);
+        } = self.noun.note_presentation(row);
         // How long it has waited for a reviewer trails the Note and,
         // like the primary, never elides; a stale wait is amber.
         let now = Utc::now();
@@ -2351,7 +2366,7 @@ impl BoardTableDelegate {
         let row = self.row(row_ix)?;
         let text = match self.kinds.get(col_ix).copied().flatten()? {
             ColumnKind::Pr => {
-                let mut parts = vec![format!("#{}", row.number)];
+                let mut parts = vec![format!("{}{}", self.noun.prefix(), row.number)];
                 parts.extend(self.changed.get(&row.id).map(|tip| tip.to_string()));
                 if self.watched.contains(&row.id) {
                     parts.push("watched".into());
@@ -2367,7 +2382,7 @@ impl BoardTableDelegate {
                 };
                 if let Some(stack) = &row.stack {
                     text.push_str(", ");
-                    text.push_str(&prmarmot_core::cells::stack_hover_for(stack, self.provider));
+                    text.push_str(&self.noun.stack_hover_for(stack, self.provider));
                 }
                 text
             }
@@ -2452,7 +2467,11 @@ impl BoardTableDelegate {
             let primary_w = cache.width(window, plain_face, &parts.primary);
             // The phrase Note never gives up (`note_floor_phrase`); a calm
             // note's whole sentence can be as wide as a title.
-            let head_w = cache.width(window, plain_face, note_floor_phrase(&parts.primary));
+            let head_w = cache.width(
+                window,
+                plain_face,
+                note_floor_phrase(&parts.primary, self.noun),
+            );
             let tail_w = cache.width(window, plain_face, &parts.tail);
             let wait_w = match &parts.wait {
                 Some((label, _)) => cache.width(window, plain_face, label),
@@ -2497,11 +2516,11 @@ fn title_claim(widths: &mut [f32]) -> f32 {
 /// (the words before the first " · ") and, when that head is an owner
 /// prefix ("X's PR"), the first action phrase after it too, so a note still
 /// says "josefrichter's PR · merge conflict" and not just whose PR it is.
-fn note_floor_phrase(primary: &str) -> &str {
+fn note_floor_phrase(primary: &str, noun: RequestNoun) -> &str {
     let mut segments = primary.split(" · ");
     let head = segments.next().unwrap_or_default();
     match segments.next() {
-        Some(action) if head.ends_with("'s PR") => {
+        Some(action) if head.ends_with(noun.choose("'s PR", "'s MR")) => {
             &primary[..head.len() + " · ".len() + action.len()]
         }
         _ => head,
@@ -2589,15 +2608,15 @@ impl TableDelegate for BoardTableDelegate {
             ("Show details", RowAction::Details),
         ];
         actions.extend(
-            row_copy_items(&row, self.mode)
+            row_copy_items(&row, self.mode, self.noun)
                 .into_iter()
                 .map(|(label, value)| (label, RowAction::Copy(value))),
         );
         actions.push((
             if self.watched.contains(&row.id) {
-                "Unwatch PR"
+                self.noun.choose("Unwatch PR", "Unwatch MR")
             } else {
-                "Watch PR"
+                self.noun.choose("Watch PR", "Watch MR")
             },
             RowAction::Watch,
         ));
@@ -2632,7 +2651,11 @@ impl TableDelegate for BoardTableDelegate {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        self.columns[col_ix].clone()
+        let mut column = self.columns[col_ix].clone();
+        if self.kinds[col_ix] == Some(ColumnKind::Pr) {
+            column.name = self.noun.short().into();
+        }
+        column
     }
 
     fn render_tr(
@@ -2866,7 +2889,11 @@ impl TableDelegate for BoardTableDelegate {
                 let caret = glacier && self.caret == Some(row_ix);
                 let number = self.rows.get(*ix).map(|row| row.number).unwrap_or(0);
                 tr.group(ROW_GROUP)
-                    .aria_label(format!("Pull request #{number}"))
+                    .aria_label(format!(
+                        "{} {}{number}",
+                        self.noun.choose("Pull request", "Merge request"),
+                        self.noun.prefix()
+                    ))
                     .when(glacier, |row| row.relative())
                     // Built-in striping generates filler rows below the data.
                     // Style real PRs here instead; headers keep their own bands.
@@ -3020,6 +3047,7 @@ mod tests {
     //! fast core-only `make check`.
     use super::*;
     use prmarmot_core::board::{Blocker, Category, ReviewState};
+    use prmarmot_core::cells::note_presentation;
     use prmarmot_core::layout::group_label;
     use prmarmot_core::search::{matches_filter, matches_search};
 
@@ -3043,11 +3071,14 @@ mod tests {
         let mut second = first.clone();
         second.repo = "other/mobile".into();
         second.url = "https://github.com/other/mobile/pull/418".into();
-        let copies = row_copy_items(&second, Mode::Authored);
+        let copies = row_copy_items(&second, Mode::Authored, RequestNoun::Pull);
         assert_eq!(copies[0].1, "https://github.com/other/mobile/pull/418");
         assert_eq!(copies[1].1, "#418");
         assert_eq!(copies[2].1, "other/mobile#418");
-        assert_ne!(row_copy_items(&first, Mode::Authored)[2].1, copies[2].1);
+        assert_ne!(
+            row_copy_items(&first, Mode::Authored, RequestNoun::Pull)[2].1,
+            copies[2].1
+        );
         assert!(copies[4].1.starts_with("other/mobile#418 "));
     }
 
@@ -3351,7 +3382,7 @@ mod tests {
     #[test]
     fn changed_marker_tooltip_says_what_changed_and_how_to_clear() {
         assert_eq!(
-            changed_marker_tooltip(
+            RequestNoun::Pull.changed_marker_tooltip_for(
                 &["New commits".into(), "CI passing → failing".into()],
                 "Pushin"
             ),
@@ -3359,8 +3390,8 @@ mod tests {
              Select the PR to clear."
         );
         assert_eq!(
-            changed_marker_tooltip(&[], "GitLab"),
-            "Changed since you last selected it: Changed on GitLab. Select the PR to clear."
+            RequestNoun::Merge.changed_marker_tooltip_for(&[], "GitLab"),
+            "Changed since you last selected it: Changed on GitLab. Select the MR to clear."
         );
     }
 
@@ -3707,7 +3738,7 @@ mod tests {
                 detail.contains(&format!("Waiting for a reviewer for 3d (since {since})")),
                 "{timestamp}: {detail}"
             );
-            let copied = row_copy_items(&r, Mode::Review)
+            let copied = row_copy_items(&r, Mode::Review, RequestNoun::Pull)
                 .into_iter()
                 .find(|(label, _)| *label == "Copy all details")
                 .unwrap()
@@ -3928,6 +3959,31 @@ mod tests {
         assert_eq!(caret, d.display_index_of_url(&one));
         d.clear_multi();
         assert!(!d.multi_active());
+    }
+
+    #[test]
+    fn gitlab_selection_uses_merge_request_references_without_rewriting_titles() {
+        let mut docket = BoardTableDelegate::new(Mode::Authored, true);
+        docket.noun = RequestNoun::Merge;
+        let mut first = row(7, Category::Await);
+        first.repo = "ns/team/widgets".into();
+        first.title = "Keep PR #42 in the title".into();
+        let mut second = row(12, Category::Await);
+        second.repo = "other/widgets".into();
+        docket.set_rows(vec![first, second]);
+        assert_eq!(docket.cell_text(1, 0).as_deref(), Some("!7"));
+        docket.set_multi(docket.visible_pr_ids());
+        let copy = docket
+            .selection_copy(ShareFormat::List)
+            .unwrap()
+            .payload
+            .plain;
+        assert!(copy.starts_with("Merge requests (2)"), "{copy}");
+        assert!(
+            copy.contains("ns/team/widgets!7 Keep PR #42 in the title"),
+            "{copy}"
+        );
+        assert!(copy.contains("other/widgets!12"), "{copy}");
     }
 
     #[test]
@@ -4165,16 +4221,25 @@ mod tests {
     #[test]
     fn note_floor_keeps_the_owner_s_first_action_phrase() {
         assert_eq!(
-            note_floor_phrase("josefrichter's PR · merge conflict · 6 unresolved comments"),
+            note_floor_phrase(
+                "josefrichter's PR · merge conflict · 6 unresolved comments",
+                RequestNoun::Pull
+            ),
             "josefrichter's PR · merge conflict"
         );
         assert_eq!(
-            note_floor_phrase("oliver-kriska's PR · approved"),
-            "oliver-kriska's PR · approved"
+            note_floor_phrase("oliver-kriska's MR · approved", RequestNoun::Merge),
+            "oliver-kriska's MR · approved"
         );
-        assert_eq!(note_floor_phrase("dependabot's PR"), "dependabot's PR");
-        assert_eq!(note_floor_phrase("CI failing · 2 unresolved"), "CI failing");
-        assert_eq!(note_floor_phrase("approved"), "approved");
+        assert_eq!(
+            note_floor_phrase("dependabot's PR", RequestNoun::Pull),
+            "dependabot's PR"
+        );
+        assert_eq!(
+            note_floor_phrase("CI failing · 2 unresolved", RequestNoun::Pull),
+            "CI failing"
+        );
+        assert_eq!(note_floor_phrase("approved", RequestNoun::Pull), "approved");
     }
 
     #[test]

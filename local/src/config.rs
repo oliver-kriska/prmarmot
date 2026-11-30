@@ -762,6 +762,14 @@ impl ProviderKind {
         }
     }
 
+    pub fn noun(self) -> prmarmot_core::provider::RequestNoun {
+        use prmarmot_core::provider::RequestNoun;
+        match self {
+            Self::Gitlab => RequestNoun::Merge,
+            _ => RequestNoun::Pull,
+        }
+    }
+
     pub fn token_env(self) -> &'static str {
         match self {
             Self::Gitlab => "PRMARMOT_GITLAB_TOKEN",

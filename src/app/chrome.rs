@@ -6,6 +6,7 @@ use super::*;
 impl RootView {
     pub(super) fn render_tools(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
+        let noun = self.noun(cx);
         // The pill and the Snoozed header's chevron are one switch.
         let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
         let sort = self.sort_here(state);
@@ -110,11 +111,14 @@ impl RootView {
                         .child(hinted_label("Search", "/", cx))
                         .accessibility_label("Search")
                         .map(|button| crate::skin::quiet(button, cx))
-                        .tooltip(match (state.mode, cfg!(target_os = "macos")) {
-                            (Mode::AllOpen, true) => "Filter open PRs (/ or ⌘F). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded PRs.",
-                            (Mode::AllOpen, false) => "Filter open PRs (/ or Ctrl F). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded PRs.",
-                            (_, true) => "Filter loaded PRs (/ or ⌘F). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or repository.",
-                            (_, false) => "Filter loaded PRs (/ or Ctrl F). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or repository.",
+                        .tooltip({
+                            let request = noun.short();
+                            let key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" };
+                            if state.mode == Mode::AllOpen {
+                                format!("Filter open {request}s (/ or {key}). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded {request}s.")
+                            } else {
+                                format!("Filter loaded {request}s (/ or {key}). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or repository.")
+                            }
                         })
                         .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
                 )
@@ -154,7 +158,7 @@ impl RootView {
                     Some(cx.theme().link),
                     cx,
                 )
-                .tooltip(changed_toggle_tooltip(
+                .tooltip(noun.changed_toggle_tooltip(
                     self.changed_only,
                     self.counts.changed,
                 ))
@@ -174,7 +178,7 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(stale_toggle_tooltip(
+                .tooltip(noun.stale_toggle_tooltip(
                     stale_on,
                     self.counts.stale,
                     state.config.stale_after_days,
@@ -193,7 +197,7 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(agent_toggle_tooltip(agent_on, self.counts.agent))
+                .tooltip(noun.agent_toggle_tooltip(agent_on, self.counts.agent))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_agent_filter(window, cx);
                 }))
@@ -208,7 +212,7 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(approved_toggle_tooltip(approved_on, self.counts.approved))
+                .tooltip(noun.approved_toggle_tooltip(approved_on, self.counts.approved))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_approved_filter(window, cx);
                 }))
@@ -222,7 +226,7 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(snoozed_toggle_tooltip(snoozed_shown, self.counts.snoozed))
+                .tooltip(noun.snoozed_toggle_tooltip(snoozed_shown, self.counts.snoozed))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_section(SectionKind::Snoozed, cx);
                     this.table.focus_handle(cx).focus(window, cx);
@@ -238,9 +242,9 @@ impl RootView {
                     cx,
                 )
                 .tooltip(if sort == Sort::Updated {
-                    "Listing the most recently updated PRs first in each section. Click to go back to the default order."
+                    format!("Listing the most recently updated {}s first in each section. Click to go back to the default order.", noun.short())
                 } else {
-                    "List the most recently updated PRs first in each section; sections and stacks stay as they are"
+                    format!("List the most recently updated {}s first in each section; sections and stacks stay as they are", noun.short())
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_sort(Sort::Updated, cx);
@@ -357,7 +361,10 @@ impl RootView {
         } else {
             format!("Refresh to check {provider}.")
         };
-        let message = format!("{progress} PRs may have changed or merged.");
+        let message = format!(
+            "{progress} {}s may have changed or merged.",
+            self.noun(cx).short()
+        );
         let theme = cx.theme();
         Some(
             h_flex()
@@ -404,13 +411,14 @@ impl RootView {
 
     pub(super) fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
+        let noun = self.noun(cx);
         let theme = cx.theme();
         // Just the total: the section headers already carry the per-category
         // breakdown, so repeating "N need action · N awaiting…" here is
         // redundant and truncates at narrow widths (design review). This frees
         // titlebar room. "Loaded", not "shown": search, Changed, and a
         // collapsed Snoozed group hide rows; the tools bar says how many.
-        let (counts, counts_tip) = header_counts_for(
+        let (counts, counts_tip) = noun.header_counts_for(
             &HeaderCounts {
                 loaded: state.rows.len(),
                 truncated: state.truncated,
@@ -463,11 +471,11 @@ impl RootView {
             (progress, theme.muted_foreground)
         } else {
             (
-                queue_sync_text(
+                noun.queue_sync_text(
                     state.mode,
                     state.scope.is_all(),
                     state.syncing(),
-                    state.last_synced,
+                    state.last_synced.map(|t| (Local::now() - t).num_seconds()),
                 ),
                 theme.muted_foreground,
             )
@@ -549,6 +557,7 @@ impl RootView {
                             self.counts.needs_you,
                             self.needs_you_only,
                             self.needs_you_danger,
+                            noun,
                             cx,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -589,11 +598,13 @@ impl RootView {
     pub(super) fn first_view_title(&self, all_repos: bool, cx: &Context<Self>) -> &'static str {
         let authored_only =
             self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab;
-        prmarmot_core::status::view_title(Mode::Authored, all_repos, authored_only)
+        self.noun(cx)
+            .view_title(Mode::Authored, all_repos, authored_only)
     }
 
     /// Classic's view switcher: gpui-component's segmented tab bar.
     fn render_view_tabs(&self, mode: Mode, all_repos: bool, cx: &Context<Self>) -> TabBar {
+        let noun = self.noun(cx);
         let selected_mode = match mode {
             Mode::Authored => 0,
             Mode::Review => 1,
@@ -626,8 +637,8 @@ impl RootView {
                     .w(px(104.))
                     .disabled(all_repos)
                     .when(all_repos, |tab| {
-                        tab.tooltip(|window, cx| {
-                            Tooltip::new(all_open_needs_repository()).build(window, cx)
+                        tab.tooltip(move |window, cx| {
+                            Tooltip::new(noun.all_open_needs_repository()).build(window, cx)
                         })
                     })
                     .font_weight(if mode == Mode::AllOpen {
@@ -658,6 +669,7 @@ impl RootView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let noun = self.noun(cx);
         let segment = |id: &'static str, label: SharedString, target: Mode, disabled: bool| {
             let selected = mode == target;
             Button::new(id)
@@ -710,7 +722,7 @@ impl RootView {
             .child(
                 segment("view-all-open", "All open".into(), Mode::AllOpen, all_repos)
                     .when(all_repos, |button| {
-                        button.tooltip(all_open_needs_repository())
+                        button.tooltip(noun.all_open_needs_repository())
                     }),
             )
     }
@@ -949,7 +961,10 @@ impl RootView {
         div().w(px(width)).flex_shrink_0().child(
             Input::new(&self.search)
                 .small()
-                .aria_label("Filter loaded PRs")
+                .aria_label(
+                    self.noun(cx)
+                        .choose("Filter loaded PRs", "Filter loaded MRs"),
+                )
                 .prefix(
                     h_flex()
                         .gap_1p5()
@@ -963,6 +978,7 @@ impl RootView {
     pub(super) fn show_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.table.focus_handle(cx);
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
+        let noun = self.noun(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -971,30 +987,30 @@ impl RootView {
                 .gap_2().text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
             for (label, keys) in [
-                ("Select a PR", "↑ / ↓"),
-                ("Select several PRs", if cfg!(target_os = "macos") { "⇧-click, ⌘-click, ⇧↑ / ⇧↓, ⌘A" } else { "Shift-click, Ctrl-click, Shift ↑ / ↓, Ctrl A" }),
-                ("Open selected PRs", "Enter / o"),
-                ("Copy selected PR URLs", "y"),
-                ("Copy selected PRs as a list (one PR: its group)", "Y"),
-                ("Watch / unwatch selected PRs", "w"),
-                ("Snooze selected PRs", "s"),
+                (noun.choose("Select a PR", "Select an MR"), "↑ / ↓"),
+                (noun.choose("Select several PRs", "Select several MRs"), if cfg!(target_os = "macos") { "⇧-click, ⌘-click, ⇧↑ / ⇧↓, ⌘A" } else { "Shift-click, Ctrl-click, Shift ↑ / ↓, Ctrl A" }),
+                (noun.choose("Open selected PRs", "Open selected MRs"), "Enter / o"),
+                (noun.choose("Copy selected PR URLs", "Copy selected MR URLs"), "y"),
+                (noun.choose("Copy selected PRs as a list (one PR: its group)", "Copy selected MRs as a list (one MR: its group)"), "Y"),
+                (noun.choose("Watch / unwatch selected PRs", "Watch / unwatch selected MRs"), "w"),
+                (noun.choose("Snooze selected PRs", "Snooze selected MRs"), "s"),
                 ("Pick a snooze choice in its dialog", "1 2 3 …"),
                 ("Fold / unfold the selected section", "c"),
                 (views.as_str(), "1 / 2 / 3"),
                 ("Switch queue", "v"),
                 ("Refresh", "r"),
                 (
-                    "Search loaded PRs",
+                    noun.choose("Search loaded PRs", "Search loaded MRs"),
                     if cfg!(target_os = "macos") { "/ or ⌘F" } else { "/ or Ctrl F" },
                 ),
                 ("Search one label, author, or repo", "label: author: repo:"),
-                ("Search PRs waiting too long for a reviewer", "is:stale"),
-                ("Search PRs a coding agent or bot opened, or a person", "is:agent is:human"),
-                ("Search PRs by review state, your own review included", "state:approved"),
-                ("Search PRs by CI state", "ci:fail"),
-                ("Search drafts, or PRs with a merge conflict", "is:draft is:conflict"),
+                (noun.choose("Search PRs waiting too long for a reviewer", "Search MRs waiting too long for a reviewer"), "is:stale"),
+                (noun.choose("Search PRs a coding agent or bot opened, or a person", "Search MRs a coding agent or bot opened, or a person"), "is:agent is:human"),
+                (noun.choose("Search PRs by review state, your own review included", "Search MRs by review state, your own review included"), "state:approved"),
+                (noun.choose("Search PRs by CI state", "Search MRs by CI state"), "ci:fail"),
+                (noun.choose("Search drafts, or PRs with a merge conflict", "Search drafts, or MRs with a merge conflict"), "is:draft is:conflict"),
                 ("Remove the last search filter", "⌫ in empty search"),
-                ("Toggle selected PR details", "Space"),
+                (noun.choose("Toggle selected PR details", "Toggle selected MR details"), "Space"),
                 ("Cycle theme", "t"),
                 ("Settings", if cfg!(target_os = "macos") { "⌘," } else { "Ctrl ," }),
                 ("Close dialog or details", "Esc"),
@@ -1047,7 +1063,12 @@ impl RootView {
                 .child(
                     h_flex()
                         .gap_4()
-                        .child(gpui::img("branding/mascot.png").w(px(58.)).h(px(64.)).flex_shrink_0())
+                        .child(
+                            gpui::img("branding/mascot.png")
+                                .w(px(58.))
+                                .h(px(64.))
+                                .flex_shrink_0(),
+                        )
                         .child(
                             v_flex()
                                 .gap_1()
@@ -1064,20 +1085,29 @@ impl RootView {
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .mt_3()
-                        .text_size(type_size::BODY)
-                        .child(format!("A desktop dashboard for {} pull requests. Free and open source under the MIT licence.", provider.display_name())),
-                )
+                .child(div().mt_3().text_size(type_size::BODY).child(format!(
+                    "A desktop dashboard for {} {}s. Free and open source under the MIT licence.",
+                    provider.display_name(),
+                    provider.noun().long()
+                )))
                 .child(
                     h_flex()
                         .mt_3()
                         .gap_2()
                         .flex_wrap()
                         .child(link("about-website", "Website", crate::WEBSITE_URL, cx))
-                        .child(link("about-source", "Source code", "https://github.com/oliver-kriska/prmarmot", cx))
-                        .child(link("about-notes", "Release notes", crate::RELEASE_NOTES_URL, cx)),
+                        .child(link(
+                            "about-source",
+                            "Source code",
+                            "https://github.com/oliver-kriska/prmarmot",
+                            cx,
+                        ))
+                        .child(link(
+                            "about-notes",
+                            "Release notes",
+                            crate::RELEASE_NOTES_URL,
+                            cx,
+                        )),
                 )
                 .child(
                     h_flex().mt_3().justify_end().child(
@@ -1141,6 +1171,7 @@ pub(super) fn needs_you_control(
     count: usize,
     on: bool,
     danger: bool,
+    noun: RequestNoun,
     cx: &App,
 ) -> gpui::Stateful<Div> {
     let theme = cx.theme();
@@ -1152,7 +1183,7 @@ pub(super) fn needs_you_control(
         n => format!("{n} need you").into(),
     };
     let lit = count > 0;
-    let tip = needs_you_toggle_tooltip(on, count);
+    let tip = noun.needs_you_toggle_tooltip(on, count);
     // A div, not a Button: the framework's button paints its variant's
     // text colour over the content, so the capsule's tone would be lost.
     h_flex()
@@ -1276,19 +1307,4 @@ pub(super) fn view_toggle(
                     )
                 }),
         )
-}
-
-/// [`core_queue_sync_text`] with a local timestamp rather than an elapsed count.
-pub(super) fn queue_sync_text(
-    mode: Mode,
-    all_repos: bool,
-    syncing: bool,
-    last_synced: Option<DateTime<Local>>,
-) -> String {
-    core_queue_sync_text(
-        mode,
-        all_repos,
-        syncing,
-        last_synced.map(|t| (Local::now() - t).num_seconds()),
-    )
 }

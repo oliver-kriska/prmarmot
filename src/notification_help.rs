@@ -9,6 +9,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{div, img, px, App, FontWeight, ParentElement, Styled, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{h_flex, v_flex, ActiveTheme, WindowExt};
+use prmarmot_core::provider::RequestNoun;
 
 use crate::design::type_size;
 use crate::platform::NotificationPermission;
@@ -23,7 +24,7 @@ struct HelpCopy {
     recheck_label: &'static str,
 }
 
-fn help_copy(permission: NotificationPermission) -> HelpCopy {
+fn help_copy(permission: NotificationPermission, _noun: RequestNoun) -> HelpCopy {
     match permission {
         #[cfg(target_os = "macos")]
         NotificationPermission::Allowed => HelpCopy {
@@ -42,8 +43,11 @@ fn help_copy(permission: NotificationPermission) -> HelpCopy {
         },
         #[cfg(target_os = "macos")]
         NotificationPermission::NotDetermined => HelpCopy {
-            status: "Stay informed about your PRs",
-            instructions: "Get updates about watched PRs and PRs that need your attention. Continue to let macOS ask for permission. No test notification will be sent.",
+            status: _noun.choose("Stay informed about your PRs", "Stay informed about your MRs"),
+            instructions: _noun.choose(
+                "Get updates about watched PRs and PRs that need your attention. Continue to let macOS ask for permission. No test notification will be sent.",
+                "Get updates about watched MRs and MRs that need your attention. Continue to let macOS ask for permission. No test notification will be sent.",
+            ),
             recheck_label: "Enable notifications",
         },
         #[cfg(target_os = "macos")]
@@ -76,9 +80,10 @@ pub fn open_notification_help(
     window: &mut Window,
     cx: &mut App,
     permission: NotificationPermission,
+    noun: RequestNoun,
     on_recheck: impl Fn(NotificationPermission, &mut Window, &mut App) + 'static,
 ) {
-    let copy = help_copy(permission);
+    let copy = help_copy(permission, noun);
     let on_recheck = Rc::new(on_recheck);
 
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -154,7 +159,7 @@ mod tests {
 
     #[test]
     fn denied_copy_is_actionable() {
-        let copy = help_copy(NotificationPermission::Denied);
+        let copy = help_copy(NotificationPermission::Denied, RequestNoun::Pull);
         assert!(copy.status.contains("turned off"));
         assert!(
             copy.instructions.contains("notification settings")
@@ -166,8 +171,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn undetermined_permission_asks_before_claiming_success() {
-        let copy = help_copy(NotificationPermission::NotDetermined);
+        let copy = help_copy(NotificationPermission::NotDetermined, RequestNoun::Merge);
         assert_eq!(copy.recheck_label, "Enable notifications");
-        assert!(!copy.status.contains("allowed"));
+        assert_eq!(copy.status, "Stay informed about your MRs");
     }
 }
