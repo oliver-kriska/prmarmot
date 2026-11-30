@@ -140,6 +140,67 @@ Authentication comes from PRMARMOT_TOKEN or a token pasted with `auth login
 --with-token`, else the GitHub CLI login (`gh auth login`), else signing in
 here with `prmarmot-cli auth login`.";
 
+pub fn usage(provider: ProviderKind) -> String {
+    let (host, scope, sign_in) = match provider {
+        ProviderKind::Gitlab => (
+            "gitlab.com or a self-managed host",
+            "Use --repo GROUP/PROJECT (nested projects allowed). For mine or review,\nuse --repo group:GROUP or --all-repos (authored PRs or requested reviews).",
+            "Use a read_api token, or explicitly select --auth glab for a signed-in glab CLI.\nWith --auth auto and no token, `all --repo GROUP/PROJECT` can read a public project.",
+        ),
+        ProviderKind::Pushin => (
+            "pushin.eu",
+            "Select one repository with --repo OWNER/NAME; --all-repos is unavailable.",
+            "Use a Pushin personal access token.",
+        ),
+        _ => return USAGE.to_owned(),
+    };
+    let name = provider.display_name();
+    let reference = pr_reference(provider == ProviderKind::Gitlab);
+    format!(
+        "\
+prmarmot-cli — PR Marmot's views for {name}
+
+Usage:
+  prmarmot-cli mine   [options]          PRs you authored
+  prmarmot-cli review [options]          Review queue
+  prmarmot-cli all    [options]          Every open PR in one repository
+  prmarmot-cli pr {reference} [options]  One PR in full
+  prmarmot-cli watch [mine|review] [options]
+  prmarmot-cli watch --pr {reference} [--until CONDITION] [--timeout 30m]
+  prmarmot-cli auth login --with-token   Read and store a token from standard input
+  prmarmot-cli auth status | logout      Check sign-in or forget the stored token
+  prmarmot-cli skill [install [--agent AGENT | --dir DIR] [--force]]
+  prmarmot-cli completions bash|zsh|fish
+
+{scope}
+Standup reports are unavailable on {name}.
+
+Sign-in: --host HOST ({host}); --auth MODE ({}).
+{sign_in}
+Set {} or run `prmarmot-cli auth login --with-token`.
+
+Views: -f, --format table|markdown|json; --json; --no-color.
+  --watched, --changed, --snoozed       PR Marmot's local attention state
+  --filter QUERY                        Words, label:, author:, repo:, is:, state: or ci:
+  --stale, --agent, --no-agent           Filters depend on the facts {name} supplies
+  --sort wait|updated|smallest           Smallest first applies to the review queue
+  --pages N                             Load 1–5 pages per queue (default 1)
+  --authored                            With mine: only PRs you authored
+
+Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
+  --interval SECONDS                    Poll interval, at least 30 seconds
+  --events N                            Stop after N change events
+  --until CONDITION                     With --pr: ci-pass, approved, mergeable or merged
+  --timeout DURATION                    With --pr: e.g. 90s, 30m or 2h
+
+-h, --help: show help. -V, --version: show version.
+Exit codes: 0 ok, 1 provider/network/file error, 2 usage error, 3 sign-in error,
+            4 rate limited, 5 --until can no longer be met, 6 --timeout reached.",
+        provider.auth_mode_choices(),
+        provider.token_env()
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Table,
@@ -355,8 +416,8 @@ pub fn parse(
         "auth" => return parse_auth(tokens),
         "skill" => return parse_skill(tokens),
         "completions" => return parse_completions(tokens),
-        "pr" => return parse_pr_command(tokens, gitlab),
-        "report" => return parse_report(tokens, gitlab),
+        "pr" => return parse_pr_command(tokens, provider),
+        "report" => return parse_report(tokens, provider),
         "watch" => true,
         _ => false,
     };
@@ -368,7 +429,8 @@ pub fn parse(
                     return Err(format!(
                         "watch follows `mine` or `review`, not `{word}`: every open PR in a \
                          repository would be a stream of notifications. Use `watch --pr \
-                         OWNER/NAME#N` to follow one PR"
+                         {}` to follow one PR",
+                        pr_reference(gitlab)
                     ));
                 }
                 tokens.next();
@@ -426,9 +488,7 @@ pub fn parse(
             "--host" => host = Some(value("--host")?),
             "--auth" => {
                 let word = value("--auth")?;
-                auth = Some(AuthMode::parse(&word).ok_or_else(|| {
-                    format!("unknown auth mode: {word} (use auto, gh, device, or token)")
-                })?);
+                auth = Some(parse_auth_mode(&word, provider)?);
             }
             "--changed" if !watch => changed = true,
             "--stale" if !watch => stale = true,
@@ -498,7 +558,10 @@ pub fn parse(
     }
 
     if (!until.is_empty() || timeout.is_some()) && pr.is_none() {
-        return Err("--until and --timeout need --pr OWNER/NAME#N".into());
+        return Err(format!(
+            "--until and --timeout need --pr {}",
+            pr_reference(gitlab)
+        ));
     }
     if !until.is_empty() && max_events.is_some() {
         return Err("--until and --events both end the watch; pass one".into());
@@ -564,8 +627,9 @@ fn parse_format(word: &str) -> Result<Format, String> {
 /// one PR. `--pr` is accepted too, as `watch` spells it.
 fn parse_pr_command(
     mut tokens: impl Iterator<Item = String>,
-    gitlab: bool,
+    provider: ProviderKind,
 ) -> Result<Command, String> {
+    let gitlab = provider == ProviderKind::Gitlab;
     let mut pr = None;
     let mut format = None;
     let mut no_color = false;
@@ -582,9 +646,7 @@ fn parse_pr_command(
             "--host" => host = Some(tokens.next().ok_or("--host needs a value")?),
             "--auth" => {
                 let word = tokens.next().ok_or("--auth needs a value")?;
-                auth = Some(AuthMode::parse(&word).ok_or_else(|| {
-                    format!("unknown auth mode: {word} (use auto, gh, device, or token)")
-                })?);
+                auth = Some(parse_auth_mode(&word, provider)?);
             }
             "--pr" => {
                 let value = tokens.next().ok_or("--pr needs a value")?;
@@ -602,7 +664,11 @@ fn parse_pr_command(
             other => return Err(format!("unexpected argument: {other}")),
         }
     }
-    let pr = pr.ok_or("pr needs a pull request: OWNER/NAME#NUMBER or its URL")?;
+    let pr = pr.ok_or(if gitlab {
+        "pr needs a pull request: PROJECT!IID"
+    } else {
+        "pr needs a pull request: OWNER/NAME#NUMBER or its URL"
+    })?;
     Ok(Command::Pr(PrArgs {
         pr,
         format,
@@ -614,7 +680,11 @@ fn parse_pr_command(
 
 /// `report [--since 1d] [--repo OWNER/NAME | --all-repos]` with the output
 /// options of a view.
-fn parse_report(mut tokens: impl Iterator<Item = String>, gitlab: bool) -> Result<Command, String> {
+fn parse_report(
+    mut tokens: impl Iterator<Item = String>,
+    provider: ProviderKind,
+) -> Result<Command, String> {
+    let gitlab = provider == ProviderKind::Gitlab;
     let mut since = Since::DEFAULT;
     let mut scope = None;
     let mut format = None;
@@ -641,9 +711,7 @@ fn parse_report(mut tokens: impl Iterator<Item = String>, gitlab: bool) -> Resul
             "--host" => host = Some(tokens.next().ok_or("--host needs a value")?),
             "--auth" => {
                 let word = tokens.next().ok_or("--auth needs a value")?;
-                auth = Some(AuthMode::parse(&word).ok_or_else(|| {
-                    format!("unknown auth mode: {word} (use auto, gh, device, or token)")
-                })?);
+                auth = Some(parse_auth_mode(&word, provider)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option for `report`: {other}"))
@@ -790,9 +858,32 @@ fn parse_repo(value: &str, gitlab: bool, allow_group: bool) -> Result<String, St
     }
 }
 
+fn parse_auth_mode(word: &str, provider: ProviderKind) -> Result<AuthMode, String> {
+    AuthMode::parse(word).ok_or_else(|| {
+        format!(
+            "unknown auth mode: {word} (use {})",
+            provider.auth_mode_choices()
+        )
+    })
+}
+
+fn pr_reference(gitlab: bool) -> &'static str {
+    if gitlab {
+        "PROJECT!IID"
+    } else {
+        "OWNER/NAME#N"
+    }
+}
+
 /// `owner/name#123` or `https://github.com/owner/name/pull/123[/…]`.
 fn parse_pr(value: &str, gitlab: bool) -> Result<PrRef, String> {
-    let invalid = || format!("--pr needs OWNER/NAME#NUMBER or a pull request URL, got: {value}");
+    let invalid = || {
+        if gitlab {
+            format!("--pr needs PROJECT!IID, got: {value}")
+        } else {
+            format!("--pr needs OWNER/NAME#NUMBER or a pull request URL, got: {value}")
+        }
+    };
     let value = value.trim();
     let (repo, number) = match value
         .strip_prefix("https://")
@@ -1031,6 +1122,23 @@ mod tests {
                 parse_str(line).unwrap_err(),
                 "--authored applies to `mine`, not `review`"
             );
+        }
+    }
+
+    #[test]
+    fn help_describes_the_configured_provider() {
+        for (provider, host, reference) in [
+            (ProviderKind::Gitlab, "gitlab.com", "PROJECT!IID"),
+            (ProviderKind::Pushin, "pushin.eu", "OWNER/NAME#N"),
+        ] {
+            let help = usage(provider);
+            for word in [host, reference, provider.token_env(), "--with-token"] {
+                assert!(help.contains(word), "missing {word} for {provider:?}");
+            }
+            for word in ["GitHub", "gh auth", "PRMARMOT_TOKEN", "--client-id"] {
+                assert!(!help.contains(word), "{word} for {provider:?}");
+            }
+            assert_eq!(help.contains("glab"), provider == ProviderKind::Gitlab);
         }
     }
 

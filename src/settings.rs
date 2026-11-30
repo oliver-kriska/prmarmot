@@ -395,7 +395,7 @@ impl SettingsView {
         let reviewers = if self.env.reviewers.is_some() {
             Vec::new()
         } else {
-            match validate_reviewers(&reviewers_text) {
+            match validate_reviewers(&reviewers_text, self.auth.provider.display_name()) {
                 Ok(value) => value,
                 Err(error) => {
                     return self.show_invalid("Reviewer suggestions", error, window, cx);
@@ -649,8 +649,11 @@ impl SettingsView {
                     _ => "Signed out on this Mac.",
                 };
                 self.account_message = Some(
-                    if self.auth.provider == prmarmot_local::config::ProviderKind::Gitlab {
-                        "Removed the stored token on this Mac, not the token on GitLab.".into()
+                    if self.auth.provider != prmarmot_local::config::ProviderKind::Github {
+                        format!(
+                            "Removed the stored token on this Mac, not the token on {}.",
+                            self.auth.provider.display_name()
+                        )
                     } else {
                         format!(
                             "{what} To revoke PR Marmot's access at GitHub, visit \
@@ -1215,7 +1218,7 @@ fn validate_refresh(value: &str) -> Result<u64, String> {
         })
 }
 
-fn validate_reviewers(value: &str) -> Result<Vec<String>, String> {
+fn validate_reviewers(value: &str, provider: &str) -> Result<Vec<String>, String> {
     let mut reviewers = Vec::new();
     for raw in value.split(',') {
         let login = raw.trim();
@@ -1227,7 +1230,11 @@ fn validate_reviewers(value: &str) -> Result<Vec<String>, String> {
             && !login.ends_with('-')
             && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !valid {
-            return Err(format!("Invalid GitHub username: {login}"));
+            return Err(if provider == prmarmot_core::provider::GITHUB_NAME {
+                format!("Invalid GitHub username: {login}")
+            } else {
+                format!("Reviewer suggestions accept up to 39 letters, digits or internal hyphens: {login}")
+            });
         }
         if !reviewers
             .iter()
@@ -1337,11 +1344,16 @@ mod tests {
     #[test]
     fn reviewer_validation_trims_deduplicates_and_checks_logins() {
         assert_eq!(
-            validate_reviewers(" Alice, bob, ALICE ").unwrap(),
+            validate_reviewers(" Alice, bob, ALICE ", "GitHub").unwrap(),
             vec!["Alice", "bob"]
         );
-        assert!(validate_reviewers("bad_name").is_err());
-        assert!(validate_reviewers("-bad").is_err());
+        assert_eq!(
+            validate_reviewers("bad_name", "GitHub").unwrap_err(),
+            "Invalid GitHub username: bad_name"
+        );
+        assert!(validate_reviewers("-bad", "GitLab")
+            .unwrap_err()
+            .starts_with("Reviewer suggestions accept"));
     }
 
     #[test]

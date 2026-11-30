@@ -326,8 +326,12 @@ pub const REFRESH_NOTE: &str =
 
 /// The blue marker's hover text: what changed, and how to clear it.
 pub fn changed_marker_tooltip(changes: &[String]) -> String {
+    changed_marker_tooltip_for(changes, crate::provider::GITHUB_NAME)
+}
+
+pub fn changed_marker_tooltip_for(changes: &[String], provider: &str) -> String {
     let what = if changes.is_empty() {
-        "Changed on GitHub".to_string()
+        format!("Changed on {provider}")
     } else {
         changes.join(" · ")
     };
@@ -520,11 +524,15 @@ pub enum SelectionDone {
 }
 
 pub fn selection_done_text(done: SelectionDone) -> String {
+    selection_done_text_for(done, crate::provider::GITHUB_NAME)
+}
+
+pub fn selection_done_text_for(done: SelectionDone, provider: &str) -> String {
     match done {
         SelectionDone::Opened { opened, selected } if opened < selected => {
-            format!("Opened the first {opened} of {selected} PRs on GitHub")
+            format!("Opened the first {opened} of {selected} PRs on {provider}")
         }
-        SelectionDone::Opened { opened, .. } => format!("Opened {} on GitHub", prs(opened)),
+        SelectionDone::Opened { opened, .. } => format!("Opened {} on {provider}", prs(opened)),
         SelectionDone::UrlsCopied(1) => "PR URL copied".to_owned(),
         SelectionDone::UrlsCopied(n) => format!("{n} PR URLs copied"),
         SelectionDone::Watching(n) => format!("Watching {}", prs(n)),

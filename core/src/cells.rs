@@ -446,6 +446,10 @@ pub fn stack_prefix(stack: &StackInfo, last_in_group: bool) -> String {
 }
 
 pub fn stack_hover(stack: &StackInfo) -> String {
+    stack_hover_for(stack, crate::provider::GITHUB_NAME)
+}
+
+pub fn stack_hover_for(stack: &StackInfo, provider: &str) -> String {
     match stack.branch {
         Some(layer) => {
             let relation = match layer.parent {
@@ -457,7 +461,7 @@ pub fn stack_hover(stack: &StackInfo) -> String {
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "?".into());
             format!(
-                "Branch tree #{} · {position}/{} · {relation} · base {}. Matched by base/head branches, not GitHub stack metadata. Only loaded PRs are known; related PRs may be in other sections.",
+                "Branch tree #{} · {position}/{} · {relation} · base {}. Matched by base/head branches, not {provider} stack metadata. Only loaded PRs are known; related PRs may be in other sections.",
                 stack.number, stack.size, stack.base_ref_name
             )
         }

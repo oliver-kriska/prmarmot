@@ -774,12 +774,17 @@ pub struct GroupCopy {
 }
 
 /// Group copy formats, richest first, labelled with where each pastes best.
-const GROUP_COPY_ITEMS: [(&str, ShareFormat); 4] = [
-    ("Copy list for Slack & docs", ShareFormat::List),
-    ("Copy Markdown for GitHub", ShareFormat::Markdown),
-    ("Copy as table", ShareFormat::Table),
-    ("Copy URLs", ShareFormat::Urls),
-];
+fn group_copy_items(provider: &str) -> [(SharedString, ShareFormat); 4] {
+    [
+        ("Copy list for Slack & docs".into(), ShareFormat::List),
+        (
+            format!("Copy Markdown for {provider}").into(),
+            ShareFormat::Markdown,
+        ),
+        ("Copy as table".into(), ShareFormat::Table),
+        ("Copy URLs".into(), ShareFormat::Urls),
+    ]
+}
 
 /// Hover group for a section header's reveal-on-hover Copy button.
 const HEADER_GROUP: &str = "board-section-header";
@@ -797,6 +802,7 @@ pub struct RowAttention {
 }
 
 pub struct BoardTableDelegate {
+    pub provider: &'static str,
     rows: Vec<BoardRow>,
     display: Vec<DisplayRow>,
     /// Bumped with every `rebuild_display`; see `display_version`.
@@ -860,6 +866,7 @@ impl BoardTableDelegate {
             all_repos,
         );
         Self {
+            provider: prmarmot_core::provider::GITHUB_NAME,
             rows: Vec::new(),
             display: Vec::new(),
             display_version: 0,
@@ -1143,17 +1150,18 @@ impl BoardTableDelegate {
             .count();
         let open = if n > prmarmot_core::status::MAX_OPEN_TOGETHER {
             format!(
-                "Open the first {} of {n} on GitHub",
-                prmarmot_core::status::MAX_OPEN_TOGETHER
+                "Open the first {} of {n} on {}",
+                prmarmot_core::status::MAX_OPEN_TOGETHER,
+                self.provider
             )
         } else {
-            format!("Open {n} PRs on GitHub")
+            format!("Open {n} PRs on {}", self.provider)
         };
         let mut items: Vec<(String, SelectionAction)> = vec![(open, SelectionAction::Open)];
         items.extend(
-            GROUP_COPY_ITEMS
-                .iter()
-                .map(|(label, format)| (format!("{label} ({n})"), SelectionAction::Copy(*format))),
+            group_copy_items(self.provider)
+                .into_iter()
+                .map(|(label, format)| (format!("{label} ({n})"), SelectionAction::Copy(format))),
         );
         if unwatched > 0 {
             items.push((format!("Watch {unwatched} PRs"), SelectionAction::Watch));
@@ -1233,6 +1241,7 @@ impl BoardTableDelegate {
                             .first()
                             .map(|row| row.capabilities)
                             .unwrap_or_default(),
+                        self.provider,
                     )
                     .map(Into::into),
                     // Collapsed, a section says what it holds instead.
@@ -1410,8 +1419,9 @@ fn group_copy_menu(
     mut menu: PopupMenu,
     table: WeakEntity<TableState<BoardTableDelegate>>,
     label: String,
+    provider: &str,
 ) -> PopupMenu {
-    for (item_label, format) in GROUP_COPY_ITEMS {
+    for (item_label, format) in group_copy_items(provider) {
         let table = table.clone();
         let label = label.clone();
         menu = menu.item(
@@ -1471,8 +1481,8 @@ impl BoardTableDelegate {
 
 /// Tooltip for the blue changed marker: why it is shown, what changed, and
 /// how to clear it.
-pub fn changed_marker_tooltip(changes: &[String]) -> SharedString {
-    prmarmot_core::status::changed_marker_tooltip(changes).into()
+pub fn changed_marker_tooltip(changes: &[String], provider: &str) -> SharedString {
+    prmarmot_core::status::changed_marker_tooltip_for(changes, provider).into()
 }
 
 /// The theme colour for one of core's tones. Core decides *which* tone a cell
@@ -2041,7 +2051,7 @@ impl BoardTableDelegate {
         };
         let stack_prefix = row.stack.as_ref().map(|s| {
             full.push('\n');
-            full.push_str(&prmarmot_core::cells::stack_hover(s));
+            full.push_str(&prmarmot_core::cells::stack_hover_for(s, self.provider));
             prmarmot_core::cells::stack_prefix(s, self.stack_ends_at(row_ix))
         });
         // Glacier sets the title a step bolder, and measures it so.
@@ -2357,7 +2367,7 @@ impl BoardTableDelegate {
                 };
                 if let Some(stack) = &row.stack {
                     text.push_str(", ");
-                    text.push_str(&prmarmot_core::cells::stack_hover(stack));
+                    text.push_str(&prmarmot_core::cells::stack_hover_for(stack, self.provider));
                 }
                 text
             }
@@ -2562,7 +2572,7 @@ impl TableDelegate for BoardTableDelegate {
             if members.is_empty() {
                 return menu;
             }
-            return group_copy_menu(menu, cx.entity().downgrade(), label.clone());
+            return group_copy_menu(menu, cx.entity().downgrade(), label.clone(), self.provider);
         }
         let Some(row) = self.row(row_ix).cloned() else {
             return menu;
@@ -2573,8 +2583,9 @@ impl TableDelegate for BoardTableDelegate {
         let Some(handler) = self.on_row_action.clone() else {
             return menu;
         };
+        let open = format!("Open on {}", self.provider);
         let mut actions = vec![
-            ("Open on GitHub", RowAction::Open),
+            (open.as_str(), RowAction::Open),
             ("Show details", RowAction::Details),
         ];
         actions.extend(
@@ -2603,9 +2614,11 @@ impl TableDelegate for BoardTableDelegate {
             }
             let pr_id = row.id.clone();
             let handler = handler.clone();
-            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                handler(pr_id.clone(), action.clone(), window, cx);
-            }));
+            menu = menu.item(PopupMenuItem::new(label.to_owned()).on_click(
+                move |_, window, cx| {
+                    handler(pr_id.clone(), action.clone(), window, cx);
+                },
+            ));
         }
         menu
     }
@@ -2808,6 +2821,7 @@ impl TableDelegate for BoardTableDelegate {
                                 let open_state = self.copy_menu_open.clone();
                                 let table = cx.entity().downgrade();
                                 let label = label.clone();
+                                let provider = self.provider;
                                 header.child(
                                     div()
                                         .when(open_state.get() != Some(row_ix), |slot| {
@@ -2825,6 +2839,7 @@ impl TableDelegate for BoardTableDelegate {
                                                         menu,
                                                         table.clone(),
                                                         label.clone(),
+                                                        provider,
                                                     )
                                                 })
                                                 .on_open_change(move |open, window, _| {
@@ -3336,13 +3351,16 @@ mod tests {
     #[test]
     fn changed_marker_tooltip_says_what_changed_and_how_to_clear() {
         assert_eq!(
-            changed_marker_tooltip(&["New commits".into(), "CI passing → failing".into()]),
+            changed_marker_tooltip(
+                &["New commits".into(), "CI passing → failing".into()],
+                "Pushin"
+            ),
             "Changed since you last selected it: New commits · CI passing → failing. \
              Select the PR to clear."
         );
         assert_eq!(
-            changed_marker_tooltip(&[]),
-            "Changed since you last selected it: Changed on GitHub. Select the PR to clear."
+            changed_marker_tooltip(&[], "GitLab"),
+            "Changed since you last selected it: Changed on GitLab. Select the PR to clear."
         );
     }
 

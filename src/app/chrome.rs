@@ -1031,6 +1031,7 @@ impl RootView {
     /// PR Marmot → About PR Marmot: the version, and where the project lives.
     pub(super) fn show_about(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.table.focus_handle(cx);
+        let provider = self.onboarding.read(cx).provider();
         window.open_dialog(cx, move |dialog, _, cx| {
             let link = |id: &'static str, label: &'static str, url: &'static str, cx: &App| {
                 crate::skin::quiet(Button::new(id), cx)
@@ -1067,7 +1068,7 @@ impl RootView {
                     div()
                         .mt_3()
                         .text_size(type_size::BODY)
-                        .child("A desktop dashboard for GitHub pull requests. Free and open source under the MIT licence."),
+                        .child(format!("A desktop dashboard for {} pull requests. Free and open source under the MIT licence.", provider.display_name())),
                 )
                 .child(
                     h_flex()

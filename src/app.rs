@@ -789,6 +789,7 @@ impl RootView {
         };
         let (shown, counts) = query_board(&state.rows, &query, &marks);
         self.counts = counts;
+        let provider = state.transport.display_name();
         self.needs_you_danger = state.rows.iter().any(|row| {
             prmarmot_core::status::row_needs_you(row)
                 && !marks.is_snoozed(&row.id)
@@ -805,7 +806,7 @@ impl RootView {
                 let summary = state.change_summary(&row.id);
                 attention
                     .changed
-                    .insert(row.id.clone(), changed_marker_tooltip(&summary));
+                    .insert(row.id.clone(), changed_marker_tooltip(&summary, provider));
             }
             if marks.is_watched(&row.id) {
                 attention.watched.insert(row.id.clone());
@@ -839,6 +840,7 @@ impl RootView {
             }
         };
         self.table.update(cx, |table, cx| {
+            table.delegate_mut().provider = provider;
             table.delegate_mut().set_stale_after_days(stale.after_days);
             table.delegate_mut().set_sort(sort);
             table
@@ -1199,6 +1201,8 @@ impl RootView {
                         });
                     }
                     Err(err) => {
+                        let err =
+                            err.message_for(this.onboarding.read(cx).provider().display_name());
                         this.repo_status =
                             format!("Repo discovery failed: {err} · retry with Repos")
                     }
@@ -1642,7 +1646,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         use crate::table::SelectionAction;
-        use prmarmot_core::status::{selection_done_text, SelectionDone, MAX_OPEN_TOGETHER};
+        use prmarmot_core::status::{selection_done_text_for, SelectionDone, MAX_OPEN_TOGETHER};
         let rows = self.table.read(cx).delegate().multi_rows();
         if rows.is_empty() {
             return;
@@ -1684,7 +1688,10 @@ impl RootView {
                 SelectionDone::SnoozesCancelled(cancelled)
             }
         };
-        self.show_feedback(selection_done_text(done), cx);
+        self.show_feedback(
+            selection_done_text_for(done, self.state.read(cx).transport.display_name()),
+            cx,
+        );
     }
 
     /// Watch (or unwatch) the rows not already so. How many changed.

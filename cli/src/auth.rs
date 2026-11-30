@@ -88,6 +88,9 @@ fn read_token_from_stdin(provider: ProviderKind) -> Result<String, String> {
         if provider == ProviderKind::Gitlab {
             return Err("--with-token reads a GitLab read_api token from standard input".into());
         }
+        if provider == ProviderKind::Pushin {
+            return Err("--with-token reads a Pushin token from standard input".into());
+        }
         return Err("--with-token reads the token from standard input, e.g. \
              `gh auth token | prmarmot-cli auth login --with-token`"
             .into());

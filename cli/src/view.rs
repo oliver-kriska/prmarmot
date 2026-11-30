@@ -305,8 +305,10 @@ pub fn fetch(
 /// Annotate and filter a fetch. Change detection replays this fetch against a
 /// copy of the app's snapshots, so "changed" means changed since the person
 /// last acknowledged the PR in the app — and nothing is written back.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     board: BoardFetch,
+    provider_name: &'static str,
     attention: &AttentionState,
     mode: Mode,
     scope: BoardScope,
@@ -330,7 +332,7 @@ pub fn build(
         after_days: filters.stale_after_days,
     };
     for row in board.rows {
-        let mut row_marks = marks_for(&row, attention, &mut snapshots, now);
+        let mut row_marks = marks_for(&row, attention, &mut snapshots, now, provider_name);
         row_marks.stale = is_stale(&row, now, filters.stale_after_days);
         if (filters.changed && !row_marks.changed)
             || (filters.watched && !row_marks.watched)
@@ -346,7 +348,7 @@ pub fn build(
     BoardView {
         mode,
         scope,
-        provider_name: prmarmot_core::provider::GITHUB_NAME,
+        provider_name,
         capabilities,
         viewer,
         generated_at: now,
@@ -386,6 +388,7 @@ pub struct PrDetail {
 #[allow(clippy::too_many_arguments)]
 pub fn pr_detail(
     fetched: prmarmot_core::board::TrackedFetch,
+    provider: &str,
     repo: &str,
     number: u64,
     fallback_url: String,
@@ -404,7 +407,7 @@ pub fn pr_detail(
     let marks = row
         .as_ref()
         .map(|row| {
-            let mut marks = marks_for(row, attention, &mut snapshots, now);
+            let mut marks = marks_for(row, attention, &mut snapshots, now, provider);
             marks.stale = is_stale(row, now, stale_after_days);
             marks
         })
@@ -464,7 +467,13 @@ pub fn report_view(
             .iter()
             .filter(|row| row.category == category)
             .map(|row| {
-                let mut marks = marks_for(row, attention, &mut snapshots, now);
+                let mut marks = marks_for(
+                    row,
+                    attention,
+                    &mut snapshots,
+                    now,
+                    prmarmot_core::provider::GITHUB_NAME,
+                );
                 marks.stale = is_stale(row, now, stale_after_days);
                 (row.clone(), marks)
             })
@@ -494,6 +503,7 @@ pub fn marks_for(
     attention: &AttentionState,
     snapshots: &mut prmarmot_core::attention::SnapshotStore,
     now: DateTime<Utc>,
+    provider: &str,
 ) -> Marks {
     // A PR this store cannot hold (validation) simply shows as unchanged.
     let _ = snapshots.observe(row.id.clone(), Observation::from_row(row));
@@ -507,7 +517,9 @@ pub fn marks_for(
             .filter(|snooze| !snooze.should_wake(Some(row), now))
             .map(|snooze| snooze.description_utc()),
         changed: snapshot.is_some_and(|s| s.changed_since_acknowledgement),
-        changes: snapshot.map(|s| s.change_summary()).unwrap_or_default(),
+        changes: snapshot
+            .map(|s| s.change_summary_for(provider))
+            .unwrap_or_default(),
         stale: false,
     }
 }
@@ -515,6 +527,27 @@ pub fn marks_for(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    pub fn build(
+        board: BoardFetch,
+        attention: &AttentionState,
+        mode: Mode,
+        scope: BoardScope,
+        viewer: String,
+        filters: Filters,
+        now: DateTime<Utc>,
+    ) -> BoardView {
+        super::build(
+            board,
+            prmarmot_core::provider::GITHUB_NAME,
+            attention,
+            mode,
+            scope,
+            viewer,
+            filters,
+            now,
+        )
+    }
     use prmarmot_core::board::{
         BoardPagination, Category, Ci, QueueProvenance, ReviewState, ReviewSummary,
     };

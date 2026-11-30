@@ -381,9 +381,13 @@ impl AttentionState {
 
     /// What changed since the PR was last acknowledged; empty if unchanged.
     pub fn change_summary(&self, pr_id: &str) -> Vec<String> {
+        self.change_summary_for(pr_id, prmarmot_core::provider::GITHUB_NAME)
+    }
+
+    pub fn change_summary_for(&self, pr_id: &str, provider: &str) -> Vec<String> {
         self.snapshots
             .snapshot(pr_id)
-            .map(|snapshot| snapshot.change_summary())
+            .map(|snapshot| snapshot.change_summary_for(provider))
             .unwrap_or_default()
     }
 

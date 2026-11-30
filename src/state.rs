@@ -61,7 +61,7 @@ pub enum SetupStatus {
     MissingGh,
     NotAuthenticated(String),
     Network(String),
-    Failed(String),
+    Failed(GhError),
 }
 
 /// One opened GitHub connection: which account, over which transport.
@@ -743,7 +743,7 @@ impl AppState {
                         | GhError::Timeout(message)
                         | GhError::Http { message, .. },
                     ) => state.setup = SetupStatus::Network(message),
-                    Err(error) => state.setup = SetupStatus::Failed(error.to_string()),
+                    Err(error) => state.setup = SetupStatus::Failed(error),
                 }
                 cx.notify();
             });
@@ -962,7 +962,7 @@ impl AppState {
     pub fn change_summary(&self, pr_id: &str) -> Vec<String> {
         self.attention
             .as_ref()
-            .map(|attention| attention.change_summary(pr_id))
+            .map(|attention| attention.change_summary_for(pr_id, self.transport.display_name()))
             .unwrap_or_default()
     }
 

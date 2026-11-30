@@ -6,11 +6,11 @@ use super::*;
 impl RootView {
     pub(super) fn render_setup(&self, setup: SetupStatus, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let gitlab =
-            self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab;
+        let provider = self.onboarding.read(cx).provider();
+        let github = provider == prmarmot_local::config::ProviderKind::Github;
         // Not signed in: the sign-in screen takes over, with the GitHub CLI
         // route offered underneath for people who already use it.
-        if !gitlab
+        if github
             && matches!(
                 setup,
                 SetupStatus::MissingGh | SetupStatus::NotAuthenticated(_)
@@ -62,11 +62,15 @@ impl RootView {
                 .into_any_element();
         }
         let (title, detail) = match &setup {
-            SetupStatus::Checking if gitlab => ("Checking sign-in…".into(), String::new()),
-            SetupStatus::Failed(message) | SetupStatus::Network(message) if gitlab => {
+            SetupStatus::Checking if !github => ("Checking sign-in…".into(), String::new()),
+            SetupStatus::Failed(error) if !github => (
+                "Could not open the board".into(),
+                error.message_for(provider.display_name()),
+            ),
+            SetupStatus::Network(message) if !github => {
                 ("Could not open the board".into(), message.clone())
             }
-            SetupStatus::NotAuthenticated(message) if gitlab => {
+            SetupStatus::NotAuthenticated(message) if !github => {
                 ("Sign-in required".into(), message.clone())
             }
             SetupStatus::Checking => (
@@ -82,7 +86,7 @@ impl RootView {
                 "GitHub could not be reached".to_owned(),
                 "Check your connection and your GitHub sign-in, then retry.".to_owned(),
             ),
-            SetupStatus::Failed(message) => ("GitHub setup failed".to_owned(), message.clone()),
+            SetupStatus::Failed(error) => ("GitHub setup failed".to_owned(), error.to_string()),
             SetupStatus::Ready => (String::new(), String::new()),
         };
         v_flex()

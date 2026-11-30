@@ -165,7 +165,7 @@ impl WatchEngine {
             let changes = self
                 .store
                 .snapshot(&row.id)
-                .map(|s| s.change_summary())
+                .map(|s| s.change_summary_for(view.provider_name))
                 .unwrap_or_default();
             self.store.acknowledge(&row.id);
             if self.primed && included {
@@ -910,6 +910,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                 let rate = fetch.rate.clone();
                 let mut board = view::build(
                     fetch,
+                    session.transport.display_name(),
                     &attention,
                     session.mode,
                     session.scope.clone(),
@@ -1067,7 +1068,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::build;
+    use crate::view::tests::build;
     use crate::view::tests::{fetch_of, row};
     use prmarmot_core::attention::Observation;
     use prmarmot_core::board::{Category, Ci};

@@ -710,7 +710,7 @@ pub fn board_json(view: &BoardView) -> Value {
                 "key": kind.key(),
                 "label": label,
                 "explanation": section_explanation_for(view.mode, kind, view.all_repos(),
-                    view.rows.first().map(|row| row.capabilities).unwrap_or_default()),
+                    view.capabilities, view.provider_name),
                 "count": count,
                 "prs": members
                     .iter()
@@ -1331,12 +1331,57 @@ pub fn table(view: &BoardView, width: usize, paint: Paint, show_snoozed: bool) -
 mod tests {
     use super::*;
     use crate::view::tests::{fetch_of, row};
-    use crate::view::{build, Filters};
+    use crate::view::{tests::build, Filters};
     use chrono::{TimeZone, Utc};
     use prmarmot_core::attention::SnapshotNamespace;
     use prmarmot_core::board::{Category, ReviewState, StackInfo};
     use prmarmot_core::size::ChangeSize;
     use prmarmot_local::attention_state::{AttentionState, SnoozeCondition};
+
+    #[test]
+    fn draft_section_and_activity_only_change_name_the_active_forge() {
+        for (name, capabilities) in [
+            ("GitLab", Capabilities::GITLAB),
+            ("Pushin", Capabilities::PUSHIN),
+        ] {
+            let mut attention = AttentionState::empty(SnapshotNamespace::new("example.test", "me"));
+            let mut draft = row(7, Category::Draft);
+            draft.capabilities = capabilities;
+            attention
+                .snapshots
+                .observe(
+                    &draft.id,
+                    prmarmot_core::attention::Observation::from_row(&draft),
+                )
+                .unwrap();
+            draft.updated_at = Some("2026-09-12T00:00:00Z".into());
+            let board = crate::view::build(
+                fetch_of(vec![draft]),
+                name,
+                &attention,
+                Mode::Authored,
+                BoardScope::Repository("acme/widgets".into()),
+                "me".into(),
+                Filters::default(),
+                Utc::now(),
+            );
+            let json = board_json(&board);
+            let section = json["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["key"] == "draft")
+                .unwrap();
+            assert_eq!(
+                section["explanation"],
+                format!("Marked as a draft on {name}, so not ready for review yet.")
+            );
+            assert_eq!(
+                section["prs"][0]["attention"]["changes"],
+                json!([format!("Updated on {name} (a comment, edit, or label)")])
+            );
+        }
+    }
 
     fn sample_view(mode: Mode) -> BoardView {
         let mut attention = AttentionState::empty(SnapshotNamespace::new("github.com", "me"));
@@ -1747,6 +1792,7 @@ mod tests {
         };
         crate::view::pr_detail(
             fetched,
+            GITHUB_NAME,
             "acme/widgets",
             10,
             "https://github.com/acme/widgets/pull/10".into(),

@@ -148,6 +148,10 @@ impl Snapshot {
     /// approved"). Empty unless the PR is marked changed. Compares the two
     /// endpoints only; the latched flags cover a change that was reverted.
     pub fn change_summary(&self) -> Vec<String> {
+        self.change_summary_for(crate::provider::GITHUB_NAME)
+    }
+
+    pub fn change_summary_for(&self, provider: &str) -> Vec<String> {
         if !self.changed_since_acknowledgement {
             return Vec::new();
         }
@@ -233,9 +237,9 @@ impl Snapshot {
         }
         if changes.is_empty() {
             changes.push(if self.semantic_change_since_acknowledgement {
-                "Changed on GitHub, then changed back".to_string()
+                format!("Changed on {provider}, then changed back")
             } else {
-                "Updated on GitHub (a comment, edit, or label)".to_string()
+                format!("Updated on {provider} (a comment, edit, or label)")
             });
         }
         changes
@@ -1265,6 +1269,10 @@ mod tests {
             activity.change_summary(),
             vec!["Updated on GitHub (a comment, edit, or label)"]
         );
+        assert_eq!(
+            activity.change_summary_for("GitLab"),
+            ["Updated on GitLab (a comment, edit, or label)"]
+        );
 
         let mut store = SnapshotStore::new(namespace("octocat"));
         let baseline = observation("2026-09-11T10:00:00Z", ObservedCi::Pass);
@@ -1284,6 +1292,10 @@ mod tests {
         assert_eq!(
             store.snapshot("PR_1").unwrap().change_summary(),
             vec!["Changed on GitHub, then changed back"]
+        );
+        assert_eq!(
+            store.snapshot("PR_1").unwrap().change_summary_for("Pushin"),
+            ["Changed on Pushin, then changed back"]
         );
     }
 

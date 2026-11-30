@@ -770,6 +770,14 @@ impl ProviderKind {
         }
     }
 
+    pub fn auth_mode_choices(self) -> &'static str {
+        match self {
+            Self::Gitlab => "auto, glab, or token",
+            Self::Pushin => "auto or token",
+            _ => "auto, gh, device, or token",
+        }
+    }
+
     /// Preserve existing GitHub cache paths. GitLab state must not be shared
     /// even when an installation uses the same host and account name.
     pub fn state_host(self, host: &str) -> String {
@@ -935,7 +943,8 @@ pub fn auth_settings(
             Some(mode) => Some(mode),
             None => {
                 warnings.push(format!(
-                    "ignoring {source} {word:?}: use auto, gh, device, or token"
+                    "ignoring {source} {word:?}: use {}",
+                    provider.auth_mode_choices()
                 ));
                 None
             }

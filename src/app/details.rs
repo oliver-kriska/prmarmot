@@ -323,7 +323,10 @@ impl RootView {
                         bar.child(
                             crate::skin::quiet(Button::new("open-detail"), cx)
                                 .small()
-                                .label("Open on GitHub")
+                                .label(format!(
+                                    "Open on {}",
+                                    self.state.read(cx).transport.display_name()
+                                ))
                                 .on_click(move |_, _, cx| {
                                     crate::open::open_web_url(cx, &url);
                                 }),

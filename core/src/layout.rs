@@ -532,11 +532,22 @@ pub fn group_label(mode: Mode, cat: Category, _all_repos: bool) -> &'static str 
 /// with no reviewer is blocked, someone else's is not, and an approved PR
 /// that is blocked stays with the blocked ones. `None` for a stack
 /// sub-header, which explains itself with its own hover.
+pub fn section_explanation(mode: Mode, kind: SectionKind, all_repos: bool) -> Option<String> {
+    section_explanation_for(
+        mode,
+        kind,
+        all_repos,
+        crate::provider::Capabilities::GITHUB,
+        crate::provider::GITHUB_NAME,
+    )
+}
+
 pub fn section_explanation_for(
     mode: Mode,
     kind: SectionKind,
     all_repos: bool,
     capabilities: crate::provider::Capabilities,
+    provider: &str,
 ) -> Option<String> {
     if !capabilities.reviewer_requests {
         match kind {
@@ -546,10 +557,6 @@ pub fn section_explanation_for(
             _ => {}
         }
     }
-    section_explanation(mode, kind, all_repos)
-}
-
-pub fn section_explanation(mode: Mode, kind: SectionKind, all_repos: bool) -> Option<String> {
     // The views that hold other people's PRs next to yours.
     let mixed = mode == Mode::AllOpen || (mode == Mode::Authored && all_repos);
     Some(match (mode, kind) {
@@ -598,7 +605,7 @@ pub fn section_explanation(mode: Mode, kind: SectionKind, all_repos: bool) -> Op
             "You already reviewed it. The Note says when new commits came in since.".into()
         }
         (_, SectionKind::Category(Category::Draft)) => {
-            "Marked as a draft on GitHub, so not ready for review yet.".into()
+            format!("Marked as a draft on {provider}, so not ready for review yet.")
         }
         (_, SectionKind::Snoozed) => {
             "You snoozed these. Each comes back when its snooze ends, and counts toward nothing \

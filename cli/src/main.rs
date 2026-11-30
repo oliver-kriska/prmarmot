@@ -56,13 +56,13 @@ fn main() -> ExitCode {
             eprintln!("prmarmot-cli: {message}\nRun `prmarmot-cli --help` for usage.");
             ExitCode::from(EXIT_USAGE)
         }
-        Ok(Command::Help) => print(args::USAGE),
+        Ok(Command::Help) => print(&args::usage(provider)),
         Ok(Command::Version) => print(&format!("prmarmot-cli {}", env!("CARGO_PKG_VERSION"))),
         Ok(Command::View(args)) => run_view(file, args),
         Ok(Command::Watch(args)) => run_watch(file, args),
         Ok(Command::Pr(args)) => run_pr(file, args),
         Ok(Command::Report(args)) => run_report(file, args),
-        Ok(Command::Auth(action, options)) => run_auth(file, action, options),
+        Ok(Command::Auth(action, options)) => run_auth(file, provider, action, options),
         Ok(Command::Skill(SkillAction::Show)) => print(skill::SKILL_MD),
         Ok(Command::Completions(shell)) => print(shell.script()),
         Ok(Command::Skill(SkillAction::Install { dir, agent, force })) => {
@@ -71,11 +71,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_auth(file: ConfigFile, action: auth::Action, options: auth::Options) -> ExitCode {
+fn run_auth(
+    file: ConfigFile,
+    provider: config::ProviderKind,
+    action: auth::Action,
+    options: auth::Options,
+) -> ExitCode {
     match auth::run(file, action, options, env!("CARGO_PKG_VERSION")) {
         auth::Outcome::Ok => ExitCode::SUCCESS,
         auth::Outcome::NotSignedIn => ExitCode::from(EXIT_AUTH),
-        auth::Outcome::Failed(error) => fail(&error, config::ProviderKind::Github.display_name()),
+        auth::Outcome::Failed(error) => fail(&error, provider.display_name()),
     }
 }
 
@@ -274,6 +279,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     );
     let mut board = view::build(
         fetch,
+        session.provider().display_name(),
         &attention,
         args.mode,
         setup.scope,
@@ -281,7 +287,6 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         filters,
         Utc::now(),
     );
-    board.provider_name = session.provider().display_name();
     board.capabilities = session.provider().capabilities();
     board.authored_only = setup.board.authored_only;
     board.sort = args.sort;
@@ -395,6 +400,7 @@ fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
     }
     let detail = view::pr_detail(
         fetched,
+        transport.display_name(),
         &args.pr.repo,
         args.pr.number,
         setup
@@ -543,7 +549,8 @@ mod tests {
             EXIT_GITHUB
         );
         assert_eq!(exit_code_for(&GhError::NeedsRepository), EXIT_USAGE);
-        assert!(args::USAGE.contains("0 ok, 1 GitHub, network, or file error, 2 usage error"));
+        assert!(args::usage(config::ProviderKind::Github)
+            .contains("0 ok, 1 GitHub, network, or file error, 2 usage error"));
     }
 
     #[test]
@@ -578,7 +585,8 @@ mod tests {
             watch_exit_code(&watch::Stop::Failed(GhError::NotAuthenticated)),
             EXIT_AUTH
         );
-        assert!(args::USAGE.contains("5 --until can no longer be met"));
-        assert!(args::USAGE.contains("6 --timeout reached"));
+        let help = args::usage(config::ProviderKind::Github);
+        assert!(help.contains("5 --until can no longer be met"));
+        assert!(help.contains("6 --timeout reached"));
     }
 }
