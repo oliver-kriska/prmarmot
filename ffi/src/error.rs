@@ -81,7 +81,9 @@ impl From<GhError> for FfiError {
                 reset_epoch,
                 retry_after_secs,
             },
-            GhError::RepositoryNotFound(repo) => Self::RepositoryNotFound { repo },
+            GhError::RepositoryNotFound(repo) | GhError::GitlabScopeInaccessible(repo) => {
+                Self::RepositoryNotFound { repo }
+            }
             GhError::PullRequestNotFound(pull_request) => {
                 Self::PullRequestNotFound { pull_request }
             }

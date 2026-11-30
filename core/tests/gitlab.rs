@@ -471,6 +471,24 @@ fn an_individual_approval_or_completed_review_is_not_aggregate_approval() {
 }
 
 #[test]
+fn only_an_explicit_null_identifies_an_inaccessible_scope() {
+    for (data, inaccessible) in [(json!({"scope": null}), true), (json!({}), false)] {
+        let p = provider(move |q, _| {
+            Ok(if q.contains("GitlabVersion") {
+                version()
+            } else {
+                json!({"data": data})
+            })
+        });
+        let error = view(&p, Mode::AllOpen, &project(), "").unwrap_err();
+        assert_eq!(
+            error == GhError::GitlabScopeInaccessible(PROJECT.into()),
+            inaccessible
+        );
+    }
+}
+
+#[test]
 fn anonymous_access_is_not_a_personal_board_and_groups_are_never_all_open_projects() {
     let p = provider(|q, _| {
         assert!(q.contains("GitlabViewer"));

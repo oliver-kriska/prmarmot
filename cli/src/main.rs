@@ -245,7 +245,16 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     }
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
-        Err(error) => return fail(&error, session.provider().display_name()),
+        Err(error) => {
+            let code = fail(&error, session.provider().display_name());
+            if anonymous && matches!(error, GhError::GitlabScopeInaccessible(_)) {
+                eprintln!(
+                    "If this is a private project, sign in to {} and try again.",
+                    session.host
+                );
+            }
+            return code;
+        }
     };
     let attention = if anonymous {
         prmarmot_local::attention_state::AttentionState::empty(

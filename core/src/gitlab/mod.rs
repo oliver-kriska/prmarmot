@@ -293,11 +293,9 @@ impl GitlabProvider {
                 }
                 result => result?,
             };
-            if body["data"]["scope"].is_null() {
+            if body.pointer("/data/scope") == Some(&Value::Null) {
                 return Err(match scope.repository() {
-                    Some(path) => invalid(&format!(
-                        "project or group {path} was not found or is inaccessible"
-                    )),
+                    Some(path) => GhError::GitlabScopeInaccessible(path.to_owned()),
                     None => self.signed_out.clone(),
                 });
             }
