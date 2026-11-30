@@ -427,10 +427,28 @@ impl RootView {
         // switch into a paused window shows "paused", not a permanent
         // "Loading…"); otherwise the queue-specific sync line. Static text only
         // — a spinner would defeat the idle-GPU half of the spike gate.
+        let github =
+            self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Github;
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
-            ("Checking sign-in…".to_owned(), theme.muted_foreground)
+            (
+                if github {
+                    "Checking GitHub CLI…"
+                } else {
+                    "Checking sign-in…"
+                }
+                .to_owned(),
+                theme.muted_foreground,
+            )
         } else if state.setup != SetupStatus::Ready {
-            ("Setup required".to_owned(), theme.warning)
+            (
+                if github {
+                    "GitHub setup required"
+                } else {
+                    "Setup required"
+                }
+                .to_owned(),
+                theme.warning,
+            )
         } else if let Some(err) = state.error_text() {
             (err, theme.danger)
         } else if let Some(paused) = state.pause_text() {
@@ -552,6 +570,14 @@ impl RootView {
             )
     }
 
+    /// GitLab's personal connection contains authored PRs only; the broader
+    /// GitHub search is the one called Involving me.
+    pub(super) fn first_view_title(&self, all_repos: bool, cx: &Context<Self>) -> &'static str {
+        let authored_only =
+            self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab;
+        prmarmot_core::status::view_title(Mode::Authored, all_repos, authored_only)
+    }
+
     /// Classic's view switcher: gpui-component's segmented tab bar.
     fn render_view_tabs(&self, mode: Mode, all_repos: bool, cx: &Context<Self>) -> TabBar {
         let selected_mode = match mode {
@@ -565,11 +591,7 @@ impl RootView {
             .selected_index(selected_mode)
             .child(
                 Tab::new()
-                    .label(prmarmot_core::status::view_title(
-                        Mode::Authored,
-                        all_repos,
-                        false,
-                    ))
+                    .label(self.first_view_title(all_repos, cx))
                     .w(px(104.))
                     .font_weight(if mode == Mode::Authored {
                         FontWeight::SEMIBOLD
@@ -661,7 +683,7 @@ impl RootView {
             .bg(theme.tab_bar_segmented)
             .child(segment(
                 "view-authored",
-                prmarmot_core::status::view_title(Mode::Authored, all_repos, false).into(),
+                self.first_view_title(all_repos, cx).into(),
                 Mode::Authored,
                 false,
             ))
@@ -924,17 +946,14 @@ impl RootView {
 
     pub(super) fn show_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.table.focus_handle(cx);
-        let all_repos = self.state.read(cx).scope.is_all();
+        let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
             let mut rows = v_flex().id("shortcut-list").overflow_y_scroll()
                 .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
                 .gap_2().text_size(type_size::BODY);
-            let views = format!(
-                "{} / Review queue / All open",
-                prmarmot_core::status::view_title(Mode::Authored, all_repos, false)
-            );
+            let views = format!("{first_view} / Review queue / All open");
             for (label, keys) in [
                 ("Select a PR", "↑ / ↓"),
                 ("Select several PRs", if cfg!(target_os = "macos") { "⇧-click, ⌘-click, ⇧↑ / ⇧↓, ⌘A" } else { "Shift-click, Ctrl-click, Shift ↑ / ↓, Ctrl A" }),

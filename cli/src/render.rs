@@ -77,9 +77,15 @@ fn empty_message(view: &BoardView) -> String {
     }
     // `--authored` across all repositories is My PRs, not Involving me.
     let widened = view.all_repos() && !(view.mode == Mode::Authored && view.authored_only);
-    queue_empty_for(view.mode, widened, false, view.capabilities)
-        .text
-        .into()
+    queue_empty_for(
+        view.mode,
+        widened,
+        false,
+        view.capabilities,
+        view.authored_only,
+    )
+    .text
+    .into()
 }
 
 /// All open and the review queue name each PR's author in their own column;

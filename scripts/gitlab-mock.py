@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run a debug CLI or app against a loopback-only, handwritten GitLab board."""
+"""Run a client against a loopback-only, handwritten GitLab board.
+
+Example: scripts/gitlab-mock.py --run cli -- review --repo group:forge/tools --json
+"""
 import argparse
 import copy
 import json
@@ -108,10 +111,12 @@ class GraphQL(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", required=True, choices=("app", "cli"))
+    parser.add_argument("--run", required=True, metavar="app|cli|BINARY",
+                        help="debug app, debug CLI, or the path to a built client")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="client arguments after --")
     options = parser.parse_args()
-    binary = ROOT / "target/debug" / ("prmarmot" if options.run == "app" else "prmarmot-cli")
+    binary = {"app": ROOT / "target/debug/prmarmot", "cli": ROOT / "target/debug/prmarmot-cli"}.get(
+        options.run, Path(options.run).resolve())
     if not binary.is_file():
         parser.error("Build first: cargo build -p prmarmot -p prmarmot-cli")
     args = options.args[1:] if options.args[:1] == ["--"] else options.args

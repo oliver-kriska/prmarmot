@@ -818,6 +818,7 @@ impl RootView {
             state.scope.is_all(),
             state.pagination_can_load_more(),
             state.transport.capabilities(),
+            self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab,
         );
         let switching = self.pending_restore.take();
         let target_url = match &switching {
@@ -2468,7 +2469,8 @@ impl RootView {
             let menus = (mode, state.read(cx).scope.is_all());
             if this.menus_for != Some(menus) {
                 this.menus_for = Some(menus);
-                crate::set_app_menus(cx, menus.0, menus.1);
+                let first_view = this.first_view_title(menus.1, cx);
+                crate::set_app_menus(cx, menus.0, menus.1, first_view);
             }
             if this.placeholder_mode != mode {
                 this.placeholder_mode = mode;

@@ -205,7 +205,8 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         Ok(connected) => connected,
         Err(error) => return fail(&error),
     };
-    setup.board.authored_only = args.authored;
+    setup.board.authored_only =
+        args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
     let filters = Filters {
         changed: args.changed,
         watched: args.watched,
@@ -296,7 +297,8 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
             Ok(resolved) => resolved,
             Err(error) => return fail(&error),
         };
-    setup.board.authored_only = args.authored;
+    setup.board.authored_only =
+        args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
     let interval = args
         .interval_secs
         .map(std::time::Duration::from_secs)

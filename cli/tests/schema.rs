@@ -115,6 +115,38 @@ fn types(events: &[Value]) -> Vec<&str> {
 }
 
 #[test]
+fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/gitlab-mock.py"))
+        .args([
+            "--run",
+            env!("CARGO_BIN_EXE_prmarmot-cli"),
+            "--",
+            "review",
+            "--repo",
+            "group:forge",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let board: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_conforms(Schema::Board, &board);
+    let submitted = &board["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["key"] == "done")
+        .unwrap()["prs"][0];
+    assert_eq!(submitted["repo"], "forge/tools/widget");
+    assert_eq!(submitted["my_review"], "REVIEWED");
+}
+
+#[test]
 fn every_board_view_matches_the_board_schema() {
     let sandbox = Sandbox::new();
     let views: [&[&str]; 6] = [

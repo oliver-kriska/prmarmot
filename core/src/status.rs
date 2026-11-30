@@ -622,6 +622,7 @@ pub fn queue_empty(mode: Mode, all_repos: bool, can_load_more: bool) -> QueueEmp
         all_repos,
         can_load_more,
         crate::provider::Capabilities::GITHUB,
+        false,
     )
 }
 
@@ -632,6 +633,7 @@ pub fn queue_empty_for(
     all_repos: bool,
     can_load_more: bool,
     caps: crate::provider::Capabilities,
+    personal_connections_only: bool,
 ) -> QueueEmpty {
     let text = match (mode, all_repos) {
         (Mode::Review, _) if can_load_more => {
@@ -643,6 +645,8 @@ pub fn queue_empty_for(
         (Mode::Review, _) if !caps.reviewer_requests => {
             "No review-request notifications or PRs available for a first review were found."
         }
+        (Mode::Review, true) if personal_connections_only => "No one has asked for your review.",
+        (Mode::Authored, true) if personal_connections_only => "You have no open PRs",
         (Mode::Review, false) => {
             return QueueEmpty {
                 text: "No one has asked for your review, and no open PR here is waiting for a \
