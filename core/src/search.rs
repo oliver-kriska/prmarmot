@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use crate::attention::Marks;
 use crate::board::{effective_review_state, BoardRow, Ci, ReviewState};
 use crate::pickup::is_stale;
+use crate::provider::Capabilities;
 
 /// A `key:value` search term. Each matches one field whole and ignoring
 /// case; a new one is added here and in [`Qualifier::matches`].
@@ -493,6 +494,33 @@ impl Search {
     /// True when it filters nothing.
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
+    }
+
+    /// Active predicates whose facts the provider cannot supply. Separate
+    /// detail requests still supply submitted reviews and CI on Pushin.
+    pub fn unavailable_terms(&self, capabilities: Capabilities) -> Vec<&'static str> {
+        let mut terms = Vec::new();
+        for (qualifier, value) in &self.terms {
+            let term = match qualifier {
+                Some(Qualifier::Is)
+                    if !capabilities.mergeability && same_text(value, "conflict") =>
+                {
+                    "is:conflict"
+                }
+                Some(Qualifier::State) if !capabilities.reviewer_requests => {
+                    match value.to_ascii_lowercase().as_str() {
+                        "waiting" => "state:waiting",
+                        "requested" => "state:requested",
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        }
+        terms
     }
 
     /// Case-insensitive search across the fields users scan in the board:

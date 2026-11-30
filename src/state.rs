@@ -1494,14 +1494,23 @@ impl AppState {
     fn fetch_failed(&mut self, key: QueueKey, error: GhError, cx: &mut Context<Self>) {
         let current = key == self.current_key();
         match error {
-            GhError::RateLimited {
+            ref error @ (GhError::RateLimited {
                 reset_epoch,
                 retry_after_secs,
-            } => {
+            }
+            | GhError::ProviderRateLimited {
+                reset_epoch,
+                retry_after_secs,
+                ..
+            }) => {
                 let now = Local::now().timestamp().max(0) as u64;
                 let wait = rate_limited_wait_secs(reset_epoch, retry_after_secs, now);
                 self.backoff_until = Some(now + wait);
-                self.pause_reason = PauseReason::RateLimited;
+                self.pause_reason = error
+                    .rate_limit_provider()
+                    .map_or(PauseReason::RateLimited, |provider| {
+                        PauseReason::ProviderRateLimited { provider }
+                    });
             }
             GhError::NotAuthenticated | GhError::GitlabNotAuthenticated => {
                 self.setup = SetupStatus::NotAuthenticated

@@ -31,7 +31,7 @@ use prmarmot_core::search::{
 };
 use prmarmot_core::status::{
     all_open_local_filter_notice, all_open_needs_repository, all_open_no_match_text,
-    no_loaded_match_text,
+    no_loaded_match_text, unavailable_filter_text,
 };
 use prmarmot_local::config::{collapse_view, DetailsPosition, DEFAULT_COLLAPSED};
 
@@ -1127,6 +1127,9 @@ impl RootView {
     /// when GitHub answered all of it for these rows, or when nothing is left
     /// to load.
     fn no_match_text(&self, cx: &App) -> String {
+        if let Some(text) = unavailable_filter_text(&self.unavailable_filter_terms(cx)) {
+            return text;
+        }
         let s = self.state.read(cx);
         let exact = s.mode == Mode::AllOpen
             && (!s.truncated
@@ -1141,6 +1144,14 @@ impl RootView {
 
     fn supports_repo_discovery(&self, cx: &App) -> bool {
         self.onboarding.read(cx).provider() != prmarmot_local::config::ProviderKind::Gitlab
+    }
+
+    fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
+        let capabilities = self.state.read(cx).transport.capabilities();
+        if !self.filtering() || (capabilities.mergeability && capabilities.reviewer_requests) {
+            return Vec::new();
+        }
+        Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
     }
 
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -15,9 +15,12 @@ use prmarmot_core::github::states::PrState;
 use prmarmot_core::layout::group_label;
 use prmarmot_core::layout::{section_explanation_for, LayoutItem, SectionKind, Sort};
 use prmarmot_core::pickup::{wait_label, waiting_secs};
+use prmarmot_core::provider::Capabilities;
 use prmarmot_core::report::ReportPr;
+use prmarmot_core::search::Search;
 use prmarmot_core::status::{
     all_open_count, all_open_local_filter_notice, all_open_no_match_text, queue_empty_for,
+    unavailable_filter_text,
 };
 use serde_json::{json, Value};
 
@@ -59,7 +62,19 @@ pub fn scope_json(scope: &BoardScope) -> Value {
     }
 }
 
+fn unavailable_terms(view: &BoardView) -> Vec<&'static str> {
+    view.filters
+        .query
+        .as_deref()
+        .map_or_else(Vec::new, |query| {
+            Search::query(query).unavailable_terms(view.capabilities)
+        })
+}
+
 fn empty_message(view: &BoardView) -> String {
+    if let Some(text) = unavailable_filter_text(&unavailable_terms(view)) {
+        return text;
+    }
     // All open: when GitHub answered the whole filter, or every open PR is
     // loaded, nothing matching is a fact about the repository.
     let query = view.filters.query.as_deref().map(str::trim);
@@ -130,8 +145,7 @@ fn blocker_json(blocker: &Blocker) -> Value {
 
 /// One PR with every fact the app shows, plus the attention overlay.
 pub fn pr_json(row: &BoardRow, marks: &Marks) -> Value {
-    json!({
-        "capabilities": row.capabilities,
+    let mut value = json!({
         "id": row.id,
         "repo": row.repo,
         "number": row.number,
@@ -206,7 +220,11 @@ pub fn pr_json(row: &BoardRow, marks: &Marks) -> Value {
             "changed": marks.changed,
             "changes": marks.changes,
         },
-    })
+    });
+    if row.capabilities != Capabilities::GITHUB {
+        value["capabilities"] = json!(row.capabilities);
+    }
+    value
 }
 
 pub fn rate_json(view: &BoardView) -> Value {
@@ -694,7 +712,7 @@ pub fn board_json(view: &BoardView) -> Value {
             }));
         }
     }
-    json!({
+    let mut value = json!({
         "schema": BOARD_SCHEMA,
         "generated_at": view.generated_at.to_rfc3339(),
         "viewer": view.viewer,
@@ -717,7 +735,12 @@ pub fn board_json(view: &BoardView) -> Value {
         "rate_limit": rate_json(view),
         "attention_state_error": view.attention_error,
         "sections": sections,
-    })
+    });
+    let unavailable = unavailable_terms(view);
+    if !unavailable.is_empty() {
+        value["filters"]["unavailable"] = json!(unavailable);
+    }
+    value
 }
 
 // ---- Shared cell text --------------------------------------------------------
@@ -897,13 +920,17 @@ fn filter_line(view: &BoardView) -> Option<String> {
 
 fn footer_lines(view: &BoardView) -> Vec<String> {
     let mut lines = Vec::new();
+    let unavailable = unavailable_terms(view);
+    if !view.rows.is_empty() {
+        lines.extend(unavailable_filter_text(&unavailable));
+    }
     if view.can_load_more {
         lines.push("More results on GitHub — pass --pages N (up to 5) to load them".into());
     } else if view.truncated {
         lines.push("Results truncated at GitHub's page limit".into());
     }
     // The footer already says how to load more, so the notice doesn't.
-    if view.mode == Mode::AllOpen {
+    if view.mode == Mode::AllOpen && unavailable.is_empty() {
         lines.extend(all_open_local_filter_notice(
             &view.local_only_terms(),
             view.loaded(),
@@ -1441,6 +1468,60 @@ mod tests {
         // GitHub didn't say: count the rows, as the other views do.
         assert!(status_line(&all_open_view(None, None)).contains(" · 3 PRs · "));
         assert_eq!(board_json(&all_open_view(None, None))["total"], Value::Null);
+    }
+
+    #[test]
+    fn unavailable_provider_filters_warn_even_when_another_term_matches() {
+        let make_view = |query: &str, capabilities: Capabilities| {
+            let mut pr = row(41, Category::Await);
+            pr.capabilities = capabilities;
+            pr.conflict = capabilities.mergeability;
+            pr.review_state = ReviewState::Approved;
+            pr.reviews[0].state = "APPROVED".into();
+            build(
+                fetch_of(vec![pr]),
+                &AttentionState::empty(SnapshotNamespace::new("example.invalid", "me")),
+                Mode::AllOpen,
+                BoardScope::Repository("acme/widgets".into()),
+                "me".into(),
+                Filters {
+                    query: Some(query.into()),
+                    ..Filters::default()
+                },
+                Utc.with_ymd_and_hms(2026, 9, 21, 9, 0, 0).unwrap(),
+            )
+        };
+        let pushin = make_view("is:conflict", Capabilities::PUSHIN);
+        let warning = "This provider cannot determine matches for is:conflict.";
+        assert!(pushin.rows.is_empty());
+        assert!(markdown(&pushin, false).contains(warning));
+        let text = table(&pushin, 120, Paint::new(false), false);
+        assert!(text.contains(warning) && !text.contains("No open PRs"));
+        assert_eq!(
+            board_json(&pushin)["filters"]["unavailable"],
+            json!(["is:conflict"])
+        );
+
+        let partial = make_view("state:requested state:approved", Capabilities::PUSHIN);
+        assert_eq!(partial.rows.len(), 1);
+        assert!(markdown(&partial, false).contains("cannot determine matches for state:requested"));
+        assert_eq!(
+            board_json(&partial)["filters"]["unavailable"],
+            json!(["state:requested"])
+        );
+        let supported = make_view("state:approved ci:pass", Capabilities::PUSHIN);
+        assert_eq!(supported.rows.len(), 1);
+        assert!(board_json(&supported)["filters"]
+            .get("unavailable")
+            .is_none());
+
+        let github = make_view("is:conflict", Capabilities::GITHUB);
+        assert_eq!(github.rows.len(), 1);
+        assert!(!markdown(&github, false).contains(warning));
+        assert!(board_json(&github)["filters"].get("unavailable").is_none());
+        assert!(pr_json(&github.rows[0], &github.marks[0])
+            .get("capabilities")
+            .is_none());
     }
 
     #[test]

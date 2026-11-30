@@ -142,7 +142,8 @@ impl PushinProvider {
         }
         if let Some(rate) = &state.rate {
             if rate.remaining <= RATE_LIMIT_RESERVE {
-                return Err(GhError::RateLimited {
+                return Err(GhError::ProviderRateLimited {
+                    provider: "Pushin",
                     reset_epoch: rate.reset_epoch(),
                     retry_after_secs: None,
                 });
@@ -248,7 +249,7 @@ impl PushinProvider {
 
     /// A missing commit or branch (deleted head, 404) or a token without
     /// the status permission (the spec's 403) is "no CI" on that row, not a
-    /// failed board. A spent budget arrives as `RateLimited`, not 403.
+    /// failed board. A spent budget arrives as a rate error, not 403.
     fn status(&self, state: &mut State, path: &str) -> Result<Option<Status>, GhError> {
         let response = match self.get(state, path, &[("per_page", "100")]) {
             Err(GhError::Http {

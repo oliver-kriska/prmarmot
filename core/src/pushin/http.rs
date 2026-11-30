@@ -101,7 +101,8 @@ impl RestTransport for HttpTransport {
                 && (retry_after_secs.is_some()
                     || header_number("x-ratelimit-remaining") == Some(0)))
         {
-            return Err(GhError::RateLimited {
+            return Err(GhError::ProviderRateLimited {
+                provider: "Pushin",
                 reset_epoch: header_number("x-ratelimit-reset"),
                 retry_after_secs,
             });

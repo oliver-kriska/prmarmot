@@ -212,7 +212,8 @@ fn check_status(status: u16, header: impl Fn(&str) -> Option<u64>) -> Result<(),
     match status {
         200..=299 | 400 | 422 => Ok(()),
         401 => Err(GhError::GitlabNotAuthenticated),
-        429 => Err(GhError::RateLimited {
+        429 => Err(GhError::ProviderRateLimited {
+            provider: "GitLab",
             reset_epoch: header("ratelimit-reset"),
             retry_after_secs: header("retry-after"),
         }),

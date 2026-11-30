@@ -566,7 +566,8 @@ fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect
                 assert!(error.to_string().contains("expired, or revoked"));
             }
             (_, Some(wait)) => match result.unwrap_err() {
-                GhError::RateLimited {
+                GhError::ProviderRateLimited {
+                    provider: "Pushin",
                     reset_epoch,
                     retry_after_secs,
                 } => {
@@ -678,7 +679,8 @@ fn status_access_errors_are_row_local_but_throttling_and_detail_errors_surface()
         );
         assert!(!board.truncated);
     }
-    let throttle = GhError::RateLimited {
+    let throttle = GhError::ProviderRateLimited {
+        provider: "Pushin",
         reset_epoch: None,
         retry_after_secs: Some(120),
     };

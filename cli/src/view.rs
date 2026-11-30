@@ -302,6 +302,11 @@ pub fn build(
     let mut rows = Vec::with_capacity(board.rows.len());
     let mut marks = Vec::with_capacity(board.rows.len());
     let total = board.rows.len();
+    let capabilities = board
+        .rows
+        .first()
+        .map(|row| row.capabilities)
+        .unwrap_or_default();
     let search = filters.query.as_deref().map(Search::query);
     let stale = StaleRule {
         now,
@@ -329,7 +334,7 @@ pub fn build(
     BoardView {
         mode,
         scope,
-        capabilities: rows.first().map(|row| row.capabilities).unwrap_or_default(),
+        capabilities,
         viewer,
         generated_at: now,
         filtered_out: total - rows.len(),

@@ -56,7 +56,13 @@
           "minimum": 1,
           "description": "Days of waiting that make a PR `stale` (config `stale_after_days`, default 3)."
         },
-        "filtered_out": { "type": "integer", "minimum": 0, "description": "PRs the filters dropped." }
+        "filtered_out": { "type": "integer", "minimum": 0, "description": "PRs the filters dropped." },
+        "unavailable": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Active search terms the provider cannot evaluate, normalized to lowercase. Omitted when none are unavailable."
+        }
       }
     },
     "truncated": { "type": "boolean", "description": "GitHub has more results than were loaded." },

@@ -370,10 +370,12 @@ impl RootView {
         let reach_notice = state
             .token_reach_hint
             .then(|| prmarmot_core::status::pasted_token_reach_notice().to_owned());
+        let unavailable = self.unavailable_filter_terms(cx);
         // All open: part of the search matched only the loaded PRs, and
         // GitHub has more, so a short list is not the repository's answer.
         let filter_notice = (state.mode == Mode::AllOpen
             && self.filtering()
+            && unavailable.is_empty()
             && state
                 .total
                 .is_some_and(|total| (state.rows.len() as u64) < total))
@@ -386,6 +388,9 @@ impl RootView {
             )
         })
         .flatten();
+        let unavailable_notice = (self.visible_count > 0)
+            .then(|| unavailable_filter_text(&unavailable))
+            .flatten();
         v_flex()
             .flex_shrink_0()
             .children(
@@ -393,6 +398,7 @@ impl RootView {
                     .into_iter()
                     .chain(reach_notice)
                     .chain(filter_notice)
+                    .chain(unavailable_notice)
                     .enumerate()
                     .map(|(index, notice)| {
                         let tooltip = notice.clone();

@@ -117,6 +117,11 @@ collaborator repository; other repositories must be configured explicitly.
 - No reviewer/team requests, mergeability/conflicts, size, merge queue, native
   stacks, review-request times, or commits-since-review count. The API omits a
   head repository, so branch trees are not inferred across possible forks.
+  `is:conflict` and `state:waiting` (`state:requested`) report that their
+  facts are unavailable; a review-request notification is not a standing
+  request. The CLI's board JSON lists unsupported active terms under
+  `filters.unavailable` only when present. Submitted review states, CI,
+  and drafts can still be filtered.
 - Up to three 30-PR pages (90 raw PRs), 200 reviews and 200 comments per PR,
   300 notifications, 20 tracked PRs, and 300 HTTP requests per read. At most
   ten repository pages total (1,000 repositories) plus ten organization pages.

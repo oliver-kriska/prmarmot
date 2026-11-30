@@ -71,6 +71,11 @@ impl From<GhError> for FfiError {
             GhError::RateLimited {
                 reset_epoch,
                 retry_after_secs,
+            }
+            | GhError::ProviderRateLimited {
+                reset_epoch,
+                retry_after_secs,
+                ..
             } => Self::RateLimited {
                 reset_epoch,
                 retry_after_secs,
@@ -176,6 +181,14 @@ mod tests {
                 reset_epoch: Some(1_750),
                 retry_after_secs: Some(30),
             }
+        );
+        assert_eq!(
+            FfiError::from(GhError::ProviderRateLimited {
+                provider: "Pushin",
+                reset_epoch: Some(1_750),
+                retry_after_secs: Some(30),
+            }),
+            ffi
         );
         assert_eq!(GhError::from(ffi), core);
     }

@@ -36,6 +36,13 @@ pub enum GhError {
         reset_epoch: Option<u64>,
         retry_after_secs: Option<u64>,
     },
+    /// Non-GitHub throttle; use the forge's fixed display name, not a host
+    /// supplied by the server or user. Wait fields have the same semantics.
+    ProviderRateLimited {
+        provider: &'static str,
+        reset_epoch: Option<u64>,
+        retry_after_secs: Option<u64>,
+    },
     /// GraphQL `errors[]` present without usable data.
     GraphqlErrors(Vec<String>),
     /// The scoped `owner/name` does not exist or the `gh` account cannot see it
@@ -86,10 +93,18 @@ impl fmt::Display for GhError {
             GhError::RateLimited {
                 reset_epoch,
                 retry_after_secs,
-            } => match (reset_epoch, retry_after_secs) {
-                (_, Some(secs)) => write!(f, "API rate limited (server retry-after: {secs}s)"),
-                (Some(t), None) => write!(f, "API rate limited (resets at epoch {t})"),
-                (None, None) => write!(f, "API rate limited"),
+            }
+            | GhError::ProviderRateLimited {
+                reset_epoch,
+                retry_after_secs,
+                ..
+            } => {
+                let provider = self.rate_limit_provider().unwrap_or("GitHub");
+                match (reset_epoch, retry_after_secs) {
+                    (_, Some(secs)) => write!(f, "{provider} rate limited (retry after {secs}s)"),
+                    (Some(t), None) => write!(f, "{provider} rate limited (resets at epoch {t})"),
+                    (None, None) => write!(f, "{provider} rate limited"),
+                }
             },
             GhError::GraphqlErrors(msgs) => {
                 write!(
@@ -123,6 +138,14 @@ impl fmt::Display for GhError {
 impl std::error::Error for GhError {}
 
 impl GhError {
+    /// The alternate forge's display name, when the rate error carries one.
+    pub fn rate_limit_provider(&self) -> Option<&'static str> {
+        match self {
+            Self::ProviderRateLimited { provider, .. } => Some(provider),
+            _ => None,
+        }
+    }
+
     /// GitHub gave up on the query itself rather than refusing it: it stops a
     /// GraphQL request after about 10 s (HTTP 502 or 504, "couldn't respond to
     /// your request in time", or a GraphQL error that mentions a timeout) and

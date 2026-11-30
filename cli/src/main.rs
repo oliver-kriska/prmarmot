@@ -146,7 +146,7 @@ fn exit_code_for(error: &GhError) -> u8 {
         | GhError::PushinTokenRejected
         | GhError::GitlabNotAuthenticated => EXIT_AUTH,
         GhError::NeedsRepository => EXIT_USAGE,
-        GhError::RateLimited { .. } => EXIT_RATE_LIMITED,
+        GhError::RateLimited { .. } | GhError::ProviderRateLimited { .. } => EXIT_RATE_LIMITED,
         _ => EXIT_GITHUB,
     }
 }
@@ -529,6 +529,28 @@ mod tests {
         );
         assert_eq!(exit_code_for(&GhError::NeedsRepository), EXIT_USAGE);
         assert!(args::USAGE.contains("0 ok, 1 GitHub, network, or file error, 2 usage error"));
+    }
+
+    #[test]
+    fn rate_limit_display_names_the_forge_without_changing_the_exit_code() {
+        for (reset_epoch, retry_after_secs, suffix) in [
+            (Some(99), Some(2), " (retry after 2s)"),
+            (Some(99), None, " (resets at epoch 99)"),
+            (None, None, ""),
+        ] {
+            let github = GhError::RateLimited {
+                reset_epoch,
+                retry_after_secs,
+            };
+            let pushin = GhError::ProviderRateLimited {
+                provider: "Pushin",
+                reset_epoch,
+                retry_after_secs,
+            };
+            assert_eq!(github.to_string(), format!("GitHub rate limited{suffix}"));
+            assert_eq!(pushin.to_string(), format!("Pushin rate limited{suffix}"));
+            assert_eq!(exit_code_for(&pushin), EXIT_RATE_LIMITED);
+        }
     }
 
     #[test]

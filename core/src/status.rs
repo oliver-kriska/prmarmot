@@ -677,9 +677,14 @@ pub fn no_loaded_match_text(filter: &str) -> String {
 pub enum PauseReason {
     /// GitHub refused a request as rate limited.
     RateLimited,
+    ProviderRateLimited {
+        provider: &'static str,
+    },
     /// The hourly budget is down to the reserve kept for the person's own
     /// `gh` and `git` use; `remaining` points are left.
-    BudgetLow { remaining: u32 },
+    BudgetLow {
+        remaining: u32,
+    },
 }
 
 /// The one sentence for a fetch that waits, with how long: the desktop's
@@ -689,6 +694,9 @@ pub fn paused_text(reason: PauseReason, retry_in_secs: u64) -> String {
     let wait = human_duration(retry_in_secs);
     match reason {
         PauseReason::RateLimited => format!("GitHub rate limited — retrying in {wait}"),
+        PauseReason::ProviderRateLimited { provider } => {
+            format!("{provider} rate limited — retrying in {wait}")
+        }
         PauseReason::BudgetLow { remaining } => {
             format!("GitHub API budget low ({remaining} left) — retrying in {wait}")
         }
@@ -698,6 +706,16 @@ pub fn paused_text(reason: PauseReason, retry_in_secs: u64) -> String {
 /// A failed check that will be tried again: `message` is the error.
 pub fn retrying_text(message: &str, retry_in_secs: u64) -> String {
     format!("{message} — retrying in {}", human_duration(retry_in_secs))
+}
+
+/// An unavailable fact is not evidence that no PR satisfies the filter.
+pub fn unavailable_filter_text(terms: &[&str]) -> Option<String> {
+    (!terms.is_empty()).then(|| {
+        format!(
+            "This provider cannot determine matches for {}.",
+            terms.join(", ")
+        )
+    })
 }
 
 /// All open's empty body when GitHub answered the whole filter, or every open

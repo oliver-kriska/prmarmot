@@ -95,6 +95,7 @@ pub enum Event {
     RateLimited {
         retry_in_secs: u64,
         rate: Option<RateLimitInfo>,
+        provider: Option<&'static str>,
     },
     Error {
         message: String,
@@ -330,6 +331,7 @@ pub fn event_json(
         Event::RateLimited {
             retry_in_secs,
             rate,
+            ..
         } => json!({
             "type": "rate_limited",
             "retry_in_secs": retry_in_secs,
@@ -525,12 +527,15 @@ pub fn event_text(
         Event::RateLimited {
             retry_in_secs,
             rate,
+            provider,
         } => {
             let reason = match rate {
                 Some(budget) => PauseReason::BudgetLow {
                     remaining: budget.remaining,
                 },
-                None => PauseReason::RateLimited,
+                None => provider.map_or(PauseReason::RateLimited, |provider| {
+                    PauseReason::ProviderRateLimited { provider }
+                }),
             };
             format!(
                 "{time}  {} {}",
@@ -976,6 +981,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                     events.push(Event::RateLimited {
                         retry_in_secs: secs,
                         rate: Some(budget.clone()),
+                        provider: None,
                     });
                 }
                 (events, rate, wait)
@@ -989,10 +995,17 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                 return Stop::Failed(error);
             }
             Err(error) if !engine.is_primed() => return Stop::Failed(error),
-            Err(GhError::RateLimited {
-                reset_epoch,
-                retry_after_secs,
-            }) => {
+            Err(
+                ref error @ (GhError::RateLimited {
+                    reset_epoch,
+                    retry_after_secs,
+                }
+                | GhError::ProviderRateLimited {
+                    reset_epoch,
+                    retry_after_secs,
+                    ..
+                }),
+            ) => {
                 let secs = rate_limited_wait_secs(
                     reset_epoch,
                     retry_after_secs,
@@ -1002,6 +1015,7 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                     vec![Event::RateLimited {
                         retry_in_secs: secs,
                         rate: None,
+                        provider: error.rate_limit_provider(),
                     }],
                     None,
                     Duration::from_secs(secs),
@@ -1301,6 +1315,7 @@ mod tests {
             &Event::RateLimited {
                 retry_in_secs: 900,
                 rate: None,
+                provider: None,
             },
             &ctx,
             at,
@@ -1314,6 +1329,7 @@ mod tests {
         let text = event_text(
             &Event::RateLimited {
                 retry_in_secs: 900,
+                provider: None,
                 rate: Some(RateLimitInfo {
                     limit: 5000,
                     cost: 1,
@@ -1598,10 +1614,12 @@ mod tests {
             Event::RateLimited {
                 retry_in_secs: 900,
                 rate: Some(rate.clone()),
+                provider: None,
             },
             Event::RateLimited {
                 retry_in_secs: 60,
                 rate: None,
+                provider: Some("Pushin"),
             },
             Event::Error {
                 message: "network unreachable".into(),
@@ -1875,12 +1893,21 @@ mod tests {
     #[test]
     fn a_rate_limited_poll_clamps_retry_after_at_the_wait() {
         for (retry_after, wait) in [(1, 60), (300, 300), (999_999, 900)] {
-            let script = Script::new(vec![
-                search(vec![node(1, "OPEN", "PENDING", "MERGEABLE")]),
-                Err(GhError::RateLimited {
+            let throttle = if retry_after == 300 {
+                GhError::RateLimited {
                     reset_epoch: None,
                     retry_after_secs: Some(retry_after),
-                }),
+                }
+            } else {
+                GhError::ProviderRateLimited {
+                    provider: "Pushin",
+                    reset_epoch: None,
+                    retry_after_secs: Some(retry_after),
+                }
+            };
+            let script = Script::new(vec![
+                search(vec![node(1, "OPEN", "PENDING", "MERGEABLE")]),
+                Err(throttle),
                 search(vec![node(1, "OPEN", "SUCCESS", "MERGEABLE")]),
             ]);
             let (stop, events, sleeps) = run_script(session(&script, None, Some(1)));
