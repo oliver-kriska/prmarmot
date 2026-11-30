@@ -981,7 +981,8 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                 error @ (GhError::NotInstalled
                 | GhError::NotAuthenticated
                 | GhError::PushinTokenRejected
-                | GhError::GitlabNotAuthenticated),
+                | GhError::GitlabNotAuthenticated
+                | GhError::GlabNotAuthenticated(_)),
             ) => {
                 return Stop::Failed(error);
             }

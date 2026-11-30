@@ -144,7 +144,8 @@ fn exit_code_for(error: &GhError) -> u8 {
         GhError::NotInstalled
         | GhError::NotAuthenticated
         | GhError::PushinTokenRejected
-        | GhError::GitlabNotAuthenticated => EXIT_AUTH,
+        | GhError::GitlabNotAuthenticated
+        | GhError::GlabNotAuthenticated(_) => EXIT_AUTH,
         GhError::NeedsRepository => EXIT_USAGE,
         GhError::RateLimited { .. } | GhError::ProviderRateLimited { .. } => EXIT_RATE_LIMITED,
         _ => EXIT_GITHUB,

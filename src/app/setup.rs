@@ -13,7 +13,7 @@ impl RootView {
         if !gitlab
             && matches!(
                 setup,
-                SetupStatus::MissingGh | SetupStatus::NotAuthenticated
+                SetupStatus::MissingGh | SetupStatus::NotAuthenticated(_)
             )
         {
             return v_flex()
@@ -66,17 +66,16 @@ impl RootView {
             SetupStatus::Failed(message) | SetupStatus::Network(message) if gitlab => {
                 ("Could not open the board".into(), message.clone())
             }
-            SetupStatus::MissingGh | SetupStatus::NotAuthenticated if gitlab => (
-                "Sign-in required".into(),
-                prmarmot_core::github::GhError::GitlabNotAuthenticated.to_string(),
-            ),
+            SetupStatus::NotAuthenticated(message) if gitlab => {
+                ("Sign-in required".into(), message.clone())
+            }
             SetupStatus::Checking => (
                 "Checking your GitHub sign-in…".to_owned(),
                 "PR Marmot uses your GitHub CLI login when you have one, or a token you sign in \
                  with here."
                     .to_owned(),
             ),
-            SetupStatus::MissingGh | SetupStatus::NotAuthenticated => {
+            SetupStatus::MissingGh | SetupStatus::NotAuthenticated(_) => {
                 (String::new(), String::new())
             }
             SetupStatus::Network(_) => (

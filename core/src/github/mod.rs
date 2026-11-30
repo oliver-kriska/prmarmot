@@ -27,6 +27,8 @@ pub enum GhError {
     PushinTokenRejected,
     /// No usable GitLab credential for the selected host.
     GitlabNotAuthenticated,
+    /// The explicitly selected `glab` session has no usable login for this host.
+    GlabNotAuthenticated(String),
     /// GraphQL RATE_LIMITED error or HTTP 403/429 rate-limit response.
     /// `reset_epoch` is `x-ratelimit-reset` (Unix seconds) and
     /// `retry_after_secs` is `retry-after`, each when the API sent it; core
@@ -90,6 +92,7 @@ impl fmt::Display for GhError {
                 "Pushin rejected the token (HTTP 401): it may be invalid, expired, or revoked"
             ),
             GhError::GitlabNotAuthenticated => write!(f, "GitLab needs a read_api token for this host: set PRMARMOT_GITLAB_TOKEN, use `prmarmot-cli auth login --with-token`, or select glab mode with a signed-in GitLab CLI"),
+            GhError::GlabNotAuthenticated(host) => write!(f, "glab is not signed in to {host} — run `glab auth login --hostname {host}`"),
             GhError::RateLimited {
                 reset_epoch,
                 retry_after_secs,

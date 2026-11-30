@@ -141,6 +141,15 @@ impl GlabTransport {
             rate: Mutex::default(),
         })
     }
+
+    /// GitLab may return a null currentUser instead of HTTP 401. Both
+    /// must point at the same host-specific glab login.
+    pub fn into_provider(self) -> super::GitlabProvider {
+        super::GitlabProvider {
+            signed_out: GhError::GlabNotAuthenticated(self.host.clone()),
+            ..super::GitlabProvider::new(std::sync::Arc::new(self))
+        }
+    }
 }
 
 impl GithubTransport for GlabTransport {
@@ -218,14 +227,15 @@ impl GithubTransport for GlabTransport {
             .split_once("\r\n\r\n")
             .or_else(|| text.split_once("\n\n"))
             .ok_or_else(|| {
-                GhError::Network(
-                    "glab could not reach GitLab; check its login for this host".into(),
-                )
+                GhError::Network(format!("glab received no HTTP response from {}", self.host))
             })?;
         let status = headers
             .strip_prefix("HTTP/")
             .and_then(|s| s.lines().next()?.split_whitespace().nth(1)?.parse().ok())
             .ok_or_else(|| GhError::Parse("missing glab response status".into()))?;
+        if status == 401 {
+            return Err(GhError::GlabNotAuthenticated(self.host.clone()));
+        }
         let header = |key: &str| {
             headers
                 .lines()

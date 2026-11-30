@@ -285,9 +285,9 @@ fn gitlab_session(
     public: bool,
 ) -> Result<Session, GhError> {
     use prmarmot_core::gitlab::{http, GitlabProvider};
-    let (transport, connection): (Arc<dyn GithubTransport>, _) = match settings.mode {
+    let (provider, connection) = match settings.mode {
         AuthMode::Glab => (
-            Arc::new(http::GlabTransport::new(&settings.host)?),
+            http::GlabTransport::new(&settings.host)?.into_provider(),
             Connection::Glab,
         ),
         AuthMode::Auto | AuthMode::Token => {
@@ -314,10 +314,8 @@ fn gitlab_session(
             } else {
                 Connection::Anonymous
             };
-            (
-                Arc::new(http::HttpTransport::new(&settings.host, token, user_agent)?),
-                connection,
-            )
+            let transport = http::HttpTransport::new(&settings.host, token, user_agent)?;
+            (GitlabProvider::new(Arc::new(transport)), connection)
         }
         _ => {
             return Err(GhError::Network(
@@ -326,7 +324,7 @@ fn gitlab_session(
         }
     };
     Ok(Session {
-        provider: Arc::new(GitlabProvider::new(transport)),
+        provider: Arc::new(provider),
         connection,
         host: settings.host.clone(),
         // Check the PAT on this run, even when the store remembers a login:

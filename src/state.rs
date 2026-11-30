@@ -59,7 +59,7 @@ pub enum SetupStatus {
     /// Neither a token stored by PR Marmot nor a usable `gh` — the onboarding
     /// screen offers signing in here.
     MissingGh,
-    NotAuthenticated,
+    NotAuthenticated(String),
     Network(String),
     Failed(String),
 }
@@ -733,9 +733,11 @@ impl AppState {
                         }
                     }
                     Err(GhError::NotInstalled) => state.setup = SetupStatus::MissingGh,
-                    Err(GhError::NotAuthenticated | GhError::GitlabNotAuthenticated) => {
-                        state.setup = SetupStatus::NotAuthenticated
-                    }
+                    Err(
+                        error @ (GhError::NotAuthenticated
+                        | GhError::GitlabNotAuthenticated
+                        | GhError::GlabNotAuthenticated(_)),
+                    ) => state.setup = SetupStatus::NotAuthenticated(error.to_string()),
                     Err(
                         GhError::Network(message)
                         | GhError::Timeout(message)
@@ -884,8 +886,12 @@ impl AppState {
                         state.cache.clear();
                         state.reset_and_refetch(cx);
                     }
-                    Err(GhError::NotAuthenticated | GhError::GitlabNotAuthenticated) => {
-                        state.setup = SetupStatus::NotAuthenticated;
+                    Err(
+                        error @ (GhError::NotAuthenticated
+                        | GhError::GitlabNotAuthenticated
+                        | GhError::GlabNotAuthenticated(_)),
+                    ) => {
+                        state.setup = SetupStatus::NotAuthenticated(error.to_string());
                         cx.notify();
                     }
                     _ => {}
@@ -1513,8 +1519,10 @@ impl AppState {
                         PauseReason::ProviderRateLimited { provider }
                     });
             }
-            GhError::NotAuthenticated | GhError::GitlabNotAuthenticated => {
-                self.setup = SetupStatus::NotAuthenticated
+            error @ (GhError::NotAuthenticated
+            | GhError::GitlabNotAuthenticated
+            | GhError::GlabNotAuthenticated(_)) => {
+                self.setup = SetupStatus::NotAuthenticated(error.to_string())
             }
             error => {
                 if error.is_query_timeout() {

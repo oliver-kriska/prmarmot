@@ -147,6 +147,7 @@ impl Pagination {
 pub struct GitlabProvider {
     transport: Arc<dyn GithubTransport>,
     fields: Mutex<Option<Fields>>,
+    signed_out: GhError,
 }
 
 impl GitlabProvider {
@@ -154,6 +155,7 @@ impl GitlabProvider {
         Self {
             transport,
             fields: Mutex::new(None),
+            signed_out: GhError::GitlabNotAuthenticated,
         }
     }
 
@@ -296,7 +298,7 @@ impl GitlabProvider {
                     Some(path) => invalid(&format!(
                         "project or group {path} was not found or is inaccessible"
                     )),
-                    None => GhError::GitlabNotAuthenticated,
+                    None => self.signed_out.clone(),
                 });
             }
             let prs = &body["data"]["scope"]["prs"];
@@ -434,11 +436,14 @@ impl Provider for GitlabProvider {
     fn viewer_login(&self, _cached: bool) -> Result<String, GhError> {
         let body = checked(self.transport.graphql(query::VIEWER, &[])?)?;
         self.remember(Fields::for_metadata(&body["data"]["metadata"]));
+        if body.pointer("/data/currentUser") == Some(&Value::Null) {
+            return Err(self.signed_out.clone());
+        }
         body.pointer("/data/currentUser/username")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or(GhError::GitlabNotAuthenticated)
+            .ok_or_else(|| invalid("missing currentUser username"))
     }
 
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError> {
@@ -461,7 +466,7 @@ impl Provider for GitlabProvider {
             return Err(GhError::NeedsRepository);
         }
         if mode != Mode::AllOpen && me.is_empty() {
-            return Err(GhError::GitlabNotAuthenticated);
+            return Err(self.signed_out.clone());
         }
         if let Some(path) = scope.repository() {
             if let Some(group) = path.strip_prefix("group:") {

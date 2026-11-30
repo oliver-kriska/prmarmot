@@ -114,6 +114,54 @@ fn types(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn glab_login_hint_requires_an_authentication_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.0.join("config/prmarmot/config.toml"),
+        "[auth]\nprovider = 'gitlab'\nmode = 'glab'\nhost = 'forge.example.test'\n",
+    )
+    .unwrap();
+    let glab = sandbox.0.join("glab");
+    std::fs::write(
+        &glab,
+        "#!/bin/sh\nprintf '%s' \"$RESPONSE\"\nexit \"$STATUS\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (response, status, exit) in [
+        (
+            "HTTP/2 200 OK\r\n\r\n{\"data\":{\"currentUser\":null}}",
+            "0",
+            3,
+        ),
+        ("HTTP/2 401 Unauthorized\r\n\r\n{}", "1", 3),
+        ("HTTP/2 200 OK\r\n\r\n{\"data\":{}}", "0", 1),
+        ("", "1", 1), // DNS or connection failure: no HTTP status from GitLab.
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_prmarmot-cli"))
+            .args(["auth", "status"])
+            .env_clear()
+            .env("PATH", &sandbox.0)
+            .env("HOME", &sandbox.0)
+            .env("XDG_CONFIG_HOME", sandbox.0.join("config"))
+            .env("RESPONSE", response)
+            .env("STATUS", status)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{error}");
+        assert_eq!(
+            error.contains("glab auth login --hostname forge.example.test"),
+            exit == 3,
+            "{error}"
+        );
+        assert!(!error.contains("select glab"), "{error}");
+    }
+}
+
 fn gitlab_board(args: &[&str]) -> Value {
     let output = Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/gitlab-mock.py"))
