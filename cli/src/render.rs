@@ -225,14 +225,21 @@ pub fn rate_json(view: &BoardView) -> Value {
     rate_info_json(view.rate.as_ref())
 }
 
-fn rate_info_json(rate: Option<&RateLimitInfo>) -> Value {
+pub(crate) fn rate_info_json(rate: Option<&RateLimitInfo>) -> Value {
     rate.map(|rate| {
-        json!({
+        let mut value = json!({
             "limit": rate.limit,
             "remaining": rate.remaining,
             "cost": rate.cost,
             "reset_at": rate.reset_at,
-        })
+        });
+        if let Some(window) = rate.request_window {
+            value["unit"] = json!("requests");
+            if window == prmarmot_core::github::rate_limit::RequestWindow::Minute {
+                value["window_secs"] = json!(60);
+            }
+        }
+        value
     })
     .unwrap_or(Value::Null)
 }
@@ -884,7 +891,7 @@ fn status_line(view: &BoardView) -> String {
         Sort::Updated => parts.push("recently updated first".into()),
     }
     if let Some(rate) = &view.rate {
-        parts.push(format!("API {}/{}", rate.remaining, rate.limit));
+        parts.push(rate.label());
     }
     parts.join(" · ")
 }
@@ -2011,6 +2018,7 @@ mod tests {
             assert_conforms(Schema::Board, &board_json(&view));
             view.attention_error = Some("attention state is unreadable".into());
             view.rate = Some(RateLimitInfo {
+                request_window: None,
                 limit: 5000,
                 cost: 1,
                 remaining: 4999,

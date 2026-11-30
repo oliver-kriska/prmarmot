@@ -102,10 +102,12 @@
     },
     "repo": { "type": "string", "pattern": "^[^/\\s]+(/[^/\\s]+)+$", "description": "Namespace and project name, including any subgroups." },
     "rate_limit": {
-      "description": "GitHub's GraphQL budget after the request, or null when GitHub didn't report it.",
+      "description": "Latest reported budget, or null when no complete budget was returned. GitLab counts requests rather than GraphQL complexity points; self-managed window lengths may be unknown.",
       "type": ["object", "null"],
       "required": ["limit", "remaining", "cost", "reset_at"],
       "properties": {
+        "unit": { "const": "requests" },
+        "window_secs": { "type": "integer", "minimum": 1 },
         "limit": { "type": "integer", "minimum": 0 },
         "remaining": { "type": "integer", "minimum": 0 },
         "cost": { "type": "integer", "minimum": 0 },

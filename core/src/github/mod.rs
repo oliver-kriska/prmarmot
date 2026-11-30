@@ -193,6 +193,11 @@ impl GhError {
 /// One GraphQL call. Implementations must be callable from a background
 /// thread; blocking inside is acceptable (the caller runs it off the UI thread).
 pub trait GithubTransport: Send + Sync {
+    /// Latest response headers on transports with a request-count budget.
+    fn request_budget(&self) -> Option<rate_limit::RateLimitInfo> {
+        None
+    }
+
     /// Execute `query` with string variables (the `-f key=value` model of
     /// `gh api graphql`). Returns the full response body as JSON.
     fn graphql(

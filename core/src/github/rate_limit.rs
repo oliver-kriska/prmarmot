@@ -4,6 +4,12 @@
 
 use serde::Deserialize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestWindow {
+    Minute,
+    ServerDefined,
+}
+
 /// The `rateLimit{}` field of a GraphQL response.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,9 +19,21 @@ pub struct RateLimitInfo {
     pub remaining: u32,
     /// ISO-8601, e.g. "2026-07-24T18:00:00Z".
     pub reset_at: String,
+    /// GitLab counts HTTP requests, not GitHub's hourly GraphQL points.
+    #[serde(skip)]
+    pub request_window: Option<RequestWindow>,
 }
 
 impl RateLimitInfo {
+    pub fn label(&self) -> String {
+        let unit = match self.request_window {
+            Some(RequestWindow::Minute) => "/min",
+            Some(RequestWindow::ServerDefined) => " this window",
+            None => "",
+        };
+        format!("API {}/{}{unit}", self.remaining, self.limit)
+    }
+
     pub fn reset_epoch(&self) -> Option<u64> {
         chrono::DateTime::parse_from_rfc3339(&self.reset_at)
             .ok()
@@ -24,6 +42,9 @@ impl RateLimitInfo {
 
     /// [`reserve_pause_until`] for this budget.
     pub fn pause_until(&self, now_epoch: u64) -> Option<u64> {
+        if !should_back_off(self) {
+            return None;
+        }
         reserve_pause_until(self.remaining, self.reset_epoch(), now_epoch)
     }
 
@@ -80,6 +101,7 @@ pub fn rate_limited_wait_secs(
 /// True when the next refresh should be skipped to preserve the reserve.
 pub fn should_back_off(rate: &RateLimitInfo) -> bool {
     rate.remaining < RATE_LIMIT_RESERVE
+        && (rate.request_window.is_none() || rate.remaining == 0 || rate.is_low())
 }
 
 /// Whether the last known budget says to stop fetching, and until when.
@@ -125,6 +147,7 @@ mod tests {
     #[test]
     fn reserve_threshold() {
         let mk = |remaining| RateLimitInfo {
+            request_window: None,
             limit: 5000,
             cost: 3,
             remaining,
@@ -133,6 +156,19 @@ mod tests {
         assert!(!should_back_off(&mk(5000)));
         assert!(!should_back_off(&mk(RATE_LIMIT_RESERVE)));
         assert!(should_back_off(&mk(RATE_LIMIT_RESERVE - 1)));
+        let short = RateLimitInfo {
+            request_window: Some(RequestWindow::Minute),
+            limit: 20,
+            ..mk(19)
+        };
+        assert!(
+            !should_back_off(&short),
+            "do not reserve all twenty requests"
+        );
+        assert!(should_back_off(&RateLimitInfo {
+            remaining: 1,
+            ..short
+        }));
     }
 
     #[test]
@@ -193,6 +229,7 @@ mod tests {
     #[test]
     fn a_budget_pauses_by_the_same_rule() {
         let rate = RateLimitInfo {
+            request_window: None,
             limit: 5000,
             cost: 3,
             remaining: 10,
@@ -211,6 +248,7 @@ mod tests {
     #[test]
     fn reset_epoch_parses_iso() {
         let r = RateLimitInfo {
+            request_window: None,
             limit: 5000,
             cost: 3,
             remaining: 4997,

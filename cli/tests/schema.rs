@@ -136,6 +136,9 @@ fn gitlab_group_reviews_preserve_project_paths_and_submitted_verdicts() {
     );
     let board: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_conforms(Schema::Board, &board);
+    assert_eq!(board["rate_limit"]["remaining"], 87);
+    assert_eq!(board["rate_limit"]["window_secs"], 60);
+    assert_eq!(board["rate_limit"]["unit"], "requests");
     let submitted = &board["sections"]
         .as_array()
         .unwrap()

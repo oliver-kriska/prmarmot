@@ -469,12 +469,22 @@ impl RootView {
         // Under a tenth of the hourly budget left, the readout turns the
         // warning colour well before fetching pauses at the reserve.
         let budget = state.rate.as_ref().map(|r| {
-            let tip = prmarmot_core::status::api_budget_tooltip(r.remaining, r.limit);
+            let tip = match self.onboarding.read(cx).provider() {
+                prmarmot_local::config::ProviderKind::Gitlab => format!(
+                    "GitLab API requests remaining in the current window. Resets at {}.",
+                    r.reset_at
+                ),
+                prmarmot_local::config::ProviderKind::Pushin => format!(
+                    "Pushin API requests remaining in the current window. Resets at {}.",
+                    r.reset_at
+                ),
+                _ => prmarmot_core::status::api_budget_tooltip(r.remaining, r.limit),
+            };
             div()
                 .id("api-budget")
                 .flex_shrink_0()
                 .when(r.is_low(), |this| this.text_color(theme.warning))
-                .child(format!("API {}/{}", r.remaining, r.limit))
+                .child(r.label())
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         });
         // The queue is a primary scope, not a hidden preference. A compact

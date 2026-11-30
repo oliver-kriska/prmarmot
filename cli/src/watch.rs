@@ -268,18 +268,6 @@ fn until_keys(conditions: &[Condition]) -> Vec<&'static str> {
     conditions.iter().map(|condition| condition.key()).collect()
 }
 
-fn rate_value(rate: Option<&RateLimitInfo>) -> Value {
-    rate.map(|rate| {
-        json!({
-            "limit": rate.limit,
-            "remaining": rate.remaining,
-            "cost": rate.cost,
-            "reset_at": rate.reset_at,
-        })
-    })
-    .unwrap_or(Value::Null)
-}
-
 pub fn event_json(
     event: &Event,
     ctx: &Context,
@@ -300,7 +288,7 @@ pub fn event_json(
                 "viewer": ctx.viewer,
                 "count": count,
                 "interval_secs": ctx.interval.as_secs(),
-                "rate_limit": rate_value(rate),
+                "rate_limit": crate::render::rate_info_json(rate),
             });
             if ctx.pr.is_some() {
                 ready["until"] = json!(until_keys(ctx.until));
@@ -335,7 +323,7 @@ pub fn event_json(
         } => json!({
             "type": "rate_limited",
             "retry_in_secs": retry_in_secs,
-            "rate_limit": rate_value(rate.as_ref()),
+            "rate_limit": crate::render::rate_info_json(rate.as_ref()),
         }),
         Event::Error {
             message,
@@ -1331,6 +1319,7 @@ mod tests {
                 retry_in_secs: 900,
                 provider: None,
                 rate: Some(RateLimitInfo {
+                    request_window: None,
                     limit: 5000,
                     cost: 1,
                     remaining: 42,
@@ -1588,6 +1577,7 @@ mod tests {
             included: true,
         };
         let rate = RateLimitInfo {
+            request_window: None,
             limit: 5000,
             cost: 1,
             remaining: 4999,

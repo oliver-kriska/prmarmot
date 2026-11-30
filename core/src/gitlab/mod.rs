@@ -328,6 +328,7 @@ impl GitlabProvider {
             board.pagination.mark_small_pages();
         }
         board.rows.sort_by(board::board_order(mode, scope.is_all()));
+        board.rate = self.transport.request_budget();
         Ok(())
     }
 
@@ -383,7 +384,7 @@ impl GitlabProvider {
         }
         Ok(TrackedFetch {
             tracked,
-            rate: None,
+            rate: self.transport.request_budget(),
             access: Default::default(),
         })
     }
@@ -491,6 +492,7 @@ impl Provider for GitlabProvider {
         board
             .tracked
             .extend(self.fetch_tracked_status(&other)?.tracked);
+        board.rate = self.transport.request_budget();
         Ok(board)
     }
 

@@ -160,6 +160,7 @@ impl PushinProvider {
                 .and_then(|v| v.parse::<i64>().ok())
                 .and_then(|epoch| DateTime::from_timestamp(epoch, 0));
             state.rate = Some(RateLimitInfo {
+                request_window: None,
                 limit,
                 remaining,
                 cost: state.requests as u32,

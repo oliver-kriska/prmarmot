@@ -2,10 +2,12 @@
 //! provider: only it knows whether an unavailable field was optional.
 
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::github::rate_limit::{RateLimitInfo, RequestWindow};
 use crate::github::{response::graphql_body, GhError, GithubTransport};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,6 +47,7 @@ pub struct HttpTransport {
     agent: ureq::Agent,
     url: String,
     token: Option<String>,
+    rate: Mutex<Option<RateLimitInfo>>,
 }
 
 impl HttpTransport {
@@ -70,11 +73,16 @@ impl HttpTransport {
                 .new_agent(),
             url: format!("{scheme}://{host}/api/graphql"),
             token,
+            rate: Mutex::default(),
         })
     }
 }
 
 impl GithubTransport for HttpTransport {
+    fn request_budget(&self) -> Option<RateLimitInfo> {
+        self.rate.lock().unwrap().clone()
+    }
+
     fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
         self.graphql_with_ids(query, vars, &[])
     }
@@ -101,9 +109,13 @@ impl GithubTransport for HttpTransport {
                 _ => GhError::Network("GitLab request failed".into()),
             })?;
         let status = res.status().as_u16();
-        check_status(status, |k| {
-            res.headers().get(k)?.to_str().ok()?.parse().ok()
-        })?;
+        let header = |k: &str| res.headers().get(k)?.to_str().ok();
+        check_status(status, |k| header(k)?.parse().ok())?;
+        *self.rate.lock().unwrap() = budget(
+            self.url
+                .eq_ignore_ascii_case("https://gitlab.com/api/graphql"),
+            header,
+        );
         let body = res
             .body_mut()
             .with_config()
@@ -116,16 +128,26 @@ impl GithubTransport for HttpTransport {
 
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
-pub struct GlabTransport(String);
+pub struct GlabTransport {
+    host: String,
+    rate: Mutex<Option<RateLimitInfo>>,
+}
 
 impl GlabTransport {
     pub fn new(host: &str) -> Result<Self, GhError> {
         check_host(host)?;
-        Ok(Self(host.into()))
+        Ok(Self {
+            host: host.into(),
+            rate: Mutex::default(),
+        })
     }
 }
 
 impl GithubTransport for GlabTransport {
+    fn request_budget(&self) -> Option<RateLimitInfo> {
+        self.rate.lock().unwrap().clone()
+    }
+
     fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
         self.graphql_with_ids(query, vars, &[])
     }
@@ -139,7 +161,14 @@ impl GithubTransport for GlabTransport {
         check_query(query)?;
         let mut cmd = Command::new("glab");
         cmd.current_dir("/")
-            .args(["api", "graphql", "--hostname", &self.0, "--include", "-f"])
+            .args([
+                "api",
+                "graphql",
+                "--hostname",
+                &self.host,
+                "--include",
+                "-f",
+            ])
             .arg(format!("query={query}"));
         for key in [
             "GITLAB_TOKEN",
@@ -197,15 +226,41 @@ impl GithubTransport for GlabTransport {
             .strip_prefix("HTTP/")
             .and_then(|s| s.lines().next()?.split_whitespace().nth(1)?.parse().ok())
             .ok_or_else(|| GhError::Parse("missing glab response status".into()))?;
-        check_status(status, |key| {
+        let header = |key: &str| {
             headers
                 .lines()
                 .filter_map(|line| line.split_once(':'))
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .and_then(|(_, v)| v.trim().parse().ok())
-        })?;
+                .map(|(_, v)| v.trim())
+        };
+        check_status(status, |key| header(key)?.parse().ok())?;
+        *self.rate.lock().unwrap() = budget(self.host.eq_ignore_ascii_case("gitlab.com"), header);
         response_body(status, body.as_bytes())
     }
+}
+
+fn budget<'a>(gitlab_com: bool, header: impl Fn(&str) -> Option<&'a str>) -> Option<RateLimitInfo> {
+    let limit = header("ratelimit-limit")?.parse().ok()?;
+    let remaining = header("ratelimit-remaining")?.parse().ok()?;
+    let reset = chrono::DateTime::from_timestamp(header("ratelimit-reset")?.parse().ok()?, 0)?;
+    if limit == 0 || remaining > limit {
+        return None;
+    }
+    // GitLab.com publishes per-minute API throttles. Self-managed instances
+    // choose their own period; do not infer it from seconds left until reset.
+    let minute = gitlab_com
+        || header("ratelimit-policy").is_some_and(|p| p.split(';').any(|s| s.trim() == "w=60"));
+    Some(RateLimitInfo {
+        limit,
+        remaining,
+        cost: 1,
+        reset_at: reset.to_rfc3339(),
+        request_window: Some(if minute {
+            RequestWindow::Minute
+        } else {
+            RequestWindow::ServerDefined
+        }),
+    })
 }
 
 fn check_status(status: u16, header: impl Fn(&str) -> Option<u64>) -> Result<(), GhError> {

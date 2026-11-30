@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -104,6 +105,10 @@ class GraphQL(BaseHTTPRequestHandler):
         data = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("RateLimit-Limit", "100")
+        self.send_header("RateLimit-Remaining", "87")
+        self.send_header("RateLimit-Reset", str((int(time.time()) // 60 + 1) * 60))
+        self.send_header("RateLimit-Policy", "100;w=60")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
