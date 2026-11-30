@@ -1,4 +1,5 @@
 //! Hand-written protocol responses, never captured account or project data.
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use prmarmot_core::board::{
@@ -15,6 +16,18 @@ const ID: &str = "gid://gitlab/MergeRequest/101";
 
 fn mr() -> Value {
     serde_json::from_str(include_str!("fixtures/gitlab.json")).unwrap()
+}
+fn project_mr(iid: u64) -> Value {
+    json!({
+        "id":format!("gid://gitlab/MergeRequest/{}", 100 + iid), "iid":iid.to_string(),
+        "project":{"fullPath":PROJECT}, "sourceProject":{"fullPath":PROJECT},
+        "sourceBranch":format!("part/{iid}"), "targetBranch":"main",
+        "webUrl":format!("https://gitlab.example.test/{PROJECT}/-/merge_requests/{iid}"),
+        "title":format!("Part {iid}"), "createdAt":"2026-01-01T10:00:00Z", "draft":false,
+        "state":"opened", "author":{"username":"robin"}, "reviewers":{"nodes":[{"username":"lee"}]},
+        "detailedMergeStatus":"NOT_APPROVED", "approvalsLeft":1,
+        "resolvableDiscussionsCount":1, "resolvedDiscussionsCount":0
+    })
 }
 fn project() -> BoardScope {
     BoardScope::Repository(PROJECT.into())
@@ -315,6 +328,8 @@ fn resolve_and_track_use_gids_and_do_not_confuse_missing_with_closed() {
         } else if q.contains("GitlabResolve") {
             assert!(vars.contains(&("path", PROJECT)) && vars.contains(&("iid", "7")));
             json!({"data":{"project":{"mergeRequest":{"id":ID}}}})
+        } else if q.contains("GitlabSize") {
+            json!({"data":{"project":null}})
         } else {
             assert!(
                 q.contains("GitlabTracked")
@@ -350,6 +365,84 @@ fn resolve_and_track_use_gids_and_do_not_confuse_missing_with_closed() {
     assert!(p
         .fetch_tracked_status(&["gid://gitlab/Issue/101".into()])
         .is_err());
+}
+
+#[test]
+fn tracked_open_rows_share_the_boards_size_turns_and_final_note() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let p = provider(move |q, vars| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(if q.contains("GitlabViewer") {
+            let mut body = version();
+            body["data"]["currentUser"] = json!({"username":"robin"});
+            body
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else if q.contains("GitlabResolve") {
+            assert!(vars.contains(&("iid", "1")));
+            json!({"data":{"project":{"mergeRequest":{"id":ID}}}})
+        } else if q.contains("GitlabSize") {
+            let nodes: Vec<_> = vars.iter().filter(|(k, _)| k.starts_with("iid")).map(|(_, iid)| {
+                let id = 100 + iid.parse::<u64>().unwrap();
+                json!({"id":format!("gid://gitlab/MergeRequest/{id}"),"diffStatsSummary":{"additions":13,"deletions":2,"fileCount":3}})
+            }).collect();
+            json!({"data":{"project":{"mergeRequests":{"nodes":nodes}}}})
+        } else {
+            let mut data = json!({});
+            for (i, (_, id)) in vars.iter().enumerate() {
+                data[format!("mr{i}")] = if q.contains("GitlabTurns") {
+                    json!({"id":id,"notes":{"nodes":[note("a","lee","robin","2026-02-02T11:00:00Z")]}})
+                } else if q.contains("...Facts") {
+                    project_mr(id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100)
+                } else {
+                    assert!(q.contains("{ id state }"));
+                    json!({"id":id,"state":"opened"})
+                };
+            }
+            json!({"data":data})
+        })
+    });
+    let me = p.viewer_login(false).unwrap();
+    let id = p.resolve_pr(PROJECT, 1).unwrap();
+    let result = p.fetch_tracked(&[id], &me, &Default::default()).unwrap();
+    let single = result.tracked[0].row.as_ref().unwrap();
+    assert_eq!(single.category, Category::Await);
+    assert_eq!(single.size.unwrap().band().label(), "Small");
+    assert_eq!((single.replied(), single.awaiting_you()), (1, 0));
+    assert_eq!(
+        single.note,
+        "✅ replied to 1 comment — waiting for the reviewer · 1 approval still required"
+    );
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 5); // viewer, resolve, facts, size, turns
+
+    let b = view(&p, Mode::Authored, &project(), &me).unwrap();
+    let row = &b.rows[0];
+    assert_eq!(
+        (row.category, row.size, &row.turns, &row.note),
+        (single.category, single.size, &single.turns, &single.note)
+    );
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 3); // search, size, turns (viewer known)
+
+    let ids: Vec<_> = (101..=110)
+        .map(|n| format!("gid://gitlab/MergeRequest/{n}"))
+        .collect();
+    let result = p.fetch_tracked(&ids, &me, &Default::default()).unwrap();
+    let rows: Vec<_> = result
+        .tracked
+        .iter()
+        .map(|t| t.row.as_ref().unwrap())
+        .collect();
+    assert_eq!(rows.iter().filter(|r| r.size.is_some()).count(), 10);
+    assert_eq!(rows.iter().filter(|r| r.replied() == 1).count(), 8);
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 8); // five facts batches, one project size, two turns batches
+
+    let status = p.fetch_tracked_status(&ids).unwrap();
+    assert!(status
+        .tracked
+        .iter()
+        .all(|t| t.status == TrackedPrStatus::Open && t.row.is_none()));
+    assert_eq!(calls.load(Ordering::Relaxed), 1); // status aliases only
 }
 
 #[test]

@@ -374,9 +374,11 @@ impl GitlabProvider {
         {
             return Err(invalid("invalid or excessive tracked PR identities"));
         }
+        let mut rows = Vec::new();
+        let mut sources = Vec::new();
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
-            let (body, fields) = if full {
+            let (mut body, fields) = if full {
                 self.facts(|f| query::by_id("Tracked", &ids, "...Facts", &f.fragment()))?
             } else {
                 let body =
@@ -385,7 +387,7 @@ impl GitlabProvider {
             };
             for (i, id) in ids.iter().enumerate() {
                 let mr = body["data"]
-                    .get(format!("mr{i}"))
+                    .get_mut(format!("mr{i}"))
                     .ok_or_else(|| invalid("missing tracked PR alias"))?;
                 let status = match mr["state"].as_str() {
                     _ if mr.is_null() => TrackedPrStatus::Inaccessible,
@@ -397,18 +399,24 @@ impl GitlabProvider {
                     Some("merged") => TrackedPrStatus::Merged,
                     _ => return Err(invalid("unrecognized tracked PR state")),
                 };
-                let row = if full && status == TrackedPrStatus::Open {
-                    let mut row = model::row(mr, Search::AllOpen, me, cfg, fields)?;
-                    model::annotate(&mut row, mr);
-                    Some(row)
-                } else {
-                    None
-                };
+                if full && status == TrackedPrStatus::Open {
+                    rows.push(model::row(mr, Search::AllOpen, me, cfg, fields)?);
+                    sources.push((tracked.len(), mr.take()));
+                }
                 tracked.push(TrackedPr {
                     pr_id: (*id).to_owned(),
                     status,
-                    row,
+                    row: None,
                 });
+            }
+        }
+        // Share the board's follow-up budget across all facts batches. Turns
+        // can rewrite the Note, so apply GitLab's annotations afterwards.
+        if !rows.is_empty() {
+            self.enrich(&mut rows, Mode::AllOpen, me, cfg);
+            for (mut row, (index, mr)) in rows.into_iter().zip(sources) {
+                model::annotate(&mut row, &mr);
+                tracked[index].row = Some(row);
             }
         }
         Ok(TrackedFetch {
