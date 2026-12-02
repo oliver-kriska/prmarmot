@@ -388,7 +388,9 @@ impl BoardClient {
     /// threw long ago (it remembers the last 16 distinct ones), and for one
     /// that never reached GitHub, such as `Invalid` for settings it could not
     /// use. An error the foreign transport throws (no connection, a
-    /// cancelled request) reaches core as a network failure and is transient.
+    /// cancelled request) reaches core as a network failure and is transient;
+    /// one the token source throws (a Keychain failure) ends the call before
+    /// core runs, so it is not judged and is not transient.
     pub fn is_transient(&self, error: FfiError) -> bool {
         self.verdicts
             .lock()
@@ -678,7 +680,23 @@ mod tests {
         }
     }
 
+    /// A token source whose Keychain read fails.
+    struct Locked;
+
+    #[async_trait::async_trait]
+    impl TokenSource for Locked {
+        async fn token(&self) -> Result<String, FfiError> {
+            Err(FfiError::Network {
+                message: "Keychain.Failure.read(-25300)".into(),
+            })
+        }
+    }
+
     fn client() -> Arc<BoardClient> {
+        client_with(Arc::new(Token))
+    }
+
+    fn client_with(tokens: Arc<dyn TokenSource>) -> Arc<BoardClient> {
         BoardClient::new(
             ClientConfig {
                 host: "github.com".into(),
@@ -686,7 +704,7 @@ mod tests {
                 user_agent: "prmarmot-ffi-test/0".into(),
             },
             Arc::new(Nowhere),
-            Arc::new(Token),
+            tokens,
         )
     }
 
@@ -817,5 +835,30 @@ mod tests {
         fail(&client, GhError::Network("one too many".into()));
         assert_eq!(client.verdicts.lock().unwrap().len(), MAX_VERDICTS);
         assert!(!client.is_transient(first));
+    }
+
+    /// The token is read before core runs, so a token source that throws ends
+    /// the call with its own error, unjudged: nothing is recorded and the
+    /// answer is false — no automatic retry for a Keychain failure. The
+    /// `Network` case it throws is the same one a transport throws, which is
+    /// transient; only where it was thrown tells them apart.
+    #[test]
+    fn a_token_source_failure_is_not_judged_and_not_transient() {
+        let client = client_with(Arc::new(Locked));
+        let caught = futures::executor::block_on(client.fetch_board(
+            crate::types::Mode::Authored,
+            crate::types::BoardScope::AllRepositories,
+            crate::default_board_settings(),
+            1_785_067_200,
+        ))
+        .unwrap_err();
+        assert_eq!(
+            caught,
+            FfiError::Network {
+                message: "Keychain.Failure.read(-25300)".into(),
+            }
+        );
+        assert!(client.verdicts.lock().unwrap().is_empty());
+        assert!(!client.is_transient(caught));
     }
 }
