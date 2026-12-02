@@ -1416,3 +1416,35 @@ fn recent_first_wording_is_the_desktops() {
         "List the most recently updated PRs first in each section; sections and stacks stay as they are"
     );
 }
+
+#[test]
+fn older_data_notice_is_the_desktops() {
+    assert_eq!(prmarmot_ffi::stale_board_notice(Some(299), 300), None);
+    assert_eq!(prmarmot_ffi::stale_board_notice(None, 300), None);
+    assert_eq!(
+        prmarmot_ffi::stale_board_notice(Some(300), 300).as_deref(),
+        Some("Showing older data · last synced 5m ago")
+    );
+    assert_eq!(
+        prmarmot_ffi::stale_board_detail(true, None, true, Some(15)),
+        "Updating from GitHub… PRs may have changed or merged."
+    );
+    let paused = prmarmot_ffi::paused_text(prmarmot_ffi::PauseReason::RateLimited, 240);
+    assert_eq!(
+        prmarmot_ffi::stale_board_detail(false, Some(paused.clone()), true, Some(15)),
+        format!("Refresh paused: {paused}. PRs may have changed or merged.")
+    );
+    assert_eq!(
+        prmarmot_ffi::stale_board_detail(false, None, true, Some(15)),
+        "Couldn't refresh from GitHub — retrying in 15s. PRs may have changed or merged."
+    );
+    assert_eq!(
+        prmarmot_ffi::stale_board_detail(false, None, true, None),
+        "Couldn't refresh from GitHub. PRs may have changed or merged."
+    );
+    assert_eq!(
+        prmarmot_ffi::stale_board_detail(false, None, false, None),
+        "Refresh to check GitHub. PRs may have changed or merged."
+    );
+    assert_eq!(prmarmot_ffi::refresh_now_label(), "Refresh now");
+}

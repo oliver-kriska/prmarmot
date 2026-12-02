@@ -341,26 +341,20 @@ impl RootView {
         let paused = state.pause_text();
         let syncing = state.syncing();
         let can_refresh = !syncing && paused.is_none();
-        let provider = state.transport.display_name();
         let progress = if syncing {
-            format!("Updating from {provider}…")
-        } else if let Some(paused) = paused {
-            format!("Refresh paused: {paused}.")
+            RefreshProgress::Syncing
+        } else if let Some(paused) = paused.as_deref() {
+            RefreshProgress::Paused(paused)
         } else if state.error.is_some() {
-            match state.retry_remaining() {
-                Some(secs) => format!(
-                    "Couldn't refresh from {provider} — retrying in {}.",
-                    prmarmot_core::status::human_duration(secs)
-                ),
-                None => format!("Couldn't refresh from {provider}."),
+            RefreshProgress::Failed {
+                retry_in_secs: state.retry_remaining(),
             }
         } else {
-            format!("Refresh to check {provider}.")
+            RefreshProgress::Idle
         };
-        let message = format!(
-            "{progress} {}s may have changed or merged.",
-            self.noun(cx).short()
-        );
+        let message = self
+            .noun(cx)
+            .stale_board_detail(state.transport.display_name(), progress);
         let theme = cx.theme();
         Some(
             h_flex()
@@ -396,7 +390,7 @@ impl RootView {
                     notice.child(
                         Button::new("refresh-older-data")
                             .small()
-                            .label("Refresh now")
+                            .label(REFRESH_NOW_LABEL)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |state, cx| state.refresh(cx));
                             })),

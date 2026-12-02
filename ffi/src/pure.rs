@@ -728,6 +728,50 @@ pub fn paused_text(reason: PauseReason, retry_in_secs: u64) -> String {
     core_status::paused_text(reason, retry_in_secs)
 }
 
+/// The older-data notice's title, "Showing older data · last synced 5m ago",
+/// once the board shown is at least one refresh interval old; `nil` before
+/// that, and before the first sync. It stays up while a refresh fails or
+/// pauses, and on an empty board too. The desktop shows it above the table
+/// from the same function.
+#[uniffi::export]
+pub fn stale_board_notice(
+    synced_secs_ago: Option<i64>,
+    refresh_interval_secs: u64,
+) -> Option<String> {
+    core_status::stale_board_notice(synced_secs_ago, refresh_interval_secs)
+}
+
+/// The line under the older-data notice's title: where the next refresh
+/// stands, then "PRs may have changed or merged." Checked in this order, as
+/// the desktop does: `syncing`, then `paused` (pass `paused_text`'s line),
+/// then `failed` (with `retry_in_secs` while an automatic retry is
+/// scheduled), otherwise it asks for a refresh.
+#[uniffi::export]
+pub fn stale_board_detail(
+    syncing: bool,
+    paused: Option<String>,
+    failed: bool,
+    retry_in_secs: Option<u64>,
+) -> String {
+    let progress = if syncing {
+        core_status::RefreshProgress::Syncing
+    } else if let Some(paused) = paused.as_deref() {
+        core_status::RefreshProgress::Paused(paused)
+    } else if failed {
+        core_status::RefreshProgress::Failed { retry_in_secs }
+    } else {
+        core_status::RefreshProgress::Idle
+    };
+    core_status::stale_board_detail(progress)
+}
+
+/// The older-data notice's button, "Refresh now". The desktop offers it
+/// only while nothing is syncing and refreshing is not paused.
+#[uniffi::export]
+pub fn refresh_now_label() -> String {
+    core_status::REFRESH_NOW_LABEL.into()
+}
+
 /// The footer while several rows are selected: "3 selected".
 #[uniffi::export]
 pub fn selected_count_text(count: u64) -> String {

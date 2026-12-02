@@ -1166,6 +1166,50 @@ impl RequestNoun {
     }
 }
 
+/// The older-data notice's button: one refresh, now.
+pub const REFRESH_NOW_LABEL: &str = "Refresh now";
+
+/// Where the next refresh stands, for the line under the older-data notice's
+/// title ([`stale_board_notice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshProgress<'a> {
+    /// A refresh is under way.
+    Syncing,
+    /// Refreshing is paused; the text is [`paused_text`]'s.
+    Paused(&'a str),
+    /// The last refresh failed; `retry_in_secs` counts down to the automatic
+    /// retry when one is scheduled.
+    Failed { retry_in_secs: Option<u64> },
+    /// Nothing is under way and nothing failed.
+    Idle,
+}
+
+/// The line under the older-data notice's title on GitHub: where the next
+/// refresh stands, then what may have happened since the last one.
+pub fn stale_board_detail(progress: RefreshProgress<'_>) -> String {
+    RequestNoun::Pull.stale_board_detail(crate::provider::GITHUB_NAME, progress)
+}
+
+impl RequestNoun {
+    pub fn stale_board_detail(self, provider: &str, progress: RefreshProgress<'_>) -> String {
+        let progress = match progress {
+            RefreshProgress::Syncing => format!("Updating from {provider}…"),
+            RefreshProgress::Paused(paused) => format!("Refresh paused: {paused}."),
+            RefreshProgress::Failed {
+                retry_in_secs: Some(secs),
+            } => format!(
+                "Couldn't refresh from {provider} — retrying in {}.",
+                human_duration(secs)
+            ),
+            RefreshProgress::Failed {
+                retry_in_secs: None,
+            } => format!("Couldn't refresh from {provider}."),
+            RefreshProgress::Idle => format!("Refresh to check {provider}."),
+        };
+        format!("{progress} {}s may have changed or merged.", self.short())
+    }
+}
+
 /// A visible warning once the displayed snapshot is at least one configured
 /// refresh interval old. It remains true even if a refresh fails or pauses,
 /// and applies to empty snapshots too. No snapshot is still initial loading.
@@ -1807,6 +1851,53 @@ mod tests {
         assert_eq!(
             queue_sync_text(Mode::Authored, true, false, Some(120)),
             "synced 2m ago"
+        );
+    }
+
+    #[test]
+    fn older_data_detail_and_button_are_the_desktop_text() {
+        assert_eq!(REFRESH_NOW_LABEL, "Refresh now");
+        let paused = paused_text(PauseReason::RateLimited, 90);
+        for (progress, github) in [
+            (
+                RefreshProgress::Syncing,
+                "Updating from GitHub… PRs may have changed or merged.",
+            ),
+            (
+                RefreshProgress::Paused(&paused),
+                "Refresh paused: GitHub rate limited — retrying in 1m. PRs may have changed or merged.",
+            ),
+            (
+                RefreshProgress::Failed {
+                    retry_in_secs: Some(15),
+                },
+                "Couldn't refresh from GitHub — retrying in 15s. PRs may have changed or merged.",
+            ),
+            (
+                RefreshProgress::Failed {
+                    retry_in_secs: None,
+                },
+                "Couldn't refresh from GitHub. PRs may have changed or merged.",
+            ),
+            (
+                RefreshProgress::Idle,
+                "Refresh to check GitHub. PRs may have changed or merged.",
+            ),
+        ] {
+            assert_eq!(stale_board_detail(progress), github);
+        }
+        // Another provider keeps its own name and noun, as the desktop wrote it.
+        assert_eq!(
+            RequestNoun::Merge.stale_board_detail(
+                GITLAB_NAME,
+                RefreshProgress::Failed {
+                    retry_in_secs: Some(60)
+                }
+            ),
+            format!(
+                "Couldn't refresh from {GITLAB_NAME} — retrying in {}. MRs may have changed or merged.",
+                human_duration(60)
+            )
         );
     }
 
