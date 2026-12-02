@@ -976,7 +976,7 @@ impl RootView {
                 .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
                 .gap_2().text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
-            for (label, keys) in [
+            let mut lines: Vec<(&str, &str)> = vec![
                 (noun.choose("Select a PR", "Select an MR"), "↑ / ↓"),
                 (noun.choose("Select several PRs", "Select several MRs"), if cfg!(target_os = "macos") { "⇧-click, ⌘-click, ⇧↑ / ⇧↓, ⌘A" } else { "Shift-click, Ctrl-click, Shift ↑ / ↓, Ctrl A" }),
                 (noun.choose("Open selected PRs", "Open selected MRs"), "Enter / o"),
@@ -993,19 +993,18 @@ impl RootView {
                     noun.choose("Search loaded PRs", "Search loaded MRs"),
                     if cfg!(target_os = "macos") { "/ or ⌘F" } else { "/ or Ctrl F" },
                 ),
-                ("Search one label, author, or repo", "label: author: repo:"),
-                (noun.choose("Search PRs waiting too long for a reviewer", "Search MRs waiting too long for a reviewer"), "is:stale"),
-                (noun.choose("Search PRs a coding agent or bot opened, or a person", "Search MRs a coding agent or bot opened, or a person"), "is:agent is:human"),
-                (noun.choose("Search PRs by review state, your own review included", "Search MRs by review state, your own review included"), "state:approved"),
-                (noun.choose("Search PRs by CI state", "Search MRs by CI state"), "ci:fail"),
-                (noun.choose("Search drafts, or PRs with a merge conflict", "Search drafts, or MRs with a merge conflict"), "is:draft is:conflict"),
+            ];
+            // The grammar's lines are core's, so the iPad teaches the same.
+            lines.extend(noun.search_help());
+            lines.extend([
                 ("Remove the last search filter", "⌫ in empty search"),
                 (noun.choose("Toggle selected PR details", "Toggle selected MR details"), "Space"),
                 ("Cycle theme", "t"),
                 ("Settings", if cfg!(target_os = "macos") { "⌘," } else { "Ctrl ," }),
                 ("Close dialog or details", "Esc"),
                 ("Quit", if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl Q" }),
-            ] {
+            ]);
+            for (label, keys) in lines {
                 // A key is drawn as the footer's keycap; search grammar is
                 // typed, not pressed, so it is drawn as text (Amp,
                 // 2026-10-21: `is:agent is:human` is syntax, not a chord).

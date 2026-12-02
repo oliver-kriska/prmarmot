@@ -258,6 +258,29 @@ pub fn take_filter_chips(query: String, finished: bool) -> FilterChips {
     }
 }
 
+/// One line of the search grammar's help.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchHelpLine {
+    /// What the search does, e.g. "Search PRs by CI state".
+    pub description: String,
+    /// What to type, e.g. "ci:fail". Grammar to type, not keys to press.
+    pub syntax: String,
+}
+
+/// The search grammar's help, in the order the desktop's shortcut list
+/// shows it: `label:`/`author:`/`repo:`, `is:stale`, `is:agent is:human`,
+/// `state:approved`, `ci:fail`, `is:draft is:conflict`.
+#[uniffi::export]
+pub fn search_help() -> Vec<SearchHelpLine> {
+    core_search::SEARCH_HELP
+        .iter()
+        .map(|(description, syntax)| SearchHelpLine {
+            description: (*description).into(),
+            syntax: (*syntax).into(),
+        })
+        .collect()
+}
+
 /// Add one term to a query, as tapping a label or an author does. Already
 /// present, and the query comes back unchanged.
 #[uniffi::export]

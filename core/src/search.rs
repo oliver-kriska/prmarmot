@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use crate::attention::Marks;
 use crate::board::{effective_review_state, BoardRow, Ci, ReviewState};
 use crate::pickup::is_stale;
-use crate::provider::Capabilities;
+use crate::provider::{Capabilities, RequestNoun};
 
 /// A `key:value` search term. Each matches one field whole and ignoring
 /// case; a new one is added here and in [`Qualifier::matches`].
@@ -296,6 +296,53 @@ pub fn take_filter_chips(text: &str, all: bool) -> (Vec<FilterChip>, String) {
         })
         .collect();
     (chips, rest)
+}
+
+/// The search grammar's help, as (what it does, what to type) pairs in the
+/// order the desktop's shortcut list shows them, on GitHub.
+pub const SEARCH_HELP: [(&str, &str); 6] = RequestNoun::Pull.search_help();
+
+impl RequestNoun {
+    /// The search grammar's help with this provider's noun: (what it does,
+    /// what to type). One list, so the desktop's shortcut list and the iPad
+    /// never teach two different grammars.
+    pub const fn search_help(self) -> [(&'static str, &'static str); 6] {
+        [
+            ("Search one label, author, or repo", "label: author: repo:"),
+            (
+                self.choose(
+                    "Search PRs waiting too long for a reviewer",
+                    "Search MRs waiting too long for a reviewer",
+                ),
+                "is:stale",
+            ),
+            (
+                self.choose(
+                    "Search PRs a coding agent or bot opened, or a person",
+                    "Search MRs a coding agent or bot opened, or a person",
+                ),
+                "is:agent is:human",
+            ),
+            (
+                self.choose(
+                    "Search PRs by review state, your own review included",
+                    "Search MRs by review state, your own review included",
+                ),
+                "state:approved",
+            ),
+            (
+                self.choose("Search PRs by CI state", "Search MRs by CI state"),
+                "ci:fail",
+            ),
+            (
+                self.choose(
+                    "Search drafts, or PRs with a merge conflict",
+                    "Search drafts, or MRs with a merge conflict",
+                ),
+                "is:draft is:conflict",
+            ),
+        ]
+    }
 }
 
 /// At most this many labels, and this many authors, are sent to GitHub. The
@@ -661,6 +708,43 @@ pub fn query_board<'r>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_help_is_the_desktop_shortcut_list() {
+        assert_eq!(
+            SEARCH_HELP,
+            [
+                ("Search one label, author, or repo", "label: author: repo:"),
+                ("Search PRs waiting too long for a reviewer", "is:stale"),
+                (
+                    "Search PRs a coding agent or bot opened, or a person",
+                    "is:agent is:human"
+                ),
+                (
+                    "Search PRs by review state, your own review included",
+                    "state:approved"
+                ),
+                ("Search PRs by CI state", "ci:fail"),
+                (
+                    "Search drafts, or PRs with a merge conflict",
+                    "is:draft is:conflict"
+                ),
+            ]
+        );
+        for ((pull, pull_syntax), (merge, merge_syntax)) in SEARCH_HELP
+            .iter()
+            .zip(RequestNoun::Merge.search_help().iter())
+        {
+            assert_eq!(pull_syntax, merge_syntax);
+            assert_eq!(pull.replace("PRs", "MRs"), *merge);
+        }
+        // Every syntax line is grammar this module reads.
+        for (_, syntax) in SEARCH_HELP {
+            for term in syntax.split_whitespace() {
+                assert!(term.contains(':'), "{term}");
+            }
+        }
+    }
     use crate::board::{Category, Ci, ReviewState, ReviewSummary, ReviewVerdict};
 
     /// A minimal row; every test sets the fields it cares about.

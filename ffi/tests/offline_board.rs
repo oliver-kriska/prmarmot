@@ -1458,3 +1458,38 @@ fn automatic_retry_waits_and_wording_are_the_desktops() {
         "Couldn't reach GitHub — retrying in 30s"
     );
 }
+
+#[test]
+fn search_help_is_the_desktops_and_every_example_parses() {
+    let help = prmarmot_ffi::search_help();
+    let pairs: Vec<(&str, &str)> = help
+        .iter()
+        .map(|line| (line.description.as_str(), line.syntax.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("Search one label, author, or repo", "label: author: repo:"),
+            ("Search PRs waiting too long for a reviewer", "is:stale"),
+            (
+                "Search PRs a coding agent or bot opened, or a person",
+                "is:agent is:human"
+            ),
+            (
+                "Search PRs by review state, your own review included",
+                "state:approved"
+            ),
+            ("Search PRs by CI state", "ci:fail"),
+            (
+                "Search drafts, or PRs with a merge conflict",
+                "is:draft is:conflict"
+            ),
+        ]
+    );
+    // The examples with a value are whole chips in the grammar.
+    for line in &help[1..] {
+        let chips = prmarmot_ffi::take_filter_chips(line.syntax.clone(), true);
+        assert_eq!(chips.rest, "", "{}", line.syntax);
+        assert_eq!(chips.chips.len(), line.syntax.split_whitespace().count());
+    }
+}
