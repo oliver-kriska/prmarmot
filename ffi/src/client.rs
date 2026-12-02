@@ -5,9 +5,9 @@
 //! GraphQL cursors never cross the boundary). Everything else in this crate is
 //! a pure function.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use prmarmot_core::board as core_board;
 use prmarmot_core::provider::Provider;
@@ -100,7 +100,16 @@ pub struct BoardClient {
     config: ClientConfig,
     /// The last fetch per mode, so `load_more` can continue it.
     last: Mutex<Pages>,
+    /// What core said about the errors this client's calls failed with, for
+    /// [`BoardClient::is_transient`]. Newest last, one entry per distinct
+    /// error, at most [`MAX_VERDICTS`].
+    verdicts: Mutex<VecDeque<(FfiError, bool)>>,
 }
+
+/// How many failed calls [`BoardClient::is_transient`] still knows about.
+/// Swift asks about the error it just caught, so a handful is plenty; the
+/// bound keeps the record from growing with every failure.
+const MAX_VERDICTS: usize = 16;
 
 /// What `load_more` continues, and which `reset` it belongs to.
 #[derive(Default)]
@@ -132,6 +141,19 @@ fn note_give_up(
     error
 }
 
+/// On the way out of a call: core's [`GhError::is_transient`] on the error
+/// it failed with, before the error becomes an [`FfiError`] and loses the
+/// difference between, say, a 503 and a 404.
+///
+/// [`GhError::is_transient`]: prmarmot_core::github::GhError::is_transient
+fn judge(
+    verdict: &OnceLock<bool>,
+    error: prmarmot_core::github::GhError,
+) -> prmarmot_core::github::GhError {
+    let _ = verdict.set(error.is_transient());
+    error
+}
+
 #[uniffi::export]
 impl BoardClient {
     /// `transport` and `tokens` are yours; this object keeps a strong
@@ -148,6 +170,7 @@ impl BoardClient {
             tokens,
             config,
             last: Mutex::new(Pages::default()),
+            verdicts: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -351,6 +374,30 @@ impl BoardClient {
         pages.fetches.clear();
         pages.gave_up.clear();
     }
+
+    /// Whether `error`, thrown by one of this client's calls, is worth
+    /// another try without anyone changing anything — the rule the desktop
+    /// schedules its automatic retry by (`refresh_retry_wait_secs`). The
+    /// answer is core's own judgement of the error behind it, taken when the
+    /// call failed, so a 503 and a 404 that both reach Swift as
+    /// `FfiError.network` get different answers.
+    ///
+    /// Ask with the error exactly as it was caught. Each failed call is
+    /// judged on its own, so two fetches in flight at once do not overwrite
+    /// each other. False for an error this client did not throw, or one it
+    /// threw long ago (it remembers the last 16 distinct ones), and for one
+    /// that never reached GitHub, such as `Invalid` for settings it could not
+    /// use. An error the foreign transport throws (no connection, a
+    /// cancelled request) reaches core as a network failure and is transient.
+    pub fn is_transient(&self, error: FfiError) -> bool {
+        self.verdicts
+            .lock()
+            .expect("verdicts")
+            .iter()
+            .rev()
+            .find(|(known, _)| *known == error)
+            .is_some_and(|(_, transient)| *transient)
+    }
 }
 
 impl BoardClient {
@@ -359,14 +406,36 @@ impl BoardClient {
         F: FnOnce(&dyn Provider) -> Result<T, prmarmot_core::github::GhError> + Send + 'static,
         T: Send + 'static,
     {
-        transport::run_provider(
+        let verdict = Arc::new(OnceLock::new());
+        let seen = verdict.clone();
+        let result = transport::run_provider(
             self.transport.clone(),
             self.tokens.clone(),
             &self.config.host,
             &self.config.user_agent,
-            work,
+            move |core| work(core).map_err(|error| judge(&seen, error)),
         )
-        .await
+        .await;
+        self.record(&verdict, result)
+    }
+
+    /// Keep core's verdict on the error `result` failed with, for
+    /// [`BoardClient::is_transient`]. Nothing is kept for an error that core
+    /// did not produce (`verdict` unset).
+    fn record<T>(
+        &self,
+        verdict: &OnceLock<bool>,
+        result: Result<T, FfiError>,
+    ) -> Result<T, FfiError> {
+        if let (Err(error), Some(&transient)) = (&result, verdict.get()) {
+            let mut verdicts = self.verdicts.lock().expect("verdicts");
+            verdicts.retain(|(known, _)| known != error);
+            verdicts.push_back((error.clone(), transient));
+            while verdicts.len() > MAX_VERDICTS {
+                verdicts.pop_front();
+            }
+        }
+        result
     }
 
     /// The tracked fetches, with or without an observer: core's
@@ -411,6 +480,8 @@ impl BoardClient {
                 }
             }
         };
+        let verdict = Arc::new(OnceLock::new());
+        let seen = verdict.clone();
         let fetched = transport::run_with_progress(
             self.transport.clone(),
             self.tokens.clone(),
@@ -427,11 +498,12 @@ impl BoardClient {
                     small_pages,
                     report,
                 )
-                .map_err(|error| note_give_up(&flag, error))
+                .map_err(|error| judge(&seen, note_give_up(&flag, error)))
             },
             on_progress,
         )
         .await;
+        let fetched = self.record(&verdict, fetched);
         let fetched = self.settled(core_mode, generation, &gave_up, fetched)?;
         self.tracked_board(mode, fetched, now_epoch, &settings, generation)
     }
@@ -570,4 +642,180 @@ fn board(
         access_notice: prmarmot_core::status::access_notice(&fetched.access),
         total: fetched.total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use prmarmot_core::github::GhError;
+
+    use super::{BoardClient, ClientConfig, MAX_VERDICTS};
+    use crate::error::FfiError;
+    use crate::transport::{
+        GithubTransport, GraphqlRequest, HttpResponse, RestRequest, TokenSource,
+    };
+
+    /// Never asked: every call below fails before it sends anything.
+    struct Nowhere;
+
+    #[async_trait::async_trait]
+    impl GithubTransport for Nowhere {
+        async fn send(&self, _: GraphqlRequest) -> Result<HttpResponse, FfiError> {
+            unreachable!("nothing is sent")
+        }
+        async fn get(&self, _: RestRequest) -> Result<HttpResponse, FfiError> {
+            unreachable!("nothing is sent")
+        }
+    }
+
+    struct Token;
+
+    #[async_trait::async_trait]
+    impl TokenSource for Token {
+        async fn token(&self) -> Result<String, FfiError> {
+            Ok("ghu_test".into())
+        }
+    }
+
+    fn client() -> Arc<BoardClient> {
+        BoardClient::new(
+            ClientConfig {
+                host: "github.com".into(),
+                viewer: "me".into(),
+                user_agent: "prmarmot-ffi-test/0".into(),
+            },
+            Arc::new(Nowhere),
+            Arc::new(Token),
+        )
+    }
+
+    /// A call on `client` that core ends with `error`, as Swift catches it.
+    fn fail(client: &BoardClient, error: GhError) -> FfiError {
+        futures::executor::block_on(client.run(move |_| Err::<(), _>(error))).unwrap_err()
+    }
+
+    fn http(status: u16, message: &str) -> GhError {
+        GhError::Http {
+            status,
+            message: message.into(),
+        }
+    }
+
+    /// Every class of failure core can end a call with, each on a client of
+    /// its own: what `is_transient` says about the `FfiError` Swift catches is
+    /// what `GhError::is_transient` said about the error behind it — the
+    /// rule the desktop schedules its automatic retry by.
+    #[test]
+    fn swift_learns_cores_retry_verdict_for_every_class_of_failure() {
+        let classes = [
+            ("5xx", http(503, "GitHub is having trouble (503)"), true),
+            ("cut-off 502", http(502, "GitHub is having trouble (502)"), true),
+            ("cut-off 504", http(504, "GitHub is having trouble (504)"), true),
+            (
+                "cut-off as a GraphQL error",
+                GhError::GraphqlErrors(vec![
+                    "Something went wrong while executing your query. This may be the result of a timeout".into(),
+                ]),
+                true,
+            ),
+            ("4xx 404", http(404, "GitHub returned 404"), false),
+            ("4xx 403", http(403, "GitHub refused the request (403)"), false),
+            ("4xx 422", http(422, "GitHub returned 422"), false),
+            ("timeout", GhError::Timeout("GitHub did not answer within 60s".into()), true),
+            ("network", GhError::Network("The Internet connection appears to be offline.".into()), true),
+            ("parse", GhError::Parse("GitHub returned 200 with a body that is not JSON".into()), true),
+            ("storage", GhError::Storage("could not read the saved sign-in".into()), false),
+            (
+                "rate limit",
+                GhError::RateLimited {
+                    reset_epoch: Some(1_750),
+                    retry_after_secs: Some(30),
+                },
+                false,
+            ),
+            ("not signed in", GhError::NotAuthenticated, false),
+            (
+                "GraphQL error about the query",
+                GhError::GraphqlErrors(vec!["Field 'nope' doesn't exist on type 'Query'".into()]),
+                false,
+            ),
+        ];
+        for (class, error, expected) in classes {
+            assert_eq!(
+                error.is_transient(),
+                expected,
+                "{class}: the table is core's rule"
+            );
+            let client = client();
+            let caught = fail(&client, error.clone());
+            // Recorded, not defaulted: a `false` here is core's answer too.
+            assert_eq!(
+                client.verdicts.lock().unwrap().back(),
+                Some(&(caught.clone(), expected)),
+                "{class}"
+            );
+            assert_eq!(
+                client.is_transient(caught.clone()),
+                error.is_transient(),
+                "{class}: {caught:?}"
+            );
+        }
+    }
+
+    /// The case Swift could not tell apart before: a 503 and a 404 both reach
+    /// it as `FfiError.network`, from two fetches failing at once, and each
+    /// keeps its own answer whichever landed last.
+    #[test]
+    fn two_failures_in_flight_keep_their_own_verdicts() {
+        let client = client();
+        let server = fail(&client, http(503, "GitHub is having trouble (503)"));
+        let refused = fail(&client, http(404, "GitHub returned 404"));
+        assert!(matches!(server, FfiError::Network { .. }), "{server:?}");
+        assert!(matches!(refused, FfiError::Network { .. }), "{refused:?}");
+        assert!(!client.is_transient(refused.clone()));
+        assert!(client.is_transient(server.clone()));
+        // Asked again, in the other order: nothing was consumed.
+        assert!(client.is_transient(server));
+        assert!(!client.is_transient(refused));
+    }
+
+    /// No verdict without a failed call behind it: an error Swift built
+    /// itself, one another client threw, or one that never reached core.
+    #[test]
+    fn an_error_this_client_did_not_throw_is_not_transient() {
+        let client = client();
+        let network = FfiError::Network {
+            message: "The Internet connection appears to be offline.".into(),
+        };
+        assert!(!client.is_transient(network.clone()));
+        let other = self::client();
+        assert_eq!(
+            fail(
+                &other,
+                GhError::Network("The Internet connection appears to be offline.".into())
+            ),
+            network
+        );
+        assert!(!client.is_transient(network.clone()));
+        assert!(other.is_transient(network));
+    }
+
+    /// Bounded like every other cache here: the oldest verdict goes first,
+    /// and the same error failing again counts once, with its newest verdict.
+    #[test]
+    fn the_record_keeps_the_newest_sixteen_failures() {
+        let client = client();
+        let first = fail(&client, GhError::Network("first".into()));
+        for n in 0..MAX_VERDICTS - 1 {
+            fail(&client, GhError::Network(format!("failure {n}")));
+        }
+        // The same error again replaces its entry rather than adding one.
+        fail(&client, GhError::Network("failure 0".into()));
+        assert_eq!(client.verdicts.lock().unwrap().len(), MAX_VERDICTS);
+        assert!(client.is_transient(first.clone()));
+        fail(&client, GhError::Network("one too many".into()));
+        assert_eq!(client.verdicts.lock().unwrap().len(), MAX_VERDICTS);
+        assert!(!client.is_transient(first));
+    }
 }
