@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, Offset, TimeZone, Utc};
 use prmarmot_core::attention::{Observation, PersistedStore, SnapshotNamespace, SnapshotStore};
-use prmarmot_core::board::{BoardRow, Category, Mode, ReviewDecision, ReviewVerdict};
+use prmarmot_core::board::{BoardRow, Category, Ci, Mode, ReviewDecision, ReviewVerdict};
 use serde::{Deserialize, Serialize};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -159,6 +159,34 @@ pub const SNOOZE_CANCEL: &str = "Cancel snooze";
 /// "Waiting on alice", on the menu and as the snooze's description.
 pub fn waiting_on(login: &str) -> String {
     format!("Waiting on {login}")
+}
+
+/// One choice of the snooze menu, apart from [`SNOOZE_CANCEL`], which follows
+/// them while any of the rows is already snoozed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnoozeOffer {
+    OneHour,
+    UntilTomorrow,
+    WaitingCi,
+    ReviewAgain,
+    /// "Waiting on <author>", from [`AttentionState::waiting_on_author`].
+    WaitingOnAuthor,
+}
+
+/// The snooze menu's choices for `rows`, in menu order. "Waiting for CI"
+/// only while one of them has CI running: a snooze on checks that already
+/// finished could never wake (critique 2026-10-21). "Waiting on <author>"
+/// only when `waiting_on_author`: one row, someone else's, with an author.
+pub fn snooze_offers(rows: &[BoardRow], waiting_on_author: bool) -> Vec<SnoozeOffer> {
+    let mut offers = vec![SnoozeOffer::OneHour, SnoozeOffer::UntilTomorrow];
+    if rows.iter().any(|row| row.ci == Ci::Running) {
+        offers.push(SnoozeOffer::WaitingCi);
+    }
+    offers.push(SnoozeOffer::ReviewAgain);
+    if waiting_on_author {
+        offers.push(SnoozeOffer::WaitingOnAuthor);
+    }
+    offers
 }
 
 /// The hour "Until tomorrow" wakes at, in the reader's time zone.
@@ -708,6 +736,37 @@ mod tests {
     use super::*;
     use prmarmot_core::board::{Category, Ci, QueueProvenance, ReviewState, ReviewSummary};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn snooze_menu_offers_waiting_for_ci_only_while_ci_runs() {
+        use SnoozeOffer::*;
+        let mut running = row(2);
+        running.ci = Ci::Running;
+        let mut passed = row(3);
+        passed.ci = Ci::Pass;
+        assert_eq!(
+            snooze_offers(&[passed.clone()], false),
+            [OneHour, UntilTomorrow, ReviewAgain]
+        );
+        assert_eq!(
+            snooze_offers(&[passed.clone(), running.clone()], false),
+            [OneHour, UntilTomorrow, WaitingCi, ReviewAgain]
+        );
+        assert_eq!(
+            snooze_offers(&[running], true),
+            [
+                OneHour,
+                UntilTomorrow,
+                WaitingCi,
+                ReviewAgain,
+                WaitingOnAuthor
+            ]
+        );
+        assert_eq!(
+            snooze_offers(&[passed], true),
+            [OneHour, UntilTomorrow, ReviewAgain, WaitingOnAuthor]
+        );
+    }
 
     fn row(number: u64) -> BoardRow {
         BoardRow {

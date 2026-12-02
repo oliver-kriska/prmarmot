@@ -204,6 +204,58 @@ impl SnoozePick {
     }
 }
 
+/// The snooze dialog's choices for `rows`, in core's order
+/// ([`crate::attention_state::snooze_offers`], which the iPad offers by too),
+/// then Cancel snooze when `cancel`. `waiting` is one row's "Waiting on …"
+/// label and condition, when the author is someone else.
+fn snooze_picks(
+    rows: &[prmarmot_core::board::BoardRow],
+    waiting: Option<(String, crate::attention_state::SnoozeCondition)>,
+    cancel: bool,
+) -> Vec<(String, SnoozePick)> {
+    use crate::attention_state::{
+        snooze_offers, until_tomorrow_local, AttentionState, SnoozeCondition, SnoozeOffer,
+        SNOOZE_CANCEL, SNOOZE_ONE_HOUR, SNOOZE_REVIEW_AGAIN, SNOOZE_UNTIL_TOMORROW,
+        SNOOZE_WAITING_CI,
+    };
+    let mut waiting = waiting;
+    let mut picks: Vec<(String, SnoozePick)> = snooze_offers(rows, waiting.is_some())
+        .into_iter()
+        .filter_map(|offer| {
+            Some(match offer {
+                SnoozeOffer::OneHour => (
+                    SNOOZE_ONE_HOUR.into(),
+                    SnoozePick::set(|_| SnoozeCondition::Until {
+                        deadline: Utc::now() + ChronoDuration::hours(1),
+                    }),
+                ),
+                SnoozeOffer::UntilTomorrow => (
+                    SNOOZE_UNTIL_TOMORROW.into(),
+                    SnoozePick::set(|_| SnoozeCondition::Until {
+                        deadline: until_tomorrow_local(Utc::now()),
+                    }),
+                ),
+                SnoozeOffer::WaitingCi => (
+                    SNOOZE_WAITING_CI.into(),
+                    SnoozePick::set(AttentionState::waiting_ci),
+                ),
+                SnoozeOffer::ReviewAgain => (
+                    SNOOZE_REVIEW_AGAIN.into(),
+                    SnoozePick::set(AttentionState::review_again),
+                ),
+                SnoozeOffer::WaitingOnAuthor => {
+                    let (label, condition) = waiting.take()?;
+                    (label, SnoozePick::set(move |_| condition.clone()))
+                }
+            })
+        })
+        .collect();
+    if cancel {
+        picks.push((SNOOZE_CANCEL.into(), SnoozePick::Cancel));
+    }
+    picks
+}
+
 /// The open snooze dialog: its rows and its choices, in button order, so a
 /// digit key picks one as its button would.
 struct SnoozeDialog {
@@ -1753,47 +1805,12 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::attention_state::{AttentionState, SnoozeCondition};
         let any_snoozed = {
             let state = self.state.read(cx);
             rows.iter()
                 .any(|row| state.snooze_description(&row.id).is_some())
         };
-        // "Waiting for CI" only while one of them has CI running: a snooze
-        // on checks that already finished could never wake.
-        let ci_running = rows
-            .iter()
-            .any(|row| row.ci == prmarmot_core::board::Ci::Running);
-        let mut picks: Vec<(String, SnoozePick)> = vec![
-            (
-                crate::attention_state::SNOOZE_ONE_HOUR.into(),
-                SnoozePick::set(|_| SnoozeCondition::Until {
-                    deadline: Utc::now() + ChronoDuration::hours(1),
-                }),
-            ),
-            (
-                crate::attention_state::SNOOZE_UNTIL_TOMORROW.into(),
-                SnoozePick::set(|_| SnoozeCondition::Until {
-                    deadline: crate::attention_state::until_tomorrow_local(Utc::now()),
-                }),
-            ),
-        ];
-        if ci_running {
-            picks.push((
-                crate::attention_state::SNOOZE_WAITING_CI.into(),
-                SnoozePick::set(AttentionState::waiting_ci),
-            ));
-        }
-        picks.push((
-            crate::attention_state::SNOOZE_REVIEW_AGAIN.into(),
-            SnoozePick::set(AttentionState::review_again),
-        ));
-        if any_snoozed {
-            picks.push((
-                crate::attention_state::SNOOZE_CANCEL.into(),
-                SnoozePick::Cancel,
-            ));
-        }
+        let picks = snooze_picks(&rows, None, any_snoozed);
         let title = format!("Snooze {} {}s", rows.len(), self.noun(cx).short());
         self.open_snooze_dialog(title, rows, picks, window, cx);
     }
@@ -2185,17 +2202,20 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::attention_state::{AttentionState, SnoozeCondition};
+        use crate::attention_state::AttentionState;
         let already = self.state.read(cx).snooze_description(&row.id).is_some();
         let waiting_on_author = self
             .state
             .read(cx)
             .me
             .as_deref()
-            .and_then(|me| AttentionState::waiting_on_author(&row, me));
-        // "Waiting for CI" only while CI is running: a snooze on checks
-        // that already finished could never wake (critique 2026-10-21).
-        let ci_running = row.ci == prmarmot_core::board::Ci::Running;
+            .and_then(|me| AttentionState::waiting_on_author(&row, me))
+            .map(|waiting| {
+                let label = crate::attention_state::snooze_description_local(
+                    &AttentionState::snooze_for(&row, waiting.clone()),
+                );
+                (label, waiting)
+            });
         // The dialog names the PR, not just its number; a long title is
         // shortened so the title line stays one line.
         let title = {
@@ -2205,43 +2225,9 @@ impl RootView {
             }
             format!("Snooze {}{} · {title}", self.noun(cx).prefix(), row.number)
         };
-        let mut picks: Vec<(String, SnoozePick)> = vec![
-            (
-                crate::attention_state::SNOOZE_ONE_HOUR.into(),
-                SnoozePick::set(|_| SnoozeCondition::Until {
-                    deadline: Utc::now() + ChronoDuration::hours(1),
-                }),
-            ),
-            (
-                crate::attention_state::SNOOZE_UNTIL_TOMORROW.into(),
-                SnoozePick::set(|_| SnoozeCondition::Until {
-                    deadline: crate::attention_state::until_tomorrow_local(Utc::now()),
-                }),
-            ),
-        ];
-        if ci_running {
-            picks.push((
-                crate::attention_state::SNOOZE_WAITING_CI.into(),
-                SnoozePick::set(AttentionState::waiting_ci),
-            ));
-        }
-        picks.push((
-            crate::attention_state::SNOOZE_REVIEW_AGAIN.into(),
-            SnoozePick::set(AttentionState::review_again),
-        ));
-        if let Some(waiting) = waiting_on_author {
-            let label = crate::attention_state::snooze_description_local(
-                &AttentionState::snooze_for(&row, waiting.clone()),
-            );
-            picks.push((label, SnoozePick::set(move |_| waiting.clone())));
-        }
-        if already {
-            picks.push((
-                crate::attention_state::SNOOZE_CANCEL.into(),
-                SnoozePick::Cancel,
-            ));
-        }
-        self.open_snooze_dialog(title, vec![row], picks, window, cx);
+        let row = vec![row];
+        let picks = snooze_picks(&row, waiting_on_author, already);
+        self.open_snooze_dialog(title, row, picks, window, cx);
     }
 
     /// Await one delivered notification's click as a task, keeping at most

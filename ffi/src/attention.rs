@@ -256,6 +256,32 @@ pub fn snooze_choice_label(choice: SnoozeChoice) -> String {
     }
 }
 
+/// The snooze menu's choices for the rows being snoozed, in the desktop's
+/// order: One hour, Until tomorrow, Waiting for CI only while one of the rows
+/// has CI running (a snooze on finished checks could never wake), Review
+/// again when changed, then Waiting on `waiting_on` when it is given. Pass
+/// `AttentionStore::waiting_on` for a single row, `nil` for several, as the
+/// desktop does. Cancel snooze is not in the list: offer it after them while
+/// any of the rows is snoozed.
+#[uniffi::export]
+pub fn snooze_choices(rows: Vec<PullRequest>, waiting_on: Option<String>) -> Vec<SnoozeChoice> {
+    let rows: Vec<_> = rows.into_iter().map(PullRequest::into_row).collect();
+    local_attention::snooze_offers(&rows, waiting_on.is_some())
+        .into_iter()
+        .filter_map(|offer| {
+            Some(match offer {
+                local_attention::SnoozeOffer::OneHour => SnoozeChoice::OneHour,
+                local_attention::SnoozeOffer::UntilTomorrow => SnoozeChoice::UntilTomorrow,
+                local_attention::SnoozeOffer::WaitingCi => SnoozeChoice::WaitingCi,
+                local_attention::SnoozeOffer::ReviewAgain => SnoozeChoice::ReviewAgainWhenChanged,
+                local_attention::SnoozeOffer::WaitingOnAuthor => SnoozeChoice::WaitingPerson {
+                    login: waiting_on.clone()?,
+                },
+            })
+        })
+        .collect()
+}
+
 /// "Cancel snooze", as the desktop's menu says it.
 #[uniffi::export]
 pub fn cancel_snooze_label() -> String {

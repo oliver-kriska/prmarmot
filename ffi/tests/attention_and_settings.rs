@@ -1072,3 +1072,43 @@ fn an_issue_link_core_cannot_use_is_named_and_refused_by_the_fetch_alike() {
         );
     }
 }
+
+/// The menu offers Waiting for CI only while a row has CI running, and a
+/// person only when one is given, in the desktop's order.
+#[test]
+fn the_snooze_menu_offers_the_desktops_choices() {
+    use prmarmot_ffi::snooze_choices;
+    let mut running = row(1);
+    running.ci = Ci::Running;
+    let mut passed = row(2);
+    passed.ci = Ci::Pass;
+    assert_eq!(
+        snooze_choices(vec![passed.clone()], None),
+        [
+            SnoozeChoice::OneHour,
+            SnoozeChoice::UntilTomorrow,
+            SnoozeChoice::ReviewAgainWhenChanged,
+        ]
+    );
+    assert_eq!(
+        snooze_choices(vec![passed.clone(), running.clone()], None),
+        [
+            SnoozeChoice::OneHour,
+            SnoozeChoice::UntilTomorrow,
+            SnoozeChoice::WaitingCi,
+            SnoozeChoice::ReviewAgainWhenChanged,
+        ]
+    );
+    assert_eq!(
+        snooze_choices(vec![running], Some("alice".into())),
+        [
+            SnoozeChoice::OneHour,
+            SnoozeChoice::UntilTomorrow,
+            SnoozeChoice::WaitingCi,
+            SnoozeChoice::ReviewAgainWhenChanged,
+            SnoozeChoice::WaitingPerson {
+                login: "alice".into()
+            },
+        ]
+    );
+}
