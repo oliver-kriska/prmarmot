@@ -235,17 +235,13 @@ impl RootView {
             .child(
                 view_toggle(
                     "recent-first",
-                    "Recent first",
+                    RECENT_FIRST_TOGGLE_LABEL,
                     0,
                     sort == Sort::Updated,
                     None,
                     cx,
                 )
-                .tooltip(if sort == Sort::Updated {
-                    format!("Listing the most recently updated {}s first in each section. Click to go back to the default order.", noun.short())
-                } else {
-                    format!("List the most recently updated {}s first in each section; sections and stacks stay as they are", noun.short())
-                })
+                .tooltip(noun.recent_first_toggle_tooltip(sort == Sort::Updated))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_sort(Sort::Updated, cx);
                     this.table.focus_handle(cx).focus(window, cx);

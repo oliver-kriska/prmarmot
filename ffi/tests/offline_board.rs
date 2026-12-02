@@ -1403,3 +1403,16 @@ fn progress_wording_is_cores() {
         "Loading PRs available to review (2 of 2)… 7 s"
     );
 }
+
+#[test]
+fn recent_first_wording_is_the_desktops() {
+    assert_eq!(prmarmot_ffi::recent_first_toggle_label(), "Recent first");
+    assert_eq!(
+        prmarmot_ffi::recent_first_toggle_text(true),
+        "Listing the most recently updated PRs first in each section. Click to go back to the default order."
+    );
+    assert_eq!(
+        prmarmot_ffi::recent_first_toggle_text(false),
+        "List the most recently updated PRs first in each section; sections and stacks stay as they are"
+    );
+}

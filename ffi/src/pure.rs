@@ -507,6 +507,20 @@ pub fn approved_toggle_text(on: bool, count: u32) -> String {
     core_status::approved_toggle_tooltip(on, count as usize)
 }
 
+/// The Recent first toggle's label: it lists the most recently updated PRs
+/// first in each section, and sections and stacks keep their order.
+#[uniffi::export]
+pub fn recent_first_toggle_label() -> String {
+    core_status::RECENT_FIRST_TOGGLE_LABEL.into()
+}
+
+/// What the Recent first toggle says it will do, on or off. It reorders
+/// rather than filters, so unlike the quick filters it takes no count.
+#[uniffi::export]
+pub fn recent_first_toggle_text(on: bool) -> String {
+    core_status::recent_first_toggle_tooltip(on).into()
+}
+
 /// The review state the `state:` filter reads: a change request wins,
 /// then an approval, whoever gave it (you included); otherwise the Review
 /// column's state. Count the rows where it is `Approved` for the Approved

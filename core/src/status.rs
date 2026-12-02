@@ -278,6 +278,16 @@ pub const AGENT_TOGGLE_LABEL: &str = "Agents";
 /// The quick filter that adds or removes the `state:approved` search chip.
 pub const APPROVED_TOGGLE_LABEL: &str = "Approved";
 
+/// The toggle that lists the most recently updated rows first in each
+/// section; sections and stacks keep their order.
+pub const RECENT_FIRST_TOGGLE_LABEL: &str = "Recent first";
+
+/// The Recent first toggle's tooltip. It reorders rather than filters, so it
+/// carries no count and no count note.
+pub const fn recent_first_toggle_tooltip(on: bool) -> &'static str {
+    RequestNoun::Pull.recent_first_toggle_tooltip(on)
+}
+
 /// The Needs you toggle's tooltip. `count` is the header's "need you".
 pub fn needs_you_toggle_tooltip(on: bool, count: usize) -> String {
     RequestNoun::Pull.needs_you_toggle_tooltip(on, count)
@@ -343,6 +353,22 @@ impl RequestNoun {
             (false, 0) => request_text!(self, "No snoozed ", "s here."),
             (false, _) => request_text!(self, "Show the snoozed ", "s."),
         })
+    }
+
+    pub const fn recent_first_toggle_tooltip(self, on: bool) -> &'static str {
+        if on {
+            request_text!(
+                self,
+                "Listing the most recently updated ",
+                "s first in each section. Click to go back to the default order."
+            )
+        } else {
+            request_text!(
+                self,
+                "List the most recently updated ",
+                "s first in each section; sections and stacks stay as they are"
+            )
+        }
     }
 
     pub fn needs_you_toggle_tooltip(self, on: bool, count: usize) -> String {
@@ -1160,6 +1186,30 @@ pub fn stale_board_notice(
 mod tests {
     use super::*;
     use crate::provider::{Capabilities, GITLAB_NAME, PUSHIN_NAME};
+
+    #[test]
+    fn recent_first_wording_is_the_desktop_text() {
+        assert_eq!(RECENT_FIRST_TOGGLE_LABEL, "Recent first");
+        assert_eq!(
+            recent_first_toggle_tooltip(true),
+            "Listing the most recently updated PRs first in each section. Click to go back to the default order."
+        );
+        assert_eq!(
+            recent_first_toggle_tooltip(false),
+            "List the most recently updated PRs first in each section; sections and stacks stay as they are"
+        );
+        for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+            let request = noun.short();
+            assert_eq!(
+                noun.recent_first_toggle_tooltip(true),
+                format!("Listing the most recently updated {request}s first in each section. Click to go back to the default order.")
+            );
+            assert_eq!(
+                noun.recent_first_toggle_tooltip(false),
+                format!("List the most recently updated {request}s first in each section; sections and stacks stay as they are")
+            );
+        }
+    }
 
     #[test]
     fn merge_request_status_has_static_copy_and_keeps_the_empty_queue_action() {

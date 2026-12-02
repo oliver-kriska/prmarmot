@@ -2310,7 +2310,8 @@ impl RootView {
 // live in `prmarmot_core::status`, so the iPad shows the same words.
 use prmarmot_core::status::{
     relative, BadgeName, HeaderCounts, AGENT_TOGGLE_LABEL, APPROVED_TOGGLE_LABEL,
-    NEEDS_YOU_TOGGLE_LABEL, REFRESH_NOTE, STALE_TOGGLE_LABEL, SYNC_STATUS_NOTE,
+    NEEDS_YOU_TOGGLE_LABEL, RECENT_FIRST_TOGGLE_LABEL, REFRESH_NOTE, STALE_TOGGLE_LABEL,
+    SYNC_STATUS_NOTE,
 };
 
 /// The `is:stale` chip the Stale quick filter adds and removes.
