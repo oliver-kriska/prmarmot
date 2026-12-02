@@ -1855,6 +1855,15 @@ mod tests {
     }
 
     #[test]
+    fn retrying_text_is_the_desktop_and_cli_text() {
+        assert_eq!(
+            retrying_text("Couldn't reach GitHub", 15),
+            "Couldn't reach GitHub — retrying in 15s"
+        );
+        assert_eq!(retrying_text("x", 60), "x — retrying in 1m");
+    }
+
+    #[test]
     fn older_data_detail_and_button_are_the_desktop_text() {
         assert_eq!(REFRESH_NOW_LABEL, "Refresh now");
         let paused = paused_text(PauseReason::RateLimited, 90);

@@ -1106,6 +1106,25 @@ pub fn reserve_pause_until(rate: RateLimit, now_epoch: i64) -> Option<i64> {
         .map(|until| i64::try_from(until).unwrap_or(i64::MAX))
 }
 
+/// How long to wait before trying a failed refresh again by itself, in
+/// seconds, for the automatic retry numbered `attempt` (from zero): 15, 30,
+/// then 60. `nil` once those three are spent; the next try is then the
+/// refresh timer's or the person's. The desktop waits by the same list, and
+/// starts again from zero once a refresh succeeds.
+#[uniffi::export]
+pub fn refresh_retry_wait_secs(attempt: u32) -> Option<u64> {
+    prmarmot_core::github::rate_limit::refresh_retry_wait_secs(attempt as usize)
+}
+
+/// A failed refresh with its automatic retry counted down after it:
+/// "<message> — retrying in 30s". `message` is the error line as shown;
+/// pass the time left on each redraw so it counts down. Without a
+/// scheduled retry, show the message alone, as the desktop does.
+#[uniffi::export]
+pub fn retrying_text(message: String, retry_in_secs: u64) -> String {
+    core_status::retrying_text(&message, retry_in_secs)
+}
+
 /// How many points of GitHub's hourly budget PR Marmot leaves for the
 /// person's own `gh` and git: fetching pauses below this.
 #[uniffi::export]

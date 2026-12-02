@@ -251,7 +251,7 @@ pub struct AppState {
     /// the line that counts it down; `None` when nothing is scheduled.
     retry_at: Option<Instant>,
     /// Refreshes tried again since the open queue last loaded, the index
-    /// into [`RETRY_WAITS`].
+    /// into [`prmarmot_core::github::rate_limit::REFRESH_RETRY_WAIT_SECS`].
     retry_attempts: usize,
     /// Bumped whenever a scheduled retry must not fire: a refresh of any
     /// kind started, or the open queue changed.
@@ -405,22 +405,12 @@ const BOARD_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// A view synced this recently is shown from its cache on a switch without a
 /// new request.
 const FRESH_ON_SWITCH: Duration = Duration::from_secs(30);
-/// How long the open queue waits before trying a refresh that failed on the
-/// way again, by attempt. An answer GitHub cut short or a dropped connection
-/// is usually gone the next minute, so the board heals itself before the
-/// refresh timer would; after the last wait the next try is the timer's or
-/// the person's, so a GitHub outage costs three requests, not one every
-/// minute.
-const RETRY_WAITS: [Duration; 3] = [
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-    Duration::from_secs(60),
-];
-
 /// The wait before the retry numbered `attempt` (from zero), or `None` once
-/// the automatic tries are spent.
+/// the automatic tries are spent: core's
+/// [`prmarmot_core::github::rate_limit::REFRESH_RETRY_WAIT_SECS`], which the
+/// iPad waits by too.
 fn retry_wait(attempt: usize) -> Option<Duration> {
-    RETRY_WAITS.get(attempt).copied()
+    prmarmot_core::github::rate_limit::refresh_retry_wait_secs(attempt).map(Duration::from_secs)
 }
 
 /// How long a changed All open filter waits before its request, so chips
@@ -1553,7 +1543,8 @@ impl AppState {
         }
     }
 
-    /// Try the open queue's refresh again after the next of [`RETRY_WAITS`],
+    /// Try the open queue's refresh again after the next of
+    /// [`prmarmot_core::github::rate_limit::REFRESH_RETRY_WAIT_SECS`],
     /// unless they are spent. The task checks it still has something to do
     /// when it wakes: a refresh of any kind or a queue change in between
     /// bumped the epoch.

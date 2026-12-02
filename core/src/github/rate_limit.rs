@@ -70,6 +70,20 @@ pub const RATE_LIMIT_RESERVE: u32 = 50;
 pub const MIN_REFRESH_SECS: u64 = 30;
 pub const DEFAULT_REFRESH_SECS: u64 = 300;
 
+/// How long the open queue waits before trying a refresh that failed on the
+/// way again, by attempt, in seconds. An answer cut short or a dropped
+/// connection is usually gone the next minute, so the board heals itself
+/// before the refresh timer would; after the last wait the next try is the
+/// timer's or the person's, so an outage costs three requests, not one every
+/// minute. Both front ends wait by this list.
+pub const REFRESH_RETRY_WAIT_SECS: [u64; 3] = [15, 30, 60];
+
+/// The wait before the automatic retry numbered `attempt` (from zero), or
+/// `None` once the automatic tries are spent.
+pub fn refresh_retry_wait_secs(attempt: usize) -> Option<u64> {
+    REFRESH_RETRY_WAIT_SECS.get(attempt).copied()
+}
+
 /// How long to pause after hitting the limit. Clamped so we always retry
 /// within 15 min and never spin faster than once a minute — a far-future or
 /// garbage reset time must not freeze the refresh loop (PRFlow lesson).
@@ -124,6 +138,18 @@ pub fn reserve_pause_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_retries_wait_longer_each_time_and_then_stop() {
+        assert_eq!(refresh_retry_wait_secs(0), Some(15));
+        assert_eq!(refresh_retry_wait_secs(1), Some(30));
+        assert_eq!(refresh_retry_wait_secs(2), Some(60));
+        assert_eq!(
+            refresh_retry_wait_secs(3),
+            None,
+            "then the timer or the person"
+        );
+    }
 
     #[test]
     fn a_budget_under_a_tenth_is_low() {

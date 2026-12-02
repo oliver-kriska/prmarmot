@@ -1448,3 +1448,13 @@ fn older_data_notice_is_the_desktops() {
     );
     assert_eq!(prmarmot_ffi::refresh_now_label(), "Refresh now");
 }
+
+#[test]
+fn automatic_retry_waits_and_wording_are_the_desktops() {
+    let waits: Vec<_> = (0..4).map(prmarmot_ffi::refresh_retry_wait_secs).collect();
+    assert_eq!(waits, [Some(15), Some(30), Some(60), None]);
+    assert_eq!(
+        prmarmot_ffi::retrying_text("Couldn't reach GitHub".into(), 30),
+        "Couldn't reach GitHub — retrying in 30s"
+    );
+}
