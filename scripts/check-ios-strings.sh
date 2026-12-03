@@ -38,10 +38,12 @@ done
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.2}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
-# Case-insensitive words, plus the env var prefix in its own case (the uniffi
-# symbols in lower case, `prmarmot_ffi::…`, are module paths, not env vars).
+# Case-insensitive words (which also catch "Merge request changed"), then in
+# their own case the env var prefix (the uniffi module paths in lower case,
+# `prmarmot_ffi::…`, are not env vars) and the notice wording that names a
+# merge request only by its initials.
 WORDS='gitlab|pushin|glab|merge request'
-ENV_NAMES='PRMARMOT_[A-Z_]+'
+EXACT='PRMARMOT_[A-Z_]+|Watched MR'
 
 failed=0
 for target in "${TARGETS[@]}"; do
@@ -59,13 +61,18 @@ for target in "${TARGETS[@]}"; do
   [[ -n $text ]] || { echo "error: strings found nothing in $lib" >&2; exit 1; }
 
   # grep's "no match" (1) is the clean case; an error (2) is a broken check.
-  found=$( { grep -oiE -- "$WORDS" <<<"$text" || [[ $? -eq 1 ]]; } &&
-           { grep -oE -- "$ENV_NAMES" <<<"$text" || [[ $? -eq 1 ]]; } ) ||
+  # Whole strings, so each one can be traced to its source.
+  found=$( { grep -iE -- "$WORDS" <<<"$text" || [[ $? -eq 1 ]]; } &&
+           { grep -E -- "$EXACT" <<<"$text" || [[ $? -eq 1 ]]; } ) ||
     { echo "error: grep failed scanning $lib" >&2; exit 1; }
   if [[ -n $found ]]; then
     failed=1
     echo "error: $target: the iPad library names another forge or an env var:" >&2
-    sort <<<"$found" | uniq -c >&2
+    # A string can be long (several literals stored end to end); show where
+    # the match is.
+    sort -u <<<"$found" | while IFS= read -r line; do
+      grep -oiE -- ".{0,50}($WORDS|$EXACT).{0,50}" <<<"$line" | sed 's/^/  /' >&2
+    done
     echo "  each comes from core or local code ffi reaches; put it behind the" >&2
     echo "  \`providers\` feature (core/Cargo.toml)" >&2
   else

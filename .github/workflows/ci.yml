@@ -58,9 +58,21 @@ jobs:
         run: cargo test --locked -p prmarmot-core -p prmarmot-local -p prmarmot-cli -p prmarmot-ffi
       # The iOS build compiles issue-link patterns with regex-lite. Run the
       # whole core suite under it so the two engines cannot disagree about
-      # anything this project does.
+      # anything this project does. `providers` stays on: the suite pins the
+      # desktop's wording for the other forges too.
       - name: Test core with the iOS regex engine
-        run: cargo test --locked -p prmarmot-core --no-default-features --features small-regex
+        run: cargo test --locked -p prmarmot-core --no-default-features --features small-regex,providers
+      # The iOS configuration by itself. Building ffi alone leaves core's and
+      # local's `providers` feature off, which the four-crate steps above
+      # never do (Cargo unifies features across them).
+      - name: Clippy the iOS configuration (ffi alone; core without providers)
+        run: |
+          cargo clippy --locked -p prmarmot-ffi --all-targets -- -D warnings
+          cargo clippy --locked -p prmarmot-core --no-default-features --features small-regex --all-targets -- -D warnings
+      - name: Test the iOS configuration (ffi alone; core without providers)
+        run: |
+          cargo test --locked -p prmarmot-ffi
+          cargo test --locked -p prmarmot-core --no-default-features --features small-regex --test without_providers
 
   core-macos:
     name: Core, local, CLI, FFI on macOS (clippy + test)

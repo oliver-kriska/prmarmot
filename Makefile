@@ -30,6 +30,10 @@ FAST_CRATES := -p prmarmot-core -p prmarmot-local -p prmarmot-cli -p prmarmot-ff
 # once to bring the lockfile along.
 lint: ## Clippy on core, local, and cli, warnings as errors (matches CI)
 	cargo clippy --locked $(FAST_CRATES) --all-targets -- -D warnings
+	# The iOS configuration by itself: ffi alone leaves core's and local's
+	# `providers` feature off, which a build of all four crates never does.
+	cargo clippy --locked -p prmarmot-ffi --all-targets -- -D warnings
+	cargo clippy --locked -p prmarmot-core --no-default-features --features small-regex --all-targets -- -D warnings
 
 test: ## Run the core spec + golden suite and the local/cli/ffi tests (matches CI)
 	cargo test --locked $(FAST_CRATES)
@@ -37,7 +41,10 @@ test: ## Run the core spec + golden suite and the local/cli/ffi tests (matches C
 	# two can never disagree about an issue-link pattern. `providers` stays on
 	# here because the suite pins the desktop's provider wording too.
 	cargo test --locked -p prmarmot-core --no-default-features --features small-regex,providers
-	# And core exactly as the iPad builds it, without the other forges' wording.
+	# And the iOS configuration by itself, without the other forges' wording:
+	# ffi's own tests (core and local compiled as the iPad gets them), and core
+	# without `providers`.
+	cargo test --locked -p prmarmot-ffi
 	cargo test --locked -p prmarmot-core --no-default-features --features small-regex --test without_providers
 
 check: fmt-check lint test ## Full local gate — run before every commit/push
