@@ -64,6 +64,17 @@ for target in "${TARGETS[@]}"; do
     cargo build --locked --profile "$PROFILE" -p prmarmot-ffi --target "$target"
 done
 
+# The iPad is GitHub-only and must not carry another forge's name or a
+# PRMARMOT_ env var name; its own Release check fails the archive on the
+# latter. Fail here first, before anything is vendored. Only the `ios`
+# profile is linked the way the app is, so a --debug build skips it.
+if [[ $PROFILE == ios ]]; then
+  say "Checking the linked library for provider wording"
+  scripts/check-ios-strings.sh --no-build "${TARGETS[@]}"
+else
+  say "Skipping the provider-wording check (--debug is not linked like the app)"
+fi
+
 say "Generating Swift bindings"
 BINDINGS="$ROOT/target/xcframework-bindings"
 rm -rf "$BINDINGS"
