@@ -89,15 +89,31 @@ impl fmt::Display for GhError {
                 f,
                 "not signed in to GitHub — run `gh auth login`, or `prmarmot-cli auth login`"
             ),
+            #[cfg(feature = "providers")]
             GhError::PushinTokenRejected => write!(
                 f,
                 "Pushin rejected the token (HTTP 401): it may be invalid, expired, or revoked"
             ),
+            #[cfg(feature = "providers")]
             GhError::GitlabNotAuthenticated => write!(f, "Not signed in to GitLab. Use a read_api token (set PRMARMOT_GITLAB_TOKEN or run `prmarmot-cli auth login --with-token`). In auto mode, you can also sign in to this host with `glab auth login`."),
+            #[cfg(feature = "providers")]
             GhError::GlabNotAuthenticated(host) => write!(f, "glab is not signed in to {host} — run `glab auth login --hostname {host}`"),
+            #[cfg(feature = "providers")]
             GhError::GitlabScopeInaccessible(path) => {
                 let (kind, path) = path.strip_prefix("group:").map_or(("project", path.as_str()), |group| ("group", group));
                 write!(f, "GitLab {kind} {path} was not found or is inaccessible.")
+            }
+            // Without the `providers` feature (the iPad) these are never
+            // built; if one were, it would read as a forge-neutral sentence.
+            #[cfg(not(feature = "providers"))]
+            GhError::PushinTokenRejected
+            | GhError::GitlabNotAuthenticated
+            | GhError::GlabNotAuthenticated(_) => {
+                write!(f, "not signed in to this host — sign in again")
+            }
+            #[cfg(not(feature = "providers"))]
+            GhError::GitlabScopeInaccessible(path) => {
+                write!(f, "{path} was not found or is inaccessible.")
             }
             GhError::RateLimited {
                 reset_epoch,
@@ -151,6 +167,7 @@ impl GhError {
     /// With a known alternative forge, keep its HTTP error instead of claiming
     /// GitHub's ten-second cut-off. This changes no retry classification.
     pub fn message_for(&self, provider: &str) -> String {
+        #[cfg(feature = "providers")]
         if provider == crate::provider::GITLAB_NAME {
             match self {
                 Self::NeedsRepository => {

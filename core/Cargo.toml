@@ -9,7 +9,16 @@ description = "Framework-independent core for PR Marmot: GitHub transport, categ
 [features]
 # Full `regex`, the default everywhere except iOS. `small-regex` below is the
 # alternative; exactly one of the two must be on.
-default = ["regex"]
+default = ["regex", "providers"]
+
+# The wording that names a forge other than GitHub: the sign-in errors for the
+# other providers, their names in error text, the merge-request noun and the
+# conflict check on their row ids. On by default, so the desktop app, the CLI
+# and every test read exactly what they always did. `prmarmot-ffi` leaves it
+# off: the iPad is GitHub-only, never builds those errors or rows, and must
+# not carry their names in its binary (`scripts/check-ios-strings.sh`).
+# Off, each of those places says the GitHub thing or a neutral sentence.
+providers = []
 
 # Direct HTTPS to GitHub, so the desktop app and the CLI can run without the
 # `gh` CLI. Off by default: iOS supplies its own URLSession transport over FFI

@@ -34,8 +34,11 @@ lint: ## Clippy on core, local, and cli, warnings as errors (matches CI)
 test: ## Run the core spec + golden suite and the local/cli/ffi tests (matches CI)
 	cargo test --locked $(FAST_CRATES)
 	# The iOS build swaps the regex engine; run the same suite under it so the
-	# two can never disagree about an issue-link pattern.
-	cargo test --locked -p prmarmot-core --no-default-features --features small-regex
+	# two can never disagree about an issue-link pattern. `providers` stays on
+	# here because the suite pins the desktop's provider wording too.
+	cargo test --locked -p prmarmot-core --no-default-features --features small-regex,providers
+	# And core exactly as the iPad builds it, without the other forges' wording.
+	cargo test --locked -p prmarmot-core --no-default-features --features small-regex --test without_providers
 
 check: fmt-check lint test ## Full local gate — run before every commit/push
 

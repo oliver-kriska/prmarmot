@@ -28,10 +28,21 @@ pub enum RequestNoun {
 }
 
 impl RequestNoun {
+    /// Without the `providers` feature (the iPad, GitHub-only) there is no
+    /// merge-request wording: every noun reads as a pull request. Inlined
+    /// always, so the unused `merge` literal never reaches that binary;
+    /// `scripts/check-ios-strings.sh` fails if it does.
+    #[inline(always)]
     pub const fn choose(self, pull: &'static str, merge: &'static str) -> &'static str {
+        #[cfg(feature = "providers")]
         match self {
             Self::Pull => pull,
             Self::Merge => merge,
+        }
+        #[cfg(not(feature = "providers"))]
+        {
+            let _ = (self, merge);
+            pull
         }
     }
 

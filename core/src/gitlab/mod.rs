@@ -43,6 +43,8 @@ const TRACKED_STATE: &str = "unrecognized tracked PR state";
 const ROW_NUMBER: &str = "invalid PR number";
 const ROW_ID: &str = "invalid PR identity or webUrl";
 
+// Only `GhError::message_for` reads this, and only with the `providers` feature.
+#[cfg_attr(not(feature = "providers"), allow(dead_code))]
 pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
     let [message] = messages else { return None };
     let reason = message.strip_prefix("GitLab: ")?;

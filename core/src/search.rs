@@ -136,9 +136,19 @@ fn ci_value(value: &str) -> Option<Ci> {
     }
 }
 
+/// A GitLab row whose mergeability GitLab hasn't worked out yet. Only GitLab
+/// row ids can qualify, so without the `providers` feature (the iPad, which
+/// holds GitHub rows only) no row is unchecked, which is what every GitHub
+/// row already got, and the GitLab id check stays out of that binary.
+#[cfg(feature = "providers")]
 fn unchecked_conflict(row: &BoardRow) -> bool {
     use crate::gitlab::ConflictStatus;
     ConflictStatus::for_row(row) == Some(ConflictStatus::Unknown)
+}
+
+#[cfg(not(feature = "providers"))]
+fn unchecked_conflict(_row: &BoardRow) -> bool {
+    false
 }
 
 fn same_text(a: &str, b: &str) -> bool {
