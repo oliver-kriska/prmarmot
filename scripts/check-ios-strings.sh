@@ -40,10 +40,11 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 # Case-insensitive words (which also catch "Merge request changed"), then in
 # their own case the env var prefix (the uniffi module paths in lower case,
-# `prmarmot_ffi::…`, are not env vars) and the notice wording that names a
-# merge request only by its initials.
+# `prmarmot_ffi::…`, are not env vars) and a merge request named only by its
+# initials, "MR" or "MRs" as a word of their own ("Watched MR merged",
+# "alice's MR · …").
 WORDS='gitlab|pushin|glab|merge request'
-EXACT='PRMARMOT_[A-Z_]+|Watched MR'
+EXACT='PRMARMOT_[A-Z_]+|(^|[^A-Za-z])MRs?([^A-Za-z]|$)'
 
 failed=0
 for target in "${TARGETS[@]}"; do
@@ -71,7 +72,10 @@ for target in "${TARGETS[@]}"; do
     # A string can be long (several literals stored end to end); show where
     # the match is.
     sort -u <<<"$found" | while IFS= read -r line; do
-      grep -oiE -- ".{0,50}($WORDS|$EXACT).{0,50}" <<<"$line" | sed 's/^/  /' >&2
+      # Each line matches at least one of the two; `|| true` keeps the other
+      # one's "no match" from ending the script under `set -e`.
+      { grep -oiE -- ".{0,50}($WORDS).{0,50}" <<<"$line" || true
+        grep -oE -- ".{0,50}($EXACT).{0,50}" <<<"$line" || true; } | sort -u | sed 's/^/  /' >&2
     done
     echo "  each comes from core or local code ffi reaches; put it behind the" >&2
     echo "  \`providers\` feature (core/Cargo.toml)" >&2

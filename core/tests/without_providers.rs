@@ -68,6 +68,21 @@ fn every_noun_reads_as_a_pull_request() {
     }
 }
 
+/// The Note's author phrase is the one place the noun was chosen outside
+/// `choose`: a GitLab row's "alice's PR · …" read "alice's MR · …".
+#[test]
+fn a_note_keeps_its_pull_request_author_phrase() {
+    let row = BoardRow {
+        author: Some("alice".into()),
+        note: "alice's PR · waiting on bob".into(),
+        ..Default::default()
+    };
+    let merge = RequestNoun::Merge.note_presentation(&row).tooltip;
+    assert_eq!(merge, RequestNoun::Pull.note_presentation(&row).tooltip);
+    assert_eq!(merge, "alice's PR · waiting on bob");
+    names_no_other_forge(&merge);
+}
+
 fn rule() -> StaleRule {
     StaleRule {
         now: DateTime::parse_from_rfc3339("2026-09-15T12:00:00Z")
