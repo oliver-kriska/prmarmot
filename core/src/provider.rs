@@ -210,6 +210,16 @@ pub trait Provider: Send + Sync {
         Err(GhError::Parse("this provider cannot read changes".into()))
     }
 
+    /// The reader's review request: one GraphQL call, never part of a board
+    /// refresh. Only a provider that reads changes answers it.
+    fn reader_graphql(
+        &self,
+        _query: &str,
+        _variables: &[(&str, &str)],
+    ) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Parse("this provider cannot read reviews".into()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fetch_view(
         &self,

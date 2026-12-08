@@ -12,6 +12,7 @@ pub mod provider;
 pub mod query;
 pub mod rate_limit;
 pub mod response;
+pub mod review_threads;
 pub mod states;
 
 use std::fmt;

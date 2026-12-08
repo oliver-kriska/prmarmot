@@ -50,3 +50,7 @@ ureq = { version = "3", default-features = false, features = ["rustls", "gzip"],
 [[example]]
 name = "reader_probe"
 required-features = ["http"]
+
+[[example]]
+name = "review_probe"
+required-features = ["http"]

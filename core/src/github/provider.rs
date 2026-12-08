@@ -50,6 +50,14 @@ impl Provider for GithubProvider {
         self.cli_host.is_some() || self.rest.is_some()
     }
 
+    fn reader_graphql(
+        &self,
+        query: &str,
+        variables: &[(&str, &str)],
+    ) -> Result<serde_json::Value, GhError> {
+        self.transport.graphql(query, variables)
+    }
+
     fn get_text(
         &self,
         path: &str,

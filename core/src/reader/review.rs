@@ -68,6 +68,9 @@ pub struct Thread {
     /// Replies loaded so far, oldest first; never a disguised gap.
     pub replies: Vec<Comment>,
     pub replies_complete: bool,
+    /// Where the next page of replies starts: after the root, then after the
+    /// last reply loaded. `None` once complete or when GitHub gave none.
+    pub replies_cursor: Option<String>,
 }
 
 /// Truncate `body` on a character boundary under `max` bytes.
@@ -128,6 +131,38 @@ impl ReviewIndex {
         MAX_COMMENTS_PER_THREAD
             .saturating_sub(in_thread)
             .min(MAX_COMMENTS_PER_READER.saturating_sub(self.comments))
+    }
+
+    /// Add one page of replies to `thread_id`, oldest first. Replies already
+    /// present are skipped; what does not fit the per-thread or per-reader
+    /// bound is refused and marks the index capped. `next` is GitHub's
+    /// cursor when more replies exist.
+    pub fn add_replies(&mut self, thread_id: &str, page: Vec<Comment>, next: Option<String>) {
+        let room = self.reply_capacity(thread_id);
+        let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        let mut added = 0;
+        let mut refused = false;
+        for reply in page {
+            let duplicate = thread.replies.iter().any(|r| r.id == reply.id)
+                || thread.root.as_ref().is_some_and(|r| r.id == reply.id);
+            if duplicate {
+                continue;
+            }
+            if added == room {
+                refused = true;
+                break;
+            }
+            thread.replies.push(reply);
+            added += 1;
+        }
+        self.comments += added;
+        if refused {
+            self.capped = true;
+        }
+        thread.replies_complete = next.is_none() && !refused;
+        thread.replies_cursor = if refused { None } else { next };
     }
 
     /// Whether More threads may be offered: GitHub has more and there is room.
@@ -284,6 +319,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replies_are_added_once_and_bounded() {
+        let mut index = ReviewIndex::default();
+        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], true);
+        let page = |from: usize, to: usize| {
+            (from..to)
+                .map(|n| comment(&format!("r{n}"), Some("kai"), Some(t(11 + (n % 12) as u32))))
+                .collect::<Vec<_>>()
+        };
+        index.add_replies("a", page(0, 10), Some("c10".into()));
+        // A page repeated by a retry adds nothing.
+        index.add_replies("a", page(0, 10), Some("c10".into()));
+        let a = &index.threads()[0];
+        assert_eq!(a.replies.len(), 10);
+        assert!(!a.replies_complete);
+        assert_eq!(a.replies_cursor.as_deref(), Some("c10"));
+        // The thread holds 40 comments with its root: 39 replies at most.
+        index.add_replies("a", page(10, 45), Some("c45".into()));
+        let a = &index.threads()[0];
+        assert_eq!(a.replies.len(), MAX_COMMENTS_PER_THREAD - 1);
+        assert!(index.capped);
+        assert!(!a.replies_complete);
+        assert_eq!(a.replies_cursor, None);
+        assert_eq!(index.reply_capacity("a"), 0);
+        // An unknown thread changes nothing.
+        index.add_replies("zz", page(0, 1), None);
+    }
+
     fn thread(id: &str, path: &str, line: u32, side: Side) -> Thread {
         Thread {
             id: id.into(),
@@ -306,6 +369,7 @@ mod tests {
             total_comments: Some(1),
             replies: Vec::new(),
             replies_complete: false,
+            replies_cursor: Some(format!("{id}-root")),
         }
     }
 
