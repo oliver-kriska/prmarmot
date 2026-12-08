@@ -2134,7 +2134,6 @@ impl RootView {
                 .detach();
             }
         }
-        crate::memory::release_after_reader(window, cx);
         self.table.focus_handle(cx).focus(window, cx);
         // The board left behind is still here; say so if the row is not
         // (R3). Selection is kept by ID through refreshes.

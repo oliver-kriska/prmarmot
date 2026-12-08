@@ -5,7 +5,6 @@ mod assets;
 mod attention_state;
 mod config;
 mod design;
-mod memory;
 mod notification_help;
 mod onboarding;
 mod open;
