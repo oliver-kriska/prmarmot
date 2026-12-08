@@ -542,6 +542,19 @@ fn set_collapsed(
     Ok(())
 }
 
+/// Persist the reader's layout as `reader_layout`; Unified, the default,
+/// removes the key so an untouched file stays as it was.
+pub fn persist_reader_layout(split: bool) {
+    persist("reader_layout", move |doc| {
+        if split {
+            doc.insert("reader_layout", toml_edit::value("split"));
+        } else {
+            doc.remove("reader_layout");
+        }
+        Ok(())
+    });
+}
+
 /// Persist the window size under `[window]`. It is written when the app
 /// quits, so this one waits: it and every write queued before it are on disk
 /// when it returns (`ConfigWriter::flush`).

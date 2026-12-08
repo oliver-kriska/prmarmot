@@ -69,6 +69,10 @@ pub struct FileConfig {
     /// is wide enough, otherwise at the bottom), `bottom` or `right`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details_position: Option<String>,
+    /// The diff reader's layout on this device: `unified` (the default) or
+    /// `split`. Written when you choose one; changing width never does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_layout: Option<String>,
     /// `colors`: `classic` (the default), `studio`, `mineral`, or the name
     /// of a theme in the `themes/` folder beside this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +134,7 @@ impl Default for FileConfig {
             agent_authors: Vec::new(),
             section_order: Vec::new(),
             details_position: None,
+            reader_layout: None,
             colors: None,
             skin: None,
             auth: None,
@@ -363,6 +368,14 @@ impl DetailsPosition {
 
 /// Where the file says Details opens; an unknown value is `auto`, and
 /// [`ignored_values`] names it.
+/// `reader_layout = "split"`: whether the reader starts in Split. Anything
+/// else is Unified, the default (spec R6).
+pub fn reader_split(file: &FileConfig) -> bool {
+    file.reader_layout
+        .as_deref()
+        .is_some_and(|layout| layout.trim().eq_ignore_ascii_case("split"))
+}
+
 pub fn details_position(file: &FileConfig) -> DetailsPosition {
     file.details_position
         .as_deref()

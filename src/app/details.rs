@@ -284,6 +284,20 @@ impl RootView {
                             None => title,
                         }
                     }))
+                    // Read changes: the reader for this one row (spec R1).
+                    .when(
+                        selected.is_some() && self.state.read(cx).transport.reads_changes(),
+                        |bar| {
+                            bar.child(
+                                crate::skin::quiet(Button::new("read-detail"), cx)
+                                    .small()
+                                    .label("Read changes")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_reader(window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when_some(selected, |bar, row| {
                         // The menu reads the row when it opens, so a frame
                         // copies nothing for it.

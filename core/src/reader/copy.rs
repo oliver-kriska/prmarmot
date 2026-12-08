@@ -12,6 +12,28 @@ pub const NEXT_PAGE_FAILED: &str =
     "Couldn’t load the next files. The files already loaded are still here.";
 pub const PARTIAL_PATCH: &str = "Only part of this file’s changes is available.";
 pub const UNSUPPORTED_PATCH: &str = "This file’s changes can’t be displayed here.";
+pub const CHANGED_WHILE_LOADING: &str = "The comparison changed while loading.";
+/// Not in the spec (§5): files paged by number whose head couldn’t be re-read.
+pub const UNVERIFIED_REVISION: &str = "Couldn’t confirm these files are from one revision.";
+pub const FIRST_CHANGE: &str = "First change";
+pub const LAST_CHANGE: &str = "Last change";
+
+/// "This pull request changed. You’re reading 1a2b3c4."
+pub fn changed_reading(noun: &str, rev: &str) -> String {
+    format!("This {noun} changed. You\u{2019}re reading {rev}.")
+}
+
+/// "12 files loaded so far." / "1 file loaded so far."
+pub fn files_loaded(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{count} {noun} loaded so far.")
+}
+
+/// "Only the first 3000 files are available here." `limit` is the count
+/// that actually stopped the list.
+pub fn source_cap(limit: usize) -> String {
+    format!("Only the first {limit} files are available here.")
+}
 
 /// "Loading files in batches. 200 of 571 files loaded."
 pub fn batches_loaded(loaded: usize, total: usize) -> String {
@@ -30,6 +52,7 @@ pub fn failure(error: &crate::github::diff::ReaderError, noun: &str) -> String {
     use crate::github::GhError;
     match error {
         ReaderError::TooLarge => TOO_LARGE_ALL.to_owned(),
+        ReaderError::Changed => CHANGED_WHILE_LOADING.to_owned(),
         ReaderError::Gh(GhError::Timeout(_)) => TIMED_OUT.to_owned(),
         ReaderError::Gh(GhError::Http { status: 404, .. })
         | ReaderError::Gh(GhError::PullRequestNotFound(_)) => not_found(noun),
@@ -61,6 +84,20 @@ mod tests {
         assert_eq!(
             failure(&ReaderError::TooLarge, "pull request"),
             TOO_LARGE_ALL
+        );
+        assert_eq!(
+            failure(&ReaderError::Changed, "pull request"),
+            "The comparison changed while loading."
+        );
+        assert_eq!(
+            changed_reading("pull request", "1a2b3c4"),
+            "This pull request changed. You’re reading 1a2b3c4."
+        );
+        assert_eq!(files_loaded(1), "1 file loaded so far.");
+        assert_eq!(files_loaded(300), "300 files loaded so far.");
+        assert_eq!(
+            source_cap(3000),
+            "Only the first 3000 files are available here."
         );
         assert_eq!(
             batches_loaded(200, 571),

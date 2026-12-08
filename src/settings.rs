@@ -214,6 +214,8 @@ pub struct SettingsView {
     look: Rc<crate::skin::Look>,
     /// The same draft can be shown in a compact, nonmodal board preview.
     pub previewing: bool,
+    /// Only over the board: a reader has no board to preview on.
+    pub can_preview: bool,
     advanced: bool,
     error: Option<String>,
     error_field: Option<&'static str>,
@@ -341,6 +343,7 @@ impl SettingsView {
             colors_select,
             look,
             previewing: false,
+            can_preview: true,
             advanced: false,
             error: None,
             error_field: None,
@@ -847,7 +850,7 @@ impl Render for SettingsView {
                     .child(
                         v_flex()
                             .gap_2()
-                            .when(!self.previewing, |section| section.child(
+                            .when(!self.previewing && self.can_preview, |section| section.child(
                                 h_flex().justify_between().child(heading("Look")).child(
                                     Button::new("settings-preview").small().ghost()
                                         .label("Preview on board")

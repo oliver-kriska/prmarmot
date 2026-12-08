@@ -143,6 +143,8 @@ pub struct Launch {
     pub sorts: ViewSorts,
     /// `details_position` from the file.
     pub details_position: DetailsPosition,
+    /// `reader_layout = "split"` from the file.
+    pub reader_split: bool,
 }
 
 /// The right-hand Details panel's width (the iPad's inspector is 360–400 pt).
@@ -276,6 +278,8 @@ pub struct RootView {
     /// The open diff reader, shown in place of the board; `None` on the
     /// board. Dropping it releases everything the reader held.
     reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
+    /// The board row the open reader came from, by stable ID.
+    reader_row: Option<String>,
     /// Unified or Split, kept for the next reader this run.
     reader_mode: gpui_component::diff::DiffMode,
     state: Entity<AppState>,
@@ -574,7 +578,12 @@ impl RootView {
             notification_clicks: std::collections::VecDeque::new(),
             onboarding,
             reader: None,
-            reader_mode: gpui_component::diff::DiffMode::Unified,
+            reader_row: None,
+            reader_mode: if launch.reader_split {
+                gpui_component::diff::DiffMode::Split
+            } else {
+                gpui_component::diff::DiffMode::Unified
+            },
         };
         if this.state.read(cx).attention_preferences.notifications {
             this.state.read(cx).check_notification_permission();
@@ -1003,8 +1012,12 @@ impl RootView {
             let state = self.state.read(cx);
             state.signed_in_via.zip(state.me.clone())
         };
-        let settings =
-            cx.new(|cx| crate::settings::SettingsView::new(live, self.theme_pref, window, cx));
+        let can_preview = self.reader.is_none();
+        let settings = cx.new(|cx| {
+            let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
+            view.can_preview = can_preview;
+            view
+        });
         self.settings = Some(SettingsSession {
             view: settings.clone(),
             look: crate::skin::look(cx).clone(),
@@ -1836,7 +1849,7 @@ impl RootView {
         let labels: Vec<String> = picks.iter().map(|(label, _)| label.clone()).collect();
         self.snooze_dialog = Some(SnoozeDialog { rows, picks });
         let view = cx.entity().downgrade();
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let mut options = v_flex().gap_2();
             for (index, label) in labels.iter().enumerate() {
@@ -2055,7 +2068,7 @@ impl RootView {
     /// Read changes for the one focused real row (spec R1). Headers, empty
     /// and multiple selections have no reader, and neither do providers that
     /// cannot read changes.
-    fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.state.read(cx).transport.clone();
         if !provider.reads_changes() {
             return;
@@ -2070,6 +2083,7 @@ impl RootView {
             url: row.url.clone(),
         };
         let mode = self.reader_mode;
+        self.reader_row = Some(row.id.clone());
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
         let subscription = cx.subscribe_in(
@@ -2080,7 +2094,20 @@ impl RootView {
             },
         );
         self.reader = Some((reader, subscription));
+        // The board is hidden from now on, not from the next tick: its
+        // selected row must not silence an alert meanwhile (R52).
+        self.state
+            .update(cx, |state, _| state.set_focused_selection(None, false));
         cx.notify();
+    }
+
+    /// Where a dialog's focus goes back to: the reader's code while a reader
+    /// is open (spec R51), otherwise the table.
+    pub(crate) fn return_focus(&self, cx: &App) -> gpui::FocusHandle {
+        match &self.reader {
+            Some((reader, _)) => reader.read(cx).code_focus(cx),
+            None => self.table.focus_handle(cx),
+        }
     }
 
     /// Back to the board: the reader and everything it holds are dropped
@@ -2110,6 +2137,15 @@ impl RootView {
             }
         }
         self.table.focus_handle(cx).focus(window, cx);
+        // The board left behind is still here; say so if the row is not
+        // (R3). Selection is kept by ID through refreshes.
+        if let Some(id) = self.reader_row.take() {
+            let present = self.table.read(cx).delegate().row_by_id(&id).is_some();
+            if !present {
+                let noun = self.noun(cx).choose("pull request", "merge request");
+                self.show_feedback(format!("This {noun} is no longer on this board."), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2751,6 +2787,13 @@ impl RootView {
             }))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+            // Mod-R reloads the reader's changes, never the hidden board (§4).
+            .on_action({
+                let reader = reader.clone();
+                move |_: &RefreshBoard, window, cx| {
+                    reader.update(cx, |reader, cx| reader.reload_from_menu(window, cx));
+                }
+            })
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(div().flex_1().min_h_0().child(reader))
     }

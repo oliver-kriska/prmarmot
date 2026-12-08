@@ -4,8 +4,10 @@
 //! are made only when someone opens it.
 
 pub mod admission;
+pub mod anchor;
 pub mod comparison;
 pub mod copy;
+pub mod files;
 pub mod patch;
 pub mod place;
 pub mod review;

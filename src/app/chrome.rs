@@ -966,7 +966,7 @@ impl RootView {
     }
 
     pub(super) fn show_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         let noun = self.noun(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -1035,7 +1035,7 @@ impl RootView {
 
     /// PR Marmot → About PR Marmot: the version, and where the project lives.
     pub(super) fn show_about(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         let provider = self.onboarding.read(cx).provider();
         window.open_dialog(cx, move |dialog, _, cx| {
             let link = |id: &'static str, label: &'static str, url: &'static str, cx: &App| {

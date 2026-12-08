@@ -224,7 +224,7 @@ impl RootView {
             return;
         };
         let view = cx.entity().downgrade();
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let shown = prompt.borrow();
             let current = env!("CARGO_PKG_VERSION");

@@ -1,28 +1,42 @@
 //! The diff reader: one pull request's changes inside the board window,
-//! read-only. Slice 1 of the build spec, the measurement build: open, show
-//! Unified or Split on the toolkit's diff widget, Back releases everything.
+//! read-only. Slice 2 of the build spec: the comparison by its two commits
+//! with a stable revision, file headers that say what is and isn't shown, a
+//! file rail (picker when narrow) with a path filter, Previous/Next change
+//! and file, Load file for deferred files, Try again for a failed page, and
+//! Reload changes that keeps the code in view until a newer one is ready.
 //!
 //! What it holds is released with the entity: the prepared diff, the file
-//! list and the load task. A late result cannot install, because the task
-//! that would install it is dropped with the view.
+//! list, the kept deferred text and the load tasks. A late result cannot
+//! install, because the task that would install it is dropped with the
+//! view, and the cancel flag stops the work itself at its next request or
+//! parse (spec §7).
 
+mod load;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled,
-    Task, Window,
+    div, px, uniform_list, AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::diff::{Diff, DiffFile, DiffMode, DiffParseOptions, DiffState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
-use prmarmot_core::github::diff::{self, ReaderError};
+use gpui_component::diff::{Diff, DiffEvent, DiffFile, DiffMode, DiffSide, DiffState};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
+use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
-use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
-use prmarmot_core::reader::comparison::{append_sorted, ManifestFile, PullIdentity};
-use prmarmot_core::reader::{copy, patch};
+use prmarmot_core::reader::admission::{Budget, Used};
+use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
+use prmarmot_core::reader::files::{self, FileEntry, FileState};
+use prmarmot_core::reader::{anchor, copy};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -39,47 +53,76 @@ pub enum ReaderEvent {
     Back,
 }
 
-/// One file the reader did not hand to the widget, and why.
-#[derive(Debug, Clone)]
-struct Held {
-    path: String,
-    admission: Admission,
-}
-
-/// Everything prepared off the main thread for one open.
-struct Prepared {
-    pull: PullIdentity,
-    files: Vec<DiffFile>,
-    held: Vec<Held>,
-    total_files: usize,
-    used: Used,
-    unparsed: usize,
-}
+/// Below this window width the file rail becomes a picker over the code
+/// (spec R14).
+/// Below this width the file list becomes a picker. The window's own
+/// minimum is 900 pt, so the switch has to sit above it (proposal: 1100).
+const NARROW: f32 = 1100.;
+const RAIL_WIDTH: f32 = 280.;
 
 enum Body {
     Loading,
     Failed(String),
-    Ready {
-        pull: PullIdentity,
-        state: Entity<DiffState>,
-        held: Vec<Held>,
-        total_files: usize,
-        used: Used,
-        unparsed: usize,
-    },
     Empty(PullIdentity),
+    Ready(Box<Ready>),
+}
+
+struct Ready {
+    pull: PullIdentity,
+    state: Entity<DiffState>,
+    entries: Rc<Vec<FileEntry>>,
+    /// Stream files, in entry order; replaced as a whole on Load file.
+    files: Vec<DiffFile>,
+    /// Widget path → entry index, for headers and the rail.
+    index: Rc<HashMap<SharedString, usize>>,
+    deferred: HashMap<String, String>,
+    used: Used,
+    stopped: Option<Stopped>,
+    /// How the loaded files are known to be one revision (manifest only).
+    evidence: Evidence,
+    paged: bool,
+    /// The file the rail marks: the last explicit destination, or the file
+    /// whose line is verified at the top of the viewport (R13).
+    current: Option<usize>,
+    _events: Subscription,
+    _observe: Subscription,
+}
+
+/// A one-line message under the toolbar, with at most one action.
+#[derive(Clone)]
+struct Notice {
+    text: SharedString,
+    action: Option<NoticeAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeAction {
+    TryAgainPage,
+    LoadLatest,
+    OpenInBrowser,
 }
 
 pub struct ReaderView {
     target: ReaderTarget,
+    provider: Arc<dyn Provider>,
     body: Body,
     mode: DiffMode,
     focus: FocusHandle,
     noun: &'static str,
-    /// The open's fetch and preparation; dropping it abandons the result.
+    filter: Entity<InputState>,
+    filter_text: String,
+    rail_scroll: UniformListScrollHandle,
+    picker_open: bool,
+    notice: Option<Notice>,
+    /// Set when the view goes away, so a load still running stops at its
+    /// next request or parse instead of finishing for nobody (spec §7).
+    cancel: Arc<AtomicBool>,
     _load: Option<Task<()>>,
+    /// A reload or Try again in flight; the code in view stays meanwhile.
+    _refresh: Option<Task<()>>,
+    _filter_events: Subscription,
+    #[cfg_attr(not(feature = "perf"), allow(dead_code))]
     opened: Instant,
-    /// A layout switch waiting for its frame, for the measurement.
     #[cfg(feature = "perf")]
     switch_started: Option<Instant>,
 }
@@ -89,6 +132,12 @@ impl EventEmitter<ReaderEvent> for ReaderView {}
 impl Focusable for ReaderView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl Drop for ReaderView {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -103,82 +152,210 @@ impl ReaderView {
         let noun = provider.noun().choose("pull request", "merge request");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let load = {
-            let repo = target.repo.clone();
-            let number = target.number;
-            let budget = budget();
-            cx.spawn_in(window, async move |this, cx| {
-                let prepared = cx
-                    .background_spawn(
-                        async move { prepare(provider.as_ref(), &repo, number, &budget) },
-                    )
-                    .await;
-                let _ = this.update_in(cx, |this, window, cx| this.install(prepared, window, cx));
-            })
-        };
-        Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by path"));
+        let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
+        let mut this = Self {
             target,
+            provider,
             body: Body::Loading,
             mode,
             focus,
             noun,
-            _load: Some(load),
+            filter,
+            filter_text: String::new(),
+            rail_scroll: UniformListScrollHandle::new(),
+            picker_open: false,
+            notice: None,
+            cancel,
+            _load: None,
+            _refresh: None,
+            _filter_events: filter_events,
             opened: Instant::now(),
             #[cfg(feature = "perf")]
             switch_started: None,
-        }
+        };
+        this._load = Some(this.spawn_open(window, cx));
+        this
     }
 
     pub fn mode(&self) -> DiffMode {
         self.mode
     }
 
+    /// The code when it is shown, otherwise the reader itself: where focus
+    /// returns after a dialog.
+    pub fn code_focus(&self, cx: &App) -> FocusHandle {
+        match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx),
+            _ => self.focus.clone(),
+        }
+    }
+
     /// The prepared diff, for a measurement build to check it is released.
     #[cfg(feature = "perf")]
     pub fn diff_state(&self) -> Option<gpui::WeakEntity<DiffState>> {
         match &self.body {
-            Body::Ready { state, .. } => Some(state.downgrade()),
+            Body::Ready(ready) => Some(ready.state.downgrade()),
             _ => None,
         }
     }
 
+    fn spawn_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        let provider = self.provider.clone();
+        let cancel = self.cancel.clone();
+        let budget = budget();
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.install(opened, window, cx));
+        })
+    }
+
     fn install(
         &mut self,
-        prepared: Result<Prepared, ReaderError>,
+        opened: Result<load::Opened, ReaderError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self._load = None;
-        self.body = match prepared {
+        self.body = match opened {
             Err(error) => Body::Failed(copy::failure(&error, self.noun)),
-            Ok(prepared) if prepared.total_files == 0 => Body::Empty(prepared.pull),
-            Ok(prepared) => {
-                let mode = self.mode;
-                let files = prepared.files;
-                let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode));
-                state.focus_handle(cx).focus(window, cx);
-                #[cfg(feature = "perf")]
-                {
-                    let opened = self.opened;
-                    // The frame after the one that draws the first hunk.
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |_, _| {
-                            crate::perf::mark("first_hunk", opened.elapsed());
-                        });
-                    });
-                }
-                Body::Ready {
-                    pull: prepared.pull,
-                    state,
-                    held: prepared.held,
-                    total_files: prepared.total_files,
-                    used: prepared.used,
-                    unparsed: prepared.unparsed,
-                }
+            // Empty only when GitHub also counts no files: a scan that finds
+            // nothing in a non-empty comparison is not "no changes" (R23).
+            Ok(opened) if opened.batch.entries.is_empty() && opened.pull.changed_files == 0 => {
+                Body::Empty(opened.pull)
             }
+            Ok(opened) if opened.batch.entries.is_empty() => {
+                Body::Failed(copy::COULD_NOT_LOAD.into())
+            }
+            Ok(opened) => Body::Ready(Box::new(self.ready(opened, window, cx))),
         };
-        let _ = self.opened;
+        self.notice = self.stopped_notice();
         cx.notify();
+    }
+
+    fn ready(
+        &mut self,
+        opened: load::Opened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Ready {
+        let load::Opened {
+            pull,
+            batch,
+            used,
+            paged,
+        } = opened;
+        let mode = self.mode;
+        let files = batch.files;
+        let headers = header_only(&batch.entries);
+        let state = cx.new(|cx| {
+            let mut state = DiffState::new(files.clone(), cx).with_mode(mode);
+            // A held or metadata-only file has no code: show its header and
+            // reason only, not the widget's own empty-file text.
+            state.set_files_collapsed(headers, true, cx);
+            state
+        });
+        state.focus_handle(cx).focus(window, cx);
+        let events = cx.subscribe_in(&state, window, |this, _, event: &DiffEvent, _, cx| {
+            if matches!(event, DiffEvent::Scrolled) {
+                this.follow_viewport(cx);
+            }
+        });
+        // Keyboard and scrollbar moves notify the state rather than emit.
+        let observe = cx.observe(&state, |this, _, cx| this.follow_viewport(cx));
+        #[cfg(feature = "perf")]
+        {
+            let opened = self.opened;
+            // The frame after the one that draws the first hunk.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    crate::perf::mark("first_hunk", opened.elapsed());
+                });
+            });
+        }
+        let entries = batch.entries;
+        Ready {
+            index: Rc::new(index_of(&entries)),
+            entries: Rc::new(entries),
+            pull,
+            state,
+            files,
+            deferred: batch.deferred,
+            used,
+            stopped: batch.stopped,
+            evidence: batch.evidence,
+            paged,
+            current: None,
+            _events: events,
+            _observe: observe,
+        }
+    }
+
+    fn stopped_notice(&self) -> Option<Notice> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        match &ready.stopped {
+            Some(Stopped::PageFailed { .. }) => Some(Notice {
+                text: copy::NEXT_PAGE_FAILED.into(),
+                action: Some(NoticeAction::TryAgainPage),
+            }),
+            Some(Stopped::SourceCap) => Some(Notice {
+                text: copy::source_cap(ready.entries.len()).into(),
+                action: Some(NoticeAction::OpenInBrowser),
+            }),
+            // Paged by number and the head couldn't be re-read afterwards:
+            // the files may span two revisions, so say so (R22).
+            None if ready.evidence == Evidence::Unverified => Some(Notice {
+                text: copy::UNVERIFIED_REVISION.into(),
+                action: Some(NoticeAction::LoadLatest),
+            }),
+            None => None,
+        }
+    }
+
+    /// The rail follows the file whose line is verified at the top of the
+    /// viewport; a header-only stretch leaves the last mark (R13).
+    fn follow_viewport(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let state = ready.state.read(cx);
+        let top = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original));
+        let Some(top) = top else {
+            return;
+        };
+        let Some(&at) = ready.index.get(top.path()) else {
+            return;
+        };
+        if ready.current != Some(at) {
+            ready.current = Some(at);
+            self.reveal_in_rail(at);
+            cx.notify();
+        }
+    }
+
+    fn reveal_in_rail(&self, at: usize) {
+        if let Some(row) = self.visible_rows().iter().position(|&ix| ix == at) {
+            self.rail_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    fn visible_rows(&self) -> Vec<usize> {
+        match &self.body {
+            Body::Ready(ready) => files::filter(&ready.entries, &self.filter_text),
+            _ => Vec::new(),
+        }
     }
 
     fn set_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,7 +363,7 @@ impl ReaderView {
             return;
         }
         self.mode = mode;
-        if let Body::Ready { state, .. } = &self.body {
+        if let Body::Ready(ready) = &self.body {
             #[cfg(feature = "perf")]
             {
                 self.switch_started = Some(Instant::now());
@@ -203,47 +380,361 @@ impl ReaderView {
                     });
                 });
             }
-            state.update(cx, |state, cx| state.set_mode(mode, cx));
+            ready.state.update(cx, |state, cx| state.set_mode(mode, cx));
         }
         let _ = window;
         cx.notify();
     }
 
-    #[cfg(feature = "perf")]
-    fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.mode {
-            DiffMode::Unified => DiffMode::Split,
-            _ => DiffMode::Unified,
+    /// An explicit layout choice: kept for later readers and relaunch on
+    /// this device (R6). The measurement key does not write it.
+    fn choose_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            crate::config::persist_reader_layout(mode == DiffMode::Split);
+        }
+        self.set_mode(mode, window, cx);
+    }
+
+    /// Reveal a file's header from the rail, picker or Previous/Next file.
+    fn go_to_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
         };
-        self.set_mode(next, window, cx);
+        let Some(entry) = ready.entries.get(at) else {
+            return;
+        };
+        let path = entry.path.clone();
+        ready.current = Some(at);
+        ready
+            .state
+            .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+        ready.state.focus_handle(cx).focus(window, cx);
+        self.picker_open = false;
+        self.reveal_in_rail(at);
+        cx.notify();
+    }
+
+    fn step_file(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        if let Some(at) = files::step(ready.entries.len(), ready.current, forward) {
+            self.go_to_file(at, window, cx);
+        }
+    }
+
+    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.clone();
+        let index = ready.index.clone();
+        let place = |cx: &App| {
+            let state = state.read(cx);
+            state
+                .top_visible_line(DiffSide::Modified)
+                .or_else(|| state.top_visible_line(DiffSide::Original))
+                .map(|p| (index.get(p.path()).copied(), p.line()))
+        };
+        let before = place(cx);
+        state.update(cx, |state, cx| {
+            if forward {
+                state.next_change(cx)
+            } else {
+                state.previous_change(cx)
+            }
+        });
+        let after = place(cx);
+        // The widget wraps forward silently and stops going back: say so.
+        self.notice = match (before, after) {
+            (Some(b), Some(a)) if forward && a < b => Some(Notice {
+                text: copy::FIRST_CHANGE.into(),
+                action: None,
+            }),
+            (Some(b), Some(a)) if !forward && a == b => Some(Notice {
+                text: copy::FIRST_CHANGE.into(),
+                action: None,
+            }),
+            _ => self.stopped_notice(),
+        };
+        cx.notify();
+    }
+
+    fn load_file(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at).cloned() else {
+            return;
+        };
+        let Some(text) = ready.deferred.remove(&entry.path) else {
+            return;
+        };
+        let budget = budget();
+        let mut entries = (*ready.entries).clone();
+        match load::load_file(&text, &budget, &mut ready.used) {
+            Ok(file) => {
+                entries[at].state = FileState::Shown;
+                if let Some(slot) = ready
+                    .files
+                    .iter_mut()
+                    .find(|f| f.path().as_str() == entry.path)
+                {
+                    *slot = file;
+                }
+                let files = ready.files.clone();
+                let path = entry.path.clone();
+                ready.state.update(cx, |state, cx| {
+                    state.set_files(files, cx);
+                    state.set_file_collapsed(&path, false, cx);
+                    state.scroll_to_file(&path, cx);
+                });
+            }
+            Err(state) => entries[at].state = state,
+        }
+        ready.entries = Rc::new(entries);
+        ready.current = Some(at);
+        cx.notify();
+    }
+
+    /// Reload changes: fetch again in the background; the code in view
+    /// stays until the new comparison is ready, and stays if it fails (R8).
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Loading) {
+            return;
+        }
+        if !matches!(self.body, Body::Ready(_)) {
+            self.body = Body::Loading;
+            self.notice = None;
+            self._load = Some(self.spawn_open(window, cx));
+            cx.notify();
+            return;
+        }
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        let provider = self.provider.clone();
+        let cancel = self.cancel.clone();
+        let budget = budget();
+        self.notice = Some(Notice {
+            text: copy::LOADING.into(),
+            action: None,
+        });
+        self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this._refresh = None;
+                match opened {
+                    Ok(opened) if !opened.batch.entries.is_empty() => {
+                        let ready = this.ready(opened, window, cx);
+                        this.body = Body::Ready(Box::new(ready));
+                        this.notice = this.stopped_notice();
+                    }
+                    Ok(_) => {
+                        this.notice = Some(Notice {
+                            text: copy::COULD_NOT_LOAD.into(),
+                            action: None,
+                        })
+                    }
+                    Err(error) => {
+                        this.notice = Some(Notice {
+                            text: copy::failure(&error, this.noun).into(),
+                            action: None,
+                        })
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Try again after a failed page: only the pages from the failed one,
+    /// keeping every file already loaded (R22).
+    fn try_again_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(Stopped::PageFailed { page, .. }) = ready.stopped.clone() else {
+            return;
+        };
+        let pull = ready.pull.clone();
+        let used = ready.used;
+        let provider = self.provider.clone();
+        let cancel = self.cancel.clone();
+        let budget = budget();
+        self.notice = Some(Notice {
+            text: copy::batches_loaded(ready.entries.len(), ready.pull.changed_files).into(),
+            action: None,
+        });
+        self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
+            let more = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::more(provider.as_ref(), &pull, page, &budget, used, &cancelled)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this._refresh = None;
+                this.append(more, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn append(&mut self, more: Result<(load::Batch, Used), ReaderError>, cx: &mut Context<Self>) {
+        let noun = self.noun;
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let notice = match more {
+            Ok((batch, used)) => {
+                let headers = header_only(&batch.entries);
+                let mut entries = (*ready.entries).clone();
+                entries.extend(batch.entries);
+                ready.files.extend(batch.files);
+                ready.deferred.extend(batch.deferred);
+                ready.used = used;
+                ready.stopped = batch.stopped;
+                ready.evidence = batch.evidence;
+                ready.index = Rc::new(index_of(&entries));
+                ready.entries = Rc::new(entries);
+                let files = ready.files.clone();
+                ready.state.update(cx, |state, cx| {
+                    state.set_files(files, cx);
+                    state.set_files_collapsed(headers, true, cx);
+                });
+                None
+            }
+            // A newer head: keep the verified code and offer the new one.
+            Err(ReaderError::Changed) => Some(Notice {
+                text: copy::changed_reading(noun, &short_rev(&ready.pull)).into(),
+                action: Some(NoticeAction::LoadLatest),
+            }),
+            Err(_) => Some(Notice {
+                text: copy::NEXT_PAGE_FAILED.into(),
+                action: Some(NoticeAction::TryAgainPage),
+            }),
+        };
+        self.notice = notice.or_else(|| self.stopped_notice());
+        cx.notify();
+    }
+
+    fn on_filter_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.filter_text = input.read(cx).value().to_string();
+                self.rail_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+            // Enter reveals the first match and returns to the code (R12).
+            InputEvent::PressEnter { .. } => {
+                if let Some(&first) = self.visible_rows().first() {
+                    self.go_to_file(first, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_code(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx).focus(window, cx),
+            _ => self.focus.focus(window, cx),
+        }
+    }
+
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.narrow(window) {
+            self.picker_open = true;
+        }
+        self.filter.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        let in_filter = self.filter.read(cx).focus_handle(cx).is_focused(window);
         if keystroke.key == "escape" && !modifiers.modified() {
-            cx.emit(ReaderEvent::Back);
+            // Dismiss the topmost first: filter, picker, then the reader.
+            if in_filter || self.picker_open {
+                self.picker_open = false;
+                self.focus_code(window, cx);
+                cx.notify();
+            } else {
+                cx.emit(ReaderEvent::Back);
+            }
             cx.stop_propagation();
             return;
         }
-        // Measurement only: a key for the layout switch, since a posted
-        // click is not a GPUI click.
-        #[cfg(feature = "perf")]
-        if keystroke.key == "\\" && !modifiers.modified() {
-            self.toggle_mode(window, cx);
+        // In a text field every other key types (spec §4).
+        if in_filter || modifiers.modified() {
+            return;
+        }
+        let handled = match keystroke.key.as_str() {
+            "[" => {
+                self.step_change(false, cx);
+                true
+            }
+            "]" => {
+                self.step_change(true, cx);
+                true
+            }
+            "," => {
+                self.step_file(false, window, cx);
+                true
+            }
+            "." => {
+                self.step_file(true, window, cx);
+                true
+            }
+            "/" => {
+                self.open_filter(window, cx);
+                true
+            }
+            // Measurement only: a key for the layout switch, since a posted
+            // click is not a GPUI click.
+            #[cfg(feature = "perf")]
+            "\\" => {
+                let next = match self.mode {
+                    DiffMode::Unified => DiffMode::Split,
+                    _ => DiffMode::Unified,
+                };
+                self.set_mode(next, window, cx);
+                true
+            }
+            _ => false,
+        };
+        if handled {
             cx.stop_propagation();
         }
-        let _ = (window, modifiers);
+    }
+
+    /// Mod-R inside the reader: Reload changes, never a board refresh.
+    pub fn reload_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
+    }
+
+    fn narrow(&self, window: &Window) -> bool {
+        window.viewport_size().width < px(NARROW)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (reference, title, branches) = match &self.body {
-            Body::Ready { pull, .. } | Body::Empty(pull) => (
-                pull.reference(),
-                pull.title.clone(),
-                Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
-            ),
+            Body::Ready(ready) => identity(&ready.pull),
+            Body::Empty(pull) => identity(pull),
             _ => (
                 format!("{}#{}", self.target.repo, self.target.number),
                 self.target.title.clone(),
@@ -271,6 +762,7 @@ impl ReaderView {
                 div()
                     .text_color(theme.muted_foreground)
                     .font_family(theme.mono_font_family.clone())
+                    .truncate()
                     .child(text)
             }))
             .child(
@@ -282,7 +774,7 @@ impl ReaderView {
                             .label("Unified")
                             .when(mode == DiffMode::Unified, |b| b.primary())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_mode(DiffMode::Unified, window, cx)
+                                this.choose_mode(DiffMode::Unified, window, cx)
                             })),
                     )
                     .child(
@@ -291,9 +783,16 @@ impl ReaderView {
                             .label("Split")
                             .when(mode == DiffMode::Split, |b| b.primary())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_mode(DiffMode::Split, window, cx)
+                                this.choose_mode(DiffMode::Split, window, cx)
                             })),
                     ),
+            )
+            .child(
+                Button::new("reader-reload")
+                    .small()
+                    .ghost()
+                    .label("Reload changes")
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )
             .child(
                 Button::new("reader-browser")
@@ -306,81 +805,402 @@ impl ReaderView {
             )
     }
 
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let notice = self.notice.clone()?;
+        let theme = cx.theme();
+        let action = notice.action.map(|action| {
+            let label = match action {
+                NoticeAction::TryAgainPage => "Try again",
+                NoticeAction::LoadLatest => "Load latest changes",
+                NoticeAction::OpenInBrowser => "Open in browser",
+            };
+            Button::new("reader-notice-action")
+                .small()
+                .ghost()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| match action {
+                    NoticeAction::TryAgainPage => this.try_again_page(window, cx),
+                    NoticeAction::LoadLatest => this.reload(window, cx),
+                    NoticeAction::OpenInBrowser => {
+                        let url = format!("{}/files", this.target.url);
+                        crate::open::open_web_url(cx, &url);
+                    }
+                }))
+        });
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().flex_1().min_w_0().truncate().child(notice.text))
+                .children(action),
+        )
+    }
+
     fn render_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let Body::Ready {
-            held,
-            total_files,
-            used,
-            unparsed,
-            ..
-        } = &self.body
-        else {
+        let Body::Ready(ready) = &self.body else {
             return None;
         };
         let theme = cx.theme();
-        let shown = total_files - held.len() - unparsed;
-        let mut text = format!(
-            "{shown} of {total_files} files shown · {} lines",
-            used.lines
-        );
-        if !held.is_empty() {
-            let reasons: Vec<String> = held
-                .iter()
-                .take(3)
-                .map(|held| format!("{} ({})", held.path, reason(held.admission)))
-                .collect();
-            text.push_str(&format!(
-                " · {} held back: {}",
-                held.len(),
-                reasons.join(", ")
-            ));
-            if held.len() > 3 {
-                text.push_str(", …");
-            }
+        let shown = ready
+            .entries
+            .iter()
+            .filter(|e| e.state == FileState::Shown)
+            .count();
+        // Against GitHub's own count, not what the pages delivered.
+        let of = ready.pull.changed_files.max(ready.entries.len());
+        let mut text = format!("{shown} of {of} files shown · {} lines", ready.used.lines);
+        if ready.paged {
+            text.push_str(&format!(" · {}", copy::files_loaded(ready.entries.len())));
         }
-        if *unparsed > 0 {
-            text.push_str(&format!(" · {unparsed} couldn’t be displayed"));
-        }
+        let last = ready.entries.len().saturating_sub(1);
         Some(
-            div()
+            h_flex()
                 .w_full()
+                .gap_1()
                 .px_3()
                 .py_1()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .border_b_1()
+                .border_t_1()
                 .border_color(theme.border)
-                .truncate()
-                .child(text),
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(
+                    Button::new("reader-prev-change")
+                        .xsmall()
+                        .ghost()
+                        .label("Previous change")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_change(false, cx))),
+                )
+                .child(
+                    Button::new("reader-next-change")
+                        .xsmall()
+                        .ghost()
+                        .label("Next change")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_change(true, cx))),
+                )
+                .child(
+                    Button::new("reader-prev-file")
+                        .xsmall()
+                        .ghost()
+                        .label("Previous file")
+                        .disabled(ready.current == Some(0))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.step_file(false, window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("reader-next-file")
+                        .xsmall()
+                        .ghost()
+                        .label("Next file")
+                        .disabled(ready.current == Some(last))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.step_file(true, window, cx)),
+                        ),
+                ),
         )
+    }
+
+    /// The file rail (wide) or the picker's list (narrow): filter field and
+    /// the filtered entries, the current one marked.
+    fn render_files(&self, picker: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let theme = cx.theme().clone();
+        let rows = Rc::new(self.visible_rows());
+        let entries = ready.entries.clone();
+        let current = ready.current;
+        let view = cx.entity().downgrade();
+        let count = rows.len();
+        let list = if count == 0 {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(files::no_match_text(&self.filter_text))
+                .into_any_element()
+        } else {
+            uniform_list(
+                "reader-files",
+                count,
+                move |range: Range<usize>, _window, cx| {
+                    range
+                        .filter_map(|row| {
+                            let at = *rows.get(row)?;
+                            Some(file_row(&entries[at], at, current == Some(at), &view, cx))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .track_scroll(&self.rail_scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+        let close = picker.then(|| {
+            h_flex()
+                .px_3()
+                .py_1()
+                .child(div().flex_1().font_semibold().child("Files"))
+                .child(
+                    Button::new("reader-picker-close")
+                        .small()
+                        .ghost()
+                        .label("Close")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.picker_open = false;
+                            this.focus_code(window, cx);
+                            cx.notify();
+                        })),
+                )
+        });
+        Some(
+            v_flex()
+                .id(if picker {
+                    "reader-picker"
+                } else {
+                    "reader-rail"
+                })
+                .h_full()
+                .min_h_0()
+                .bg(theme.background)
+                .when(!picker, |rail| {
+                    rail.w(px(RAIL_WIDTH))
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(theme.border)
+                })
+                .when(picker, |picker| picker.size_full())
+                .children(close)
+                .child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .child(Input::new(&self.filter).small().cleanable(true)),
+                )
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    fn render_diff(&self, ready: &Ready, cx: &mut Context<Self>) -> AnyElement {
+        let split = self.mode == DiffMode::Split;
+        let entries = ready.entries.clone();
+        let index = ready.index.clone();
+        let view = cx.entity().downgrade();
+        let url: SharedString = self.target.url.clone().into();
+        let kept: Rc<Vec<bool>> = Rc::new(
+            entries
+                .iter()
+                .map(|e| ready.deferred.contains_key(&e.path))
+                .collect(),
+        );
+        Diff::new(&ready.state)
+            .syntax_highlight(SYNTAX)
+            .soft_wrap(split)
+            .sticky_header(true)
+            .render_header(move |file, _window, cx| {
+                header(file, &entries, &index, &kept, &view, &url, cx)
+            })
+            .size_full()
+            .into_any_element()
     }
 }
 
-fn reason(admission: Admission) -> &'static str {
-    match admission {
-        Admission::Admit => "",
-        Admission::Defer(deferred) => deferred.text(),
-        Admission::Withhold(withheld) => withheld.text(),
-    }
+/// `owner/name#12`, the title, and `head → target`.
+fn identity(pull: &PullIdentity) -> (String, String, Option<String>) {
+    (
+        pull.reference(),
+        pull.title.clone(),
+        Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
+    )
+}
+
+/// The head commit's first seven characters, for "You're reading {rev}".
+fn short_rev(pull: &PullIdentity) -> String {
+    pull.head_oid.chars().take(7).collect()
+}
+
+/// Widget paths of files that show only a header: held, withheld,
+/// unsupported or metadata-only.
+fn header_only(entries: &[FileEntry]) -> Vec<SharedString> {
+    entries
+        .iter()
+        .filter(|entry| entry.note().is_some())
+        .map(|entry| SharedString::from(entry.path.clone()))
+        .collect()
+}
+
+fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(ix, entry)| (SharedString::from(entry.path.clone()), ix))
+        .collect()
+}
+
+fn file_row(
+    entry: &FileEntry,
+    at: usize,
+    current: bool,
+    view: &WeakEntity<ReaderView>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let name = files::short_name(&entry.path).to_owned();
+    let dir = entry
+        .path
+        .strip_suffix(name.as_str())
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_owned();
+    let view = view.clone();
+    let muted = entry.state != FileState::Shown;
+    let path: SharedString = entry.path.clone().into();
+    h_flex()
+        .id(("reader-file", at))
+        .w_full()
+        .gap_2()
+        .px_3()
+        .py_0p5()
+        .text_sm()
+        .cursor_pointer()
+        .when(current, |row| row.bg(theme.accent))
+        .hover(|row| row.bg(theme.list_hover))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+        })
+        .on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.go_to_file(at, window, cx));
+        })
+        .child(
+            div()
+                .flex_none()
+                .when(muted, |name| name.text_color(theme.muted_foreground))
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(dir),
+        )
+        .into_any_element()
+}
+
+/// A file header: full path, former path, kind and counts, and when the
+/// code is not shown, why, with Load file only where it can succeed and the
+/// browser for the rest (R11, R20, R23).
+fn header(
+    file: &DiffFile,
+    entries: &[FileEntry],
+    index: &HashMap<SharedString, usize>,
+    kept: &[bool],
+    view: &WeakEntity<ReaderView>,
+    url: &SharedString,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let Some(&at) = index.get(file.path()) else {
+        return div().child(file.path().clone()).into_any_element();
+    };
+    let entry = &entries[at];
+    let note = entry.note();
+    let former = files::former_path_text(entry).filter(|_| !entry.metadata_only);
+    let load = (entry.loadable() && kept.get(at).copied().unwrap_or(false)).then(|| {
+        let view = view.clone();
+        Button::new(("reader-load-file", at))
+            .xsmall()
+            .label("Load file")
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| this.load_file(at, cx));
+            })
+    });
+    let browser = (entry.state != FileState::Shown).then(|| {
+        let link = anchor::file_url(url, &entry.path);
+        Button::new(("reader-open-file", at))
+            .xsmall()
+            .ghost()
+            .label("Open file in browser")
+            .on_click(move |_, _, cx| {
+                crate::open::open_web_url(cx, &link);
+            })
+    });
+    let quiet = |text: String| {
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(text)
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(entry.path.clone()),
+                )
+                .child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
+                .child(quiet(files::counts_text(entry.additions, entry.deletions)).flex_none())
+                .child(div().flex_1())
+                .children(load)
+                .children(browser),
+        )
+        .children(former.map(quiet))
+        .children(note.map(quiet))
+        .into_any_element()
 }
 
 impl Render for ReaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let status = self.render_status(cx);
+        let narrow = self.narrow(window);
+        let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);
         let body = match &self.body {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
             Body::Failed(text) => centered(text.clone().into(), &theme).into_any_element(),
             Body::Empty(_) => centered(copy::NO_FILE_CHANGES.into(), &theme).into_any_element(),
-            Body::Ready { state, .. } => {
-                let split = self.mode == DiffMode::Split;
-                Diff::new(state)
-                    .syntax_highlight(SYNTAX)
-                    .soft_wrap(split)
-                    .size_full()
-                    .into_any_element()
-            }
+            Body::Ready(ready) => self.render_diff(ready, cx),
         };
+        // One-file comparisons need no permanent rail (R14).
+        let rail = if !narrow && many {
+            self.render_files(false, cx)
+        } else {
+            None
+        };
+        let picker = if narrow && self.picker_open {
+            self.render_files(true, cx)
+        } else {
+            None
+        };
+        let files_button = (narrow && many).then(|| {
+            Button::new("reader-files")
+                .small()
+                .ghost()
+                .label("Files")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.picker_open = true;
+                    this.filter.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+        });
+        let notice = self.render_notice(cx);
+        let status = self.render_status(cx);
         v_flex()
             .id("reader")
             .key_context("Reader")
@@ -390,8 +1210,22 @@ impl Render for ReaderView {
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_toolbar(cx))
+            .children(files_button.map(|button| h_flex().px_3().py_0p5().child(button)))
+            .children(notice)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(rail)
+                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    .children(
+                        picker.map(|picker| {
+                            div().absolute().top_0().left_0().size_full().child(picker)
+                        }),
+                    ),
+            )
             .children(status)
-            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -422,93 +1256,4 @@ fn budget() -> Budget {
         return Budget::DEFAULT.hard_only();
     }
     Budget::DEFAULT
-}
-
-/// Fetch, measure, admit and parse, off the main thread. Only admitted
-/// files are parsed; nothing held back reaches the widget.
-fn prepare(
-    provider: &dyn Provider,
-    repo: &str,
-    number: u64,
-    budget: &Budget,
-) -> Result<Prepared, ReaderError> {
-    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
-        provider.get_text(path, query, accept, max)
-    };
-    let pull = diff::fetch_identity(&get, repo, number)?;
-    let options = DiffParseOptions::new().truncated_hunks(true);
-    let mut used = Used::default();
-    let mut held = Vec::new();
-    let mut files = Vec::new();
-    let mut unparsed = 0;
-    let mut admit = |path: &str, text: &str, decision: Admission| match decision {
-        Admission::Admit => match DiffFile::parse_with(text, options) {
-            Ok(parsed) => files.extend(parsed),
-            Err(_) => unparsed += 1,
-        },
-        other => held.push(Held {
-            path: path.to_owned(),
-            admission: other,
-        }),
-    };
-    match diff::fetch_whole(&get, &pull, admission::MAX_RESPONSE_BYTES) {
-        Ok(text) => {
-            let mut scanned = patch::scan(&text);
-            // One order for the list and the stream: full path (spec R10).
-            scanned.sort_by(|a, b| a.path.cmp(&b.path));
-            let measures: Vec<Measure> = scanned.iter().map(Measure::of).collect();
-            let decided = admission::admit_all(&measures, budget, &mut used);
-            for (file, decision) in scanned.iter().zip(decided) {
-                admit(&file.path, &text[file.range.clone()], decision);
-            }
-            drop(admit);
-            Ok(Prepared {
-                total_files: scanned.len(),
-                pull,
-                files,
-                held,
-                used,
-                unparsed,
-            })
-        }
-        Err(ReaderError::TooManyFiles) => {
-            let mut list: Vec<ManifestFile> = Vec::new();
-            for page in 1..=diff::last_manifest_page() {
-                let got =
-                    diff::fetch_manifest_page(&get, &pull, page, admission::MAX_RESPONSE_BYTES)?;
-                let more = got.more;
-                append_sorted(&mut list, got.files, |f| f.path.as_str());
-                if !more {
-                    break;
-                }
-            }
-            for file in &list {
-                let text = file.to_git_diff();
-                let scanned = text.as_deref().map(patch::scan).unwrap_or_default();
-                let measure = match scanned.first() {
-                    Some(scanned) => Measure::of(scanned),
-                    None => Measure {
-                        path: &file.path,
-                        bytes: 0,
-                        lines: 0,
-                        longest_line: 0,
-                        binary: false,
-                        patch_present: false,
-                    },
-                };
-                let decision = admission::admit_all(&[measure], budget, &mut used)[0];
-                admit(&file.path, text.as_deref().unwrap_or(""), decision);
-            }
-            drop(admit);
-            Ok(Prepared {
-                total_files: list.len(),
-                pull,
-                files,
-                held,
-                used,
-                unparsed,
-            })
-        }
-        Err(error) => Err(error),
-    }
 }

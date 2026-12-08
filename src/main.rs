@@ -315,6 +315,7 @@ fn main() {
         collapsed: app::collapsed_from(&file),
         sorts: app::sorts_from(&file),
         details_position: prmarmot_local::config::details_position(&file),
+        reader_split: prmarmot_local::config::reader_split(&file),
     };
     let attention_preferences = AttentionPreferences::from_file(&file);
     let window_pref = file.window;

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{GhError, TextBody};
 use crate::reader::admission::{MAX_MANIFEST_FILES, MAX_RESPONSE_BYTES};
-use crate::reader::comparison::{ManifestFile, PullIdentity, PullState};
+use crate::reader::comparison::{append_sorted, Evidence, ManifestFile, PullIdentity, PullState};
 use crate::reader::patch::ChangeKind;
 
 pub const DIFF_ACCEPT: &str = "application/vnd.github.diff";
@@ -36,6 +36,11 @@ pub enum ReaderError {
     TooLarge,
     /// An argument that cannot name a repository or commit.
     Invalid(String),
+    /// The reader was closed; nothing more was fetched or parsed.
+    Cancelled,
+    /// The head moved while pages were loading, twice in a row: no page set
+    /// can be shown as one revision.
+    Changed,
 }
 
 impl From<GhError> for ReaderError {
@@ -217,6 +222,133 @@ fn parse_manifest_file(item: &Value) -> Result<ManifestFile, ReaderError> {
     })
 }
 
+/// What one open fetched: a whole diff, or the paged files list with how
+/// far it got and how it knows the pages describe one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    Whole {
+        pull: PullIdentity,
+        text: String,
+    },
+    Manifest {
+        pull: PullIdentity,
+        /// Sorted batch by batch (spec R10).
+        files: Vec<ManifestFile>,
+        evidence: Evidence,
+        /// Why paging stopped before GitHub's last page, if it did.
+        stopped: Option<Stopped>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// A later page failed; the pages before it are kept (spec R22).
+    PageFailed { page: usize, error: ReaderError },
+    /// GitHub serves no files past [`MAX_MANIFEST_FILES`].
+    SourceCap,
+}
+
+/// Open a comparison: one whole diff when GitHub will produce it, else the
+/// paged files list. A size refusal also falls back to pages (spec §7).
+/// `cancelled` is checked before every request, so Back stops the work
+/// rather than only discarding its result.
+pub fn fetch_comparison(
+    get: GetText,
+    repo: &str,
+    number: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, ReaderError> {
+    let pull = fetch_identity(get, repo, number)?;
+    if cancelled() {
+        return Err(ReaderError::Cancelled);
+    }
+    match fetch_whole(get, &pull, MAX_RESPONSE_BYTES) {
+        Ok(text) => return Ok(Fetched::Whole { pull, text }),
+        Err(ReaderError::TooManyFiles | ReaderError::TooLarge) => {}
+        Err(error) => return Err(error),
+    }
+    // One automatic retry when the head moves while paging; a second move
+    // is reported rather than chased.
+    let mut pull = pull;
+    for _ in 0..2 {
+        let (files, stopped) = fetch_pages(get, &pull, 1, cancelled)?;
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        // Paged by number, so bracket the pages with a second identity read.
+        match fetch_identity(get, repo, number) {
+            Ok(after) if after.revision() == pull.revision() => {
+                return Ok(Fetched::Manifest {
+                    pull,
+                    files,
+                    evidence: Evidence::HeadUnchanged,
+                    stopped,
+                });
+            }
+            Ok(after) => pull = after,
+            // The pages are kept but cannot be proven one revision.
+            Err(_) => {
+                return Ok(Fetched::Manifest {
+                    pull,
+                    files,
+                    evidence: Evidence::Unverified,
+                    stopped,
+                });
+            }
+        }
+    }
+    Err(ReaderError::Changed)
+}
+
+/// The pages after a failed one, for Try again (spec R22): from `page` on,
+/// bracketed by the identity like the first pass. A head that moved since
+/// `pull` is [`ReaderError::Changed`], so the reader keeps the code it has
+/// and offers the newer comparison instead of mixing revisions (R8).
+pub fn fetch_more(
+    get: GetText,
+    pull: &PullIdentity,
+    page: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<ManifestFile>, Option<Stopped>, Evidence), ReaderError> {
+    let (files, stopped) = fetch_pages(get, pull, page, cancelled)?;
+    if cancelled() {
+        return Err(ReaderError::Cancelled);
+    }
+    let evidence = match fetch_identity(get, &pull.repo, pull.number) {
+        Ok(after) if after.revision() == pull.revision() => Evidence::HeadUnchanged,
+        Ok(_) => return Err(ReaderError::Changed),
+        Err(_) => Evidence::Unverified,
+    };
+    Ok((files, stopped, evidence))
+}
+
+fn fetch_pages(
+    get: GetText,
+    pull: &PullIdentity,
+    first: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<ManifestFile>, Option<Stopped>), ReaderError> {
+    let mut files = Vec::new();
+    for page in first..=last_manifest_page() {
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        match fetch_manifest_page(get, pull, page, MAX_RESPONSE_BYTES) {
+            Ok(got) => {
+                let more = got.more;
+                append_sorted(&mut files, got.files, |f| f.path.as_str());
+                if !more {
+                    let capped = page == last_manifest_page() && pull.changed_files > files.len();
+                    return Ok((files, capped.then_some(Stopped::SourceCap)));
+                }
+            }
+            Err(error) if page == first => return Err(error),
+            Err(error) => return Ok((files, Some(Stopped::PageFailed { page, error }))),
+        }
+    }
+    Ok((files, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +473,215 @@ mod tests {
     #[test]
     fn the_last_page_stops_at_githubs_file_limit() {
         assert_eq!(last_manifest_page(), 30);
+    }
+
+    /// A scripted GitHub: the identity's head per read, the whole diff's
+    /// answer, and one answer per files page.
+    struct Script {
+        heads: RefCell<Vec<&'static str>>,
+        whole: Result<TextBody, GhError>,
+        pages: Vec<Result<usize, GhError>>,
+        changed: usize,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl Script {
+        fn get(
+            &self,
+            path: &str,
+            query: &[(&str, &str)],
+            _: &str,
+            _: usize,
+        ) -> Result<TextBody, GhError> {
+            self.log.borrow_mut().push(path.to_owned());
+            if path.ends_with("/pulls/42") {
+                let mut heads = self.heads.borrow_mut();
+                let head = if heads.len() > 1 {
+                    heads.remove(0)
+                } else {
+                    heads[0]
+                };
+                let changed = self.changed;
+                let json = PULL
+                    .replace("2222222222222222222222222222222222222222", &head.repeat(40))
+                    .replace(
+                        r#""changed_files":2"#,
+                        &format!(r#""changed_files":{changed}"#),
+                    );
+                return Ok(TextBody::Complete(json));
+            }
+            if path.contains("/compare/") {
+                return self.whole.clone();
+            }
+            let page: usize = query
+                .iter()
+                .find(|(k, _)| *k == "page")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            match &self.pages[page - 1] {
+                Ok(count) => {
+                    let items: Vec<String> = (0..*count)
+                        .map(|n| format!(r#"{{"filename":"p{page}/f{n:03}","status":"modified","additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-a\n+b"}}"#))
+                        .collect();
+                    Ok(TextBody::Complete(format!("[{}]", items.join(","))))
+                }
+                Err(error) => Err(error.clone()),
+            }
+        }
+    }
+
+    fn script(
+        heads: Vec<&'static str>,
+        whole: Result<TextBody, GhError>,
+        pages: Vec<Result<usize, GhError>>,
+    ) -> Script {
+        // Over 300 files unless the whole diff is to be asked for.
+        let changed = match whole {
+            Ok(_) => 120,
+            Err(_) => 301 + pages.len() * MANIFEST_PAGE_SIZE,
+        };
+        Script {
+            heads: RefCell::new(heads),
+            whole,
+            pages,
+            changed,
+            log: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn open(script: &Script, cancelled: &dyn Fn() -> bool) -> Result<Fetched, ReaderError> {
+        let get = |p: &str, q: &[(&str, &str)], a: &str, m: usize| script.get(p, q, a, m);
+        fetch_comparison(&get, "tools/demo", 42, cancelled)
+    }
+
+    fn refused() -> Result<TextBody, GhError> {
+        Err(GhError::Http {
+            status: 406,
+            message: "too many files".into(),
+        })
+    }
+
+    fn manifest(fetched: Fetched) -> (Vec<ManifestFile>, Evidence, Option<Stopped>) {
+        match fetched {
+            Fetched::Manifest {
+                files,
+                evidence,
+                stopped,
+                ..
+            } => (files, evidence, stopped),
+            other => panic!("expected pages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pages_bracketed_by_an_unchanged_head_are_one_revision() {
+        let s = script(vec!["2"], refused(), vec![Ok(100), Ok(7)]);
+        let (files, evidence, stopped) = manifest(open(&s, &|| false).unwrap());
+        assert_eq!(files.len(), 107);
+        assert_eq!(evidence, Evidence::HeadUnchanged);
+        assert_eq!(stopped, None);
+        // identity, two pages, identity again: over 300 files, no whole diff.
+        assert_eq!(s.log.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_head_that_moves_during_paging_restarts_once_then_reports_the_change() {
+        // Moves once: the second pass is bracketed by the new head.
+        let once = script(vec!["2", "3"], refused(), vec![Ok(100), Ok(1)]);
+        let fetched = open(&once, &|| false).unwrap();
+        let Fetched::Manifest { pull, evidence, .. } = &fetched else {
+            panic!()
+        };
+        assert_eq!(pull.head_oid, "3".repeat(40));
+        assert_eq!(*evidence, Evidence::HeadUnchanged);
+        // Keeps moving: nothing mixed is shown.
+        let twice = script(vec!["2", "3", "4"], refused(), vec![Ok(100), Ok(1)]);
+        assert_eq!(open(&twice, &|| false), Err(ReaderError::Changed));
+    }
+
+    #[test]
+    fn a_size_refusal_falls_back_to_pages() {
+        let s = script(vec!["2"], Ok(TextBody::TooLarge), vec![Ok(3)]);
+        let (files, ..) = manifest(open(&s, &|| false).unwrap());
+        assert_eq!(files.len(), 3);
+        assert!(s.log.borrow().iter().any(|p| p.contains("/compare/")));
+    }
+
+    #[test]
+    fn a_failed_later_page_keeps_the_pages_before_it() {
+        let timeout = GhError::Http {
+            status: 502,
+            message: "bad gateway".into(),
+        };
+        let s = script(vec!["2"], refused(), vec![Ok(100), Err(timeout.clone())]);
+        let (files, evidence, stopped) = manifest(open(&s, &|| false).unwrap());
+        assert_eq!(files.len(), 100);
+        assert_eq!(evidence, Evidence::HeadUnchanged);
+        assert_eq!(
+            stopped,
+            Some(Stopped::PageFailed {
+                page: 2,
+                error: ReaderError::Gh(timeout.clone())
+            })
+        );
+        // The first page failing is a failed open.
+        let first = script(vec!["2"], refused(), vec![Err(timeout.clone())]);
+        assert_eq!(open(&first, &|| false), Err(ReaderError::Gh(timeout)));
+    }
+
+    #[test]
+    fn try_again_continues_from_the_failed_page_and_refuses_a_moved_head() {
+        let s = script(vec!["2"], refused(), vec![Ok(100), Ok(100), Ok(4)]);
+        let get = |p: &str, q: &[(&str, &str)], a: &str, m: usize| s.get(p, q, a, m);
+        let mut pull = identity();
+        pull.changed_files = s.changed;
+        let (files, stopped, evidence) = fetch_more(&get, &pull, 2, &|| false).unwrap();
+        assert_eq!(files.len(), 104);
+        assert_eq!((stopped, evidence), (None, Evidence::HeadUnchanged));
+        // Pages 2 and 3 only, then the identity.
+        assert_eq!(s.log.borrow().len(), 3);
+        let moved = script(vec!["3"], refused(), vec![Ok(100), Ok(1)]);
+        let get = |p: &str, q: &[(&str, &str)], a: &str, m: usize| moved.get(p, q, a, m);
+        assert_eq!(
+            fetch_more(&get, &pull, 2, &|| false),
+            Err(ReaderError::Changed)
+        );
+    }
+
+    #[test]
+    fn closing_the_reader_stops_paging_before_the_next_request() {
+        let s = script(vec!["2"], refused(), vec![Ok(100), Ok(100), Ok(100)]);
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            // Back after the first page arrived.
+            s.log
+                .borrow()
+                .iter()
+                .filter(|p| p.ends_with("/files"))
+                .count()
+                >= 1
+        };
+        assert_eq!(open(&s, &cancelled), Err(ReaderError::Cancelled));
+        assert_eq!(
+            s.log
+                .borrow()
+                .iter()
+                .filter(|p| p.ends_with("/files"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_last_page_github_serves_is_a_source_cap_only_when_files_remain() {
+        let pages: Vec<Result<usize, GhError>> =
+            (0..last_manifest_page()).map(|_| Ok(100)).collect();
+        let s = script(vec!["2"], refused(), pages);
+        let (files, _, stopped) = manifest(open(&s, &|| false).unwrap());
+        assert_eq!(files.len(), MAX_MANIFEST_FILES);
+        assert_eq!(stopped, Some(Stopped::SourceCap));
     }
 }
