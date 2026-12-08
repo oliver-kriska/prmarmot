@@ -1030,6 +1030,11 @@ def main():
 
 
 def reader_fixture(root, args):
+    # PRMARMOT_DEMO_READER_DELAY SECS: answer slowly, to leave a reader
+    # before its changes arrive. Capped at a minute.
+    delay = float(os.environ.get("PRMARMOT_DEMO_READER_DELAY") or 0)
+    if delay > 0:
+        time.sleep(min(delay, 60))
     path = args[5]
     fields = dict(arg.split("=", 1) for arg in args[6:] if "=" in arg)
     parts = path.split("/")

@@ -2088,6 +2088,26 @@ impl RootView {
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
+            // Measurement: say whether Back really released the reader.
+            #[cfg(feature = "perf")]
+            {
+                let view = reader.downgrade();
+                let diff = reader.read(cx).diff_state();
+                drop(reader);
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    cx.update(|_| {
+                        eprintln!(
+                            "prmarmot perf: reader released: view={} diff={}",
+                            view.upgrade().is_none(),
+                            diff.is_none_or(|d| d.upgrade().is_none())
+                        );
+                    });
+                })
+                .detach();
+            }
         }
         self.table.focus_handle(cx).focus(window, cx);
         cx.notify();

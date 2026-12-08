@@ -133,6 +133,15 @@ impl ReaderView {
         self.mode
     }
 
+    /// The prepared diff, for a measurement build to check it is released.
+    #[cfg(feature = "perf")]
+    pub fn diff_state(&self) -> Option<gpui::WeakEntity<DiffState>> {
+        match &self.body {
+            Body::Ready { state, .. } => Some(state.downgrade()),
+            _ => None,
+        }
+    }
+
     fn install(
         &mut self,
         prepared: Result<Prepared, ReaderError>,
