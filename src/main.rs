@@ -11,6 +11,7 @@ mod open;
 #[cfg(feature = "perf")]
 mod perf;
 mod platform;
+mod reader;
 mod settings;
 mod skin;
 mod state;

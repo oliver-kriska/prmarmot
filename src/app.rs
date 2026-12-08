@@ -273,6 +273,11 @@ struct SettingsSession {
 }
 
 pub struct RootView {
+    /// The open diff reader, shown in place of the board; `None` on the
+    /// board. Dropping it releases everything the reader held.
+    reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
+    /// Unified or Split, kept for the next reader this run.
+    reader_mode: gpui_component::diff::DiffMode,
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
     repo_select: Entity<SelectState<SearchableVec<String>>>,
@@ -568,6 +573,8 @@ impl RootView {
             #[cfg(target_os = "macos")]
             notification_clicks: std::collections::VecDeque::new(),
             onboarding,
+            reader: None,
+            reader_mode: gpui_component::diff::DiffMode::Unified,
         };
         if this.state.read(cx).attention_preferences.notifications {
             this.state.read(cx).check_notification_permission();
@@ -2037,8 +2044,53 @@ impl RootView {
             "w" if !platform && table_focused => self.toggle_watch(cx),
             "s" if !platform && table_focused => self.show_snooze_menu(window, cx),
             "c" if !platform && table_focused => self.toggle_selected_section(cx),
+            "d" if !platform && table_focused && !multi && !modifiers.shift => {
+                self.open_reader(window, cx);
+                cx.stop_propagation();
+            }
             _ => {}
         }
+    }
+
+    /// Read changes for the one focused real row (spec R1). Headers, empty
+    /// and multiple selections have no reader, and neither do providers that
+    /// cannot read changes.
+    fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = self.state.read(cx).transport.clone();
+        if !provider.reads_changes() {
+            return;
+        }
+        let Some(row) = self.selected_row(cx) else {
+            return;
+        };
+        let target = crate::reader::ReaderTarget {
+            repo: row.repo.clone(),
+            number: row.number,
+            title: row.title.clone(),
+            url: row.url.clone(),
+        };
+        let mode = self.reader_mode;
+        let reader =
+            cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
+        let subscription = cx.subscribe_in(
+            &reader,
+            window,
+            |this, _reader, event: &crate::reader::ReaderEvent, window, cx| match event {
+                crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
+            },
+        );
+        self.reader = Some((reader, subscription));
+        cx.notify();
+    }
+
+    /// Back to the board: the reader and everything it holds are dropped
+    /// here, and focus returns to the table.
+    fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((reader, _)) = self.reader.take() {
+            self.reader_mode = reader.read(cx).mode();
+        }
+        self.table.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     fn show_notification_help(
@@ -2646,6 +2698,44 @@ impl Focusable for RootView {
     }
 }
 
+impl RootView {
+    /// The window while a reader is open: the title bar and the reader. No
+    /// board handler is attached, so no reader input reaches the hidden
+    /// board (spec R50); only window and app actions stay.
+    fn render_reader_window(
+        &self,
+        reader: Entity<crate::reader::ReaderView>,
+        glacier: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = cx.theme().clone();
+        v_flex()
+            .id("reader-window")
+            .size_full()
+            .relative()
+            .bg(if glacier {
+                crate::skin::Chrome::background(cx)
+            } else {
+                theme.background
+            })
+            .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_config(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_about(window, cx);
+                }
+            }))
+            .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+            .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+            .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
+            .child(div().flex_1().min_h_0().child(reader))
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Body state from truth, not `generation` (which also bumps on a switch
@@ -2699,6 +2789,11 @@ impl Render for RootView {
             cx,
         );
         let theme = cx.theme().clone();
+        if let Some((reader, _)) = &self.reader {
+            return self
+                .render_reader_window(reader.clone(), glacier, cx)
+                .into_any_element();
+        }
         let details_right = self.details_open && self.details_on_right(cx);
 
         v_flex()
@@ -2826,6 +2921,7 @@ impl Render for RootView {
                         .child(settings),
                 )
             })
+            .into_any_element()
     }
 }
 

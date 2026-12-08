@@ -5,4 +5,5 @@
 
 pub mod admission;
 pub mod comparison;
+pub mod copy;
 pub mod patch;

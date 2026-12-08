@@ -999,6 +999,12 @@ def main():
               and args[3] == "repos/oliver-kriska/prmarmot/releases/latest"):
             tag = "v99.0.0" if os.environ.get("PRMARMOT_DEMO_UPDATE_AVAILABLE") else "v0.0.0"
             print(release_line(tag))
+        elif (len(args) >= 6 and args[:4] == ["api", "--method", "GET", "-H"]
+              and os.environ.get("PRMARMOT_DEMO_READER")):
+            # The diff reader's reads, answered from a fixture directory
+            # captured from a real pull request: pull.json, compare.diff (or
+            # none, for one GitHub refuses) and files-<page>.json.
+            reader_fixture(Path(os.environ["PRMARMOT_DEMO_READER"]), args)
         elif len(args) >= 2 and args[:2] == ["api", "graphql"]:
             # scripts/demo.sh --slow-gh SECS: answer as slowly as GitHub's
             # searches can, to watch the loading steps. Capped at a minute.
@@ -1021,6 +1027,26 @@ def main():
     except (ValueError, KeyError) as error:
         print(f"fake gh: {error}: {' '.join(args)}", file=sys.stderr)
         raise SystemExit(64)
+
+
+def reader_fixture(root, args):
+    path = args[5]
+    fields = dict(arg.split("=", 1) for arg in args[6:] if "=" in arg)
+    parts = path.split("/")
+    if len(parts) >= 5 and parts[3] == "compare":
+        diff = root / "compare.diff"
+        if not diff.exists():
+            print("gh: Sorry, the diff exceeded the maximum number of files (300). (HTTP 406)",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        sys.stdout.buffer.write(diff.read_bytes())
+    elif len(parts) == 6 and parts[3] == "pulls" and parts[5] == "files":
+        page = root / f"files-{int(fields.get('page', '1'))}.json"
+        sys.stdout.write(page.read_text() if page.exists() else "[]")
+    elif len(parts) == 5 and parts[3] == "pulls":
+        sys.stdout.write((root / "pull.json").read_text())
+    else:
+        raise ValueError("unexpected reader path")
 
 
 if __name__ == "__main__":

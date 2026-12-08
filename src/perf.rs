@@ -24,6 +24,43 @@ const MAX_REBUILDS: usize = 100_000;
 
 static REBUILDS: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
 
+/// Named one-off timings (a reader's first hunk, a layout switch), kept per
+/// phase like the rebuilds.
+static MARKS: Mutex<Vec<(&'static str, Duration)>> = Mutex::new(Vec::new());
+
+/// Record one named timing in the current phase.
+pub fn mark(name: &'static str, took: Duration) {
+    if log_path().is_none() {
+        return;
+    }
+    if let Ok(mut marks) = MARKS.lock() {
+        if marks.len() < MAX_REBUILDS {
+            marks.push((name, took));
+        }
+    }
+}
+
+fn mark_stats(marks: Vec<(&'static str, Duration)>) -> Value {
+    let mut names: Vec<&'static str> = marks.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut out = serde_json::Map::new();
+    for name in names {
+        let took: Vec<Duration> = marks
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, took)| *took)
+            .collect();
+        let mut stats = rebuild_stats(took.clone());
+        stats["all"] = json!(took
+            .iter()
+            .map(|t| ms(t.as_nanos() as u64))
+            .collect::<Vec<_>>());
+        out.insert(name.to_owned(), stats);
+    }
+    Value::Object(out)
+}
+
 fn log_path() -> Option<&'static PathBuf> {
     static LOG: OnceLock<Option<PathBuf>> = OnceLock::new();
     LOG.get_or_init(|| std::env::var_os("PRMARMOT_PERF").map(PathBuf::from))
@@ -126,6 +163,10 @@ pub fn start<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
                 .lock()
                 .map(|mut rebuilds| std::mem::take(&mut *rebuilds))
                 .unwrap_or_default();
+            let marks = MARKS
+                .lock()
+                .map(|mut marks| std::mem::take(&mut *marks))
+                .unwrap_or_default();
             if let (Some((frames, input)), false) = (&since, phase.is_empty()) {
                 let (frames_now, input_now) = &now;
                 let line = json!({
@@ -136,6 +177,7 @@ pub fn start<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
                     "input_to_frame_ms": gained!(input_now.latency_histogram, input.latency_histogram, ms),
                     "inputs_per_frame": gained!(input_now.events_per_frame_histogram, input.events_per_frame_histogram, count),
                     "table_rebuild_ms": rebuild_stats(rebuilds),
+                    "marks_ms": mark_stats(marks),
                 });
                 let written = std::fs::OpenOptions::new()
                     .create(true)
