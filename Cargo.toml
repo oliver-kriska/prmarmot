@@ -23,6 +23,9 @@ reader-syntax = [
     "gpui-component/tree-sitter-toml",
     "gpui-component/tree-sitter-markdown",
 ]
+# The same, through syntect and two-face's bundled syntaxes (pure Rust,
+# fancy-regex). The widget uses tree-sitter when both are on.
+reader-syntax-syntect = ["gpui-component/syntect"]
 
 [dependencies]
 # `http`: the update check asks GitHub directly when there is no `gh`.
