@@ -24,11 +24,14 @@ prmarmot-local = { path = "local", features = ["http"] }
 # CPU. gpui-component's `gpui-fast` feature builds the components on it; the
 # four pins move together. Render code that reads state outside entities and
 # globals (the clock, an Rc<RefCell>) must notify the view that draws it.
-gpui = { package = "gpui-fast", version = "=0.1.14" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.14", features = ["font-kit", "wayland", "x11"] }
-gpui-component = { version = "=0.9.1", features = ["gpui-fast"] }
+# The kit's default feature is upstream GPUI (`gpui-pre`); with the defaults
+# on it is compiled beside GPUI Fast, so they stay off. Linux's X11 and
+# Wayland backends are gpui_platform's features below.
+gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit", "wayland", "x11"] }
+gpui-component = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 # Already used by gpui-component; expose its plain selectable-text primitive.
-gpui-base = { version = "=0.9.1", features = ["gpui-fast"] }
+gpui-base = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 chrono = "0.4"
 # Config file (Spotlight launches have no env vars / cwd).
 toml = "1.1"

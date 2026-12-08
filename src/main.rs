@@ -337,7 +337,7 @@ fn main() {
                 None => size(px(1440.), px(860.)),
             };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(win_size, cx)),
+                window_bounds: Some(WindowBounds::centered(None, win_size, cx)),
                 // Transparent native chrome: the app's own header row IS the
                 // titlebar (traffic lights overlay it), like Zed/modern Mac apps.
                 titlebar: Some(gpui_component::TitleBar::title_bar_options()),
@@ -347,7 +347,9 @@ fn main() {
                 ..Default::default()
             };
 
-            cx.open_window(options, |window, cx| {
+            // Opening is asynchronous: the task is kept until the window
+            // exists, and a window that cannot open still ends the app.
+            let opening = cx.open_window(options, move |window, cx| {
                 let state = cx.new(|_| {
                     AppState::new(
                         scope,
@@ -367,8 +369,11 @@ fn main() {
                 cx.new(|cx| {
                     gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black())
                 })
+            });
+            cx.spawn(async move |_| {
+                opening.await.expect("failed to open window");
             })
-            .expect("failed to open window");
+            .detach();
         });
 }
 
