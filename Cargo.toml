@@ -14,6 +14,15 @@ homepage = "https://github.com/oliver-kriska/prmarmot"
 [features]
 # Frame-time measurement for performance work (src/perf.rs); never shipped.
 perf = ["gpui/profiler"]
+# Measurement only, never in a default or release build: syntax colouring in
+# the diff reader, to compare on against off on screen. tree-sitter's runtime
+# and these grammars compile C through `cc` (already in the build for ring);
+# JSON comes bundled with the widget's tree-sitter feature.
+reader-syntax = [
+    "gpui-component/tree-sitter-rust",
+    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-markdown",
+]
 
 [dependencies]
 # `http`: the update check asks GitHub directly when there is no `gh`.

@@ -397,8 +397,9 @@ fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl In
         .child(text)
 }
 
-/// Syntax colouring is off by default (spec §7).
-const SYNTAX: bool = false;
+/// Syntax colouring is off by default (spec §7); the never-shipped
+/// `reader-syntax` feature turns it on for the measurement.
+const SYNTAX: bool = cfg!(feature = "reader-syntax");
 
 /// The ceilings this run applies. A measurement build may switch automatic
 /// admission off with `PRMARMOT_READER_ADMISSION=hard`.
