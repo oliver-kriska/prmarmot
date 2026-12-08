@@ -219,10 +219,19 @@ impl Builder {
     }
 }
 
-/// `a/x b/x` → (`x`, `x`). Only the unambiguous form: both sides the same
-/// length, so a path with " b/" in it is still split correctly. Quoted
-/// headers fall back to the `---`/`+++` and rename lines.
+/// `a/x b/x` → (`x`, `x`). Unquoted, only the unambiguous form: both sides
+/// the same length, so a path with " b/" in it is still split correctly.
+/// Git C-quotes a side with unusual bytes (`"a/caf\303\251.png"`); either
+/// side may be quoted, and a quoted side ends at its closing quote.
 fn split_header(header: &str) -> Option<(String, String)> {
+    if header.starts_with('"') || header.ends_with('"') {
+        let (old, new) = split_quoted(header)?;
+        let old = unquote(old);
+        let new = unquote(new);
+        let old = old.strip_prefix("a/")?.to_owned();
+        let new = new.strip_prefix("b/")?.to_owned();
+        return Some((old, new));
+    }
     let rest = header.strip_prefix("a/")?;
     // "x b/x": the old path is everything before the middle " b/".
     let total = rest.len();
@@ -238,9 +247,41 @@ fn split_header(header: &str) -> Option<(String, String)> {
     (old == new).then(|| (old.to_owned(), new.to_owned()))
 }
 
+/// The two sides of a `diff --git` header where at least one is quoted:
+/// `"a/x" "b/x"`, `"a/x" b/x` or `a/x "b/x"`.
+fn split_quoted(header: &str) -> Option<(&str, &str)> {
+    if header.starts_with('"') {
+        let end = quoted_end(header)?;
+        let (old, rest) = header.split_at(end);
+        let new = rest.strip_prefix(' ')?;
+        return (!new.is_empty()).then_some((old, new));
+    }
+    // Only the new side is quoted: it starts at the last ` "`.
+    let start = header.rfind(" \"")?;
+    let (old, new) = (&header[..start], &header[start + 1..]);
+    (quoted_end(new)? == new.len()).then_some((old, new))
+}
+
+/// The byte just past the closing quote of the quoted string that starts
+/// `text`, skipping escaped characters.
+fn quoted_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// The path on a `---`/`+++` line: `/dev/null` is no path.
 fn side_path(path: &str, prefix: &str) -> Option<String> {
-    let path = unquote(path.trim_end());
+    // Git ends the path with a tab when it contains a space; a real
+    // trailing space is part of the name.
+    let path = unquote(path.strip_suffix('\t').unwrap_or(path));
     if path == "/dev/null" {
         return None;
     }
@@ -262,6 +303,11 @@ fn unquote(path: &str) -> String {
         match chars.next() {
             Some(b'n') => bytes.push(b'\n'),
             Some(b't') => bytes.push(b'\t'),
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'v') => bytes.push(0x0b),
             Some(b'"') => bytes.push(b'"'),
             Some(b'\\') => bytes.push(b'\\'),
             Some(digit @ b'0'..=b'7') => {
@@ -385,6 +431,33 @@ index 0000000..6666666
         let diff = "diff --git \"a/tab\\there\" \"b/tab\\there\"\n--- \"a/tab\\there\"\n+++ \"b/tab\\there\"\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(scan(diff)[0].path, "tab\there");
         assert_eq!(unquote("\"caf\\303\\251\""), "café");
+    }
+
+    #[test]
+    fn a_quoted_header_names_a_file_with_no_side_lines() {
+        // A binary file whose name git quotes: no ---/+++ lines to fall back on.
+        let diff = "diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nindex 1111111..2222222 100644\nBinary files \"a/caf\\303\\251.png\" and \"b/caf\\303\\251.png\" differ\n";
+        let files = scan(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "café.png");
+        assert!(files[0].binary);
+        // Either side alone may be quoted.
+        assert_eq!(
+            split_header("\"a/tab\\tx\" b/plain"),
+            Some(("tab\tx".into(), "plain".into()))
+        );
+        assert_eq!(
+            split_header("a/plain \"b/tab\\tx\""),
+            Some(("plain".into(), "tab\tx".into()))
+        );
+        assert_eq!(split_header("\"a/unterminated b/x"), None);
+    }
+
+    #[test]
+    fn a_side_path_keeps_its_own_trailing_space() {
+        assert_eq!(side_path("a/name \t", "a/").as_deref(), Some("name "));
+        assert_eq!(side_path("b/name ", "b/").as_deref(), Some("name "));
+        assert_eq!(unquote("\"x\\ry\\az\""), "x\ry\u{7}z");
     }
 
     #[test]

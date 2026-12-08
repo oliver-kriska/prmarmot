@@ -204,13 +204,13 @@ impl RestTransport for HttpTransport {
                 )))
             }
         };
+        if (200..300).contains(&meta.status) {
+            return Ok(super::TextBody::decode(bytes, cap as usize));
+        }
         if bytes.len() as u64 > cap {
             return Ok(super::TextBody::TooLarge);
         }
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        if (200..300).contains(&meta.status) {
-            return Ok(super::TextBody::Complete(text));
-        }
         // Not a success: the shared classifier names it.
         let status = meta.status;
         match classify(meta, &text) {

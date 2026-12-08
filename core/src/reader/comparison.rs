@@ -86,24 +86,31 @@ impl ManifestFile {
     /// invented beyond them. `None` without a patch.
     pub fn to_git_diff(&self) -> Option<String> {
         let patch = self.patch.as_deref()?;
-        let old = self.former_path.as_deref().unwrap_or(&self.path);
-        let mut text = String::with_capacity(patch.len() + 2 * self.path.len() + 64);
-        text.push_str(&format!("diff --git a/{old} b/{}\n", self.path));
+        let old_path = self.former_path.as_deref().unwrap_or(&self.path);
+        let old = |prefix: &str| git_path(prefix, old_path);
+        let new = |prefix: &str| git_path(prefix, &self.path);
+        let mut text = String::with_capacity(patch.len() + 4 * self.path.len() + 64);
+        text.push_str(&format!("diff --git {} {}\n", old("a/"), new("b/")));
         match self.kind {
             ChangeKind::Added => {
                 text.push_str("new file mode 100644\n");
-                text.push_str(&format!("--- /dev/null\n+++ b/{}\n", self.path));
+                text.push_str(&format!("--- /dev/null\n+++ {}\n", new("b/")));
             }
             ChangeKind::Removed => {
                 text.push_str("deleted file mode 100644\n");
-                text.push_str(&format!("--- a/{old}\n+++ /dev/null\n"));
+                text.push_str(&format!("--- {}\n+++ /dev/null\n", old("a/")));
             }
             _ => {
-                if old != self.path {
-                    text.push_str(&format!("rename from {old}\nrename to {}\n", self.path));
+                if old_path != self.path {
+                    let verb = if self.kind == ChangeKind::Copied {
+                        "copy"
+                    } else {
+                        "rename"
+                    };
+                    text.push_str(&format!("{verb} from {}\n{verb} to {}\n", old(""), new("")));
                 }
                 if !patch.is_empty() {
-                    text.push_str(&format!("--- a/{old}\n+++ b/{}\n", self.path));
+                    text.push_str(&format!("--- {}\n+++ {}\n", old("a/"), new("b/")));
                 }
             }
         }
@@ -113,6 +120,37 @@ impl ManifestFile {
         }
         Some(text)
     }
+}
+
+/// A path as git writes it in a diff: C-quoted when it holds a quote, a
+/// backslash or a control character, so the parser reads it back whole.
+pub(crate) fn git_path(prefix: &str, path: &str) -> String {
+    if !path
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control())
+    {
+        return format!("{prefix}{path}");
+    }
+    let mut quoted = String::with_capacity(path.len() + prefix.len() + 4);
+    quoted.push('"');
+    quoted.push_str(prefix);
+    for c in path.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_control() => {
+                let mut buf = [0; 4];
+                for byte in c.encode_utf8(&mut buf).bytes() {
+                    quoted.push_str(&format!("\\{byte:03o}"));
+                }
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// The comparison's files, in the order the reader lists them.
@@ -173,6 +211,32 @@ mod tests {
             assert_eq!(scanned[0].path, "src/new.rs");
             assert_eq!(scanned[0].former_path.as_deref(), former);
             assert!(text.ends_with('\n'));
+        }
+    }
+
+    #[test]
+    fn a_copy_stays_a_copy_and_an_odd_path_survives_the_round_trip() {
+        let copy = manifest(
+            ChangeKind::Copied,
+            Some("src/old.rs"),
+            Some("@@ -1 +1 @@\n-a\n+b\n"),
+        );
+        let scanned = scan(&copy.to_git_diff().unwrap());
+        assert_eq!(scanned[0].kind, ChangeKind::Copied);
+        assert_eq!(scanned[0].former_path.as_deref(), Some("src/old.rs"));
+
+        for path in [
+            "dir/line\nbreak.rs",
+            "dir/quote\"d.rs",
+            "dir/back\\slash.rs",
+            "dir/trailing .rs ",
+        ] {
+            let mut file = manifest(ChangeKind::Modified, None, Some("@@ -1 +1 @@\n-a\n+b\n"));
+            file.path = path.into();
+            let text = file.to_git_diff().unwrap();
+            let scanned = scan(&text);
+            assert_eq!(scanned.len(), 1, "{text}");
+            assert_eq!(scanned[0].path, path, "{text}");
         }
     }
 

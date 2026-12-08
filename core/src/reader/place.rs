@@ -140,7 +140,11 @@ impl Place {
     }
 
     fn expired(&self, now: DateTime<Utc>) -> bool {
-        now >= self.visited_at + ttl()
+        // A visit too near the end of time to add the TTL to is not a
+        // trustworthy record: treat it as expired rather than panic.
+        self.visited_at
+            .checked_add_signed(ttl())
+            .is_none_or(|end| now >= end)
     }
 }
 
@@ -164,13 +168,18 @@ impl Places {
             if restored.places.iter().any(|p| p.pr_id == place.pr_id) {
                 return Err("two places for one pull request".into());
             }
-            restored.next = restored.next.max(place.inserted + 1);
             restored.places.push_back(place);
         }
         restored
             .places
             .make_contiguous()
             .sort_by_key(|place| place.inserted);
+        // Only the order of insertion matters, so renumber from zero: a
+        // stored counter near its limit can then never overflow.
+        for (order, place) in restored.places.iter_mut().enumerate() {
+            place.inserted = order as u64;
+        }
+        restored.next = restored.places.len() as u64;
         restored.purge(now);
         Ok(restored)
     }
@@ -341,6 +350,22 @@ mod tests {
     }
 
     #[test]
+    fn a_record_at_the_edge_of_time_or_counter_cannot_panic_the_loader() {
+        let mut late = place(1);
+        late.visited_at = DateTime::<Utc>::MAX_UTC - Duration::days(1);
+        late.inserted = u64::MAX;
+        let mut early = place(2);
+        early.inserted = u64::MAX - 1;
+        let mut places = Places::restore(vec![late, early], at(0)).expect("restores");
+        // The one whose expiry cannot be computed is dropped as expired.
+        assert_eq!(places.len(), 1);
+        assert!(places.get("PR_2").is_some());
+        // Insertion after a counter near its limit keeps FIFO order.
+        places.save(place(3), at(1));
+        assert_eq!(places.len(), 2);
+    }
+
+    #[test]
     fn expiry_is_at_the_boundary_and_counts_from_the_last_visit() {
         let mut places = Places::default();
         places.save(place(1), at(0));
@@ -420,9 +445,11 @@ mod tests {
         let mut restored = restored;
         restored.save(place(3), at(1));
         assert_eq!(
-            restored.get("PR_3").unwrap().inserted,
-            6,
+            restored.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![2, 1, 3],
             "new insertions continue the order"
         );
+        let newest = restored.get("PR_3").unwrap().inserted;
+        assert!(restored.iter().all(|p| p.inserted <= newest));
     }
 }

@@ -218,12 +218,7 @@ pub fn api_text(
     if !out.status.success() {
         return Err(classify_failure(&String::from_utf8_lossy(&out.stderr)));
     }
-    if out.stdout.len() > cap {
-        return Ok(super::TextBody::TooLarge);
-    }
-    Ok(super::TextBody::Complete(
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
+    Ok(super::TextBody::decode(out.stdout, cap))
 }
 
 fn classify_failure(stderr: &str) -> GhError {

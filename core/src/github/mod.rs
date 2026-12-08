@@ -364,6 +364,29 @@ pub enum TextBody {
     TooLarge,
 }
 
+impl TextBody {
+    /// Bytes already read under `cap`, as text that also fits `cap`: valid
+    /// UTF-8 is kept as is, and invalid bytes are replaced, which can grow
+    /// the text up to threefold, so the decoded length is checked again
+    /// (spec §7: the ceiling includes the decoded response).
+    pub fn decode(bytes: Vec<u8>, cap: usize) -> TextBody {
+        if bytes.len() > cap {
+            return TextBody::TooLarge;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => TextBody::Complete(text),
+            Err(error) => {
+                let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
+                if text.len() > cap {
+                    TextBody::TooLarge
+                } else {
+                    TextBody::Complete(text)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RestResponse {
     pub body: serde_json::Value,
@@ -459,6 +482,22 @@ pub fn viewer_login(transport: &dyn GithubTransport) -> Result<String, GhError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_text_stays_under_the_ceiling_even_when_invalid_bytes_grow() {
+        assert_eq!(
+            TextBody::decode(b"abc".to_vec(), 3),
+            TextBody::Complete("abc".into())
+        );
+        assert_eq!(TextBody::decode(b"abcd".to_vec(), 3), TextBody::TooLarge);
+        // Each invalid byte becomes a three-byte replacement character.
+        let invalid = vec![0xff; 4];
+        assert_eq!(TextBody::decode(invalid.clone(), 8), TextBody::TooLarge);
+        assert_eq!(
+            TextBody::decode(invalid, 12),
+            TextBody::Complete("\u{fffd}".repeat(4))
+        );
+    }
 
     #[test]
     fn query_timeout_copy_only_claims_githubs_cutoff_for_github() {
