@@ -17,6 +17,19 @@ pub const CHANGED_WHILE_LOADING: &str = "The comparison changed while loading.";
 pub const UNVERIFIED_REVISION: &str = "Couldn’t confirm these files are from one revision.";
 pub const FIRST_CHANGE: &str = "First change";
 pub const LAST_CHANGE: &str = "Last change";
+pub const NO_MATCHES: &str = "No matches in loaded changes.";
+/// Not in the spec (§5): a query past `MAX_FIND_QUERY_BYTES`.
+pub const QUERY_TOO_LONG: &str = "This search is too long.";
+
+/// "Match 3 of 41"
+pub fn match_of(at: usize, count: usize) -> String {
+    format!("Match {at} of {count}")
+}
+
+/// "First 1000 matches shown" — the search stopped at its cap.
+pub fn first_matches_shown(count: usize) -> String {
+    format!("First {count} matches shown")
+}
 
 /// "This pull request changed. You’re reading 1a2b3c4."
 pub fn changed_reading(noun: &str, rev: &str) -> String {

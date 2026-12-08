@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod comparison;
 pub mod copy;
 pub mod files;
+pub mod find;
 pub mod patch;
 pub mod place;
 pub mod review;

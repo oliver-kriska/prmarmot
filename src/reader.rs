@@ -23,19 +23,23 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, uniform_list, AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
     ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::diff::{Diff, DiffEvent, DiffFile, DiffMode, DiffSide, DiffState};
+use gpui_component::diff::{
+    Diff, DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
+};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
+use prmarmot_core::reader::admission::MAX_FIND_HITS;
 use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
+use prmarmot_core::reader::find;
 use prmarmot_core::reader::{anchor, copy};
 
 /// What the reader was opened for: enough to fetch it and to name it while
@@ -84,8 +88,26 @@ struct Ready {
     /// The file the rail marks: the last explicit destination, or the file
     /// whose line is verified at the top of the viewport (R13).
     current: Option<usize>,
+    /// Whether the reader has been moved since it opened. Until then a
+    /// rebuild of ours (a held file folded, a later page) keeps it at the
+    /// top: the widget re-anchors on the first code line, which would slide
+    /// the first header and hunk under the pinned header bar.
+    moved: bool,
     _events: Subscription,
     _observe: Subscription,
+}
+
+/// The content find bar and what its query found in the loaded code.
+struct FindBar {
+    input: Entity<InputState>,
+    /// Each match's line and byte span, in stream order.
+    hits: Vec<(DiffLinePosition, Range<usize>)>,
+    truncated: bool,
+    /// Why the query was not searched; `Empty` shows no status.
+    refused: Option<find::Refused>,
+    /// The match last revealed.
+    current: Option<usize>,
+    _events: Subscription,
 }
 
 /// A one-line message under the toolbar, with at most one action.
@@ -113,6 +135,8 @@ pub struct ReaderView {
     filter_text: String,
     rail_scroll: UniformListScrollHandle,
     picker_open: bool,
+    /// Find in loaded changes, while its bar is open (R17–R19).
+    find: Option<FindBar>,
     notice: Option<Notice>,
     /// Set when the view goes away, so a load still running stops at its
     /// next request or parse instead of finishing for nobody (spec §7).
@@ -166,6 +190,7 @@ impl ReaderView {
             filter_text: String::new(),
             rail_scroll: UniformListScrollHandle::new(),
             picker_open: false,
+            find: None,
             notice: None,
             cancel,
             _load: None,
@@ -254,19 +279,34 @@ impl ReaderView {
             paged,
         } = opened;
         let mode = self.mode;
+        // A new comparison (open or reload) clears Find (R19).
+        self.find = None;
         let files = batch.files;
-        let headers = header_only(&batch.entries);
+        let headers = header_only_paths(&batch.entries);
         let state = cx.new(|cx| {
             let mut state = DiffState::new(files.clone(), cx).with_mode(mode);
             // A held or metadata-only file has no code: show its header and
             // reason only, not the widget's own empty-file text.
             state.set_files_collapsed(headers, true, cx);
+            keep_top(&mut state, cx);
             state
         });
         state.focus_handle(cx).focus(window, cx);
-        let events = cx.subscribe_in(&state, window, |this, _, event: &DiffEvent, _, cx| {
-            if matches!(event, DiffEvent::Scrolled) {
-                this.follow_viewport(cx);
+        let events = cx.subscribe_in(&state, window, |this, state, event: &DiffEvent, _, cx| {
+            match event {
+                DiffEvent::Scrolled => {
+                    this.mark_moved();
+                    this.follow_viewport(cx);
+                }
+                // A file without code has nothing to expand into: the
+                // widget's empty-file text would wrongly say "No changes"
+                // for changes that exist but are held. Fold it back before
+                // the next frame; its header keeps the reason and actions.
+                DiffEvent::FileExpanded(path) if this.header_only(path) => {
+                    let path = path.clone();
+                    state.update(cx, |state, cx| state.set_file_collapsed(&path, true, cx));
+                }
+                _ => {}
             }
         });
         // Keyboard and scrollbar moves notify the state rather than emit.
@@ -284,7 +324,7 @@ impl ReaderView {
         #[cfg(feature = "perf")]
         eprintln!(
             "prmarmot perf: admitted files={} of {} lines={} bytes={}",
-            files.len() - header_only(&batch.entries).len(),
+            files.len() - header_only_paths(&batch.entries).len(),
             batch.entries.len(),
             used.lines,
             used.bytes
@@ -302,6 +342,7 @@ impl ReaderView {
             evidence: batch.evidence,
             paged,
             current: None,
+            moved: false,
             _events: events,
             _observe: observe,
         }
@@ -332,6 +373,24 @@ impl ReaderView {
 
     /// The rail follows the file whose line is verified at the top of the
     /// viewport; a header-only stretch leaves the last mark (R13).
+    fn mark_moved(&mut self) {
+        if let Body::Ready(ready) = &mut self.body {
+            ready.moved = true;
+        }
+    }
+
+    /// Whether the file at widget path `path` shows only its header.
+    fn header_only(&self, path: &str) -> bool {
+        let Body::Ready(ready) = &self.body else {
+            return false;
+        };
+        ready
+            .index
+            .get(path)
+            .and_then(|&at| ready.entries.get(at))
+            .is_some_and(|entry| entry.note().is_some())
+    }
+
     fn follow_viewport(&mut self, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &mut self.body else {
             return;
@@ -422,6 +481,7 @@ impl ReaderView {
         };
         let path = entry.path.clone();
         ready.current = Some(at);
+        ready.moved = true;
         ready
             .state
             .update(cx, |state, cx| state.scroll_to_file(&path, cx));
@@ -441,6 +501,7 @@ impl ReaderView {
     }
 
     fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.mark_moved();
         let Body::Ready(ready) = &self.body else {
             return;
         };
@@ -511,6 +572,9 @@ impl ReaderView {
         }
         ready.entries = Rc::new(entries);
         ready.current = Some(at);
+        ready.moved = true;
+        // The file's lines are searchable now.
+        self.run_find(false, cx);
         cx.notify();
     }
 
@@ -610,7 +674,7 @@ impl ReaderView {
         };
         let notice = match more {
             Ok((batch, used)) => {
-                let headers = header_only(&batch.entries);
+                let headers = header_only_paths(&batch.entries);
                 let mut entries = (*ready.entries).clone();
                 entries.extend(batch.entries);
                 ready.files.extend(batch.files);
@@ -621,9 +685,13 @@ impl ReaderView {
                 ready.index = Rc::new(index_of(&entries));
                 ready.entries = Rc::new(entries);
                 let files = ready.files.clone();
+                let moved = ready.moved;
                 ready.state.update(cx, |state, cx| {
                     state.set_files(files, cx);
                     state.set_files_collapsed(headers, true, cx);
+                    if !moved {
+                        keep_top(state, cx);
+                    }
                 });
                 None
             }
@@ -638,6 +706,225 @@ impl ReaderView {
             }),
         };
         self.notice = notice.or_else(|| self.stopped_notice());
+        // New code arrived: the matches are counted again over all of it.
+        self.run_find(false, cx);
+        cx.notify();
+    }
+
+    /// Mod-F: opens the find bar, or returns to it, with its text selected.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.body, Body::Ready(_)) {
+            return;
+        }
+        if self.find.is_none() {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Find in loaded changes"));
+            let events = cx.subscribe_in(&input, window, Self::on_find_event);
+            self.find = Some(FindBar {
+                input,
+                hits: Vec::new(),
+                truncated: false,
+                refused: Some(find::Refused::Empty),
+                current: None,
+                _events: events,
+            });
+        }
+        if let Some(bar) = &self.find {
+            bar.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Esc in the find bar: close it and go back to the code (R51).
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.focus_code(window, cx);
+        cx.notify();
+    }
+
+    fn on_find_event(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // Typing finds again and shows the first match.
+            InputEvent::Change => self.run_find(true, cx),
+            // Enter / Shift-Enter: next / previous, wrapping (spec §4).
+            InputEvent::PressEnter { shift, .. } => self.step_match(!shift, cx),
+            _ => {}
+        }
+    }
+
+    /// Searches the code the widget holds for the bar's query. Synchronous
+    /// and bounded: the lines are what admission let in, the hits at most
+    /// `MAX_FIND_HITS`, so a newer query never races an older one (R19).
+    fn run_find(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let started = Instant::now();
+        let query = bar.input.read(cx).value().to_string();
+        let state = ready.state.read(cx);
+        let lines = state
+            .files()
+            .iter()
+            .flat_map(|file| file.source_lines().map(|(_, text)| text.as_ref()));
+        let previous = bar.current;
+        bar.hits.clear();
+        bar.truncated = false;
+        bar.current = None;
+        match find::find(lines, &query, MAX_FIND_HITS) {
+            Ok(found) => {
+                bar.refused = None;
+                bar.truncated = found.truncated;
+                // Hits come in line order: one more walk gives their places.
+                let mut want = found.hits.into_iter().peekable();
+                let all = state.files().iter().flat_map(|file| file.source_lines());
+                for (ix, (position, _)) in all.enumerate() {
+                    while want.peek().is_some_and(|hit| hit.line == ix) {
+                        if let Some(hit) = want.next() {
+                            bar.hits.push((position.clone(), hit.span));
+                        }
+                    }
+                    if want.peek().is_none() {
+                        break;
+                    }
+                }
+                // New code keeps the match in view when it still exists.
+                bar.current = if reveal {
+                    None
+                } else {
+                    previous.filter(|&at| at < bar.hits.len())
+                };
+            }
+            Err(refused) => bar.refused = Some(refused),
+        }
+        #[cfg(feature = "perf")]
+        crate::perf::mark("find", started.elapsed());
+        let _ = started;
+        if reveal {
+            self.step_match(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reveals the next or previous match, unfolding its file and context.
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let Some(at) = find::step(bar.hits.len(), bar.current, forward) else {
+            return;
+        };
+        bar.current = Some(at);
+        let position = bar.hits[at].0.clone();
+        ready.moved = true;
+        ready
+            .state
+            .update(cx, |state, cx| state.scroll_to_line(position, cx));
+        cx.notify();
+    }
+
+    /// The find bar's status: count, cap, no matches, or nothing.
+    fn find_status(bar: &FindBar) -> Option<String> {
+        match bar.refused {
+            Some(find::Refused::Empty) => return None,
+            Some(find::Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
+            None => {}
+        }
+        if bar.hits.is_empty() {
+            return Some(copy::NO_MATCHES.into());
+        }
+        let count = bar.hits.len();
+        let mut text = copy::match_of(bar.current.map_or(0, |at| at + 1), count);
+        if bar.truncated {
+            text.push_str(" · ");
+            text.push_str(&copy::first_matches_shown(count));
+        }
+        Some(text)
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let bar = self.find.as_ref()?;
+        let theme = cx.theme();
+        let status = Self::find_status(bar);
+        let none = bar.hits.is_empty();
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().w(px(320.)).child(Input::new(&bar.input).small()))
+                .children(status.map(|text| {
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                }))
+                .child(div().flex_1())
+                .child(
+                    Button::new("reader-find-prev")
+                        .small()
+                        .ghost()
+                        .label("Previous match")
+                        .disabled(none)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(false, cx))),
+                )
+                .child(
+                    Button::new("reader-find-next")
+                        .small()
+                        .ghost()
+                        .label("Next match")
+                        .disabled(none)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(true, cx))),
+                )
+                .child(
+                    Button::new("reader-find-close")
+                        .small()
+                        .ghost()
+                        .label("Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+                ),
+        )
+    }
+
+    /// Collapse or expand every loaded file at once (R21). Files that show
+    /// only their header stay folded; nothing is fetched.
+    fn fold_loaded(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        ready.moved = true;
+        let paths: Vec<SharedString> = ready
+            .files
+            .iter()
+            .map(|file| file.path().clone())
+            .filter(|path| {
+                !ready
+                    .index
+                    .get(path.as_str())
+                    .and_then(|&at| ready.entries.get(at))
+                    .is_some_and(|entry| entry.note().is_some())
+            })
+            .collect();
+        ready.state.update(cx, |state, cx| {
+            state.set_files_collapsed(paths, collapse, cx)
+        });
         cx.notify();
     }
 
@@ -683,9 +970,22 @@ impl ReaderView {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         let in_filter = self.filter.read(cx).focus_handle(cx).is_focused(window);
+        let in_find = self
+            .find
+            .as_ref()
+            .is_some_and(|bar| bar.input.read(cx).focus_handle(cx).is_focused(window));
+        // Mod-F: Find in loaded changes, from anywhere in the reader.
+        if keystroke.key == "f" && modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key == "escape" && !modifiers.modified() {
-            // Dismiss the topmost first: filter, picker, then the reader.
-            if in_filter || self.picker_open {
+            // Dismiss the topmost first: find bar, filter, picker, then the
+            // reader.
+            if in_find {
+                self.close_find(window, cx);
+            } else if in_filter || self.picker_open {
                 self.picker_open = false;
                 self.focus_code(window, cx);
                 cx.notify();
@@ -695,8 +995,17 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
+        if !in_filter
+            && !in_find
+            && matches!(
+                keystroke.key.as_str(),
+                "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "space"
+            )
+        {
+            self.mark_moved();
+        }
         // In a text field every other key types (spec §4).
-        if in_filter || modifiers.modified() {
+        if in_filter || in_find || modifiers.modified() {
             return;
         }
         let handled = match keystroke.key.as_str() {
@@ -742,6 +1051,11 @@ impl ReaderView {
         if handled {
             cx.stop_propagation();
         }
+    }
+
+    /// Mod-F or Edit → Find inside the reader: Find in loaded changes.
+    pub fn find_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
     }
 
     /// Mod-R inside the reader: Reload changes, never a board refresh.
@@ -893,6 +1207,20 @@ impl ReaderView {
                 .border_color(theme.border)
                 .child(div().flex_1().min_w_0().truncate().child(text))
                 .child(
+                    Button::new("reader-collapse-all")
+                        .xsmall()
+                        .ghost()
+                        .label("Collapse loaded files")
+                        .on_click(cx.listener(|this, _, _, cx| this.fold_loaded(true, cx))),
+                )
+                .child(
+                    Button::new("reader-expand-all")
+                        .xsmall()
+                        .ghost()
+                        .label("Expand loaded files")
+                        .on_click(cx.listener(|this, _, _, cx| this.fold_loaded(false, cx))),
+                )
+                .child(
                     Button::new("reader-prev-change")
                         .xsmall()
                         .ghost()
@@ -1024,7 +1352,27 @@ impl ReaderView {
                 .map(|e| ready.deferred.contains_key(&e.path))
                 .collect(),
         );
+        // Every match in the loaded code, the one last revealed stronger
+        // and underlined (R18).
+        let highlights = self.find.as_ref().map(|bar| {
+            let theme = cx.theme();
+            let (match_fill, active_fill) =
+                (theme.warning.opacity(0.28), theme.warning.opacity(0.7));
+            bar.hits
+                .iter()
+                .enumerate()
+                .map(|(ix, (position, span))| {
+                    let highlight = DiffSpanHighlight::new(position.clone(), span.clone());
+                    if bar.current == Some(ix) {
+                        highlight.with_background(active_fill).with_underline()
+                    } else {
+                        highlight.with_background(match_fill)
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
         Diff::new(&ready.state)
+            .span_highlights(highlights.unwrap_or_default())
             .syntax_highlight(SYNTAX)
             .soft_wrap(split)
             .sticky_header(true)
@@ -1050,9 +1398,17 @@ fn short_rev(pull: &PullIdentity) -> String {
     pull.head_oid.chars().take(7).collect()
 }
 
+/// Puts the first file's header back at the viewport top.
+fn keep_top(state: &mut DiffState, cx: &mut Context<DiffState>) {
+    let first = state.files().first().map(|file| file.path().clone());
+    if let Some(first) = first {
+        state.scroll_to_file(&first, cx);
+    }
+}
+
 /// Widget paths of files that show only a header: held, withheld,
 /// unsupported or metadata-only.
-fn header_only(entries: &[FileEntry]) -> Vec<SharedString> {
+fn header_only_paths(entries: &[FileEntry]) -> Vec<SharedString> {
     entries
         .iter()
         .filter(|entry| entry.note().is_some())
@@ -1211,7 +1567,9 @@ impl Render for ReaderView {
         } else {
             None
         };
-        let files_button = (narrow && many).then(|| {
+        // While the picker is open its own heading says "Files"; the
+        // button that opened it would say it twice.
+        let files_button = (narrow && many && !self.picker_open).then(|| {
             Button::new("reader-files")
                 .small()
                 .ghost()
@@ -1233,6 +1591,7 @@ impl Render for ReaderView {
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_toolbar(cx))
+            .children(self.render_find(cx))
             .children(files_button.map(|button| h_flex().px_3().py_0p5().child(button)))
             .children(notice)
             .child(
@@ -1241,7 +1600,19 @@ impl Render for ReaderView {
                     .min_h_0()
                     .relative()
                     .children(rail)
-                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            // A press on the code or its scrollbar counts
+                            // as moving the reader.
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.mark_moved()),
+                            )
+                            .child(body),
+                    )
                     .children(
                         picker.map(|picker| {
                             div().absolute().top_0().left_0().size_full().child(picker)

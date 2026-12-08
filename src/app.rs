@@ -2073,17 +2073,12 @@ impl RootView {
     /// cannot read changes.
     pub(super) fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.state.read(cx).transport.clone();
-        if !provider.reads_changes() {
-            return;
-        }
-        let Some(row) = self.selected_row(cx) else {
+        let row = self.selected_row(cx);
+        let Some(target) = reader_target(row.as_ref(), provider.reads_changes()) else {
             return;
         };
-        let target = crate::reader::ReaderTarget {
-            repo: row.repo.clone(),
-            number: row.number,
-            title: row.title.clone(),
-            url: row.url.clone(),
+        let Some(row) = row else {
+            return;
         };
         let mode = self.reader_mode;
         self.reader_row = Some(row.id.clone());
@@ -2798,6 +2793,16 @@ impl RootView {
                     reader.update(cx, |reader, cx| reader.reload_from_menu(window, cx));
                 }
             })
+            // Mod-F / Edit → Find: Find in loaded changes, never the hidden
+            // board's search (§4).
+            .on_action({
+                let reader = reader.clone();
+                move |_: &FocusSearch, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        reader.update(cx, |reader, cx| reader.find_from_menu(window, cx));
+                    }
+                }
+            })
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(div().flex_1().min_h_0().child(reader))
     }
@@ -2992,9 +2997,53 @@ impl Render for RootView {
     }
 }
 
+/// What "Read changes" (the Details button or `d`) opens: the selected row,
+/// when its provider reads changes (spec R1). Both paths go through here.
+pub(crate) fn reader_target(
+    row: Option<&BoardRow>,
+    reads_changes: bool,
+) -> Option<crate::reader::ReaderTarget> {
+    let row = row.filter(|_| reads_changes)?;
+    Some(crate::reader::ReaderTarget {
+        repo: row.repo.clone(),
+        number: row.number,
+        title: row.title.clone(),
+        url: row.url.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::repo_count_status;
+    use super::{reader_target, repo_count_status};
+    use prmarmot_core::board::BoardRow;
+
+    fn row() -> BoardRow {
+        BoardRow {
+            id: "https://github.com/acme/widgets/pull/7".into(),
+            repo: "acme/widgets".into(),
+            number: 7,
+            url: "https://github.com/acme/widgets/pull/7".into(),
+            title: "Fix the cache".into(),
+            ..Default::default()
+        }
+    }
+
+    // The "Read changes" button and the `d` key both open the reader through
+    // this one decision; only the pixel click on the button is unverified.
+    #[test]
+    fn read_changes_opens_the_selected_row_when_the_provider_reads_changes() {
+        let target = reader_target(Some(&row()), true).expect("a reader target");
+        assert_eq!(target.repo, "acme/widgets");
+        assert_eq!(target.number, 7);
+        assert_eq!(target.title, "Fix the cache");
+        assert_eq!(target.url, "https://github.com/acme/widgets/pull/7");
+    }
+
+    #[test]
+    fn read_changes_does_nothing_without_a_row_or_a_provider_that_reads_changes() {
+        assert!(reader_target(None, true).is_none());
+        assert!(reader_target(Some(&row()), false).is_none());
+    }
 
     #[test]
     fn the_repository_count_leaves_out_all_repositories_and_says_one_repository() {

@@ -1,0 +1,208 @@
+//! Find in loaded changes (spec R17–R19): a literal, case-insensitive search
+//! of individual source lines. The front end passes the lines the renderer
+//! was given (an unchanged line once, deleted and added lines each once), so
+//! chrome, threads and gaps can never match, and held files, which reach no
+//! renderer, have no lines to search.
+
+use std::ops::Range;
+
+use super::admission::{MAX_FIND_HITS, MAX_FIND_QUERY_BYTES};
+
+/// One match: the line's position in the order given, and the matched text
+/// as a byte range of that line, before any tab expansion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub line: usize,
+    pub span: Range<usize>,
+}
+
+/// What a search found, at most [`MAX_FIND_HITS`] of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// More matches exist past the cap; the count shown is "first n".
+    pub truncated: bool,
+}
+
+/// Why a query is not searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Nothing typed: no search, no status (spec §4: "Empty query does
+    /// nothing").
+    Empty,
+    /// Longer than [`MAX_FIND_QUERY_BYTES`].
+    TooLong,
+}
+
+/// Searches `lines` for `query`, case-insensitively and literally, keeping
+/// at most `max_hits`. Matches in one line do not overlap.
+pub fn find<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    query: &str,
+    max_hits: usize,
+) -> Result<Found, Refused> {
+    if query.is_empty() {
+        return Err(Refused::Empty);
+    }
+    if query.len() > MAX_FIND_QUERY_BYTES {
+        return Err(Refused::TooLong);
+    }
+    let max_hits = max_hits.min(MAX_FIND_HITS);
+    let needle: Vec<char> = query.chars().collect();
+    let mut found = Found::default();
+    for (line, text) in lines.into_iter().enumerate() {
+        let mut from = 0;
+        while let Some(span) = find_in(text, from, &needle) {
+            if found.hits.len() == max_hits {
+                found.truncated = true;
+                return Ok(found);
+            }
+            from = span.end;
+            found.hits.push(Hit { line, span });
+        }
+    }
+    Ok(found)
+}
+
+/// The first match of `needle` in `text` at or after byte `from`.
+fn find_in(text: &str, from: usize, needle: &[char]) -> Option<Range<usize>> {
+    let rest = text.get(from..)?;
+    for (start, _) in rest.char_indices() {
+        let mut chars = rest[start..].char_indices();
+        let mut end = start;
+        let mut matched = true;
+        for &want in needle {
+            match chars.next() {
+                Some((at, got)) if same_letter(got, want) => end = start + at + got.len_utf8(),
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return Some(from + start..from + end);
+        }
+    }
+    None
+}
+
+/// Case-insensitive equality of two characters. Characters whose lower case
+/// is more than one character (such as `İ`) compare by that whole sequence.
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Which hit is shown after `current` when stepping, wrapping at the ends
+/// (spec §4: Enter / Shift-Enter wrap).
+pub fn step(count: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(at), true) => (at + 1) % count,
+        (Some(at), false) => (at + count - 1) % count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(found: &Found) -> Vec<(usize, Range<usize>)> {
+        found
+            .hits
+            .iter()
+            .map(|hit| (hit.line, hit.span.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn matches_any_case_on_every_line_given() {
+        let lines = ["let Retry = 1;", "// no", "retry_once(RETRY)"];
+        let found = find(lines, "retry", 100).unwrap();
+        assert_eq!(spans(&found), vec![(0, 4..9), (2, 0..5), (2, 11..16)]);
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn spans_are_bytes_of_the_line_after_non_ascii_text() {
+        // "č" and "ü" are two bytes each: the span must land on the hit.
+        let line = "čaj üRetry";
+        let found = find([line], "retry", 10).unwrap();
+        let span = found.hits[0].span.clone();
+        assert_eq!(&line[span], "Retry");
+    }
+
+    #[test]
+    fn non_ascii_letters_match_across_case() {
+        let found = find(["ŽLUŤOUČKÝ kůň"], "žluťoučký", 10).unwrap();
+        assert_eq!(spans(&found), vec![(0, 0..13)]);
+    }
+
+    #[test]
+    fn tabs_count_as_one_byte_before_expansion() {
+        let found = find(["\tfoo\tbar"], "bar", 10).unwrap();
+        assert_eq!(spans(&found), vec![(0, 5..8)]);
+    }
+
+    #[test]
+    fn matches_in_a_line_do_not_overlap() {
+        let found = find(["aaaa"], "aa", 10).unwrap();
+        assert_eq!(spans(&found), vec![(0, 0..2), (0, 2..4)]);
+    }
+
+    #[test]
+    fn a_match_never_spans_two_lines() {
+        // Lines are searched one at a time (R17).
+        let found = find(["ret", "ry"], "retry", 10).unwrap();
+        assert!(found.hits.is_empty());
+    }
+
+    #[test]
+    fn stops_at_the_cap_and_says_so() {
+        let lines = ["x x x"; 10];
+        let found = find(lines.iter().copied(), "x", 7).unwrap();
+        assert_eq!(found.hits.len(), 7);
+        assert!(found.truncated);
+        // Exactly the cap is not truncated.
+        let found = find(["x x"], "x", 2).unwrap();
+        assert_eq!(found.hits.len(), 2);
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn the_cap_never_exceeds_max_find_hits() {
+        let lines = vec!["x"; MAX_FIND_HITS + 5];
+        let found = find(lines.iter().copied(), "x", usize::MAX).unwrap();
+        assert_eq!(found.hits.len(), MAX_FIND_HITS);
+        assert!(found.truncated);
+    }
+
+    #[test]
+    fn empty_and_over_long_queries_are_not_searched() {
+        assert_eq!(find(["a"], "", 10), Err(Refused::Empty));
+        let long = "a".repeat(MAX_FIND_QUERY_BYTES + 1);
+        assert_eq!(find(["a"], &long, 10), Err(Refused::TooLong));
+        let longest = "a".repeat(MAX_FIND_QUERY_BYTES);
+        assert!(find(["a"], &longest, 10).is_ok());
+    }
+
+    #[test]
+    fn the_query_is_literal_not_a_pattern() {
+        let found = find(["a.b axb"], "a.b", 10).unwrap();
+        assert_eq!(spans(&found), vec![(0, 0..3)]);
+    }
+
+    #[test]
+    fn stepping_wraps_both_ways() {
+        assert_eq!(step(0, None, true), None);
+        assert_eq!(step(3, None, true), Some(0));
+        assert_eq!(step(3, None, false), Some(2));
+        assert_eq!(step(3, Some(2), true), Some(0));
+        assert_eq!(step(3, Some(0), false), Some(2));
+        assert_eq!(step(3, Some(1), true), Some(2));
+    }
+}

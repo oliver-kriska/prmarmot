@@ -286,7 +286,11 @@ impl RootView {
                     }))
                     // Read changes: the reader for this one row (spec R1).
                     .when(
-                        selected.is_some() && self.state.read(cx).transport.reads_changes(),
+                        super::reader_target(
+                            selected,
+                            self.state.read(cx).transport.reads_changes(),
+                        )
+                        .is_some(),
                         |bar| {
                             bar.child(
                                 crate::skin::quiet(Button::new("read-detail"), cx)
