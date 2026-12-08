@@ -10,6 +10,7 @@ pub mod auth;
 pub mod board_cache;
 pub mod config;
 pub mod panic_log;
+pub mod reading_state;
 #[cfg(feature = "http")]
 pub mod session;
 pub mod small_pages;

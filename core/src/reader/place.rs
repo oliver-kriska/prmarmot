@@ -1,0 +1,428 @@
+//! Reading places: where a person stopped in a pull request's changes, kept
+//! per account so Continue and Recent reads can bring them back (spec §6).
+//!
+//! Decided retention (Oliver, via the coordinator, 2026-12-08): 32 places
+//! per account, 30 days since the last deliberate visit. Capacity evicts in
+//! strict insertion order, independent of how recently a place was visited;
+//! expiry counts from the last visit. Nothing here reads the clock: every
+//! operation takes `now`.
+
+use std::collections::VecDeque;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_READING_PLACES: usize = 32;
+pub const READING_PLACE_TTL_DAYS: i64 = 30;
+/// One namespace's file, enforced by the store that writes it.
+pub const MAX_READING_BYTES: usize = 512 * 1024;
+
+/// Field ceilings. A required field over its ceiling rejects the record; an
+/// optional one is dropped, never cut into another valid identity.
+pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_ID_BYTES: usize = 256;
+pub const MAX_REF_BYTES: usize = 256;
+const MAX_OID_BYTES: usize = 64;
+
+pub fn ttl() -> Duration {
+    Duration::days(READING_PLACE_TTL_DAYS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Old,
+    New,
+}
+
+/// What the place points at. A thread keeps a source or header fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    Header,
+    Line,
+    Thread,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub kind: AnchorKind,
+    /// The path on `side`, or the file's path for a header.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The side's blob, evidence for carrying the line to another revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    /// A confirmed rename: the path the file had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+/// One saved place. No source, comment text, title, URL or scroll offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The pull request's stable node ID: the key within a namespace.
+    pub pr_id: String,
+    /// `owner/name` and number, to reopen without a board row.
+    pub repo: String,
+    pub number: u64,
+    /// Insertion order, for capacity eviction; a revisit keeps it.
+    pub inserted: u64,
+    /// The last deliberate, successful visit: expiry and menu order.
+    #[serde(with = "epoch")]
+    pub visited_at: DateTime<Utc>,
+    /// The target branch when saved, to notice a retarget.
+    pub base_ref: String,
+    /// The comparison's commits, when verified; unknown ones never qualify
+    /// for an exact restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    pub anchor: Anchor,
+    /// The start of the previous complete Threads visit (spec R31).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "epoch_opt")]
+    pub threads_visit_cutoff: Option<DateTime<Utc>>,
+}
+
+impl Place {
+    /// Enforce the field ceilings: `None` when a required field is unfit,
+    /// otherwise the place with any unfit optional field removed.
+    pub fn validated(mut self) -> Option<Self> {
+        let fits = |value: &str, max: usize| !value.is_empty() && value.len() <= max;
+        if !fits(&self.pr_id, MAX_ID_BYTES)
+            || !fits(&self.repo, MAX_REF_BYTES)
+            || !fits(&self.base_ref, MAX_REF_BYTES)
+            || !fits(&self.anchor.path, MAX_PATH_BYTES)
+            || self.number == 0
+        {
+            return None;
+        }
+        let oid = |value: Option<String>| {
+            value.filter(|v| {
+                !v.is_empty()
+                    && v.len() <= MAX_OID_BYTES
+                    && v.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        };
+        self.base_oid = oid(self.base_oid.take());
+        self.head_oid = oid(self.head_oid.take());
+        self.anchor.blob = oid(self.anchor.blob.take());
+        self.anchor.renamed_from = self
+            .anchor
+            .renamed_from
+            .take()
+            .filter(|v| fits(v, MAX_PATH_BYTES));
+        self.anchor.thread_id = self
+            .anchor
+            .thread_id
+            .take()
+            .filter(|v| fits(v, MAX_ID_BYTES));
+        if self.anchor.kind == AnchorKind::Thread && self.anchor.thread_id.is_none() {
+            self.anchor.kind = if self.anchor.line.is_some() {
+                AnchorKind::Line
+            } else {
+                AnchorKind::Header
+            };
+        }
+        if self.anchor.kind == AnchorKind::Line
+            && (self.anchor.line.is_none() || self.anchor.side.is_none())
+        {
+            self.anchor.kind = AnchorKind::Header;
+            self.anchor.line = None;
+        }
+        Some(self)
+    }
+
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        now >= self.visited_at + ttl()
+    }
+}
+
+/// One account's places, in insertion order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Places {
+    places: VecDeque<Place>,
+    next: u64,
+}
+
+impl Places {
+    /// Restore from storage: invalid records dropped, duplicates and
+    /// overflow rejected rather than repaired.
+    pub fn restore(places: Vec<Place>, now: DateTime<Utc>) -> Result<Self, String> {
+        if places.len() > MAX_READING_PLACES {
+            return Err("more places than the bound".into());
+        }
+        let mut restored = Places::default();
+        for place in places {
+            let place = place.validated().ok_or("a place with an unfit field")?;
+            if restored.places.iter().any(|p| p.pr_id == place.pr_id) {
+                return Err("two places for one pull request".into());
+            }
+            restored.next = restored.next.max(place.inserted + 1);
+            restored.places.push_back(place);
+        }
+        restored
+            .places
+            .make_contiguous()
+            .sort_by_key(|place| place.inserted);
+        restored.purge(now);
+        Ok(restored)
+    }
+
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Drop places whose last visit is a full TTL old or older.
+    pub fn purge(&mut self, now: DateTime<Utc>) -> usize {
+        let before = self.places.len();
+        self.places.retain(|place| !place.expired(now));
+        before - self.places.len()
+    }
+
+    /// Save a deliberate visit. A known pull request keeps its insertion
+    /// order; a new one is appended and the oldest inserted is evicted past
+    /// the bound. `None` when the place has an unfit required field.
+    pub fn save(&mut self, place: Place, now: DateTime<Utc>) -> Option<&Place> {
+        let mut place = place.validated()?;
+        self.purge(now);
+        place.visited_at = now;
+        match self.places.iter().position(|p| p.pr_id == place.pr_id) {
+            Some(index) => {
+                place.inserted = self.places[index].inserted;
+                self.places[index] = place;
+                self.places.get(index)
+            }
+            None => {
+                place.inserted = self.next;
+                self.next += 1;
+                self.places.push_back(place);
+                while self.places.len() > MAX_READING_PLACES {
+                    self.places.pop_front();
+                }
+                self.places.back()
+            }
+        }
+    }
+
+    /// Evict the oldest inserted place, for a store over its byte ceiling.
+    pub fn evict_oldest(&mut self) -> Option<Place> {
+        self.places.pop_front()
+    }
+
+    pub fn get(&self, pr_id: &str) -> Option<&Place> {
+        self.places.iter().find(|place| place.pr_id == pr_id)
+    }
+
+    /// Forget this place, or a pull request confirmed closed or merged.
+    pub fn forget(&mut self, pr_id: &str) -> Option<Place> {
+        let index = self.places.iter().position(|place| place.pr_id == pr_id)?;
+        self.places.remove(index)
+    }
+
+    pub fn clear(&mut self) {
+        self.places.clear();
+    }
+
+    /// Recent reads: newest deliberate visit first, unexpired only.
+    pub fn recent(&self, now: DateTime<Utc>) -> Vec<&Place> {
+        let mut list: Vec<&Place> = self.places.iter().filter(|p| !p.expired(now)).collect();
+        list.sort_by(|a, b| {
+            b.visited_at
+                .cmp(&a.visited_at)
+                .then(b.inserted.cmp(&a.inserted))
+        });
+        list
+    }
+
+    /// What Continue opens.
+    pub fn last(&self, now: DateTime<Utc>) -> Option<&Place> {
+        self.recent(now).into_iter().next()
+    }
+
+    /// In insertion order, for storage.
+    pub fn iter(&self) -> impl Iterator<Item = &Place> {
+        self.places.iter()
+    }
+}
+
+/// Times as whole Unix seconds: small, and no serde feature on chrono.
+mod epoch {
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(time: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_i64(time.timestamp())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+        let secs = i64::deserialize(d)?;
+        DateTime::from_timestamp(secs, 0)
+            .ok_or_else(|| serde::de::Error::custom("time out of range"))
+    }
+}
+
+mod epoch_opt {
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(time: &Option<DateTime<Utc>>, s: S) -> Result<S::Ok, S::Error> {
+        match time {
+            Some(time) => s.serialize_some(&time.timestamp()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+        match Option::<i64>::deserialize(d)? {
+            None => Ok(None),
+            Some(secs) => DateTime::from_timestamp(secs, 0)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("time out of range")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(day: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap() + Duration::days(day)
+    }
+
+    fn place(n: u64) -> Place {
+        Place {
+            pr_id: format!("PR_{n}"),
+            repo: "tools/demo".into(),
+            number: n,
+            inserted: 0,
+            visited_at: at(0),
+            base_ref: "main".into(),
+            base_oid: Some("1".repeat(40)),
+            head_oid: Some("2".repeat(40)),
+            anchor: Anchor {
+                kind: AnchorKind::Line,
+                path: "src/retry.rs".into(),
+                side: Some(Side::New),
+                line: Some(86),
+                blob: None,
+                renamed_from: None,
+                thread_id: None,
+            },
+            threads_visit_cutoff: None,
+        }
+    }
+
+    #[test]
+    fn a_revisit_does_not_save_the_first_place_from_fifo_eviction() {
+        let mut places = Places::default();
+        for n in 1..=32 {
+            places.save(place(n), at(0));
+        }
+        // Revisit the first, then insert a 33rd: insertion order still evicts it.
+        places.save(place(1), at(1));
+        assert_eq!(places.last(at(1)).unwrap().pr_id, "PR_1");
+        places.save(place(33), at(2));
+        assert_eq!(places.len(), MAX_READING_PLACES);
+        assert!(places.get("PR_1").is_none());
+        assert!(places.get("PR_2").is_some() && places.get("PR_33").is_some());
+    }
+
+    #[test]
+    fn expiry_is_at_the_boundary_and_counts_from_the_last_visit() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(10));
+        let boundary = at(0) + ttl();
+        assert_eq!(places.recent(boundary - Duration::seconds(1)).len(), 2);
+        assert_eq!(places.recent(boundary).len(), 1, "expires at the boundary");
+        // Looking does not extend; only a save does.
+        let _ = places.recent(at(29));
+        assert_eq!(places.purge(boundary), 1);
+        places.save(place(2), at(39));
+        assert_eq!(
+            places.purge(at(10) + ttl()),
+            0,
+            "the revisit moved its expiry"
+        );
+    }
+
+    #[test]
+    fn recent_reads_are_newest_visit_first_and_continue_takes_the_newest() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(1));
+        places.save(place(1), at(2));
+        let order: Vec<_> = places.recent(at(3)).iter().map(|p| p.number).collect();
+        assert_eq!(order, vec![1, 2]);
+        assert_eq!(places.last(at(3)).unwrap().number, 1);
+    }
+
+    #[test]
+    fn forget_removes_exactly_one_and_clear_removes_all() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(0));
+        assert!(places.forget("PR_1").is_some());
+        assert!(places.forget("PR_1").is_none());
+        assert_eq!(places.len(), 1);
+        places.clear();
+        assert!(places.is_empty());
+    }
+
+    #[test]
+    fn unfit_fields_reject_or_drop_but_never_truncate() {
+        let mut long = place(1);
+        long.anchor.path = "x".repeat(MAX_PATH_BYTES + 1);
+        assert!(long.validated().is_none());
+        let mut optional = place(1);
+        optional.anchor.renamed_from = Some("y".repeat(MAX_PATH_BYTES + 1));
+        optional.head_oid = Some("not hex".into());
+        let kept = optional.validated().unwrap();
+        assert_eq!(kept.anchor.renamed_from, None);
+        assert_eq!(kept.head_oid, None);
+        let mut thread = place(1);
+        thread.anchor.kind = AnchorKind::Thread;
+        thread.anchor.thread_id = Some("t".repeat(MAX_ID_BYTES + 1));
+        assert_eq!(
+            thread.validated().unwrap().anchor.kind,
+            AnchorKind::Line,
+            "falls back to its line"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_duplicates_and_overflow_and_keeps_insertion_order() {
+        let mut a = place(1);
+        a.inserted = 5;
+        let mut b = place(2);
+        b.inserted = 3;
+        let restored = Places::restore(vec![a.clone(), b], at(1)).unwrap();
+        assert_eq!(
+            restored.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert!(Places::restore(vec![a.clone(), a], at(1)).is_err());
+        let many: Vec<_> = (1..=33).map(place).collect();
+        assert!(Places::restore(many, at(1)).is_err());
+        let mut restored = restored;
+        restored.save(place(3), at(1));
+        assert_eq!(
+            restored.get("PR_3").unwrap().inserted,
+            6,
+            "new insertions continue the order"
+        );
+    }
+}
