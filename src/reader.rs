@@ -281,6 +281,14 @@ impl ReaderView {
                 });
             });
         }
+        #[cfg(feature = "perf")]
+        eprintln!(
+            "prmarmot perf: admitted files={} of {} lines={} bytes={}",
+            files.len() - header_only(&batch.entries).len(),
+            batch.entries.len(),
+            used.lines,
+            used.bytes
+        );
         let entries = batch.entries;
         Ready {
             index: Rc::new(index_of(&entries)),
@@ -338,6 +346,15 @@ impl ReaderView {
         let Some(&at) = ready.index.get(top.path()) else {
             return;
         };
+        #[cfg(feature = "perf")]
+        crate::perf::set_context(format!(
+            "file {at}{} {top:?}",
+            if ready.current != Some(at) {
+                " (new file)"
+            } else {
+                ""
+            }
+        ));
         if ready.current != Some(at) {
             ready.current = Some(at);
             self.reveal_in_rail(at);
@@ -701,6 +718,12 @@ impl ReaderView {
             }
             "/" => {
                 self.open_filter(window, cx);
+                true
+            }
+            // Measurement only: trackpad-like scrolling over the code.
+            #[cfg(feature = "perf")]
+            "=" => {
+                crate::perf::wheel(window, 240, 12., 0.7);
                 true
             }
             // Measurement only: a key for the layout switch, since a posted
@@ -1254,6 +1277,18 @@ fn budget() -> Budget {
     #[cfg(feature = "perf")]
     if std::env::var("PRMARMOT_READER_ADMISSION").as_deref() == Ok("hard") {
         return Budget::DEFAULT.hard_only();
+    }
+    // Measurement only: sweep the automatic total to see how the reading
+    // peak scales with what is admitted.
+    #[cfg(feature = "perf")]
+    if let Some(lines) = std::env::var("PRMARMOT_READER_AUTO_LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Budget {
+            auto_total_lines: lines,
+            ..Budget::DEFAULT
+        };
     }
     Budget::DEFAULT
 }

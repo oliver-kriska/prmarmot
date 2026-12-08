@@ -2016,6 +2016,9 @@ impl RootView {
                 cx.stop_propagation();
             }
             "space" if table_focused => self.toggle_details(window, cx),
+            // Measurement only: trackpad-like scrolling over the table.
+            #[cfg(feature = "perf")]
+            "=" if !platform => crate::perf::wheel(window, 240, 12., 0.4),
             "r" => self.refresh_board(cx),
             "v" if !platform => {
                 let state = self.state.read(cx);
