@@ -186,6 +186,46 @@ fn classify_spawn_error(e: &io::Error) -> GhError {
     }
 }
 
+/// GET `path` through `gh api` asking for `accept`, for the diff reader:
+/// a diff as text, or a JSON page read as text. At most `max_bytes` of the
+/// body is kept; one byte more and the answer is [`TextBody::TooLarge`].
+pub fn api_text(
+    host: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    max_bytes: usize,
+) -> Result<super::TextBody, GhError> {
+    let gh_path = resolve_gh_path();
+    let mut cmd = gh_for(&gh_path, host);
+    cmd.args(["api", "--method", "GET", "-H"])
+        .arg(format!("Accept: {accept}"))
+        .arg(path);
+    for (key, value) in query {
+        cmd.arg("-f").arg(format!("{key}={value}"));
+    }
+    let cap = max_bytes.min(MAX_GH_OUTPUT_BYTES);
+    let out = match crate::process::run_bounded(&mut cmd, GRAPHQL_TIMEOUT, cap + 1, true) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return Err(GhError::Timeout(format!(
+                "gh timed out after {}s — killed",
+                GRAPHQL_TIMEOUT.as_secs()
+            )));
+        }
+        Err(error) => return Err(classify_spawn_error(&error)),
+    };
+    if !out.status.success() {
+        return Err(classify_failure(&String::from_utf8_lossy(&out.stderr)));
+    }
+    if out.stdout.len() > cap {
+        return Ok(super::TextBody::TooLarge);
+    }
+    Ok(super::TextBody::Complete(
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
 fn classify_failure(stderr: &str) -> GhError {
     let s = stderr.to_lowercase();
     if s.contains("gh auth login")

@@ -46,6 +46,28 @@ impl Provider for GithubProvider {
         crate::provider::GITHUB_NAME
     }
 
+    fn reads_changes(&self) -> bool {
+        self.cli_host.is_some() || self.rest.is_some()
+    }
+
+    fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<super::TextBody, GhError> {
+        if let Some(host) = &self.cli_host {
+            return gh_cli::api_text(host, path, query, accept, max_bytes);
+        }
+        match &self.rest {
+            Some(rest) => rest.get_text(path, query, accept, max_bytes),
+            None => Err(GhError::Parse(
+                "reading changes needs a REST transport".into(),
+            )),
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::GITHUB
     }

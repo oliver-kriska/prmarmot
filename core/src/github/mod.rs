@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod device_flow;
+pub mod diff;
 pub mod gh_cli;
 #[cfg(feature = "http")]
 pub mod http;
@@ -327,6 +328,21 @@ pub trait RestTransport: Send + Sync {
 
     /// Additive header-aware read. Existing GraphQL-era implementations keep
     /// working; providers requiring pagination/budget headers must supply it.
+    /// Additive text read for the diff reader: GET `path` asking for
+    /// `accept`, keeping at most `max_bytes` of the body. Transports that
+    /// never serve a reader keep the default refusal.
+    fn get_text(
+        &self,
+        _path: &str,
+        _query: &[(&str, &str)],
+        _accept: &str,
+        _max_bytes: usize,
+    ) -> Result<TextBody, GhError> {
+        Err(GhError::Parse(
+            "this sign-in cannot read changes as text".into(),
+        ))
+    }
+
     fn rest_get_response(
         &self,
         path: &str,
@@ -337,6 +353,14 @@ pub trait RestTransport: Send + Sync {
             headers: Vec::new(),
         })
     }
+}
+
+/// A text response read under a byte ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextBody {
+    Complete(String),
+    /// The body was longer than the ceiling; nothing of it is kept.
+    TooLarge,
 }
 
 #[derive(Debug, Clone)]

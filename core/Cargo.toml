@@ -46,3 +46,7 @@ chrono = "0.4"
 # binary does not depend on a system OpenSSL. MSRV 1.85, checked against the
 # msrv CI job; verified to build for aarch64-apple-ios as well.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
+
+[[example]]
+name = "reader_probe"
+required-features = ["http"]

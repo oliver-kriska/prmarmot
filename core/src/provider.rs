@@ -192,6 +192,24 @@ pub trait Provider: Send + Sync {
     fn viewer_login(&self, cached: bool) -> Result<String, GhError>;
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError>;
 
+    /// Whether the diff reader can open this provider's requests. Only a
+    /// provider that says so is offered Read changes.
+    fn reads_changes(&self) -> bool {
+        false
+    }
+
+    /// The reader's one read: GET `path` asking for `accept`, keeping at most
+    /// `max_bytes`. Never called during a board refresh.
+    fn get_text(
+        &self,
+        _path: &str,
+        _query: &[(&str, &str)],
+        _accept: &str,
+        _max_bytes: usize,
+    ) -> Result<crate::github::TextBody, GhError> {
+        Err(GhError::Parse("this provider cannot read changes".into()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fetch_view(
         &self,

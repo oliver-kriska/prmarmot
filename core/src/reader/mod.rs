@@ -1,0 +1,8 @@
+//! The diff reader's presentation-neutral parts: what a comparison is, which
+//! of its files may reach a renderer, and the wording both front ends would
+//! share. Nothing here fetches during a board refresh; a reader's requests
+//! are made only when someone opens it.
+
+pub mod admission;
+pub mod comparison;
+pub mod patch;

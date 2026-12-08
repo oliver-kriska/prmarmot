@@ -159,6 +159,68 @@ impl RestTransport for HttpTransport {
         }
         finish(request.call())
     }
+
+    fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<super::TextBody, GhError> {
+        let mut url = rest_url(&self.host, path);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&form_encode(query));
+        }
+        let mut request = self
+            .agent
+            .get(&url)
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = self.bearer()? {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut response = request.call().map_err(transport_error)?;
+        let meta = ResponseMeta {
+            status: response.status().as_u16(),
+            remaining: header_u64(&response, "x-ratelimit-remaining"),
+            reset_epoch: header_u64(&response, "x-ratelimit-reset"),
+            retry_after_secs: header_u64(&response, "retry-after"),
+        };
+        // One byte past the ceiling tells "exactly at" from "over" without
+        // keeping more than that.
+        let cap = max_bytes.min(MAX_RESPONSE_BYTES as usize) as u64;
+        let read = response
+            .body_mut()
+            .with_config()
+            .limit(cap + 1)
+            .read_to_vec();
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(ureq::Error::BodyExceedsLimit(_)) => return Ok(super::TextBody::TooLarge),
+            Err(e) => {
+                return Err(GhError::Network(format!(
+                    "could not read the response: {e}"
+                )))
+            }
+        };
+        if bytes.len() as u64 > cap {
+            return Ok(super::TextBody::TooLarge);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if (200..300).contains(&meta.status) {
+            return Ok(super::TextBody::Complete(text));
+        }
+        // Not a success: the shared classifier names it.
+        let status = meta.status;
+        match classify(meta, &text) {
+            Err(error) => Err(error),
+            Ok(_) => Err(GhError::Http {
+                status,
+                message: format!("GitHub answered {status}"),
+            }),
+        }
+    }
 }
 
 /// Status and body of one response, mapped onto the `GhError` variants the UI
