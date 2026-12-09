@@ -11,7 +11,7 @@
 use serde_json::Value;
 
 use super::{GhError, TextBody};
-use crate::reader::admission::{MAX_MANIFEST_FILES, MAX_RESPONSE_BYTES};
+use crate::reader::admission::{MAX_MANIFEST_FILES, MAX_RESPONSE_BYTES, PAGED_PATCH_HOLD_BYTES};
 use crate::reader::comparison::{append_sorted, Evidence, ManifestFile, PullIdentity, PullState};
 use crate::reader::patch::ChangeKind;
 
@@ -218,6 +218,7 @@ fn parse_manifest_file(item: &Value) -> Result<ManifestFile, ReaderError> {
         deletions: count("deletions"),
         blob: item.get("sha").and_then(Value::as_str).map(str::to_owned),
         patch: item.get("patch").and_then(Value::as_str).map(str::to_owned),
+        held_back: false,
         path,
     })
 }
@@ -322,6 +323,24 @@ pub fn fetch_more(
     Ok((files, stopped, evidence))
 }
 
+/// Holds patch text up to `cap` bytes in all, in list order. The first patch
+/// that does not fit, and every one after it, is dropped and the file marked
+/// held back, so the files held are always the first ones (N15).
+fn hold_patches(files: &mut [ManifestFile], held: &mut usize, cap: usize) {
+    for file in files {
+        let Some(len) = file.patch.as_ref().map(String::len) else {
+            continue;
+        };
+        if *held < cap && *held + len <= cap {
+            *held += len;
+        } else {
+            *held = cap;
+            file.patch = None;
+            file.held_back = true;
+        }
+    }
+}
+
 fn fetch_pages(
     get: GetText,
     pull: &PullIdentity,
@@ -329,6 +348,7 @@ fn fetch_pages(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<ManifestFile>, Option<Stopped>), ReaderError> {
     let mut files = Vec::new();
+    let mut held = 0;
     for page in first..=last_manifest_page() {
         if cancelled() {
             return Err(ReaderError::Cancelled);
@@ -336,7 +356,9 @@ fn fetch_pages(
         match fetch_manifest_page(get, pull, page, MAX_RESPONSE_BYTES) {
             Ok(got) => {
                 let more = got.more;
+                let from = files.len();
                 append_sorted(&mut files, got.files, |f| f.path.as_str());
+                hold_patches(&mut files[from..], &mut held, PAGED_PATCH_HOLD_BYTES);
                 if !more {
                     let capped = page == last_manifest_page() && pull.changed_files > files.len();
                     return Ok((files, capped.then_some(Stopped::SourceCap)));
@@ -573,6 +595,35 @@ mod tests {
             } => (files, evidence, stopped),
             other => panic!("expected pages, got {other:?}"),
         }
+    }
+
+    /// N15: paging holds at most a running total of patch text; past it a
+    /// file keeps its metadata and is marked held back, so pages never hold
+    /// more than admission could ever keep.
+    #[test]
+    fn paging_holds_patch_text_only_up_to_its_total() {
+        let file = |path: &str, patch: Option<&str>| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: patch.map(str::to_owned),
+            held_back: false,
+        };
+        let ten = "0123456789";
+        let mut page = vec![file("a", Some(ten)), file("b", None), file("c", Some(ten))];
+        let mut held = 0;
+        hold_patches(&mut page, &mut held, 25);
+        assert_eq!(held, 20);
+        assert!(page.iter().all(|f| !f.held_back));
+        // The next page goes on from the running total.
+        let mut next = vec![file("d", Some(ten)), file("e", Some("x"))];
+        hold_patches(&mut next, &mut held, 25);
+        assert!(next[0].held_back && next[0].patch.is_none());
+        // Once the total is reached, every later patch is held back too.
+        assert!(next[1].held_back && next[1].patch.is_none());
     }
 
     #[test]

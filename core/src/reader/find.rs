@@ -48,11 +48,15 @@ pub fn find<'a>(
         return Err(Refused::TooLong);
     }
     let max_hits = max_hits.min(MAX_FIND_HITS);
-    let needle: Vec<char> = query.chars().collect();
+    let needle = fold_all(query);
     let mut found = Found::default();
     for (line, text) in lines.into_iter().enumerate() {
+        // Each line is folded once and searched with the standard library's
+        // linear (two-way) search, so a keystroke costs work in proportion
+        // to the text, never text times query (N16).
+        let folded = Folded::of(text);
         let mut from = 0;
-        while let Some(span) = find_in(text, from, &needle) {
+        while let Some(span) = folded.find(&needle, from) {
             if found.hits.len() == max_hits {
                 found.truncated = true;
                 return Ok(found);
@@ -64,33 +68,80 @@ pub fn find<'a>(
     Ok(found)
 }
 
-/// The first match of `needle` in `text` at or after byte `from`.
-fn find_in(text: &str, from: usize, needle: &[char]) -> Option<Range<usize>> {
-    let rest = text.get(from..)?;
-    for (start, _) in rest.char_indices() {
-        let mut chars = rest[start..].char_indices();
-        let mut end = start;
-        let mut matched = true;
-        for &want in needle {
-            match chars.next() {
-                Some((at, got)) if same_letter(got, want) => end = start + at + got.len_utf8(),
-                _ => {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-        if matched {
-            return Some(from + start..from + end);
-        }
-    }
-    None
+/// Every character in lower case. Characters whose lower case is more than
+/// one character (such as `İ`) become that whole sequence.
+fn fold_all(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// Case-insensitive equality of two characters. Characters whose lower case
-/// is more than one character (such as `İ`) compare by that whole sequence.
-fn same_letter(a: char, b: char) -> bool {
-    a == b || a.to_lowercase().eq(b.to_lowercase())
+/// A line in lower case, with where each of its characters starts in both
+/// the folded and the original text.
+struct Folded<'a> {
+    text: &'a str,
+    folded: String,
+    /// `(folded start, original start)` per character, then both ends;
+    /// empty for ASCII text, whose offsets are the same in both.
+    starts: Vec<(usize, usize)>,
+}
+
+impl<'a> Folded<'a> {
+    fn of(text: &'a str) -> Self {
+        if text.is_ascii() {
+            return Folded {
+                text,
+                folded: text.to_ascii_lowercase(),
+                starts: Vec::new(),
+            };
+        }
+        let mut folded = String::with_capacity(text.len());
+        let mut starts = Vec::with_capacity(text.len() + 1);
+        for (at, ch) in text.char_indices() {
+            starts.push((folded.len(), at));
+            folded.extend(ch.to_lowercase());
+        }
+        starts.push((folded.len(), text.len()));
+        Folded {
+            text,
+            folded,
+            starts,
+        }
+    }
+
+    /// The original byte offset where a folded offset starts a character.
+    fn original(&self, folded_at: usize) -> Option<usize> {
+        if self.starts.is_empty() {
+            return Some(folded_at);
+        }
+        self.starts
+            .binary_search_by_key(&folded_at, |&(f, _)| f)
+            .ok()
+            .map(|i| self.starts[i].1)
+    }
+
+    /// The first match of `needle` (already folded) starting at or after
+    /// original byte `from`, as an original byte range. A match must start
+    /// and end on whole characters of the line.
+    fn find(&self, needle: &str, from: usize) -> Option<Range<usize>> {
+        let mut at = if self.starts.is_empty() {
+            from
+        } else {
+            let i = self.starts.partition_point(|&(_, o)| o < from);
+            self.starts.get(i)?.0
+        };
+        if self.text.len() < from {
+            return None;
+        }
+        while at <= self.folded.len() {
+            let start = at + self.folded.get(at..)?.find(needle)?;
+            let end = start + needle.len();
+            if let (Some(s), Some(e)) = (self.original(start), self.original(end)) {
+                return Some(s..e);
+            }
+            // Inside one character's folded sequence: look past its start.
+            at = start + self.folded[start..].chars().next()?.len_utf8();
+        }
+        None
+    }
 }
 
 /// Which hit is shown after `current` when stepping, wrapping at the ends

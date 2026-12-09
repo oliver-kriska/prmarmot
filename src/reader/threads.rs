@@ -3,7 +3,7 @@
 //! Nothing here gates the code: the review request runs beside it, and a
 //! refused or slow answer leaves the code exactly as it is (R24).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use super::Body;
@@ -69,6 +69,9 @@ pub struct Review {
     /// Each held comment's body, parsed once when it arrives (R32), keyed by
     /// comment ID; bounded by the comments the index holds.
     pub bodies: HashMap<String, Rc<ParsedBody>>,
+    /// Replies requests waiting for the one in flight (N17); each held thread
+    /// at most once, so bounded by the threads held.
+    pub waiting: VecDeque<String>,
 }
 
 /// A comment body as cards draw it: inert blocks, and the first line for a
@@ -132,6 +135,7 @@ impl Default for Review {
             include_resolved: false,
             current: None,
             bodies: HashMap::new(),
+            waiting: VecDeque::new(),
         }
     }
 }
@@ -203,6 +207,32 @@ impl Review {
             .get(&comment.id)
             .cloned()
             .unwrap_or_else(|| Rc::new(ParsedBody::of(comment)))
+    }
+
+    /// Ask for a thread's next replies. With a request in flight (`busy`)
+    /// it waits its turn, shown as loading; returns whether to send now.
+    pub fn ask_replies(&mut self, id: &str, busy: bool) -> bool {
+        if self.thread(id).is_none() || self.waiting.iter().any(|w| w == id) {
+            return false;
+        }
+        self.replies.insert(id.to_owned(), Paging::Loading);
+        if busy {
+            self.waiting.push_back(id.to_owned());
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The next waiting replies request whose thread is still held.
+    pub fn next_waiting(&mut self) -> Option<String> {
+        while let Some(id) = self.waiting.pop_front() {
+            if self.thread(&id).is_some() {
+                return Some(id);
+            }
+            self.replies.remove(&id);
+        }
+        None
     }
 
     pub fn thread(&self, id: &str) -> Option<&Thread> {
@@ -536,6 +566,7 @@ impl super::ReaderView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this._review = None;
                 this.review.add_page(page, first);
+                this.offer_latest_for_threads();
                 this.enter_threads(window, cx);
                 cx.notify();
             });
@@ -566,9 +597,6 @@ impl super::ReaderView {
     }
 
     fn load_replies(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self._replies.is_some() {
-            return;
-        }
         let Some(cursor) = self
             .review
             .thread(id)
@@ -576,9 +604,13 @@ impl super::ReaderView {
         else {
             return;
         };
+        // One request at a time; another card's waits its turn (N17).
+        if !self.review.ask_replies(id, self._replies.is_some()) {
+            cx.notify();
+            return;
+        }
         let provider = self.provider.clone();
         let thread = id.to_owned();
-        self.review.replies.insert(thread.clone(), Paging::Loading);
         self._replies = Some(cx.spawn_in(window, async move |this, cx| {
             let id = thread.clone();
             let page = cx
@@ -589,9 +621,14 @@ impl super::ReaderView {
                     review_threads::fetch_replies(&graphql, &id, &cursor)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this._replies = None;
                 this.review.add_replies(&thread, page);
+                if let Some(next) = this.review.next_waiting() {
+                    // Its slot was marked loading when it was asked for.
+                    this.review.replies.remove(&next);
+                    this.load_replies(&next, window, cx);
+                }
                 cx.notify();
             });
         }));
@@ -1211,6 +1248,35 @@ mod tests {
             head_oid: Some(head.into()),
             partial: false,
         }
+    }
+
+    /// N17: replies are asked for one request at a time; a second card's
+    /// request waits its turn, shown as loading, instead of being dropped.
+    #[test]
+    fn a_second_replies_request_waits_its_turn() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(
+                vec![thread("a", "x.rs", 1, false), thread("b", "x.rs", 2, false)],
+                None,
+                "h",
+            )),
+            true,
+        );
+        assert!(review.ask_replies("a", false), "nothing in flight: send");
+        assert!(!review.ask_replies("b", true), "one in flight: wait");
+        assert_eq!(review.replies.get("b"), Some(&Paging::Loading));
+        // Asking again while waiting queues nothing twice.
+        assert!(!review.ask_replies("b", true));
+        review.add_replies(
+            "a",
+            Ok(ReplyPage {
+                replies: Vec::new(),
+                next: None,
+            }),
+        );
+        assert_eq!(review.next_waiting().as_deref(), Some("b"));
+        assert_eq!(review.next_waiting(), None);
     }
 
     /// N10: a refusal for size offers the browser, never a Try again that

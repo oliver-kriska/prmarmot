@@ -78,14 +78,28 @@ pub struct ManifestFile {
     pub blob: Option<String>,
     /// Hunks only, without file headers; absent for files GitHub held back.
     pub patch: Option<String>,
+    /// The patch was dropped while paging because the pages already held
+    /// [`PAGED_PATCH_HOLD_BYTES`](super::admission::PAGED_PATCH_HOLD_BYTES)
+    /// of patch text (N15).
+    pub held_back: bool,
 }
 
 impl ManifestFile {
     /// The patch as a one-file git diff, so the same parser reads both
     /// sources. Headers come from the manifest's own fields; nothing is
-    /// invented beyond them. `None` without a patch.
+    /// invented beyond them. `None` without a patch, except a rename or
+    /// copy with no lines counted, which GitHub lists without one (N20).
     pub fn to_git_diff(&self) -> Option<String> {
-        let patch = self.patch.as_deref()?;
+        let moved = matches!(self.kind, ChangeKind::Renamed | ChangeKind::Copied)
+            && self.former_path.is_some()
+            && self.additions == 0
+            && self.deletions == 0
+            && !self.held_back;
+        let patch = match self.patch.as_deref() {
+            Some(patch) => patch,
+            None if moved => "",
+            None => return None,
+        };
         let old_path = self.former_path.as_deref().unwrap_or(&self.path);
         let old = |prefix: &str| git_path(prefix, old_path);
         let new = |prefix: &str| git_path(prefix, &self.path);
@@ -187,6 +201,7 @@ mod tests {
             deletions: 1,
             blob: None,
             patch: patch.map(str::to_owned),
+            held_back: false,
         }
     }
 
@@ -249,6 +264,29 @@ mod tests {
         assert!(manifest(ChangeKind::Modified, None, None)
             .to_git_diff()
             .is_none());
+    }
+
+    /// N20: GitHub lists a pure rename or copy with no patch at all; with no
+    /// lines counted it is a metadata-only change, not a missing patch (R23).
+    /// A file with lines but no patch stays without one.
+    #[test]
+    fn a_rename_listed_without_a_patch_is_metadata_only() {
+        for kind in [ChangeKind::Renamed, ChangeKind::Copied] {
+            let mut file = manifest(kind, Some("src/old.rs"), None);
+            file.additions = 0;
+            file.deletions = 0;
+            let scanned = scan(&file.to_git_diff().expect("a header-only diff"));
+            assert_eq!(scanned.len(), 1);
+            assert!(scanned[0].is_metadata_only());
+        }
+        // Lines were changed but GitHub sent none of them.
+        let counted = manifest(ChangeKind::Renamed, Some("src/old.rs"), None);
+        assert_eq!(counted.to_git_diff(), None);
+        // Without a former path there is no rename to show.
+        let mut bare = manifest(ChangeKind::Modified, None, None);
+        bare.additions = 0;
+        bare.deletions = 0;
+        assert_eq!(bare.to_git_diff(), None);
     }
 
     #[test]

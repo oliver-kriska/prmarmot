@@ -127,29 +127,26 @@ fn admit_manifest(
     stopped: Option<Stopped>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Batch, ReaderError> {
-    let texts: Vec<Option<String>> = list.iter().map(ManifestFile::to_git_diff).collect();
-    let mut items = Vec::with_capacity(list.len());
+    // One file's git diff at a time: only admitted and retained text stays
+    // (N15; a second copy of every patch measured 2x the manifest).
     let mut absent = Vec::new();
-    for (file, text) in list.iter().zip(&texts) {
-        match text.as_deref().map(|t| (patch::scan(t), t)) {
-            Some((scanned, text)) if !scanned.is_empty() => {
-                let mut scanned = scanned.into_iter().next().expect("one file");
+    let items = list.iter().filter_map(|file| {
+        let text = file.to_git_diff();
+        let scanned = text.as_deref().map(patch::scan).unwrap_or_default();
+        match (scanned.into_iter().next(), text) {
+            (Some(mut scanned), Some(text)) => {
                 // The manifest's counts are GitHub's own; keep them.
                 scanned.additions = file.additions;
                 scanned.deletions = file.deletions;
-                items.push((scanned, text));
+                Some((scanned, text))
             }
-            _ => absent.push(file),
+            _ => {
+                absent.push(file);
+                None
+            }
         }
-    }
-    let mut batch = admit(
-        items.into_iter(),
-        budget,
-        used,
-        evidence,
-        stopped,
-        cancelled,
-    )?;
+    });
+    let mut batch = admit(items, budget, used, evidence, stopped, cancelled)?;
     // GitHub listed these without a patch: a header that says so (R23).
     for file in absent {
         let entry = FileEntry {
@@ -158,7 +155,12 @@ fn admit_manifest(
             kind: file.kind,
             additions: file.additions,
             deletions: file.deletions,
-            state: FileState::Withheld(admission::Withheld::NoPatch),
+            // Held back while paging: over what this reader holds (N15).
+            state: FileState::Withheld(if file.held_back {
+                admission::Withheld::OverReaderLimit
+            } else {
+                admission::Withheld::NoPatch
+            }),
             metadata_only: false,
             mode_changed: false,
         };
@@ -169,8 +171,8 @@ fn admit_manifest(
     Ok(batch)
 }
 
-fn admit<'a>(
-    items: impl Iterator<Item = (FilePatch, &'a str)>,
+fn admit<S: AsRef<str>>(
+    items: impl Iterator<Item = (FilePatch, S)>,
     budget: &Budget,
     used: &mut Used,
     evidence: Evidence,
@@ -188,6 +190,7 @@ fn admit<'a>(
     // request: never more than the reader's hard total.
     let mut retained = 0usize;
     for (file, text) in items {
+        let text = text.as_ref();
         if cancelled() {
             return Err(ReaderError::Cancelled);
         }
@@ -215,6 +218,9 @@ fn admit<'a>(
                 if retained + text.len() <= budget.max_total_bytes {
                     retained += text.len();
                     batch.deferred.insert(entry.path.clone(), text.to_owned());
+                } else {
+                    // Without its text Load file could not load anything.
+                    entry.state = FileState::Withheld(admission::Withheld::OverReaderLimit);
                 }
             }
             Admission::Withhold(_) => {}
@@ -348,6 +354,7 @@ mod tests {
             deletions: 1,
             blob: None,
             patch: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
+            held_back: false,
         };
         let before = Used {
             bytes: 5_000,
@@ -365,6 +372,86 @@ mod tests {
         assert_eq!(batch.files.len(), 1);
         assert!(charged.lines > 0 && charged.lines < 10, "{charged:?}");
         assert!(charged.bytes < 1_000, "{charged:?}");
+    }
+
+    /// N15: a file whose patch paging held back, and a deferred file whose
+    /// text could not be kept, are over what this reader has left; neither
+    /// offers a Load file that could not load anything.
+    #[test]
+    fn a_file_without_kept_text_offers_no_load() {
+        let file = |path: &str, patch: Option<String>, held_back: bool| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch,
+            held_back,
+        };
+        let mut big = String::from("@@ -1,200 +1,200 @@\n");
+        while big.len() < 4_000 {
+            big.push_str("-old line of text\n+new line of text\n");
+        }
+        let list = vec![
+            file("a.rs", Some(big.clone()), false),
+            file("b.rs", Some(big.clone()), false),
+            file("c.rs", None, true),
+        ];
+        // Room to admit nothing and to keep one deferred file's text.
+        let budget = Budget {
+            auto_total_bytes: 100,
+            max_total_bytes: 6_000,
+            ..Budget::DEFAULT
+        };
+        let mut used = Used::default();
+        let batch =
+            admit_manifest(&list, &budget, &mut used, Evidence::Pinned, None, &|| false).unwrap();
+        let state = |path: &str| {
+            let entry = batch.entries.iter().find(|e| e.path == path).unwrap();
+            (entry.state, entry.loadable())
+        };
+        assert!(state("a.rs").1, "kept: loadable");
+        assert!(batch.deferred.contains_key("a.rs"));
+        let over = FileState::Withheld(admission::Withheld::OverReaderLimit);
+        assert_eq!(state("b.rs"), (over, false), "not kept");
+        assert_eq!(state("c.rs"), (over, false), "held back while paging");
+    }
+
+    /// N15: a paged open converts and admits one file at a time, so the
+    /// peak holds the admitted and retained text, never a second copy of the
+    /// whole manifest. Measured with this thread's own allocations.
+    #[test]
+    fn a_paged_open_never_holds_a_second_copy_of_every_patch() {
+        let mut hunk = String::from("@@ -1,400 +1,400 @@\n");
+        while hunk.len() < 32 * 1024 {
+            hunk.push_str("-old line of text here\n+new line of text here\n");
+        }
+        let list: Vec<ManifestFile> = (0..300)
+            .map(|i| ManifestFile {
+                path: format!("src/f{i:03}.rs"),
+                former_path: None,
+                kind: ChangeKind::Modified,
+                additions: 1,
+                deletions: 1,
+                blob: None,
+                patch: Some(hunk.clone()),
+                held_back: false,
+            })
+            .collect();
+        let budget = Budget {
+            auto_total_bytes: 100 * 1024,
+            max_total_bytes: 100 * 1024,
+            ..Budget::DEFAULT
+        };
+        let start = alloc_probe::reset();
+        let mut used = Used::default();
+        let batch =
+            admit_manifest(&list, &budget, &mut used, Evidence::Pinned, None, &|| false).unwrap();
+        let peak = alloc_probe::peak() - start;
+        assert_eq!(batch.entries.len(), 300);
+        // The patches alone are 9.4 MiB; one copy of them all is the bug.
+        assert!(peak < 3 * 1024 * 1024, "peak {} KiB", peak / 1024);
     }
 
     #[test]
@@ -443,5 +530,54 @@ Binary files a/pic.png and b/pic.png differ
             &|| true,
         );
         assert!(matches!(result, Err(ReaderError::Cancelled)));
+    }
+}
+
+/// Counts this thread's live heap bytes, for tests that bound a peak.
+#[cfg(test)]
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: forwarded unchanged to the system allocator.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            // SAFETY: `ptr` came from `alloc` above with this layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn add(delta: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + delta);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now.get())));
+        });
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// Starts a new peak at the current level and returns that level.
+    pub fn reset() -> usize {
+        let now = NOW.with(Cell::get);
+        PEAK.with(|peak| peak.set(now));
+        now.max(0) as usize
+    }
+
+    pub fn peak() -> usize {
+        PEAK.with(Cell::get).max(0) as usize
     }
 }

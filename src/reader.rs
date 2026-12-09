@@ -302,6 +302,8 @@ impl ReaderView {
             },
         };
         self.notice = self.stopped_notice();
+        // Threads that arrived first may name another head (N18).
+        self.offer_latest_for_threads();
         // A reload from a failed or empty page: threads answered for another
         // head, or refused, are asked for again (N14).
         let reloading = std::mem::take(&mut self.reloading);
@@ -420,6 +422,28 @@ impl ReaderView {
                 action: Some(NoticeAction::LoadLatest),
             }),
             None => None,
+        }
+    }
+
+    /// Threads answered for another head: say the code is not the latest
+    /// and offer it, unless a notice already does (N18).
+    pub(super) fn offer_latest_for_threads(&mut self) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let answered = self.review.answered_head.as_deref();
+        if !threads_name_another_head(&self.review.status, answered, &ready.pull.head_oid) {
+            return;
+        }
+        let offered = self
+            .notice
+            .as_ref()
+            .is_some_and(|n| matches!(n.action, Some(NoticeAction::LoadLatest)));
+        if !offered {
+            self.notice = Some(Notice {
+                text: copy::changed_reading(self.noun, &short_rev(&ready.pull)).into(),
+                action: Some(NoticeAction::LoadLatest),
+            });
         }
     }
 
@@ -866,7 +890,7 @@ impl ReaderView {
             .files()
             .iter()
             .flat_map(|file| file.source_lines().map(|(_, text)| text.as_ref()));
-        let previous = bar.current;
+        let previous = bar.current.and_then(|at| bar.hits.get(at).cloned());
         bar.hits.clear();
         bar.truncated = false;
         bar.current = None;
@@ -887,11 +911,11 @@ impl ReaderView {
                         break;
                     }
                 }
-                // New code keeps the match in view when it still exists.
+                // New code keeps the same match current when it still exists.
                 bar.current = if reveal {
                     None
                 } else {
-                    previous.filter(|&at| at < bar.hits.len())
+                    same_match(previous.as_ref(), &bar.hits)
                 };
             }
             Err(refused) => bar.refused = Some(refused),
@@ -1937,6 +1961,22 @@ fn page_failed_notice(error: &ReaderError) -> Notice {
     }
 }
 
+/// Whether the threads GitHub answered name another head than the code in
+/// view (R8, N18): their places can't be verified until the code is reloaded.
+fn threads_name_another_head(
+    status: &threads::Status,
+    answered: Option<&str>,
+    reading: &str,
+) -> bool {
+    *status == threads::Status::Loaded && answered != Some(reading)
+}
+
+/// Where the previous current match is among the hits counted again: the
+/// same match by its place, or none (N12).
+fn same_match<T: PartialEq>(previous: Option<&T>, hits: &[T]) -> Option<usize> {
+    previous.and_then(|p| hits.iter().position(|hit| hit == p))
+}
+
 /// What one Escape closes (R51: one layer per press, the last to Board).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
@@ -2185,6 +2225,82 @@ mod page_tests {
         let other = page_failed_notice(&ReaderError::Gh(GhError::Timeout("x".into())));
         assert_eq!(&*other.text, copy::NEXT_PAGE_FAILED);
         assert!(matches!(other.action, Some(NoticeAction::TryAgainPage)));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    /// N18: threads answered for another head than the code being read
+    /// offer Load latest, not only "couldn't be verified" on every card.
+    #[test]
+    fn threads_from_another_head_offer_the_latest() {
+        use threads::Status;
+        assert!(threads_name_another_head(
+            &Status::Loaded,
+            Some("new"),
+            "old"
+        ));
+        // Pages from two heads leave no answered head: also not this one.
+        assert!(threads_name_another_head(&Status::Loaded, None, "old"));
+        assert!(!threads_name_another_head(
+            &Status::Loaded,
+            Some("old"),
+            "old"
+        ));
+        assert!(!threads_name_another_head(&Status::Loading, None, "old"));
+    }
+}
+
+#[cfg(test)]
+mod find_keep_tests {
+    use super::*;
+
+    /// N12: after new code arrives the current match is the same match, found
+    /// again by its place, not the one now at its old index.
+    #[test]
+    fn the_current_match_is_found_again_by_its_place() {
+        let before = [("b.rs", 4), ("c.rs", 9)];
+        // A loaded file adds a match ahead of them.
+        let after = [("a.rs", 1), ("b.rs", 4), ("c.rs", 9)];
+        assert_eq!(same_match(Some(&before[1]), &after), Some(2));
+        // Gone: no current match, never a different one.
+        assert_eq!(same_match(Some(&("z.rs", 1)), &after), None);
+        assert_eq!(same_match::<(&str, i32)>(None, &after), None);
+    }
+}
+
+#[cfg(test)]
+mod find_work_tests {
+    use prmarmot_core::reader::find::find;
+    use std::time::{Duration, Instant};
+
+    /// N16: Find's work per keystroke is bounded by the text, not by the text
+    /// times the query. The worst case for a naive scan (2 MiB of one letter,
+    /// a 256-byte query that almost matches everywhere) measured 417 ms in a
+    /// release build before; the bound here is loose for a debug build.
+    #[test]
+    fn a_near_miss_query_costs_linear_work() {
+        let line = "A".repeat(64 * 1024 - 1);
+        let lines: Vec<&str> = std::iter::repeat_n(line.as_str(), 32).collect();
+        let query = format!("{}B", "A".repeat(255));
+        let started = Instant::now();
+        let found = find(lines.iter().copied(), &query, 1_000).unwrap();
+        assert!(found.hits.is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // Non-ASCII text takes the same linear path.
+        let wide = "\u{e1}".repeat(16 * 1024);
+        let lines: Vec<&str> = std::iter::repeat_n(wide.as_str(), 32).collect();
+        let query = format!("{}b", "\u{c1}".repeat(120));
+        let started = Instant::now();
+        assert!(find(lines.iter().copied(), &query, 1_000)
+            .unwrap()
+            .hits
+            .is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }
 

@@ -32,6 +32,10 @@ pub const MAX_REVIEW_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// GitHub stores at most 65,536 characters per comment body.
 pub const MAX_COMMENT_BYTES: usize = 256 * 1024;
 pub const MAX_REVIEW_BYTES: usize = 8 * 1024 * 1024;
+/// Patch text a paged open holds in all before admission: what admission
+/// could ever keep, admitted plus retained (each at most `MAX_TOTAL_BYTES`).
+/// A proposal for Oliver (N15).
+pub const PAGED_PATCH_HOLD_BYTES: usize = 2 * MAX_TOTAL_BYTES;
 
 /// The ceilings one reader applies. [`Budget::DEFAULT`] is the constants
 /// above; a measurement build may substitute its own.
