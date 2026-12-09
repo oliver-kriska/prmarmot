@@ -48,6 +48,9 @@ pub enum Paging {
     Failed,
     /// Refused for size: asking again would be refused again (N10).
     Refused,
+    /// This sign-in may not read it: asking again would be denied again
+    /// (P14).
+    Denied,
 }
 
 /// Everything the reader knows about its pull request's review threads.
@@ -110,7 +113,9 @@ impl ParsedBody {
 
 /// How a later page or replies request failed: retried, or not (N10).
 fn paging_failure(error: &ReaderError) -> Paging {
-    if copy::retry_helps(error) {
+    if copy::review_failure(error).1 {
+        Paging::Denied
+    } else if copy::retry_helps(error) {
         Paging::Failed
     } else {
         Paging::Refused
@@ -977,6 +982,7 @@ impl super::ReaderView {
                 Some(Paging::Failed) => (copy::THREADS_FAILED, true),
                 // Refused for size: say so; the list keeps what it has.
                 Some(Paging::Refused) => (copy::THREADS_FAILED, false),
+                Some(Paging::Denied) => (copy::THREADS_DENIED, false),
                 None => ("Load more threads", true),
             });
         v_flex()
@@ -1133,6 +1139,7 @@ pub(super) fn render_card(
             Some(Paging::Loading) => (copy::LOADING_REPLIES, false),
             Some(Paging::Failed) => ("Try again", true),
             Some(Paging::Refused) => (copy::REPLIES_FAILED, false),
+            Some(Paging::Denied) => (copy::THREADS_DENIED, false),
             None => ("Load more replies", true),
         };
         Button::new(SharedString::from(format!("thread-more-{id}")))
@@ -1376,6 +1383,27 @@ mod tests {
         );
         assert_eq!(review.next_waiting().as_deref(), Some("b"));
         assert_eq!(review.next_waiting(), None);
+    }
+
+    /// P14: a denial on a later page or on replies says so and offers no
+    /// Try again that would be denied again.
+    #[test]
+    fn a_denied_later_page_or_reply_says_so_without_a_retry() {
+        let denied = || {
+            ReaderError::Gh(GhError::Http {
+                status: 403,
+                message: "Forbidden".into(),
+            })
+        };
+        let mut later = Review::default();
+        later.add_page(
+            Ok(page(vec![thread("t1", "a.rs", 1, false)], Some("c"), "h")),
+            true,
+        );
+        later.add_page(Err(denied()), false);
+        assert_eq!(later.more, Some(Paging::Denied));
+        later.add_replies("t1", Err(denied()));
+        assert_eq!(later.replies.get("t1"), Some(&Paging::Denied));
     }
 
     /// N10: a refusal for size offers the browser, never a Try again that

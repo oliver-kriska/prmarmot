@@ -109,6 +109,27 @@ fn invalid(what: &str) -> ReaderError {
 /// With no data where it should be, GitHub's own `errors` say why (a
 /// denial, a missing object); only an answer without them is a bad shape.
 fn missing(body: &Value, what: &str) -> ReaderError {
+    // GitHub's FORBIDDEN is a denial whatever its words (an organization's
+    // OAuth App restrictions, SAML): read like an HTTP 403 (P14).
+    let forbidden = body
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| {
+            errors
+                .iter()
+                .find(|e| e.get("type").and_then(Value::as_str) == Some("FORBIDDEN"))
+        });
+    if let Some(error) = forbidden {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Forbidden")
+            .to_owned();
+        return ReaderError::Gh(GhError::Http {
+            status: 403,
+            message,
+        });
+    }
     match super::query::check_graphql_errors(body) {
         Err(error) => ReaderError::Gh(error),
         Ok(()) => invalid(what),
@@ -279,6 +300,22 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
 
+    /// P14: GitHub's FORBIDDEN is a denial whatever its words, so the
+    /// reader says the sign-in can't read threads, not Try again.
+    #[test]
+    fn a_forbidden_error_is_a_denial_whatever_its_words() {
+        let body = json!({
+            "data": {"repository": null, "node": null},
+            "errors": [{
+                "type": "FORBIDDEN",
+                "message": "Although you appear to have the correct authorization credentials, the `acme` organization has enabled OAuth App access restrictions."
+            }]
+        });
+        let denied = |error: ReaderError| crate::reader::copy::review_failure(&error).1;
+        assert!(denied(parse_threads(&body).unwrap_err()));
+        assert!(denied(parse_replies(&body).unwrap_err()));
+    }
+
     type Call = (String, Vec<(String, String)>);
 
     fn page() -> Value {
@@ -362,13 +399,11 @@ mod tests {
             let error = parse_threads(&denied).unwrap_err();
             assert_eq!(review_failure(&error), (THREADS_DENIED, true), "{message}");
         }
-        // Replies read the same way.
+        // Replies read the same way: a denial (P14).
         let gone = json!({"data":{"node":null},"errors":[{"type":"FORBIDDEN",
             "message":"Resource not accessible by personal access token"}]});
-        assert!(matches!(
-            parse_replies(&gone),
-            Err(ReaderError::Gh(GhError::GraphqlErrors(_)))
-        ));
+        let error = parse_replies(&gone).unwrap_err();
+        assert_eq!(review_failure(&error), (THREADS_DENIED, true));
     }
 
     /// N8: errors beside data, or a node GitHub could not give, make the page
