@@ -238,7 +238,7 @@ impl ReaderView {
             MoreItem::FindFile => self.open_filter(window, cx),
             MoreItem::FindInChanges => self.open_find(window, cx),
             MoreItem::PreviousChange | MoreItem::NextChange => {
-                self.step_change(item == MoreItem::NextChange, cx)
+                self.step_change(item == MoreItem::NextChange, window, cx)
             }
             MoreItem::PreviousFile | MoreItem::NextFile => {
                 self.step_file(item == MoreItem::NextFile, window, cx)

@@ -211,6 +211,11 @@ pub struct Defaults {
 }
 
 pub struct ReaderView {
+    /// A change step whose landing is not laid out yet: its number, its
+    /// direction and where the top was before it (R16). Settled two frames
+    /// on, when the kit reports the new top line.
+    change_step: Option<(u64, bool, Option<StepPlace>)>,
+    change_steps: u64,
     /// Syntax colouring (Settings, on by default); turning it off swaps in
     /// an empty highlighter, so nothing is parsed for it.
     syntax: bool,
@@ -448,6 +453,40 @@ impl ReaderView {
         }
     }
 
+    /// `]` or `[`, as the key does; the notice it left, and the top line
+    /// read straight after the step, before any frame.
+    pub(crate) fn shots_step_change(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, usize)> {
+        self.step_change(forward, window, cx);
+        self.shots_top_line(cx)
+    }
+
+    /// What the step's next-frame callback does once its landing is laid
+    /// out (the harness draws by hand and runs no frame callbacks); the
+    /// notice left.
+    pub(crate) fn shots_settle_change_step(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if let Some((step, _, _)) = self.change_step {
+            self.settle_change_step(step, cx);
+        }
+        self.notice.as_ref().map(|n| n.text.to_string())
+    }
+
+    /// The code's top line on the new side, as drawn.
+    pub(crate) fn shots_top_line(&self, cx: &App) -> Option<(String, usize)> {
+        match &self.body {
+            Body::Ready(ready) => ready
+                .state
+                .read(cx)
+                .top_visible_line(DiffSide::Modified)
+                .map(|p| (p.path().to_string(), p.line())),
+            _ => None,
+        }
+    }
+
     /// A header's Show for these hidden threads, as clicking it does.
     pub(crate) fn shots_show_hidden(
         &mut self,
@@ -556,6 +595,8 @@ impl ReaderView {
             rail_seen: None,
             picker_open: false,
             find: None,
+            change_step: None,
+            change_steps: 0,
             notice: None,
             focus_after: None,
             marker_focus: cx.focus_handle(),
@@ -1934,21 +1975,31 @@ impl ReaderView {
         }
     }
 
-    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+    /// The code's top line as the stream's file and line, on the new side
+    /// or else the old one.
+    fn step_place(&self, cx: &App) -> Option<StepPlace> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let state = ready.state.read(cx);
+        state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original))
+            .map(|p| (ready.index.get(p.path()).copied(), p.line()))
+    }
+
+    fn step_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.moved_to_code(cx);
         let Body::Ready(ready) = &self.body else {
             return;
         };
         let state = ready.state.clone();
-        let index = ready.index.clone();
-        let place = |cx: &App| {
-            let state = state.read(cx);
-            state
-                .top_visible_line(DiffSide::Modified)
-                .or_else(|| state.top_visible_line(DiffSide::Original))
-                .map(|p| (index.get(p.path()).copied(), p.line()))
+        // A step pressed before the last one landed starts where that
+        // one started.
+        let before = match self.change_step {
+            Some((_, _, before)) => before,
+            None => self.step_place(cx),
         };
-        let before = place(cx);
         state.update(cx, |state, cx| {
             if forward {
                 state.next_change(cx)
@@ -1956,20 +2007,46 @@ impl ReaderView {
                 state.previous_change(cx)
             }
         });
-        let after = place(cx);
-        // The widget wraps forward silently and stops going back: say so.
-        self.notice = match (before, after) {
-            (Some(b), Some(a)) if forward && a < b => Some(Notice {
-                text: copy::FIRST_CHANGE.into(),
-                action: None,
-            }),
-            (Some(b), Some(a)) if !forward && a == b => Some(Notice {
-                text: copy::FIRST_CHANGE.into(),
-                action: None,
-            }),
-            _ => self.stopped_notice(),
-        };
+        // The kit scrolls the list, but reads the top line from the rows
+        // it laid out last frame until it lays them out again: straight
+        // after the step it names the line above the target, which can
+        // equal where the step began. Decide once the frame that draws the
+        // landing has been laid out (the callbacks run before a frame's
+        // draw, so the second sees the first's layout).
+        self.change_steps += 1;
+        let step = self.change_steps;
+        self.change_step = Some((step, forward, before));
+        self.notice = self.stopped_notice();
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| this.settle_change_step(step, cx));
+                }
+            });
+        });
         cx.notify();
+    }
+
+    /// Says where a change step landed (R16), once it is laid out: the kit
+    /// wraps both ways without a word (gpui-component 0.13 `move_change`,
+    /// `.or(groups.first())` and `.or(groups.last())`).
+    fn settle_change_step(&mut self, step: u64, cx: &mut Context<Self>) {
+        let Some((pending, forward, before)) = self.change_step else {
+            return;
+        };
+        if pending != step {
+            return;
+        }
+        self.change_step = None;
+        let after = self.step_place(cx);
+        if let Some(text) = change_step_notice(forward, before, after) {
+            self.notice = Some(Notice {
+                text: text.into(),
+                action: None,
+            });
+            cx.notify();
+        }
     }
 
     fn load_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2578,11 +2655,11 @@ impl ReaderView {
         }
         let handled = match keystroke.key.as_str() {
             "[" => {
-                self.step_change(false, cx);
+                self.step_change(false, window, cx);
                 true
             }
             "]" => {
-                self.step_change(true, cx);
+                self.step_change(true, window, cx);
                 true
             }
             "," => {
@@ -3533,6 +3610,31 @@ fn fill_top(ready: &Ready, cx: &App) -> Option<line_fills::Top> {
         old: old.or(new).unwrap_or(0),
         new: new.or(old).unwrap_or(0),
     })
+}
+
+/// Where a change step is read: the file's place in the stream, then its
+/// top line.
+type StepPlace = (Option<usize>, usize);
+
+/// What a change step says (R16): a step forward that went up wrapped to
+/// the first change; a step back that went down wrapped to the last; a
+/// step that did not move had no other change to go to. A step in its own
+/// direction says nothing.
+fn change_step_notice(
+    forward: bool,
+    before: Option<StepPlace>,
+    after: Option<StepPlace>,
+) -> Option<&'static str> {
+    let (before, after) = (before?, after?);
+    if after == before {
+        Some(copy::NO_OTHER_CHANGE)
+    } else if forward && after < before {
+        Some(copy::FIRST_CHANGE)
+    } else if !forward && after > before {
+        Some(copy::LAST_CHANGE)
+    } else {
+        None
+    }
 }
 
 /// Whether a frame draws the Files list (in the rail or the picker), the
@@ -4646,5 +4748,38 @@ mod rail_hover_tests {
         assert!(files_list_drawn(true, false, false, true, Nav::Files));
         // Loading or failed: nothing drawn.
         assert!(!files_list_drawn(false, false, true, true, Nav::Files));
+    }
+}
+
+#[cfg(test)]
+mod change_step_tests {
+    use super::*;
+
+    /// R16 (hub 1296): both wraps are named, the backward one included,
+    /// and a step that cannot move says so; an ordinary step is silent.
+    #[test]
+    fn a_change_step_names_a_wrap_either_way() {
+        let at = |file, line| Some((Some(file), line));
+        assert_eq!(change_step_notice(true, at(3, 40), at(3, 90)), None);
+        assert_eq!(change_step_notice(true, at(3, 40), at(5, 2)), None);
+        assert_eq!(
+            change_step_notice(true, at(9, 400), at(0, 12)),
+            Some(copy::FIRST_CHANGE)
+        );
+        assert_eq!(change_step_notice(false, at(3, 90), at(3, 40)), None);
+        assert_eq!(
+            change_step_notice(false, at(0, 12), at(9, 400)),
+            Some(copy::LAST_CHANGE)
+        );
+        // One change, or none: the kit does not move.
+        for forward in [true, false] {
+            assert_eq!(
+                change_step_notice(forward, at(2, 7), at(2, 7)),
+                Some(copy::NO_OTHER_CHANGE)
+            );
+        }
+        // Nothing to compare: the paging notice stands.
+        assert_eq!(change_step_notice(true, None, at(0, 1)), None);
+        assert_eq!(change_step_notice(false, at(0, 1), None), None);
     }
 }
