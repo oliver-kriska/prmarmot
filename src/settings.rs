@@ -31,7 +31,7 @@ use std::rc::Rc;
 /// its own (hub 1203 C): the fixed rows, then one per board section.
 const MAX_FOLLOW_ROWS: usize = 48;
 /// Where the Section order rows start among them, after the fixed rows.
-const FOLLOW_SECTION_ROWS: usize = 24;
+const FOLLOW_SECTION_ROWS: usize = 26;
 
 /// The fixed rows Tab can land in, each its own focus handle (S10: named,
 /// not numbered, so no two rows share one and none is left unused).
@@ -49,6 +49,7 @@ enum Row {
     ReaderResolved,
     ReaderComments,
     ReaderColors,
+    DiffSchemesFolder,
     SectionOrderReset,
     Notifications,
     NotificationSound,
@@ -308,6 +309,10 @@ pub struct SettingsView {
     /// every theme in the themes folder by name.
     color_choices: Vec<ColorChoice>,
     colors_select: Entity<SelectState<SearchableVec<String>>>,
+    /// The Diff colours picker's choices in its order: Use app colours and
+    /// the built-in schemes, then every file in the diffs folder.
+    diff_choices: Vec<(String, ReaderColors)>,
+    diff_select: Entity<SelectState<SearchableVec<String>>>,
     /// The theme folder's listing when Settings opened: its problems and
     /// the chosen theme's contrast warning.
     look: Rc<crate::skin::Look>,
@@ -395,8 +400,23 @@ impl SettingsView {
         .detach();
         let section_order = prmarmot_local::config::section_order(&file);
         let details_position = prmarmot_local::config::details_position(&file);
-        let reader = ReaderSection::from_file(&file);
+        let mut reader = ReaderSection::from_file(&file);
         let look = Rc::new(crate::skin::Look::from_file(&file));
+        // A user scheme that is not in the folder draws as app colours, and
+        // the picker says so; the file keeps its value until a choice.
+        reader.colors = look.code.clone();
+        let diff_choices = diff_choices(&look);
+        let diff_select = {
+            let labels: Vec<String> = diff_choices
+                .iter()
+                .map(|(label, _)| label.clone())
+                .collect();
+            let selected = diff_choices
+                .iter()
+                .position(|(_, colors)| *colors == reader.colors)
+                .map(IndexPath::new);
+            cx.new(|cx| SelectState::new(SearchableVec::new(labels), selected, window, cx))
+        };
         let colors = look.colors.clone();
         let skin = look.skin;
         let color_choices = color_choices(&look);
@@ -455,6 +475,8 @@ impl SettingsView {
             saved_skin: skin,
             color_choices,
             colors_select,
+            diff_choices,
+            diff_select,
             look,
             previewing: false,
             can_preview: true,
@@ -485,6 +507,22 @@ impl SettingsView {
                 };
                 if let Some(choice) = this.color_choices.iter().find(|c| c.label == *label) {
                     this.colors = choice.colors.clone();
+                    cx.emit(SettingsEvent::LookChanged);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &this.diff_select,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<String>>, _, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else {
+                    return;
+                };
+                if let Some((_, colors)) = this.diff_choices.iter().find(|(l, _)| l == label) {
+                    this.reader.colors = colors.clone();
+                    // Previewed on whatever is open; Cancel restores it.
                     cx.emit(SettingsEvent::LookChanged);
                     cx.notify();
                 }
@@ -593,6 +631,7 @@ impl SettingsView {
         let mut look = (*self.look).clone();
         look.colors = self.colors.clone();
         look.skin = self.skin;
+        look.code = self.reader.colors.clone();
         (look, self.theme)
     }
 
@@ -1603,45 +1642,252 @@ impl SettingsView {
             .child(
                 self.follow(
                     Row::ReaderColors,
-                    h_flex().justify_between().child("Code colours").child(
-                        ButtonGroup::new("settings-reader-colors")
-                            .small()
-                            .compact()
-                            .children(ReaderColors::BUILT_IN.into_iter().enumerate().map(
-                                |(ix, colors)| {
-                                    segment(
-                                        Button::new(("settings-reader-colors", ix))
-                                            .label(code_colors_label(&colors)),
-                                        reader.colors == colors,
-                                        cx,
-                                    )
-                                },
-                            ))
-                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                                if let Some(&ix) = selected.first() {
-                                    this.reader.colors = ReaderColors::BUILT_IN[ix].clone();
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child("Diff colours")
+                        .child(
+                            div().w(px(220.)).child(
+                                Select::new(&self.diff_select)
+                                    .small()
+                                    .accessibility_label("Diff colours"),
+                            ),
+                        ),
                 ),
             )
-            .child(caption(
-                "Review is a palette for code in the reader only, in light and dark. \
-                 The board and your colour set stay as they are."
-                    .into(),
-            ));
+            .child(self.diff_preview(cx))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_end()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(caption(diff_colors_caption(&reader.colors).into())),
+                    )
+                    .child(
+                        self.follow(
+                            Row::DiffSchemesFolder,
+                            Button::new("show-diff-schemes-folder")
+                                .xsmall()
+                                .ghost()
+                                .flex_shrink_0()
+                                .label("Open schemes folder")
+                                .tooltip(
+                                    home_relative(&prmarmot_local::diff_schemes::schemes_dir()),
+                                )
+                                .on_click(|_, _, cx| {
+                                    let dir = prmarmot_local::diff_schemes::schemes_dir();
+                                    // Asked for by name: an empty folder to
+                                    // drop a file into, not a Finder error.
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    crate::open::open_folder(cx, &dir);
+                                }),
+                        ),
+                    ),
+            )
+            .children(self.diff_warnings(cx).into_iter().map(|warning| {
+                div()
+                    .text_size(type_size::CAPTION)
+                    .text_color(cx.theme().warning)
+                    .child(warning)
+            }));
         self.anchored(READING_SECTION, section)
     }
 }
 
-/// A code colours choice as Settings names it.
+#[cfg(all(test, feature = "shots"))]
+impl SettingsView {
+    /// Choose a Diff colours entry by its label, as its Select's Confirm
+    /// does (the reader's colours on the draft, the picker showing it).
+    pub(crate) fn shots_pick_diff(
+        &mut self,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = self
+            .diff_choices
+            .iter()
+            .position(|(each, _)| each == label)
+            .unwrap_or_else(|| panic!("no Diff colours choice {label:?}"));
+        self.reader.colors = self.diff_choices[ix].1.clone();
+        self.diff_select.update(cx, |select, cx| {
+            select.set_selected_index(Some(IndexPath::new(ix)), window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Opens at Reading changes, as More > Reading settings does.
+    pub(crate) fn shots_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_reading(window, cx);
+    }
+
+    /// Scroll the form back up by `points` from where it is.
+    pub(crate) fn shots_scroll_up(&mut self, points: f32, cx: &mut Context<Self>) {
+        let offset = self.scroll.offset();
+        self.scroll
+            .set_offset(gpui::point(offset.x, (offset.y + px(points)).min(px(0.))));
+        cx.notify();
+    }
+
+    /// The draft's diff colours.
+    pub(crate) fn shots_diff(&self) -> &ReaderColors {
+        &self.reader.colors
+    }
+}
+
+/// A built-in diff colours choice as Settings names it.
 fn code_colors_label(colors: &ReaderColors) -> &'static str {
     match colors {
         ReaderColors::App => "Use app colours",
         scheme => scheme
             .built_in()
             .map_or("Use app colours", |scheme| scheme.name),
+    }
+}
+
+/// The Diff colours picker: Use app colours and the built-ins, then every
+/// scheme in the diffs folder by its label (`Sea glass · light only`).
+fn diff_choices(look: &crate::skin::Look) -> Vec<(String, ReaderColors)> {
+    let mut choices: Vec<(String, ReaderColors)> = ReaderColors::BUILT_IN
+        .iter()
+        .map(|colors| (code_colors_label(colors).to_owned(), colors.clone()))
+        .collect();
+    for scheme in &look.diff_schemes.schemes {
+        let label = scheme.label();
+        // One choice per label: the picker's Confirm finds a label's first.
+        if choices
+            .iter()
+            .any(|(each, _)| each.eq_ignore_ascii_case(&label))
+        {
+            continue;
+        }
+        choices.push((label, ReaderColors::User(scheme.stem.clone())));
+    }
+    choices
+}
+
+/// The caption under Diff colours. Blue/orange is described by what it
+/// draws, with no claim about who it suits (hub 1229 #3).
+fn diff_colors_caption(colors: &ReaderColors) -> String {
+    let what = match colors {
+        ReaderColors::BlueOrange => "Blue/orange: blue additions, orange deletions. ",
+        _ => "",
+    };
+    format!(
+        "{what}For changed code in the reader only, in light and dark; \
+         the board and your colour set stay as they are. A scheme file saved \
+         in the schemes folder is listed here by its name."
+    )
+}
+
+impl SettingsView {
+    /// A one-sided scheme's other appearance, and what the diffs folder
+    /// could not provide. Three lines at most.
+    fn diff_warnings(&self, cx: &Context<Self>) -> Vec<String> {
+        let dark = cx.theme().mode.is_dark();
+        let mut warnings: Vec<String> = match &self.reader.colors {
+            ReaderColors::User(stem) => self
+                .look
+                .diff_schemes
+                .find(stem)
+                .and_then(|scheme| scheme.missing_variant(dark))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        warnings.extend(self.look.diff_schemes.problems.iter().cloned());
+        warnings.truncate(3);
+        warnings
+    }
+
+    /// One replaced line as the chosen colours draw it, on the colour set
+    /// on screen: the removed row, the added row, the changed word in each.
+    fn diff_preview(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let mut look = (*self.look).clone();
+        look.code = self.reader.colors.clone();
+        let scheme = look.diff_scheme(theme.mode.is_dark());
+        let code_look = crate::design::code_look(theme);
+        // [row, word fill, word ink] per side, as the reader draws them.
+        let sides = match crate::code_colors::line_fills(scheme.as_ref(), code_look) {
+            Some(drawn) => {
+                let chosen = scheme.as_ref().and_then(|scheme| scheme.word_ink);
+                let side = |row: u32, word: u32| {
+                    [
+                        crate::design::opaque(row),
+                        crate::design::opaque(word),
+                        crate::design::opaque(crate::code_colors::word_ink(
+                            code_look[1],
+                            chosen,
+                            word,
+                        )),
+                    ]
+                };
+                [
+                    side(drawn.removed, drawn.removed_word),
+                    side(drawn.added, drawn.added_word),
+                ]
+            }
+            None => {
+                let side = |status: gpui::Hsla| {
+                    let (word, ink) =
+                        crate::design::word_fill(theme.background, theme.foreground, status);
+                    [status.opacity(0.12), word, ink]
+                };
+                [side(theme.danger), side(theme.success)]
+            }
+        };
+        let syntax = &theme.highlight_theme.style.syntax;
+        let ink = |style: Option<gpui_component::highlighter::ThemeStyle>| {
+            style
+                .and_then(|style| gpui::HighlightStyle::from(style).color)
+                .unwrap_or(theme.foreground)
+        };
+        let (property, string) = (ink(syntax.property), ink(syntax.string));
+        let line = |number: &'static str,
+                    sign: &'static str,
+                    sign_ink: gpui::Hsla,
+                    digit: &'static str,
+                    [row, word, word_ink]: [gpui::Hsla; 3]| {
+            h_flex()
+                .bg(row)
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(24.))
+                        .text_color(theme.muted_foreground)
+                        .child(number),
+                )
+                .child(div().text_color(sign_ink).child(sign))
+                .child(
+                    h_flex()
+                        .child(div().text_color(property).child("version"))
+                        .child(div().text_color(theme.foreground).child(" = "))
+                        .child(div().text_color(string).child("\"0.28."))
+                        .child(div().bg(word).text_color(word_ink).child(digit))
+                        .child(div().text_color(string).child("\"")),
+                )
+        };
+        v_flex()
+            .id("diff-colours-preview")
+            .role(gpui::accesskit::Role::Image)
+            .aria_label("Preview of one replaced line in these diff colours")
+            .w_full()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(type_size::CAPTION)
+            .child(line("126", "-", theme.danger, "5", sides[0]))
+            .child(line("126", "+", theme.success, "6", sides[1]))
+            .into_any_element()
     }
 }
 

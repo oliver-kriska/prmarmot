@@ -543,3 +543,80 @@ fn user_scheme() {
         assert!(reader(scene, &fixture).exists());
     }
 }
+
+/// Hub 1223: Settings > Reading changes > Diff colours with a user scheme
+/// in the folder, each choice's preview. The picker lists the built-ins,
+/// then the file by its label; the preview follows the choice.
+#[test]
+fn diff_colours_picker() {
+    for (theme, label, name) in [
+        ("light", "Use app colours", "settings-diff-app-light"),
+        ("light", "Review", "settings-diff-review-light"),
+        ("light", "Blue/orange", "settings-diff-blue-orange-light"),
+        (
+            "light",
+            "Sea glass · light only",
+            "settings-diff-sea-glass-light",
+        ),
+        (
+            "dark",
+            "Sea glass · light only",
+            "settings-diff-sea-glass-dark",
+        ),
+    ] {
+        let home = isolate(&demo_config(theme));
+        let diffs = home.join("prmarmot/themes/diffs");
+        std::fs::create_dir_all(&diffs).expect("diffs dir");
+        std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
+        let (file, _) = crate::config::ConfigWarnings::load();
+        let look = crate::skin::Look::from_file(&file);
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(look);
+        });
+        let mut view = None;
+        let window = cx
+            .open_window(size(px(720.), px(900.)), |window, cx| {
+                crate::theme::ThemePref::resolve(Some(theme)).apply(window, cx);
+                let settings = cx.new(|cx| {
+                    crate::settings::SettingsView::new(
+                        None,
+                        crate::theme::ThemePref::resolve(Some(theme)),
+                        window,
+                        cx,
+                    )
+                });
+                view = Some(settings.clone());
+                cx.new(|cx| gpui_component::Root::new(settings, window, cx))
+            })
+            .expect("headless window");
+        let view = view.expect("settings");
+        let any: gpui::AnyWindowHandle = window.into();
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |settings, cx| {
+                settings.shots_pick_diff(label, window, cx);
+                settings.shots_reading(window, cx);
+            });
+        })
+        .expect("pick");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+        // The jump lands past the row; draw once, then back up to it.
+        let _ = shoot(&mut cx, any, &format!("{name}-jump"));
+        cx.update(|cx| view.update(cx, |settings, cx| settings.shots_scroll_up(140., cx)));
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+        let chosen = cx.update(|cx| view.read(cx).shots_diff().key());
+        let expected = if label.starts_with("Sea glass") {
+            "user:sea-glass"
+        } else {
+            match label {
+                "Review" => "review",
+                "Blue/orange" => "blue-orange",
+                _ => "app",
+            }
+        };
+        assert_eq!(chosen, expected);
+        assert!(shoot(&mut cx, any, name).exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
