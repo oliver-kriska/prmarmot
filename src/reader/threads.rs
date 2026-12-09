@@ -159,6 +159,9 @@ impl Review {
                 }
                 // A page GitHub answered only in part never completes the
                 // list (N8).
+                if page.partial {
+                    self.index.note_partial();
+                }
                 let last = page.next.is_none() && !page.partial;
                 self.index.add_page(page.threads, last);
                 self.parse_bodies();
@@ -182,6 +185,9 @@ impl Review {
     pub fn add_replies(&mut self, thread_id: &str, page: Result<ReplyPage, ReaderError>) {
         match page {
             Ok(page) => {
+                if page.partial {
+                    self.index.note_partial_replies(thread_id);
+                }
                 self.index.add_replies(thread_id, page.replies, page.next);
                 self.parse_bodies();
                 self.replies.remove(thread_id);
@@ -1353,6 +1359,7 @@ mod tests {
             Ok(ReplyPage {
                 replies: Vec::new(),
                 next: None,
+                partial: false,
             }),
         );
         assert_eq!(review.next_waiting().as_deref(), Some("b"));

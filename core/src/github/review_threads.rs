@@ -61,6 +61,9 @@ pub struct ThreadPage {
 pub struct ReplyPage {
     pub replies: Vec<Comment>,
     pub next: Option<String>,
+    /// GitHub left a reply out (errors beside data, or a null node): the
+    /// conversation must not read as whole (P6).
+    pub partial: bool,
 }
 
 /// Fetch one page of threads; `after` is the previous page's cursor.
@@ -152,6 +155,7 @@ pub fn parse_replies(body: &Value) -> Result<ReplyPage, ReaderError> {
     Ok(ReplyPage {
         replies: nodes.iter().filter_map(comment).collect(),
         next: next_cursor(comments),
+        partial: has_errors(body) || nodes.iter().any(Value::is_null),
     })
 }
 
@@ -512,6 +516,13 @@ mod tests {
         }}}});
         let page = parse_replies(&body).unwrap();
         assert_eq!(page.next, None);
+        assert!(!page.partial);
+        // A null node or errors beside data: GitHub left a reply out (P6).
+        let gap = json!({"data": {"node": {"comments": {
+            "pageInfo": {"hasNextPage": false, "endCursor": "C3"},
+            "nodes": [null, {"id": "PRRC_3", "author": {"login": "mae"}, "createdAt": "2026-12-08T12:00:00Z", "body": "OK"}]
+        }}}});
+        assert!(parse_replies(&gap).unwrap().partial);
         let ids: Vec<_> = page.replies.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["PRRC_2", "PRRC_3"]);
         let empty = |_: &str, _: &[(&str, &str)]| Ok(Some(json!({})));

@@ -98,6 +98,12 @@ pub struct ReviewIndex {
     pub complete: bool,
     /// A count or byte bound stopped further pages.
     pub capped: bool,
+    /// A thread page GitHub answered only in part: the list is never
+    /// complete after it (P6).
+    saw_partial: bool,
+    /// Conversations with a reply page GitHub answered only in part; at
+    /// most one per held thread.
+    partial_replies: HashSet<String>,
 }
 
 impl ReviewIndex {
@@ -136,7 +142,7 @@ impl ReviewIndex {
         if !last_page && self.threads.len() >= MAX_THREADS_PER_READER {
             self.capped = true;
         }
-        self.complete = last_page && !self.capped;
+        self.complete = last_page && !self.capped && !self.saw_partial;
     }
 
     /// Room for `n` more comments in this reader.
@@ -189,8 +195,23 @@ impl ReviewIndex {
         if reader_bound {
             self.capped = true;
         }
-        thread.replies_complete = next.is_none() && !refused;
+        thread.replies_complete =
+            next.is_none() && !refused && !self.partial_replies.contains(thread_id);
         thread.replies_cursor = if refused { None } else { next };
+    }
+
+    /// The thread page about to be added was answered only in part.
+    pub fn note_partial(&mut self) {
+        self.saw_partial = true;
+        self.complete = false;
+    }
+
+    /// A reply page of `thread_id` was answered only in part.
+    pub fn note_partial_replies(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            thread.replies_complete = false;
+            self.partial_replies.insert(thread.id.clone());
+        }
     }
 
     /// Whether More threads may be offered: GitHub has more and there is room.
@@ -690,6 +711,28 @@ mod tests {
         assert!(index.capped);
         assert_eq!(index.threads()[0].replies_cursor, None);
         assert!(index.bytes() <= MAX_REVIEW_BYTES);
+    }
+
+    /// P6: a page GitHub answered only in part keeps the list and the
+    /// conversation incomplete, even when a later page is clean and last.
+    #[test]
+    fn a_partial_page_is_never_followed_by_complete() {
+        let mut index = ReviewIndex::default();
+        index.note_partial();
+        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], false);
+        index.add_page(vec![thread("b", "x.rs", 2, Side::New)], true);
+        assert!(!index.complete);
+
+        let mut index = ReviewIndex::default();
+        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], true);
+        index.note_partial_replies("a");
+        index.add_replies(
+            "a",
+            vec![comment("r1", Some("kai"), Some(t(11)))],
+            Some("c1".into()),
+        );
+        index.add_replies("a", vec![comment("r2", Some("kai"), Some(t(12)))], None);
+        assert!(!index.threads()[0].replies_complete);
     }
 
     #[test]
