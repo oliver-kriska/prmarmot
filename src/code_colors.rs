@@ -488,6 +488,39 @@ mod tests {
         }
     }
 
+    /// Hub 1332 (Amp): the current row's tint is back under its stroke.
+    /// On that tinted row, as drawn, the stroke, the file's name and its
+    /// change letter read in every built-in colour set, skin and
+    /// appearance; printed for the report.
+    #[test]
+    fn the_current_row_reads_on_its_tint() {
+        use crate::design::hex;
+        use prmarmot_local::config::Skin;
+        for (name, set) in BUILT_IN {
+            for dark in [false, true] {
+                for skin in [Skin::Classic, Skin::Glacier] {
+                    let t = painted(set, dark, skin);
+                    let rows = rail_rows(&t);
+                    let tint = rows[2];
+                    let stroke = contrast_ratio(current_stroke(&t), tint);
+                    let file = contrast_ratio(hex(t.foreground), tint);
+                    let folder = contrast_ratio(hex(t.muted_foreground), tint);
+                    let app = [hex(t.success), hex(t.danger), hex(t.warning), hex(t.link)];
+                    let inks = kind_inks(None, dark, app, hex(t.foreground), &rows);
+                    let letter =
+                        worst(tint, &[inks.added, inks.removed, inks.modified, inks.moved]);
+                    println!(
+                        "tint {name} {} {skin:?}: row {tint:06X} stroke {stroke:.2} name {file:.2} letter {letter:.2} muted {folder:.2}",
+                        if dark { "dark" } else { "light" },
+                    );
+                    assert!(stroke >= 3.0, "{name} {dark} {skin:?}: stroke {stroke:.2}");
+                    assert!(file >= 4.5, "{name} {dark} {skin:?}: name {file:.2}");
+                    assert!(letter >= 4.5, "{name} {dark} {skin:?}: letter {letter:.2}");
+                }
+            }
+        }
+    }
+
     /// A translucent hover (a user colour set may give one) is checked over
     /// the rail's surface, not as if it were opaque.
     #[test]

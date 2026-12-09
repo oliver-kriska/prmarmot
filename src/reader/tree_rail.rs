@@ -103,6 +103,11 @@ fn shell(
         .gap_1()
         .text_sm()
         .cursor_pointer()
+        // The current row keeps a quiet tint under its stroke, so the eye
+        // pairs the stroke at the rail's edge with its name across the
+        // guides (hub 1332, Amp); a hover's fill replaces the tint while
+        // the stroke stays.
+        .when(current, |row| row.bg(theme.accent))
         .hover(|row| row.bg(theme.list_hover))
         .when(current, |row| {
             row.child(

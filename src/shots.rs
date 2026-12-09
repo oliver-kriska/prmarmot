@@ -795,6 +795,38 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 released.0, released.1,
                 "a moving wheel lets the top's file lead"
             );
+            // Hub 1332 (Amp): a change step ends a hold; the painted top
+            // leads from where it lands. Both directions.
+            for key in ["]", "["] {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| {
+                        reader.shots_tree(TreeOp::Jump(file), window, cx)
+                    });
+                })
+                .expect("jump");
+                cx.run_until_parked();
+                draw(&mut cx);
+                let held = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_held())
+                    .expect("held");
+                assert_eq!(held.as_deref(), Some(file), "the jump holds before {key}");
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_press(key, window, cx));
+                })
+                .expect("step");
+                cx.run_until_parked();
+                draw(&mut cx);
+                let held = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_held())
+                    .expect("held");
+                let stepped = (current(&mut cx), top(&mut cx));
+                println!(
+                    "shots: hold on {file}, then {key}: held {held:?}, current {:?}, top header painted {:?}",
+                    stepped.0, stepped.1
+                );
+                assert_eq!(held, None, "{key} ends the hold");
+                assert_eq!(stepped.0, stepped.1, "after {key} the painted top leads");
+            }
         }
         Act::WheelThenView { step, steps } => {
             for _ in 0..steps {

@@ -541,6 +541,16 @@ impl ReaderView {
 
     /// Hub 1302 probe: the file the tree names (the current file, which
     /// `v` and `,` `.` also act on), and the top line on each side.
+    /// The file an explicit move holds, if any (hub 1332).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_held(&self) -> Option<String> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let hold = ready.hold.as_ref()?;
+        ready.entries.get(hold.file).map(|e| e.path.clone())
+    }
+
     pub(crate) fn shots_follow(&self, cx: &App) -> (Option<String>, String, String) {
         let Body::Ready(ready) = &self.body else {
             return (None, String::new(), String::new());
@@ -2111,9 +2121,13 @@ impl ReaderView {
 
     fn step_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.moved_to_code(cx);
-        let Body::Ready(ready) = &self.body else {
+        let Body::Ready(ready) = &mut self.body else {
             return;
         };
+        // A change step ends an explicit file hold (hub 1332, Amp): the
+        // kit gives no file for where it lands, so the painted top leads.
+        ready.hold = None;
+        self.painted.borrow_mut().look = true;
         let state = ready.state.clone();
         // A step pressed before the last one landed starts where that
         // one started.
