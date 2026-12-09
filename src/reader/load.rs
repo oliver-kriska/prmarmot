@@ -394,8 +394,6 @@ mod tests {
         assert!(second.load(Ordering::Relaxed));
     }
 
-    /// N2: a Try again result reports only its own charge, so the reader
-    /// adds it to whatever a Load file charged meanwhile.
     /// Viewed marks need each file's blob: from the whole diff's `index`
     /// line, or GitHub's `sha` in the paged list, patch or not.
     #[test]
@@ -444,6 +442,8 @@ mod tests {
         assert_eq!(versions, [Some("b0000000abc"), Some("c0000000abc")]);
     }
 
+    /// N2: a Try again result reports only its own charge, so the reader
+    /// adds it to whatever a Load file charged meanwhile.
     #[test]
     fn a_later_page_reports_only_what_it_charged() {
         let file = ManifestFile {

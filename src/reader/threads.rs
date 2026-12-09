@@ -797,7 +797,6 @@ impl super::ReaderView {
         review::turn(thread, me, self.target.author.as_deref())
     }
 
-    /// Where each held thread goes in the code being read.
     /// Whether `path` has a header in the code.
     pub(super) fn listed(&self, path: &str) -> bool {
         match &self.body {
@@ -806,6 +805,7 @@ impl super::ReaderView {
         }
     }
 
+    /// Where each held thread goes in the code being read.
     fn placement_of(&self, thread: &Thread, cx: &App) -> Placement {
         let Body::Ready(ready) = &self.body else {
             return Placement::Unplaced(review::Unplaced::NotLoaded);

@@ -3327,8 +3327,6 @@ mod moved_tests {
 mod emphasis_tests {
     use super::*;
 
-    /// Hub 1165 B1: the kit's fixed word fill takes syntax colour below AA,
-    /// so changed words are emphasised only when colouring is off.
     #[test]
     fn the_toolbar_folds_below_eleven_hundred_points() {
         assert!(is_narrow(900.));

@@ -1253,7 +1253,7 @@ impl ReaderSection {
 impl SettingsView {
     fn render_reader(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let caption = |text: &'static str| {
+        let caption = |text: gpui::SharedString| {
             div()
                 .text_size(type_size::CAPTION)
                 .text_color(muted)
@@ -1287,7 +1287,7 @@ impl SettingsView {
                 ),
             )
             .child(caption(
-                "Where a reader starts. Switching layout in the reader changes this too.",
+                "Where a reader starts. Switching layout in the reader changes this too.".into(),
             ))
             .child(
                 h_flex().justify_between().child("Syntax colouring").child(
@@ -1301,9 +1301,7 @@ impl SettingsView {
                         })),
                 ),
             )
-            .child(caption(
-                "Files over 2,000 lines or 256 KB of changes are drawn without colouring.",
-            ))
+            .child(caption(prmarmot_core::reader::copy::syntax_bound().into()))
             .child(
                 h_flex()
                     .justify_between()
@@ -1351,7 +1349,7 @@ impl SettingsView {
                 ),
             )
             .child(caption(
-                "How each visit starts. More in the reader changes it for that visit only.",
+                "How each visit starts. More in the reader changes it for that visit only.".into(),
             ))
     }
 }

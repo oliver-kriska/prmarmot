@@ -329,14 +329,30 @@ pub fn viewed_limit(max: usize) -> String {
     format!("Viewed marks are kept for up to {max} files.")
 }
 
+/// Settings, under syntax colouring: the bound, from its own limits (N7).
+pub fn syntax_bound() -> String {
+    use super::admission::{MAX_SYNTAX_FILE_BYTES, MAX_SYNTAX_FILE_LINES};
+    let lines = MAX_SYNTAX_FILE_LINES.to_string();
+    let (head, tail) = lines.split_at(lines.len().saturating_sub(3));
+    let lines = if head.is_empty() {
+        tail.to_owned()
+    } else {
+        format!("{head},{tail}")
+    };
+    format!(
+        "Files over {lines} lines or {} KB of changes are drawn without colouring.",
+        MAX_SYNTAX_FILE_BYTES / 1024
+    )
+}
+
 /// The footer's progress: "3 of 93 viewed".
 pub fn viewed_count(viewed: usize, total: usize) -> String {
     format!("{viewed} of {total} viewed")
 }
 
-/// The same while the file list is still coming: "2 viewed among 40 listed".
-pub fn viewed_among(viewed: usize, listed: usize) -> String {
-    format!("{viewed} viewed among {listed} listed")
+/// The same while the file list is still coming: "2 viewed among 40 loaded".
+pub fn viewed_among(viewed: usize, loaded: usize) -> String {
+    format!("{viewed} viewed among {loaded} loaded")
 }
 
 /// More → Comments (this visit), View → the same: what the code now shows.
@@ -361,6 +377,14 @@ pub fn reply_count(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_colouring_bound_is_worded_from_its_limits() {
+        assert_eq!(
+            super::syntax_bound(),
+            "Files over 2,000 lines or 256 KB of changes are drawn without colouring."
+        );
+    }
+
     #[test]
     fn the_refused_seed_names_the_provider_it_asked() {
         assert_eq!(

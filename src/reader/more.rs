@@ -76,7 +76,7 @@ pub fn footer_text(footer: Footer, narrow: bool) -> String {
         parts.push(format!("{} lines", grouped(footer.lines)));
     }
     if footer.listed < footer.of {
-        parts.push(copy::files_loaded(footer.listed));
+        // One phrase, one word for the number (N5).
         parts.push(copy::viewed_among(footer.viewed, footer.listed));
     } else {
         parts.push(copy::viewed_count(footer.viewed, footer.of));
@@ -425,7 +425,7 @@ mod tests {
         let partial = Footer { listed: 40, ..full };
         assert_eq!(
             footer_text(partial, true),
-            "91 of 93 files shown \u{b7} 40 files loaded so far. \u{b7} 2 viewed among 40 listed"
+            "91 of 93 files shown \u{b7} 2 viewed among 40 loaded"
         );
     }
 

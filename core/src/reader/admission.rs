@@ -28,10 +28,10 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TOTAL_LINES: usize = 100_000;
 
-/// One response, decoded, before it is scanned: the transports' own cap.
 /// The largest file, in patch lines and bytes, given syntax colouring.
 pub const MAX_SYNTAX_FILE_LINES: usize = AUTO_FILE_LINES;
 pub const MAX_SYNTAX_FILE_BYTES: usize = AUTO_FILE_BYTES;
+/// One response, decoded, before it is scanned: the transports' own cap.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// GitHub lists at most 3,000 files of a pull request.
 pub const MAX_MANIFEST_FILES: usize = 3_000;
@@ -312,6 +312,8 @@ pub fn kind_by_name(path: &str) -> Option<Deferred> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn colouring_stops_at_the_automatic_file_size() {
         let at = |lines, bytes| Measure {
@@ -326,8 +328,6 @@ mod tests {
         assert!(!coloured(&at(MAX_SYNTAX_FILE_LINES + 1, 10)));
         assert!(!coloured(&at(10, MAX_SYNTAX_FILE_BYTES + 1)));
     }
-
-    use super::*;
 
     fn file(path: &str, bytes: usize, lines: usize, longest: usize) -> Measure<'_> {
         Measure {
