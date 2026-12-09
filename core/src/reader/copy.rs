@@ -366,6 +366,13 @@ pub const HIDE_THREAD: &str = "Hide thread";
 /// The card's menu: Hide thread and the comments' links (hub 1198 #6).
 pub const THREAD_MENU: &str = "Thread actions";
 
+/// The menu button's accessible name: its card's place too, since a
+/// screen reader announces the button without the card around it
+/// (hub 1209 #3). The tooltip stays [`THREAD_MENU`].
+pub fn thread_menu_name(location: &str) -> String {
+    format!("{THREAD_MENU}, {location}")
+}
+
 /// A card's open/close control: its replies, or its whole conversation.
 pub const SHOW_REPLIES: &str = "Show replies";
 pub const HIDE_REPLIES: &str = "Hide replies";

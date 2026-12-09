@@ -1420,11 +1420,19 @@ pub(super) fn render_card(
     let menu_id = id.clone();
     let menu = {
         use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+        // Its own outlined hit area, set apart from the links before it,
+        // so the dots never read as their trailing punctuation (hub 1209
+        // #3); the kit draws its focus ring.
         Button::new(SharedString::from(format!("thread-menu-{id}")))
             .xsmall()
-            .ghost()
+            .outline()
+            .border_color(crate::design::control_edge(
+                theme.secondary,
+                theme.muted_foreground,
+            ))
+            .ml_2()
             .icon(gpui_component::IconName::Ellipsis)
-            .accessibility_label(copy::THREAD_MENU)
+            .accessibility_label(copy::thread_menu_name(&card.location))
             .tooltip(copy::THREAD_MENU)
             .dropdown_menu(move |mut menu, _, _| {
                 for (n, entry) in entries.iter().enumerate() {
@@ -1722,6 +1730,11 @@ mod tests {
         assert_eq!(CardToggle::ShowReplies.label(0), "Show replies");
         assert_eq!(CardToggle::HideReplies.label(3), "Hide replies");
         assert_eq!(copy::THREAD_MENU, "Thread actions");
+        // Hub 1209 #3: announced alone, the button still says which card.
+        assert_eq!(
+            copy::thread_menu_name("src/a.rs, line 12"),
+            "Thread actions, src/a.rs, line 12"
+        );
         let links = vec![prmarmot_core::reader::comment::LinkRef {
             label: "the issue".into(),
             url: "https://example.com/issues/7".into(),

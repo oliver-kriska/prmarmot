@@ -992,6 +992,20 @@ pub(crate) fn apply_syntax_inks(
     theme.highlight_theme = std::sync::Arc::new(highlight);
 }
 
+/// An outline that reads 3:1 against `surface` (WCAG non-text contrast):
+/// `ink` at the lowest alpha, in 5 % steps, that gets there; `ink` itself
+/// when none does (hub 1209 #3: a control's hit area visible at rest).
+pub(crate) fn control_edge(surface: Hsla, ink: Hsla) -> Hsla {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    let (surface_hex, ink_hex) = (hex(surface), hex(ink));
+    (1..=20)
+        .map(|step| step as f32 / 20.0)
+        .find(|alpha| {
+            contrast_ratio(blend(ink_hex, surface_hex, f64::from(*alpha)), surface_hex) >= 3.0
+        })
+        .map_or(ink, |alpha| ink.opacity(alpha))
+}
+
 /// Fills a changed word may take over its row, strongest first (hub 1203
 /// A): the familiar 0.30, backing off no further than 0.18 so the cue
 /// never fades away.
@@ -1543,6 +1557,27 @@ mod contrast {
         assert!(rows
             .iter()
             .all(|row| prmarmot_local::themes::contrast_ratio(ink, *row) >= 4.5));
+    }
+
+    /// Hub 1209 #3: the thread menu's outline reads 3:1 on the card in
+    /// every look, and is no stronger than it needs to be.
+    #[test]
+    fn a_control_edge_reads_three_to_one_and_no_more_than_needed() {
+        use prmarmot_local::themes::{blend, contrast_ratio};
+        for (surface, ink) in [
+            (0x1E2126, 0x9AA3AD),
+            (0xF6F8FA, 0x59636E),
+            (0x23272E, 0x8B949E),
+        ] {
+            let edge = control_edge(c(surface), c(ink));
+            let drawn = blend(ink, surface, f64::from(edge.a));
+            assert!(contrast_ratio(drawn, surface) >= 3.0, "{surface:06x}");
+            let less = blend(ink, surface, f64::from(edge.a) - 0.05);
+            assert!(
+                edge.a >= 1.0 || contrast_ratio(less, surface) < 3.0,
+                "{surface:06x}"
+            );
+        }
     }
 
     /// S6 (review 11fc2f9): a kit whose style no longer reads this shape
