@@ -1,0 +1,174 @@
+//! The changed line runs of one file's patch (hub 1223 #5): what the
+//! reader fills itself when a diff colour scheme carries line backgrounds,
+//! in place of the kit's change wash. Pure: the patch text in, the runs
+//! out, each on one side, never across a context line or a hunk.
+
+use crate::reader::admission::MAX_FILE_LINES;
+use crate::reader::place::Side;
+
+/// Runs one file keeps at most. A file inside the admission bound
+/// alternates at worst one changed line with one unchanged, so this never
+/// cuts a file the reader admits; past it the rest stays unfilled.
+pub const MAX_CHANGED_RANGES: usize = MAX_FILE_LINES / 2 + 1;
+
+/// One contiguous run of added (`New`) or removed (`Old`) lines, by line
+/// number on its side, from 1, both ends included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedRange {
+    pub side: Side,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// The changed runs of one file's patch text, in patch order.
+pub fn changed_ranges(patch: &str) -> Vec<ChangedRange> {
+    let mut runs: Vec<ChangedRange> = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    let mut in_hunk = false;
+    // The run each side is extending, until context or a hunk ends it.
+    let (mut removing, mut adding): (Option<usize>, Option<usize>) = (None, None);
+    for raw in patch.lines() {
+        if runs.len() >= MAX_CHANGED_RANGES {
+            break;
+        }
+        if let Some(rest) = raw.strip_prefix("@@") {
+            (removing, adding) = (None, None);
+            match crate::reader::words::hunk_starts(rest) {
+                Some((o, n)) => (old, new, in_hunk) = (o, n, true),
+                None => in_hunk = false,
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        match line.as_bytes().first() {
+            Some(b'-') => {
+                extend(&mut runs, &mut removing, Side::Old, old);
+                old += 1;
+            }
+            Some(b'+') => {
+                extend(&mut runs, &mut adding, Side::New, new);
+                new += 1;
+            }
+            // "\ No newline at end of file" belongs to the line before.
+            Some(b'\\') => {}
+            Some(b' ') | None => {
+                (removing, adding) = (None, None);
+                old += 1;
+                new += 1;
+            }
+            // Anything else ends the hunk (the next file's header).
+            Some(_) => {
+                (removing, adding) = (None, None);
+                in_hunk = false;
+            }
+        }
+    }
+    runs
+}
+
+/// Line `line` on `side`: the open run grows, or a new one starts.
+fn extend(runs: &mut Vec<ChangedRange>, open: &mut Option<usize>, side: Side, line: u32) {
+    match open.and_then(|ix| runs.get_mut(ix)) {
+        Some(run) => run.end = line,
+        None => {
+            *open = Some(runs.len());
+            runs.push(ChangedRange {
+                side,
+                start: line,
+                end: line,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(side: Side, start: u32, end: u32) -> ChangedRange {
+        ChangedRange { side, start, end }
+    }
+
+    #[test]
+    fn a_pure_addition_is_one_new_run() {
+        let patch = "@@ -1,2 +1,5 @@\n a\n+b\n+c\n+d\n e\n";
+        assert_eq!(changed_ranges(patch), [run(Side::New, 2, 4)]);
+    }
+
+    #[test]
+    fn a_pure_removal_is_one_old_run() {
+        let patch = "@@ -10,4 +10,1 @@\n a\n-b\n-c\n-d\n";
+        assert_eq!(changed_ranges(patch), [run(Side::Old, 11, 13)]);
+    }
+
+    #[test]
+    fn a_replacement_block_is_a_run_on_each_side() {
+        let patch = "@@ -1,4 +1,5 @@\n a\n-b\n-c\n+B\n+C\n+D\n d\n";
+        assert_eq!(
+            changed_ranges(patch),
+            [run(Side::Old, 2, 3), run(Side::New, 2, 4)]
+        );
+    }
+
+    #[test]
+    fn context_and_hunks_split_runs() {
+        // Two blocks in one hunk, then a hunk whose numbers continue the
+        // last run: still its own run.
+        let patch = "@@ -1,5 +1,5 @@\n-a\n+A\n b\n-c\n+C\n@@ -4,2 +4,2 @@\n-d\n+D\n";
+        assert_eq!(
+            changed_ranges(patch),
+            [
+                run(Side::Old, 1, 1),
+                run(Side::New, 1, 1),
+                run(Side::Old, 3, 3),
+                run(Side::New, 3, 3),
+                run(Side::Old, 4, 4),
+                run(Side::New, 4, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_no_newline_marker_and_crlf_change_nothing() {
+        let patch = "@@ -1,1 +1,2 @@\r\n-a\r\n\\ No newline at end of file\r\n+a\r\n+b\r\n";
+        assert_eq!(
+            changed_ranges(patch),
+            [run(Side::Old, 1, 1), run(Side::New, 1, 2)]
+        );
+    }
+
+    #[test]
+    fn lines_outside_a_hunk_are_not_changes() {
+        let patch =
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/y b/y\n";
+        assert_eq!(
+            changed_ranges(patch),
+            [run(Side::Old, 1, 1), run(Side::New, 1, 1)]
+        );
+        assert!(changed_ranges("no hunk\n+x\n-y\n").is_empty());
+        assert!(changed_ranges("@@ broken @@\n+x\n").is_empty());
+    }
+
+    /// A file at the admission bound, alternating changed and unchanged
+    /// lines: every run is kept.
+    #[test]
+    fn a_file_at_the_bound_keeps_every_run() {
+        let lines = MAX_FILE_LINES as u32;
+        let mut patch = format!("@@ -1,{lines} +1,{lines} @@\n");
+        for _ in 0..lines / 2 {
+            patch.push_str("+x\n y\n");
+        }
+        let runs = changed_ranges(&patch);
+        assert_eq!(runs.len(), MAX_FILE_LINES / 2);
+        assert_eq!(runs[1], run(Side::New, 3, 3));
+        // Past the bound the count stops, never grows with the text.
+        let mut beyond = String::from("@@ -1 +1 @@\n");
+        for _ in 0..MAX_CHANGED_RANGES + 10 {
+            beyond.push_str("+x\n y\n");
+        }
+        assert_eq!(changed_ranges(&beyond).len(), MAX_CHANGED_RANGES);
+    }
+}

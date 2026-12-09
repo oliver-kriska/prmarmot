@@ -15,5 +15,6 @@ pub mod patch;
 pub mod place;
 pub mod resume;
 pub mod review;
+pub mod rows;
 pub mod viewed;
 pub mod words;

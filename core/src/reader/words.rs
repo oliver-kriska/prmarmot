@@ -156,7 +156,7 @@ fn pass(patch: &str, work: &mut Work) -> Vec<Span> {
 }
 
 /// `-a,b +c,d @@`: where the hunk starts on each side.
-fn hunk_starts(header: &str) -> Option<(u32, u32)> {
+pub(crate) fn hunk_starts(header: &str) -> Option<(u32, u32)> {
     let mut parts = header.split_whitespace();
     let start = |part: Option<&str>, sign: char| -> Option<u32> {
         part?.strip_prefix(sign)?.split(',').next()?.parse().ok()
