@@ -2084,6 +2084,7 @@ impl AppState {
     /// Save a deliberate visit and write the file.
     pub fn save_place(
         &mut self,
+        account: &SnapshotNamespace,
         place: prmarmot_core::reader::place::Place,
         cx: &mut Context<Self>,
     ) {
@@ -2091,18 +2092,33 @@ impl AppState {
             return;
         };
         let before = marked(reading);
-        reading.places.save(place, chrono::Utc::now());
+        if !reading.save_for(account, place, chrono::Utc::now()) {
+            return;
+        }
         self.remark(before);
         self.write_places(cx);
     }
 
+    /// The account the open places belong to, for a reader to remember.
+    pub fn reading_account(&self) -> Option<SnapshotNamespace> {
+        self.reading
+            .as_ref()
+            .map(|reading| reading.namespace().clone())
+    }
+
     /// Quit: save and write now, on this thread, so the write is done
     /// before the process ends (R38 "flush on ordinary quit").
-    pub fn save_place_now(&mut self, place: prmarmot_core::reader::place::Place) {
+    pub fn save_place_now(
+        &mut self,
+        account: &SnapshotNamespace,
+        place: prmarmot_core::reader::place::Place,
+    ) {
         let Some(reading) = self.reading.as_mut() else {
             return;
         };
-        reading.places.save(place, chrono::Utc::now());
+        if !reading.save_for(account, place, chrono::Utc::now()) {
+            return;
+        }
         if let Err(error) = reading.save() {
             reading.mark_session_only(error);
             self.reading_session_only = true;

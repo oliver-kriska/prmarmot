@@ -298,6 +298,9 @@ pub struct RootView {
     reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
     /// The board row the open reader came from, by stable ID.
     reader_row: Option<String>,
+    /// The account the open reader was opened under: its place is saved
+    /// there or nowhere (R46).
+    reader_account: Option<prmarmot_core::attention::SnapshotNamespace>,
     /// Unified or Split, kept for the next reader this run.
     reader_mode: gpui_component::diff::DiffMode,
     state: Entity<AppState>,
@@ -429,9 +432,10 @@ impl RootView {
         // Ordinary quit flushes the open reader's place (R38).
         cx.on_app_quit(|this: &mut Self, cx| {
             if let Some((reader, _)) = this.reader.as_ref() {
-                if let Some(place) = reader.read(cx).place(cx) {
+                let place = reader.read(cx).place(cx);
+                if let (Some(place), Some(account)) = (place, this.reader_account.clone()) {
                     this.state
-                        .update(cx, |state, _| state.save_place_now(place));
+                        .update(cx, |state, _| state.save_place_now(&account, place));
                 }
             }
             async {}
@@ -626,6 +630,7 @@ impl RootView {
             onboarding,
             reader: None,
             reader_row: None,
+            reader_account: None,
             reader_mode: if launch.reader_split {
                 gpui_component::diff::DiffMode::Split
             } else {
@@ -2212,10 +2217,7 @@ impl RootView {
         if let Some((reader, _)) = self.reader.as_ref() {
             // Leaving one reader for another saves the first (R38).
             let leaving = reader.read(cx).place(cx);
-            if let Some(leaving) = leaving {
-                self.state
-                    .update(cx, |state, cx| state.save_place(leaving, cx));
-            }
+            self.save_place_as_read(leaving, cx);
             self.reader = None;
         }
         self.reader_row = row.map(|row| row.id);
@@ -2290,10 +2292,7 @@ impl RootView {
                 .find(|place| place.repo == repo && place.number == number),
         };
         target.came_from = Some(from);
-        if let Some(leaving) = leaving {
-            self.state
-                .update(cx, |state, cx| state.save_place(leaving, cx));
-        }
+        self.save_place_as_read(leaving, cx);
         self.reader = None;
         self.show_reader(target, window, cx);
     }
@@ -2340,6 +2339,7 @@ impl RootView {
         let mode = self.reader_mode;
         let mut target = target;
         target.layers = self.layers_for(&target.repo, target.number, cx);
+        self.reader_account = self.state.read(cx).reading_account();
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
         let subscription = cx.subscribe_in(
@@ -2440,9 +2440,19 @@ impl RootView {
         let Some((reader, _)) = self.reader.as_ref() else {
             return;
         };
-        if let Some(place) = reader.read(cx).place(cx) {
+        let place = reader.read(cx).place(cx);
+        self.save_place_as_read(place, cx);
+    }
+
+    /// Save a reader's place under the account it was read in (R46).
+    fn save_place_as_read(
+        &mut self,
+        place: Option<prmarmot_core::reader::place::Place>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(place), Some(account)) = (place, self.reader_account.clone()) {
             self.state
-                .update(cx, |state, cx| state.save_place(place, cx));
+                .update(cx, |state, cx| state.save_place(&account, place, cx));
         }
     }
 
@@ -2952,6 +2962,16 @@ impl RootView {
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.
             let mode = state.read(cx).mode;
+            // Another account signed in under an open reader: close it.
+            // Its place is not saved into the new account (R46).
+            // A reader opened before any account loaded saves nowhere and
+            // stays open.
+            if this.reader.is_some()
+                && this.reader_account.is_some()
+                && this.reader_account != state.read(cx).reading_account()
+            {
+                this.close_reader(window, cx);
+            }
             this.sync_menus(cx);
             if this.placeholder_mode != mode {
                 this.placeholder_mode = mode;

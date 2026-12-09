@@ -148,6 +148,21 @@ impl ReadingState {
     /// The file and the bytes to write, so the write itself can run off
     /// the UI thread ([`write`]); a session-only state refuses with its
     /// reason.
+    /// Save a place read under `account`; refused, and false, when that is
+    /// not this file's account (R46: a reader outlives a sign-in change).
+    pub fn save_for(
+        &mut self,
+        account: &SnapshotNamespace,
+        place: Place,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if account != &self.namespace {
+            return false;
+        }
+        self.places.save(place, now);
+        true
+    }
+
     pub fn snapshot(&mut self) -> Result<(PathBuf, Vec<u8>), String> {
         if !self.writable {
             return Err(self
@@ -225,6 +240,22 @@ mod tests {
 
     fn ns(account: &str) -> SnapshotNamespace {
         SnapshotNamespace::new("github.com", account)
+    }
+
+    /// R46: a reader opened under one account and saved after a switch to
+    /// another must not put its place in the other account's file.
+    #[test]
+    fn a_place_from_another_account_is_refused() {
+        let mut reading = ReadingState::empty(ns("ana"));
+        assert!(!reading.save_for(&ns("bo"), place(1, 4), now()));
+        assert!(!reading.save_for(
+            &SnapshotNamespace::new("ghe.example", "ana"),
+            place(2, 4),
+            now()
+        ));
+        assert!(reading.places.is_empty());
+        assert!(reading.save_for(&ns("ana"), place(3, 4), now()));
+        assert_eq!(reading.places.marked(), ["PR_3"]);
     }
 
     fn place(n: u64, path_len: usize) -> Place {
