@@ -18,6 +18,7 @@ use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
 use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
 use prmarmot_core::reader::files::{placeholder_diff, FileEntry, FileState};
 use prmarmot_core::reader::patch::{self, FilePatch};
+use prmarmot_core::reader::rows::{self, ChangedRange};
 use prmarmot_core::reader::words::{self, Span};
 
 /// Files appended to the reader in one go: the first open, or the pages a
@@ -31,6 +32,9 @@ pub struct Batch {
     /// Changed words of each admitted file inside the colouring bound
     /// (hub 1203 A), worked out here, off the main thread, once per batch.
     pub words: HashMap<String, Vec<Span>>,
+    /// Changed line runs of each admitted file (hub 1223 #5), for a diff
+    /// colour scheme that fills rows itself.
+    pub runs: HashMap<String, Vec<ChangedRange>>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
 }
@@ -205,6 +209,7 @@ fn admit<S: AsRef<str>>(
         files: Vec::new(),
         deferred: HashMap::new(),
         words: HashMap::new(),
+        runs: HashMap::new(),
         stopped,
         evidence,
     };
@@ -234,6 +239,10 @@ fn admit<S: AsRef<str>>(
                     let marked = words_within_bound(text, &Measure::of(&file), cancelled);
                     if !marked.is_empty() {
                         batch.words.insert(entry.path.clone(), marked);
+                    }
+                    let runs = rows::changed_ranges(text);
+                    if !runs.is_empty() {
+                        batch.runs.insert(entry.path.clone(), runs);
                     }
                     batch.entries.push(entry);
                     batch

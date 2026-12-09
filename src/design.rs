@@ -998,21 +998,32 @@ pub(crate) fn apply_syntax_inks(
 /// highlighted code, so the board is untouched.
 pub(crate) fn apply_code_colors(cx: &mut App, colors: prmarmot_local::config::ReaderColors) {
     let theme = Theme::global_mut(cx);
-    let t = &theme.colors;
-    let look = [
-        t.background,
-        t.foreground,
-        t.muted_foreground,
-        t.success,
-        t.danger,
-    ]
-    .map(hex);
+    let look = code_look(theme);
     let Some(syntax) = crate::code_colors::code_syntax(colors, theme.mode.is_dark(), look) else {
         return;
     };
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.style.syntax = syntax;
     theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
+/// The colour set as the reader's code sees it: `[background, foreground,
+/// muted, success, danger]`.
+pub(crate) fn code_look(theme: &Theme) -> crate::code_colors::Look {
+    let t = &theme.colors;
+    [
+        t.background,
+        t.foreground,
+        t.muted_foreground,
+        t.success,
+        t.danger,
+    ]
+    .map(hex)
+}
+
+/// An opaque `0xRRGGBB` as a colour.
+pub(crate) fn opaque(hex: u32) -> Hsla {
+    c(hex)
 }
 
 /// An outline that reads 3:1 against `surface` (WCAG non-text contrast):
@@ -1084,13 +1095,19 @@ pub(crate) fn find_inks(
     danger: Hsla,
     warning: Hsla,
 ) -> FindInks {
+    let rows = code_rows(hex(background), hex(success), hex(danger));
+    find_inks_on(background, foreground, &rows, warning)
+}
+
+/// [`find_inks`] on the rows a diff colour scheme draws (hub 1223 #6),
+/// its word fills included: Find is drawn above a changed word.
+pub(crate) fn find_inks_on(
+    background: Hsla,
+    foreground: Hsla,
+    rows: &[u32],
+    warning: Hsla,
+) -> FindInks {
     use prmarmot_local::themes::{blend, contrast_ratio};
-    let bg = hex(background);
-    let rows = [
-        bg,
-        blend(hex(success), bg, DIFF_ROW_WASH),
-        blend(hex(danger), bg, DIFF_ROW_WASH),
-    ];
     // The ink that reads best on this fill over every row, and its worst.
     let best = |alpha: f32| {
         [foreground, background]

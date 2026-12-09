@@ -1639,7 +1639,9 @@ impl SettingsView {
 fn code_colors_label(colors: ReaderColors) -> &'static str {
     match colors {
         ReaderColors::App => "Use app colours",
-        ReaderColors::Review => "Review",
+        scheme => scheme
+            .built_in()
+            .map_or("Use app colours", |scheme| scheme.name),
     }
 }
 

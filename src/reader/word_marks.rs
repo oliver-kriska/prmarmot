@@ -14,7 +14,7 @@ use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::words::{self, Span};
 
 /// What the built highlights were drawn with: each side's fill and ink.
-type Look = [Hsla; 4];
+pub(super) type Look = [Hsla; 4];
 /// Each file's built highlights, and the look they were built for.
 type Built = (Option<Look>, HashMap<String, Rc<Vec<DiffSpanHighlight>>>);
 
@@ -59,15 +59,15 @@ impl WordMarks {
 
     /// The highlights for one frame: the files from `top` down, as
     /// `words::drawn_files` bounds them, built once per file and look.
+    /// `look`: the added word's fill and ink, then the removed word's.
     pub(super) fn highlights(
         &self,
         entries: &[FileEntry],
         top: Option<usize>,
-        theme: &gpui_component::Theme,
+        look: Look,
     ) -> Vec<DiffSpanHighlight> {
-        let added = crate::design::word_fill(theme.background, theme.foreground, theme.success);
-        let removed = crate::design::word_fill(theme.background, theme.foreground, theme.danger);
-        let look = [added.0, added.1, removed.0, removed.1];
+        let [added_fill, added_ink, removed_fill, removed_ink] = look;
+        let (added, removed) = ((added_fill, added_ink), (removed_fill, removed_ink));
         let counts: Vec<usize> = entries
             .iter()
             .map(|entry| self.spans.get(&entry.path).map_or(0, Vec::len))

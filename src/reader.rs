@@ -12,6 +12,7 @@
 //! parse (spec §7).
 
 mod layer_bar;
+mod line_fills;
 mod load;
 mod markdown;
 pub mod more;
@@ -152,6 +153,8 @@ struct Ready {
     /// Changed words by path (hub 1203 A), from the batch that admitted
     /// the file or the background task after Load file.
     words: word_marks::WordMarks,
+    /// Changed line runs, drawn when a diff colour scheme fills rows.
+    fills: line_fills::LineFills,
     used: Used,
     stopped: Option<Stopped>,
     /// How the loaded files are known to be one revision (manifest only).
@@ -773,6 +776,7 @@ impl ReaderView {
             files,
             deferred: batch.deferred,
             words: word_marks::WordMarks::of(batch.words),
+            fills: line_fills::LineFills::of(batch.runs),
             used,
             stopped: batch.stopped,
             evidence: batch.evidence,
@@ -1302,6 +1306,10 @@ impl ReaderView {
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
+        // The line fills' window moves when the view nears its edge.
+        if fill_top(ready, cx).is_some_and(|top| ready.fills.stale(&ready.entries, top)) {
+            cx.notify();
+        }
         let state = ready.state.read(cx);
         let top = state
             .top_visible_line(DiffSide::Modified)
@@ -1497,6 +1505,10 @@ impl ReaderView {
                 {
                     *slot = file;
                 }
+                ready.fills.insert(
+                    entry.path.clone(),
+                    prmarmot_core::reader::rows::changed_ranges(&text),
+                );
                 let files = ready.files.clone();
                 let path = entry.path.clone();
                 ready.state.update(cx, |state, cx| {
@@ -1684,6 +1696,7 @@ impl ReaderView {
                 ready.files.extend(batch.files);
                 ready.deferred.extend(batch.deferred);
                 ready.words.extend(batch.words);
+                ready.fills.extend(batch.runs);
                 ready.used.bytes += charged.bytes;
                 ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
@@ -2554,19 +2567,69 @@ impl ReaderView {
                 .map(|e| ready.deferred.contains_key(&e.path))
                 .collect(),
         );
+        // A diff colour scheme's own fills (hub 1223), or none: the kit's
+        // wash and the adaptive word fill, exactly as before.
+        let theme = cx.theme();
+        let code_look = crate::design::code_look(theme);
+        let scheme = crate::code_colors::line_fills(
+            crate::skin::look(cx).code,
+            theme.mode.is_dark(),
+            code_look,
+        );
+        let word_look = match scheme {
+            Some(drawn) => {
+                let ink =
+                    |word| crate::design::opaque(crate::code_colors::word_ink(code_look[1], word));
+                [
+                    crate::design::opaque(drawn.added_word),
+                    ink(drawn.added_word),
+                    crate::design::opaque(drawn.removed_word),
+                    ink(drawn.removed_word),
+                ]
+            }
+            None => {
+                let added =
+                    crate::design::word_fill(theme.background, theme.foreground, theme.success);
+                let removed =
+                    crate::design::word_fill(theme.background, theme.foreground, theme.danger);
+                [added.0, added.1, removed.0, removed.1]
+            }
+        };
+        let decorations = scheme.map(|drawn| {
+            ready.fills.decorations(
+                &ready.entries,
+                fill_top(ready, cx),
+                crate::design::opaque(drawn.added),
+                crate::design::opaque(drawn.removed),
+            )
+        });
         // Every match in the loaded code, the one last revealed stronger
         // and underlined (R18).
         let highlights = self.find.as_ref().map(|bar| {
             let theme = cx.theme();
             // Fills and an ink that keep the matched text at 4.5:1 on every
             // row (hub 1165 B1): syntax colour gives way inside a match.
-            let inks = crate::design::find_inks(
-                theme.background,
-                theme.foreground,
-                theme.success,
-                theme.danger,
-                theme.warning,
-            );
+            let inks = match scheme {
+                Some(drawn) => crate::design::find_inks_on(
+                    theme.background,
+                    theme.foreground,
+                    &[
+                        code_look[0],
+                        drawn.added,
+                        drawn.removed,
+                        drawn.added_word,
+                        drawn.removed_word,
+                    ],
+                    theme.warning,
+                ),
+                None => crate::design::find_inks(
+                    theme.background,
+                    theme.foreground,
+                    theme.success,
+                    theme.danger,
+                    theme.warning,
+                ),
+            };
             bar.hits
                 .iter()
                 .enumerate()
@@ -2645,9 +2708,12 @@ impl ReaderView {
             .span_highlights(layered(
                 ready
                     .words
-                    .highlights(&ready.entries, ready.current, cx.theme()),
+                    .highlights(&ready.entries, ready.current, word_look),
                 highlights.unwrap_or_default(),
             ))
+            .when_some(decorations, |diff, decorations| {
+                diff.change_background(false).decorations(decorations)
+            })
             .syntax_highlight(self.syntax)
             .soft_wrap(split)
             .sticky_header(true)
@@ -2805,6 +2871,28 @@ fn parents_of(entries: &[FileEntry]) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect()
+}
+
+/// Where the top of the view is, for the line fills' window: the file at
+/// the top and its top line on each side (a side the view shows none of
+/// takes the other's number, near enough for a window with margins).
+fn fill_top(ready: &Ready, cx: &App) -> Option<line_fills::Top> {
+    let state = ready.state.read(cx);
+    let new = state.top_visible_line(DiffSide::Modified);
+    let old = state.top_visible_line(DiffSide::Original);
+    let at = new.as_ref().or(old.as_ref())?;
+    let file = *ready.index.get(at.path())?;
+    let line = |top: &Option<DiffLinePosition>| {
+        top.as_ref()
+            .filter(|top| top.path() == at.path())
+            .map(|top| top.line() as u32)
+    };
+    let (new, old) = (line(&new), line(&old));
+    Some(line_fills::Top {
+        file,
+        old: old.or(new).unwrap_or(0),
+        new: new.or(old).unwrap_or(0),
+    })
 }
 
 fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {

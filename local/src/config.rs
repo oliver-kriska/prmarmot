@@ -466,18 +466,30 @@ pub enum ReaderColors {
     /// The colour set's own syntax inks, exactly as before.
     #[default]
     App,
-    /// The reader's Review palette.
+    /// The reader's Review scheme.
     Review,
+    /// Blue additions, orange deletions.
+    BlueOrange,
 }
 
 impl ReaderColors {
-    pub const ALL: [Self; 2] = [Self::App, Self::Review];
+    pub const ALL: [Self; 3] = [Self::App, Self::Review, Self::BlueOrange];
 
     /// The `reader_colors` value.
     pub fn key(self) -> &'static str {
         match self {
             Self::App => "app",
-            Self::Review => "review",
+            Self::Review => crate::diff_schemes::REVIEW.key,
+            Self::BlueOrange => crate::diff_schemes::BLUE_ORANGE.key,
+        }
+    }
+
+    /// The built-in scheme it names, `None` for the app's own colours.
+    pub fn built_in(self) -> Option<&'static crate::diff_schemes::BuiltIn> {
+        match self {
+            Self::App => None,
+            Self::Review => Some(&crate::diff_schemes::REVIEW),
+            Self::BlueOrange => Some(&crate::diff_schemes::BLUE_ORANGE),
         }
     }
 
@@ -501,7 +513,7 @@ fn reader_colors_warning(file: &FileConfig) -> Option<String> {
     let value = file.reader_colors.as_deref()?;
     ReaderColors::from_key(value)
         .is_none()
-        .then(|| format!("ignoring reader_colors = {value:?}: use app or review"))
+        .then(|| format!("ignoring reader_colors = {value:?}: use app, review or blue-orange"))
 }
 
 fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
@@ -1302,7 +1314,7 @@ mod tests {
         assert_eq!(reader_colors(&odd), ReaderColors::App);
         assert_eq!(
             ignored_values(&odd),
-            ["ignoring reader_colors = \"github\": use app or review"]
+            ["ignoring reader_colors = \"github\": use app, review or blue-orange"]
         );
     }
 
