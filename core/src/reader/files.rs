@@ -192,44 +192,49 @@ pub fn short_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The parent folders a header shows beside a file's name (hub 1165 B4,
-/// adopted in hub 1198 #4): the fewest trailing folders that tell this path
-/// apart from every other listed path with the same name, and at least its
-/// own folder. Empty at the root. The full path stays reachable from the
-/// header.
+/// The folders the rail and the header both show beside a file's name
+/// (hub 1215, Amp's rule): for a name listed more than once, the first
+/// folder that differs from the other paths with that name after their
+/// common prefix ("simd.rs · rustc_codegen_gcc"), extended only as far as a
+/// collision that remains needs. A name listed once shows its own folder;
+/// a file at the root shows nothing. The full path stays in the tooltip,
+/// the accessible name and path search.
 pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&str]) -> &'a str {
     let Some((parent, name)) = path.rsplit_once('/') else {
         return "";
     };
-    let folders = |p: &'a str| p.split('/').rev();
-    let rivals: Vec<&str> = listed
+    let mine: Vec<&str> = parent.split('/').collect();
+    let last = mine.len() - 1;
+    // How many leading folders this path shares with each rival.
+    let shared = listed
         .iter()
-        .copied()
-        .filter(|other| *other != path && short_name(other) == name)
-        .map(|other| other.rsplit_once('/').map_or("", |(dir, _)| dir))
-        .collect();
-    let depth = parent.split('/').count();
-    for k in 1..depth {
-        let mine: Vec<&str> = folders(parent).take(k).collect();
-        let clash = rivals.iter().any(|dir| {
-            let theirs: Vec<&str> = dir
-                .split('/')
-                .rev()
-                .filter(|f| !f.is_empty())
-                .take(k)
-                .collect();
-            theirs == mine
+        .filter(|other| **other != path && short_name(other) == name)
+        .map(|other| {
+            let theirs = other.rsplit_once('/').map_or("", |(dir, _)| dir);
+            mine.iter()
+                .zip(theirs.split('/').filter(|f| !f.is_empty()))
+                .take_while(|(a, b)| **a == *b)
+                .count()
         });
-        if !clash {
-            // The last k folders, as a slice of the path itself.
-            let start = parent
-                .rmatch_indices('/')
-                .nth(k - 1)
-                .map_or(0, |(ix, _)| ix + 1);
-            return &parent[start..];
-        }
+    let (from, to) = shared
+        .fold(None, |span: Option<(usize, usize)>, n| {
+            Some(span.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))))
+        })
+        .map_or((last, last), |(lo, hi)| (lo.min(last), hi.min(last)));
+    folders(parent, from, to)
+}
+
+/// Folders `from..=to` of `dir`, as a slice of it.
+fn folders(dir: &str, from: usize, to: usize) -> &str {
+    let starts = std::iter::once(0).chain(dir.match_indices('/').map(|(ix, _)| ix + 1));
+    let ends = dir
+        .match_indices('/')
+        .map(|(ix, _)| ix)
+        .chain(std::iter::once(dir.len()));
+    match (starts.clone().nth(from), ends.clone().nth(to)) {
+        (Some(begin), Some(end)) if begin <= end => &dir[begin..end],
+        _ => dir,
     }
-    parent
 }
 
 /// [`distinguishing_parent`] for every listed path at once, in order:
@@ -284,15 +289,78 @@ mod tests {
         let parent = |p| distinguishing_parent(p, &listed);
         assert_eq!(parent("src/app.rs"), "src", "unique name: its own folder");
         assert_eq!(parent("README.md"), "", "at the root");
-        assert_eq!(parent("core/src/lib.rs"), "core/src");
-        assert_eq!(parent("local/src/lib.rs"), "local/src");
-        assert_eq!(parent("core/src/reader/copy.rs"), "core/src/reader");
-        assert_eq!(parent("src/reader/copy.rs"), "src/reader");
-        assert_eq!(parent("a/x/mod.rs"), "a/x");
+        // Hub 1215 (Amp): the first folder that differs after the common
+        // prefix, not the trailing ones.
+        assert_eq!(parent("core/src/lib.rs"), "core");
+        assert_eq!(parent("local/src/lib.rs"), "local");
+        assert_eq!(parent("core/src/reader/copy.rs"), "core");
+        assert_eq!(parent("src/reader/copy.rs"), "src");
+        assert_eq!(parent("a/x/mod.rs"), "a");
         // A name listed once more at the root needs no extra folder.
         assert_eq!(
             distinguishing_parent("lib/a.rs", &["lib/a.rs", "a.rs"]),
             "lib"
+        );
+    }
+
+    /// Hub 1215: rust-lang/rust#164952's 17 files. Each duplicate name
+    /// keeps the first folder that differs after the common prefix, so the
+    /// three simd.rs name their backends; a collision that remains takes
+    /// the next folders, and only there.
+    #[test]
+    fn duplicate_names_keep_the_first_folder_that_differs() {
+        let listed = [
+            "compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs",
+            "compiler/rustc_codegen_gcc/src/builder.rs",
+            "compiler/rustc_codegen_gcc/src/intrinsic/simd.rs",
+            "compiler/rustc_codegen_llvm/src/builder.rs",
+            "compiler/rustc_codegen_llvm/src/intrinsic.rs",
+            "compiler/rustc_const_eval/src/interpret/intrinsics/simd.rs",
+            "compiler/rustc_const_eval/src/interpret/machine.rs",
+            "compiler/rustc_hir_analysis/src/check/intrinsic.rs",
+            "compiler/rustc_span/src/symbol.rs",
+            "library/core/src/intrinsics/simd/mod.rs",
+            "src/tools/miri/src/machine.rs",
+            "src/tools/miri/tests/pass/float.rs",
+            "src/tools/miri/tests/pass/intrinsics/portable-simd.rs",
+            "src/tools/miri/tests/utils/float.rs",
+            "src/tools/miri/tests/utils/mod.rs",
+            "tests/ui/simd/intrinsic/generic-arithmetic-algebraic-pass.rs",
+            "tests/ui/simd/intrinsic/generic-arithmetic-pass.rs",
+        ];
+        assert_eq!(
+            distinguishing_parents(&listed),
+            [
+                "rustc_codegen_cranelift",
+                "rustc_codegen_gcc",
+                "rustc_codegen_gcc",
+                "rustc_codegen_llvm",
+                "rustc_codegen_llvm",
+                "rustc_const_eval",
+                "compiler",
+                "rustc_hir_analysis",
+                "src",
+                "library",
+                "src",
+                "pass",
+                "intrinsics",
+                "utils",
+                "src",
+                "intrinsic",
+                "intrinsic",
+            ]
+        );
+        // A collision left after the first folder extends only there.
+        let nested = [
+            "a/x/p/f.rs",
+            "a/x/q/f.rs",
+            "a/y/p/f.rs",
+            "lib/g.rs",
+            "lib/x/g.rs",
+        ];
+        assert_eq!(
+            distinguishing_parents(&nested),
+            ["x/p", "x/q", "y", "lib", "x"]
         );
     }
 

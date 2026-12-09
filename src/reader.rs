@@ -2330,6 +2330,8 @@ impl ReaderView {
         let theme = cx.theme().clone();
         let rows = Rc::new(self.visible_rows());
         let entries = ready.entries.clone();
+        // The same parents the code headers show (hub 1215).
+        let parents = ready.parents.clone();
         let current = ready.current;
         let view = cx.entity().downgrade();
         let count = rows.len();
@@ -2352,7 +2354,7 @@ impl ReaderView {
                             let at = *rows.get(row)?;
                             let unresolved = counts.get(&entries[at].path).map(|c| c.0);
                             Some(file_row(
-                                &entries[at],
+                                (&entries[at], parents.get(at).map_or("", String::as_str)),
                                 at,
                                 current == Some(at),
                                 unresolved,
@@ -2650,8 +2652,9 @@ fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {
         .collect()
 }
 
+/// One rail row: the file and the folders its header shows too.
 fn file_row(
-    entry: &FileEntry,
+    (entry, parent): (&FileEntry, &str),
     at: usize,
     current: bool,
     unresolved: Option<usize>,
@@ -2661,12 +2664,9 @@ fn file_row(
 ) -> AnyElement {
     let theme = cx.theme();
     let name = files::short_name(&entry.path).to_owned();
-    let dir = entry
-        .path
-        .strip_suffix(name.as_str())
-        .unwrap_or("")
-        .trim_end_matches('/')
-        .to_owned();
+    // The header's folders, not the whole directory cut at the rail's
+    // edge; the full path is the tooltip and the accessible name.
+    let dir = parent.to_owned();
     let view = view.clone();
     let muted = entry.state != FileState::Shown;
     let path: SharedString = entry.path.clone().into();
