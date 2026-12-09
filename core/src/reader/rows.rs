@@ -59,24 +59,24 @@ pub fn context_runs(patch: &str) -> Vec<ContextRun> {
         match line.as_bytes().first() {
             Some(b'-') => {
                 open = false;
-                old += 1;
+                old = old.saturating_add(1);
             }
             Some(b'+') => {
                 open = false;
-                new += 1;
+                new = new.saturating_add(1);
             }
             Some(b'\\') => {}
             Some(b' ') | None => {
                 if let Some(run) = runs.last_mut().filter(|_| open) {
-                    run.len += 1;
+                    run.len = run.len.saturating_add(1);
                 } else if runs.len() < MAX_CONTEXT_RUNS {
                     runs.push(ContextRun { old, new, len: 1 });
                     open = true;
                 } else {
                     break;
                 }
-                old += 1;
-                new += 1;
+                old = old.saturating_add(1);
+                new = new.saturating_add(1);
             }
             Some(_) => {
                 open = false;
@@ -90,9 +90,10 @@ pub fn context_runs(patch: &str) -> Vec<ContextRun> {
 /// The new-side number of the Unified row old line `old` sits on, when
 /// that line is unchanged; `None` for a removed line or one not shown.
 pub fn new_line_of(runs: &[ContextRun], old: u32) -> Option<u32> {
-    let at = runs.partition_point(|run| run.old + run.len <= old);
+    // Widened: a run near the top of `u32` ends past it (review L6).
+    let at = runs.partition_point(|run| u64::from(run.old) + u64::from(run.len) <= u64::from(old));
     let run = runs.get(at)?;
-    (run.old <= old).then(|| run.new + (old - run.old))
+    (run.old <= old).then(|| run.new.saturating_add(old - run.old))
 }
 
 /// The changed runs of one file's patch text, in patch order.
@@ -121,18 +122,18 @@ pub fn changed_ranges(patch: &str) -> Vec<ChangedRange> {
         match line.as_bytes().first() {
             Some(b'-') => {
                 extend(&mut runs, &mut removing, Side::Old, old);
-                old += 1;
+                old = old.saturating_add(1);
             }
             Some(b'+') => {
                 extend(&mut runs, &mut adding, Side::New, new);
-                new += 1;
+                new = new.saturating_add(1);
             }
             // "\ No newline at end of file" belongs to the line before.
             Some(b'\\') => {}
             Some(b' ') | None => {
                 (removing, adding) = (None, None);
-                old += 1;
-                new += 1;
+                old = old.saturating_add(1);
+                new = new.saturating_add(1);
             }
             // Anything else ends the hunk (the next file's header).
             Some(_) => {
@@ -162,6 +163,23 @@ fn extend(runs: &mut Vec<ChangedRange>, open: &mut Option<usize>, side: Side, li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 0c5ed7a L6: line numbers at the top of `u32` neither panic
+    /// (debug) nor wrap (release); they stop at the largest number.
+    #[test]
+    fn line_numbers_at_the_limit_stop_there() {
+        let max = u32::MAX;
+        let patch = format!("@@ -{max},3 +{max},3 @@\n a\n b\n-c\n+d\n e\n");
+        let changed = changed_ranges(&patch);
+        assert!(
+            changed.iter().all(|run| run.start <= run.end),
+            "{changed:?}"
+        );
+        let context = context_runs(&patch);
+        assert_eq!(context[0].old, max);
+        assert_eq!(new_line_of(&context, max), Some(max));
+        assert_eq!(new_line_of(&context, max - 1), None);
+    }
 
     fn run(side: Side, start: u32, end: u32) -> ChangedRange {
         ChangedRange { side, start, end }
