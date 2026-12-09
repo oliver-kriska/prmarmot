@@ -369,6 +369,10 @@ stale_after_days = 3                    # waiting this long for a reviewer is st
 agent_authors = ["copilot*"]            # agent-authored on top of GitHub's Bot accounts; * matches anything
 section_order = ["available", "await"]  # these sections first, the rest in default order
 details_position = "auto"               # auto | bottom | right
+reader_layout = "unified"               # unified | split: where Read changes starts
+reader_syntax = true                    # syntax colouring in Read changes
+reader_resolved = false                 # list resolved review threads when it opens
+reader_comments = "expanded"            # expanded | collapsed | hidden
 
 # Folded sections, per view (my_prs, involving_me, review, all_open).
 # A view left out folds only Snoozed.
