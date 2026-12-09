@@ -847,6 +847,26 @@ mod tests {
         assert!(!motion.at(("b.rs", 20)));
     }
 
+    /// R42: an open that failed or was cancelled had no code to move in,
+    /// so its visit is a peek: nothing is written, and the place saved
+    /// before it stays as it was (Back writes only `Some`, and only a
+    /// confirmed close or merge removes a place).
+    #[test]
+    fn a_failed_or_cancelled_open_keeps_the_saved_place() {
+        let then = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let saved = checkpoint(
+            &pull(),
+            line_anchor("src/a.rs", Side::New, 40, None),
+            None,
+            then,
+        );
+        let never_built = || -> Option<Place> { unreachable!("no code, no place here") };
+        assert_eq!(
+            visit_place(Some(&saved), &Visit::default(), None, never_built),
+            None
+        );
+    }
+
     #[test]
     fn only_a_deliberate_move_replaces_a_saved_place() {
         let then = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
@@ -970,6 +990,7 @@ mod tests {
             (PullState::Open, false),
             (PullState::Closed, true),
             (PullState::Merged, true),
+            (PullState::Unknown, false),
         ] {
             let pull = PullIdentity { state, ..pull() };
             assert_eq!(confirmed_closed(&pull), removes, "{state:?}");

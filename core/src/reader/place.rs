@@ -399,6 +399,32 @@ mod tests {
         }
     }
 
+    /// R43: there is no "finished". A place on the last line of the last
+    /// file is saved like any other; with the store full, revisiting a
+    /// pull request there evicts nothing and keeps its order.
+    #[test]
+    fn reaching_the_last_line_is_neither_an_eviction_nor_a_removal() {
+        let mut places = Places::default();
+        // All saved on one day, well inside the TTL.
+        for n in 1..=MAX_READING_PLACES as u64 {
+            places.save(place(n), at(0)).unwrap();
+        }
+        let mut end = place(1);
+        end.anchor.path = "zz/last.rs".into();
+        end.anchor.line = Some(9_999);
+        let later = at(1);
+        assert_eq!(
+            places.save(end, later).map(|p| (p.inserted, p.anchor.line)),
+            Some((0, Some(9_999)))
+        );
+        assert_eq!(places.len(), MAX_READING_PLACES);
+        assert_eq!(places.marked(later).len(), MAX_READING_PLACES);
+        assert_eq!(
+            places.get("PR_1", later).and_then(|p| p.anchor.line),
+            Some(9_999)
+        );
+    }
+
     #[test]
     fn the_marked_set_changes_only_when_a_pull_request_gains_or_loses_a_place() {
         let mut places = Places::default();

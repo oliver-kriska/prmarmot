@@ -2031,6 +2031,23 @@ mod tests {
         assert_eq!(review.counts().get("x.rs"), Some(&(1, true)));
     }
 
+    /// R39: a place saved on a thread left on an earlier version reopens
+    /// it: the thread is held whatever its placement, so resume finds it
+    /// and says so, rather than reporting it gone.
+    #[test]
+    fn a_saved_earlier_versions_thread_is_found_on_resume() {
+        use prmarmot_core::reader::resume::ThreadResume;
+        let mut old = thread("PRRT_old", "src/a.rs", 40, false);
+        old.outdated = true;
+        old.line = None;
+        let mut review = Review::default();
+        review.add_page(Ok(page(vec![old], None, "h")), true);
+        let held = review.thread("PRRT_old").is_some();
+        let found = ThreadResume::of(held, review.index.complete);
+        assert_eq!(found, ThreadResume::Found);
+        assert_eq!(found.text(), copy::RESUMED_AT_THREAD);
+    }
+
     /// R31: opening a card is not a new baseline. A thread new since the
     /// previous Threads visit stays marked new while its card is opened and
     /// shut; only the next deliberate visit moves the cutoff. (The reader

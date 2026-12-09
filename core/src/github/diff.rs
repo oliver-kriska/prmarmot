@@ -99,7 +99,8 @@ fn parse_identity(repo: &str, value: &Value) -> Result<PullIdentity, ReaderError
     let state = match (text("/state")?.as_str(), merged) {
         (_, true) => PullState::Merged,
         ("open", _) => PullState::Open,
-        _ => PullState::Closed,
+        ("closed", _) => PullState::Closed,
+        _ => PullState::Unknown,
     };
     let base_oid = text("/base/sha")?;
     let head_oid = text("/head/sha")?;
@@ -408,6 +409,23 @@ mod tests {
         );
         let merged = parse_identity("tools/demo", &serde_json::from_str(&merged).unwrap()).unwrap();
         assert_eq!(merged.state, PullState::Merged);
+    }
+
+    /// R44: only GitHub's own "closed" (or a merge time) is closed. A state
+    /// it has never sent is not taken as closed, so it never removes a
+    /// saved place.
+    #[test]
+    fn only_a_closed_state_or_a_merge_reads_as_closed() {
+        let with = |state: &str| {
+            let text = PULL.replace(r#""state":"open""#, &format!(r#""state":"{state}""#));
+            parse_identity("tools/demo", &serde_json::from_str(&text).unwrap())
+                .unwrap()
+                .state
+        };
+        assert_eq!(with("closed"), PullState::Closed);
+        assert_eq!(with("open"), PullState::Open);
+        assert_ne!(with("locked"), PullState::Closed);
+        assert_ne!(with(""), PullState::Closed);
     }
 
     #[test]

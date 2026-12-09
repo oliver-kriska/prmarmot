@@ -30,6 +30,9 @@ pub enum PullState {
     Open,
     Closed,
     Merged,
+    /// A state GitHub has never been known to send: not closed, so it never
+    /// removes a saved place (R44).
+    Unknown,
 }
 
 /// Two comparisons are the same revision only when both commits match;

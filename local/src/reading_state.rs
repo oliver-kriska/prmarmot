@@ -308,6 +308,29 @@ mod tests {
         assert_eq!(reading.places.marked(now()), ["PR_3"]);
     }
 
+    /// R45: Clear empties this account's places and writes this account's
+    /// file only: another account keeps its places, and the file written is
+    /// the reading file, never the attention state beside it.
+    #[test]
+    fn clear_touches_only_this_accounts_reading_file() {
+        let mut ana = ReadingState::empty(ns("ana"));
+        let mut bo = ReadingState::empty(ns("bo"));
+        assert!(ana.save_for(&ns("ana"), place(1, 4), now()));
+        assert!(bo.save_for(&ns("bo"), place(2, 4), now()));
+        ana.places.clear();
+        let (path, bytes) = ana.snapshot().unwrap();
+        assert_eq!(path, reading_path(&ns("ana")));
+        assert_ne!(path, reading_path(&ns("bo")));
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("reading-") && !name.contains("attention"),
+            "{name}"
+        );
+        let reread = ReadingState::from_bytes(ns("ana"), &bytes, now()).unwrap();
+        assert!(reread.places.is_empty());
+        assert_eq!(bo.places.marked(now()), ["PR_2"]);
+    }
+
     /// R5: the same `owner/name#12` on two hosts never shares a place. A
     /// session reads from one host, and a file written for another host is
     /// refused on load.
