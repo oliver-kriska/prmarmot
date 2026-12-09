@@ -459,6 +459,8 @@ pub fn parse_scheme(
 ) -> Result<(UserScheme, Vec<String>), String> {
     use serde_json::Value;
     // serde_json stops at 128 levels of nesting: an error, never a panic.
+    // A byte-order mark some editors write is not part of the JSON.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let value: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     let object = value.as_object().ok_or("not a JSON object")?;
     let name = object
@@ -949,12 +951,18 @@ mod tests {
             )
             .unwrap();
         }
+        // Review 0c5ed7a, weak tests: exactly the first 32 files by name are
+        // read; the good ones among them load, the rest are counted.
         let listing = list_schemes_in(&dir);
-        assert!(listing.schemes.len() <= MAX_SCHEME_FILES);
-        assert!(listing
-            .problems
-            .iter()
-            .any(|p| p.contains(&format!("past the first {MAX_SCHEME_FILES}"))));
+        let before_z = if cfg!(unix) { 8 } else { 6 };
+        let read_z = MAX_SCHEME_FILES - before_z;
+        assert_eq!(listing.schemes.len(), 1 + read_z, "{:?}", listing.problems);
+        assert!(listing.find(&format!("z{:02}", read_z - 1)).is_some());
+        assert!(listing.find(&format!("z{read_z:02}")).is_none());
+        assert!(listing.problems.iter().any(|p| p.contains(&format!(
+            "ignoring {} diff colour files past the first {MAX_SCHEME_FILES}",
+            MAX_SCHEME_FILES - read_z
+        ))));
         assert_eq!(
             list_schemes_in(&dir.join("missing")),
             SchemeListing::default()
@@ -1042,6 +1050,30 @@ mod tests {
         for line in &problems {
             assert!(line.chars().count() <= MAX_PROBLEM_CHARS, "{line}");
         }
+    }
+
+    /// Review 0c5ed7a, untested parsing: a byte-order mark is read past,
+    /// short `#RGB` is refused and named, an ink's alpha is dropped, a fill
+    /// may be fully transparent.
+    #[test]
+    fn a_bom_short_hex_and_alpha_are_handled_as_stated() {
+        let text = "\u{feff}{\"name\": \"Marked\", \"light\": {\"highlight\": {
+            \"diff.added.background\": \"#fff\",
+            \"diff.removed.background\": \"#FFFFFF00\",
+            \"diff.word.foreground\": \"#11223380\"}}}";
+        let (scheme, problems) = parse_scheme("marked", "marked.json", text).expect("read");
+        assert_eq!(scheme.name, "Marked");
+        assert_eq!(
+            problems,
+            ["marked.json: light diff.added.background: \"#fff\" is not #RRGGBB or #RRGGBBAA"]
+        );
+        let light = scheme.resolve(false);
+        assert_eq!(
+            light.fills.added, REVIEW.light.added,
+            "refused: the parent's"
+        );
+        assert_eq!(light.fills.removed, 0xFFFFFF00, "transparent is allowed");
+        assert_eq!(light.word_ink, Some(0x112233), "an ink is opaque");
     }
 
     #[test]

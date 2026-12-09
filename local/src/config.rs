@@ -1448,6 +1448,9 @@ mod tests {
             read(" User:Sea Glass ").0,
             ReaderColors::User("Sea Glass".into())
         );
+        // Review 0c5ed7a: the prefix in any case; a stem may hold a colon.
+        assert_eq!(read("USER:sea").0, ReaderColors::User("sea".into()));
+        assert_eq!(read("user:a:b").0, ReaderColors::User("a:b".into()));
         let long = format!(
             "user:{}",
             "s".repeat(crate::diff_schemes::MAX_NAME_CHARS + 1)
