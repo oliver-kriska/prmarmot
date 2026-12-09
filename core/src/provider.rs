@@ -198,6 +198,13 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether the reader may seed its Viewed checkboxes from marks the
+    /// viewer made on the provider's own site. A provider without such marks
+    /// is never asked, so a refusal is never reported for it.
+    fn reads_viewed_marks(&self) -> bool {
+        false
+    }
+
     /// The reader's one read: GET `path` asking for `accept`, keeping at most
     /// `max_bytes`. Never called during a board refresh.
     fn get_text(

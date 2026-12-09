@@ -50,6 +50,10 @@ impl Provider for GithubProvider {
         self.cli_host.is_some() || self.rest.is_some()
     }
 
+    fn reads_viewed_marks(&self) -> bool {
+        self.reads_changes()
+    }
+
     fn reader_graphql(
         &self,
         query: &str,
@@ -192,5 +196,19 @@ impl Provider for GithubProvider {
         since: DateTime<Utc>,
     ) -> Result<ReportFetch, GhError> {
         report::fetch_report(self.transport.as_ref(), scope, me, since)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader seeds Viewed from GitHub's own marks only where it can
+    /// read changes at all (1166).
+    #[test]
+    fn github_offers_its_viewed_marks_wherever_it_reads_changes() {
+        let provider = GithubProvider::for_cli("github.com");
+        assert!(provider.reads_changes());
+        assert!(provider.reads_viewed_marks());
     }
 }

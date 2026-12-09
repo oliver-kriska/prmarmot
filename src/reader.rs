@@ -560,10 +560,15 @@ impl ReaderView {
         use prmarmot_core::github::viewed_files::{
             fetch_viewed, MAX_VIEWED_PAGES, MAX_VIEWED_RESPONSE_BYTES,
         };
+        self.seed_refused = false;
+        // A provider without marks of its own is never asked (1193 #7).
+        if !self.provider.reads_viewed_marks() {
+            self._viewed_seed = None;
+            return;
+        }
         let provider = self.provider.clone();
         let repo = self.target.repo.clone();
         let number = self.target.number;
-        self.seed_refused = false;
         self._viewed_seed = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
@@ -2213,10 +2218,10 @@ impl ReaderView {
             viewed: self.viewed.len(),
         };
         let mut text = more::footer_text(footer, narrow);
-        // GitHub's marks could not be read: local marks only (1166).
+        // The provider's marks could not be read: local marks only (1166).
         if self.seed_refused {
             text.push_str(" \u{b7} ");
-            text.push_str(copy::VIEWED_SEED_REFUSED);
+            text.push_str(&copy::viewed_seed_refused(self.provider.display_name()));
         }
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps

@@ -310,7 +310,7 @@ pub const CONTINUE_READING: &str = "Continue reading";
 /// Recent reads when the reading file can't be written (§6).
 pub const SESSION_ONLY: &str = "Places are kept until you quit: they could not be saved";
 
-/// The file header's Viewed checkbox (local marks, never sent to GitHub).
+/// The file header's Viewed checkbox (local marks, never sent anywhere).
 pub const VIEWED: &str = "Viewed";
 /// A file whose content may have changed since it was marked lost its mark.
 pub const VIEWED_CHANGED: &str = "Changed since viewed.";
@@ -318,8 +318,11 @@ pub const VIEWED_CHANGED: &str = "Changed since viewed.";
 /// The reader's way out, as its tooltip names it with its key.
 pub const BACK_TOOLTIP: &str = "Back to board (Esc)";
 
-/// The footer, quietly, when GitHub's own Viewed marks could not be read.
-pub const VIEWED_SEED_REFUSED: &str = "Viewed marks from GitHub unavailable";
+/// The footer, quietly, when the provider's own Viewed marks could not be
+/// read. `provider` is its display name, as the provider gives it.
+pub fn viewed_seed_refused(provider: &str) -> String {
+    format!("Viewed marks from {provider} unavailable")
+}
 
 /// Marking one more file than a pull request keeps.
 pub fn viewed_limit(max: usize) -> String {
@@ -358,6 +361,14 @@ pub fn reply_count(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_refused_seed_names_the_provider_it_asked() {
+        assert_eq!(
+            super::viewed_seed_refused("Forge"),
+            "Viewed marks from Forge unavailable"
+        );
+    }
+
     use super::*;
 
     /// N10: a refusal for size is not retried: the same request would be
