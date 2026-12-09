@@ -1144,7 +1144,7 @@ pub(crate) fn find_inks_on(
 }
 
 /// A colour as `0xRRGGBB`, its own alpha dropped.
-fn hex(color: Hsla) -> u32 {
+pub(crate) fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
     let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     channel(rgb.r) << 16 | channel(rgb.g) << 8 | channel(rgb.b)

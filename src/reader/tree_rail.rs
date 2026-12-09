@@ -1,0 +1,240 @@
+//! The Files list's rows as a tree (hub 1238, Amp's ruling 1234): one line
+//! each, the whole row the target. The model is core's
+//! (`prmarmot_core::reader::tree`); this draws it.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+};
+use gpui::{StatefulInteractiveElement, Styled, WeakEntity};
+use gpui_component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use prmarmot_core::reader::files::{FileEntry, FileState};
+use prmarmot_core::reader::patch::ChangeKind;
+use prmarmot_core::reader::tree::{self, Folder, Leaf, Mark};
+
+use super::ReaderView;
+use crate::code_colors::KindInks;
+
+/// Every row's height: the list is uniform.
+pub(crate) const TREE_ROW_HEIGHT: f32 = 24.;
+/// The Viewed slot at the row's start.
+const SLOT: f32 = 16.;
+/// One displayed level.
+const INDENT: f32 = 12.;
+/// The change letter's fixed column at the row's end.
+const LETTER: f32 = 14.;
+
+/// The Viewed slot's shapes: a circled check for viewed, a return arrow
+/// for changed since viewed; empty for unviewed.
+pub(crate) const VIEWED_ICON: &str = "icons/circle-check.svg";
+pub(crate) const CHANGED_ICON: &str = "icons/undo-2.svg";
+
+/// What one row needs besides its model.
+pub(super) struct Context<'a> {
+    pub view: &'a WeakEntity<ReaderView>,
+    pub inks: KindInks,
+    /// The keyboard cursor's row, drawn with a ring while the tree has
+    /// focus; independent of the current file's tint.
+    pub cursor: Option<usize>,
+    /// A filter is in force: collapsed counts say "matches".
+    pub filtered: bool,
+}
+
+fn letter_ink(inks: &KindInks, kind: ChangeKind) -> u32 {
+    match kind {
+        ChangeKind::Added => inks.added,
+        ChangeKind::Removed => inks.removed,
+        ChangeKind::Modified => inks.modified,
+        ChangeKind::Renamed | ChangeKind::Copied => inks.moved,
+    }
+}
+
+/// The faint guides of the displayed levels above a row.
+fn indent(depth: usize, cx: &App) -> impl IntoElement {
+    let guide = cx.theme().border.opacity(0.6);
+    h_flex()
+        .flex_none()
+        .h_full()
+        .children((0..depth).map(move |_| {
+            div()
+                .w(px(INDENT))
+                .h_full()
+                .flex_none()
+                .ml(px(5.))
+                .border_l_1()
+                .border_color(guide)
+        }))
+}
+
+/// The row shell both kinds share: id, height, tint, hover, ring, roles.
+fn shell(ix: usize, current: bool, cursor: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(("reader-tree", ix))
+        .role(gpui::Role::TreeItem)
+        .h(px(TREE_ROW_HEIGHT))
+        .w_full()
+        .flex_none()
+        .px_2()
+        .gap_1()
+        .text_sm()
+        .cursor_pointer()
+        .when(current, |row| row.bg(theme.accent))
+        .hover(|row| row.bg(theme.list_hover))
+        .when(cursor, |row| {
+            row.border_1()
+                .border_color(theme.ring)
+                .aria_active_descendant()
+        })
+}
+
+/// A file: Viewed slot, guides, name, unresolved count, change letter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn leaf_row(
+    ix: usize,
+    leaf: &Leaf,
+    entry: &FileEntry,
+    mark: Mark,
+    unresolved: Option<usize>,
+    look: &Context,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let name = prmarmot_core::reader::files::short_name(&entry.path).to_owned();
+    let quiet = mark == Mark::Viewed || entry.state != FileState::Shown;
+    let spoken = tree::leaf_name(
+        &entry.path,
+        entry.kind,
+        mark,
+        unresolved,
+        leaf.current,
+        entry.former_path.as_deref(),
+    );
+    let tip: SharedString = match &entry.former_path {
+        Some(former) => format!("{}\n{}", entry.path, former).into(),
+        None => entry.path.clone().into(),
+    };
+    let view = look.view.clone();
+    let at = leaf.entry;
+    let path = entry.path.clone();
+    let slot = div()
+        .w(px(SLOT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(match mark {
+            Mark::Unviewed => None,
+            Mark::Viewed => Some(
+                Icon::empty()
+                    .path(VIEWED_ICON)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            ),
+            Mark::Changed => Some(
+                Icon::empty()
+                    .path(CHANGED_ICON)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            ),
+        });
+    shell(ix, leaf.current, look.cursor == Some(ix), cx)
+        .aria_level(leaf.depth + 1)
+        .aria_label(spoken)
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.tree_cursor = Some(path.clone());
+                this.go_to_file(at, window, cx);
+            });
+        })
+        .child(slot)
+        .child(indent(leaf.depth, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(quiet, |name| name.text_color(theme.muted_foreground))
+                .child(name),
+        )
+        // "(1)": known unresolved threads on this file (R29).
+        .children(unresolved.filter(|n| *n > 0).map(|n| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("({n})"))
+        }))
+        .child(
+            div()
+                .w(px(LETTER))
+                .flex_none()
+                .text_right()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(crate::design::opaque(letter_ink(&look.inks, entry.kind)))
+                .child(tree::kind_letter(entry.kind)),
+        )
+        .into_any_element()
+}
+
+/// A folder: empty slot, guides, chevron, quiet name; its count when
+/// closed, and "Reading" when the file being read is inside.
+pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let view = look.view.clone();
+    let key = folder.key.clone();
+    let path = folder.path.clone();
+    let open = folder.open;
+    shell(ix, false, look.cursor == Some(ix), cx)
+        .aria_level(folder.depth + 1)
+        .aria_expanded(open)
+        .aria_label(tree::folder_name(folder, look.filtered))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.tree_cursor = Some(path.clone());
+                this.fold_folder(&key, !open, cx);
+            });
+        })
+        .child(div().w(px(SLOT)).flex_none())
+        .child(indent(folder.depth, cx))
+        .child(
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(folder.label.clone()),
+        )
+        .when(!open, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(tree::folder_count(folder.files, look.filtered)),
+            )
+        })
+        .when(folder.reading, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("\u{b7} {}", tree::READING)),
+            )
+        })
+        .into_any_element()
+}

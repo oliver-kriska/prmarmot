@@ -18,6 +18,7 @@ mod markdown;
 pub mod more;
 pub mod places;
 mod threads;
+mod tree_rail;
 mod word_marks;
 
 pub use threads::Comments;
@@ -52,7 +53,7 @@ use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy};
+use prmarmot_core::reader::{anchor, copy, tree};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -223,6 +224,17 @@ pub struct ReaderView {
     filter: Entity<InputState>,
     filter_text: String,
     rail_scroll: UniformListScrollHandle,
+    /// The Files tree's folds for this visit (hub 1238): its shape is
+    /// chosen when the first files arrive.
+    tree_folds: Option<tree::Folds>,
+    /// Files only: viewed files leave the tree.
+    unviewed_only: bool,
+    /// The tree's keyboard cursor, by real path.
+    tree_cursor: Option<String>,
+    /// The tree's one tab stop.
+    tree_focus: FocusHandle,
+    /// A pointer over the list: passive follow leaves its scroll alone.
+    rail_hovered: bool,
     picker_open: bool,
     /// Find in loaded changes, while its bar is open (R17–R19).
     find: Option<FindBar>,
@@ -314,6 +326,52 @@ impl EventEmitter<ReaderEvent> for ReaderView {}
 impl ReaderView {
     pub(crate) fn shown(&self) -> bool {
         matches!(self.body, Body::Ready(_))
+    }
+
+    /// One step on the Files tree, as the hand or the keys would take it.
+    pub(crate) fn shots_tree(
+        &mut self,
+        op: crate::shots::TreeOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::shots::TreeOp;
+        match op {
+            TreeOp::Filter(query) => {
+                self.filter
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                self.filter_text = query.to_owned();
+                if !self.searching() {
+                    if let Some(folds) = &mut self.tree_folds {
+                        folds.end_search();
+                    }
+                }
+            }
+            TreeOp::UnviewedOnly => self.unviewed_only = true,
+            TreeOp::View(path) => {
+                let at = match &self.body {
+                    Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    self.toggle_viewed(at, cx);
+                }
+            }
+            TreeOp::Fold(key, open) => self.fold_folder(key, open, cx),
+            TreeOp::Focus => self.tree_focus.focus(window, cx),
+            TreeOp::Picker => self.picker_open = true,
+            TreeOp::Key(key) => self.tree_key(key, window, cx),
+            TreeOp::Jump(path) => {
+                let at = match &self.body {
+                    Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    self.go_to_file(at, window, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Put focus on this thread's chevron, as Show on its marker does.
@@ -426,6 +484,11 @@ impl ReaderView {
             filter,
             filter_text: String::new(),
             rail_scroll: UniformListScrollHandle::new(),
+            tree_folds: None,
+            unviewed_only: false,
+            tree_cursor: None,
+            tree_focus: cx.focus_handle().tab_stop(true),
+            rail_hovered: false,
             picker_open: false,
             find: None,
             notice: None,
@@ -595,7 +658,162 @@ impl ReaderView {
         }
         self.apply_viewed(true, cx);
         self.apply_resume(window, cx);
+        self.init_tree();
         self.enter_threads(window, cx);
+        cx.notify();
+    }
+
+    /// The tree's shape, once per visit, from the first files that arrive:
+    /// a large listing opens only the way to the file being read.
+    fn init_tree(&mut self) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        if self.tree_folds.is_some() {
+            return;
+        }
+        let more = ready.paged
+            && !listing_complete(
+                ready.stopped.as_ref(),
+                ready.entries.len(),
+                ready.pull.changed_files,
+            );
+        let total = (ready.pull.changed_files > 0).then_some(ready.pull.changed_files);
+        let shape = tree::Shape::for_visit(total, ready.entries.len(), more);
+        let entry = ready
+            .current
+            .or(Some(0))
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.as_str());
+        self.tree_folds = Some(tree::Folds::new(shape, entry));
+    }
+
+    fn searching(&self) -> bool {
+        !self.filter_text.trim().is_empty()
+    }
+
+    /// Which entries the Files filter keeps: the path query, and Unviewed
+    /// only.
+    fn tree_shown(&self, ready: &Ready) -> Vec<bool> {
+        let mut shown = vec![false; ready.entries.len()];
+        for at in files::filter(&ready.entries, &self.filter_text) {
+            shown[at] = !(self.unviewed_only && self.viewed.contains(&ready.entries[at].path));
+        }
+        shown
+    }
+
+    /// The tree's displayed rows.
+    fn tree_rows(&self) -> Vec<tree::Row> {
+        let Body::Ready(ready) = &self.body else {
+            return Vec::new();
+        };
+        let shown = self.tree_shown(ready);
+        let items: Vec<tree::Item> = ready
+            .entries
+            .iter()
+            .zip(&shown)
+            .map(|(entry, &shown)| tree::Item {
+                path: &entry.path,
+                shown,
+            })
+            .collect();
+        let open = tree::Folds::new(tree::Shape::Open, None);
+        let folds = self.tree_folds.as_ref().unwrap_or(&open);
+        tree::rows(&items, folds, self.searching(), ready.current)
+    }
+
+    /// The tree's change letters for the chosen diff colours, each held to
+    /// 4.5:1 on the list's idle, hover and current rows.
+    fn kind_inks(&self, cx: &App) -> crate::code_colors::KindInks {
+        use prmarmot_local::config::ReaderColors;
+        let theme = cx.theme();
+        let look = crate::skin::look(cx);
+        let base = match &look.code {
+            ReaderColors::App => None,
+            ReaderColors::Review => Some("review"),
+            ReaderColors::BlueOrange => Some("blue-orange"),
+            ReaderColors::User(stem) => look.diff_schemes.find(stem).map(|s| s.parent.key),
+        };
+        let hex = crate::design::hex;
+        crate::code_colors::kind_inks(
+            base,
+            theme.mode.is_dark(),
+            [
+                hex(theme.success),
+                hex(theme.danger),
+                hex(theme.warning),
+                hex(theme.link),
+            ],
+            hex(theme.foreground),
+            &[
+                hex(theme.background),
+                hex(theme.list_hover),
+                hex(theme.accent),
+            ],
+        )
+    }
+
+    /// The Viewed slot of a file.
+    fn mark_of(&self, path: &str) -> tree::Mark {
+        if self.viewed.contains(path) {
+            tree::Mark::Viewed
+        } else if self.viewed_changed.contains(path) {
+            tree::Mark::Changed
+        } else {
+            tree::Mark::Unviewed
+        }
+    }
+
+    /// Open or close a folder of the tree; the code is not touched.
+    pub(crate) fn fold_folder(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        let searching = self.searching();
+        if let Some(folds) = &mut self.tree_folds {
+            folds.set(key, open, searching);
+        }
+        cx.notify();
+    }
+
+    /// An explicit jump shows its file: the folders on the way open (not
+    /// under a search, which opens them anyway).
+    fn reveal_path(&mut self, path: &str) {
+        if self.searching() {
+            return;
+        }
+        let Some(folds) = &mut self.tree_folds else {
+            return;
+        };
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            for (at, _) in dir.match_indices('/') {
+                folds.set(&dir[..at], true, false);
+            }
+            folds.set(dir, true, false);
+        }
+    }
+
+    /// A key in the tree (one tab stop): the cursor moves by real path.
+    fn tree_key(&mut self, key: tree::Key, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let cursor = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path));
+        match tree::key(&rows, cursor, key) {
+            tree::Act::Cursor(ix) => {
+                self.tree_cursor = Some(rows[ix].path().to_owned());
+                self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
+            tree::Act::Fold { key, open } => {
+                if let Some(ix) = cursor {
+                    self.tree_cursor = Some(rows[ix].path().to_owned());
+                }
+                self.fold_folder(&key, open, cx);
+            }
+            tree::Act::Jump(at) => {
+                self.go_to_file(at, window, cx);
+                return;
+            }
+            tree::Act::Nothing => {}
+        }
         cx.notify();
     }
 
@@ -1462,17 +1680,32 @@ impl ReaderView {
         }
     }
 
+    /// Bring the file's row (or the closed folder holding it) into the
+    /// list's view; never under a pointer browsing the list (ruling 1234).
     fn reveal_in_rail(&self, at: usize) {
-        if let Some(row) = self.visible_rows().iter().position(|&ix| ix == at) {
+        if self.rail_hovered {
+            return;
+        }
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at) else {
+            return;
+        };
+        if let Some(row) = tree::locate(&self.tree_rows(), &entry.path) {
             self.rail_scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
     }
 
+    /// The files the list shows, in its order.
     fn visible_rows(&self) -> Vec<usize> {
-        match &self.body {
-            Body::Ready(ready) => files::filter(&ready.entries, &self.filter_text),
-            _ => Vec::new(),
-        }
+        self.tree_rows()
+            .iter()
+            .filter_map(|row| match row {
+                tree::Row::Leaf(leaf) => Some(leaf.entry),
+                tree::Row::Folder(_) => None,
+            })
+            .collect()
     }
 
     fn set_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1523,12 +1756,14 @@ impl ReaderView {
         let path = entry.path.clone();
         ready.current = Some(at);
         self.visit.moved_in_code();
+        self.tree_cursor = Some(path.clone());
         ready
             .state
             .update(cx, |state, cx| state.scroll_to_file(&path, cx));
         own_scroll(ready);
         ready.state.focus_handle(cx).focus(window, cx);
         self.picker_open = false;
+        self.reveal_path(&path);
         self.reveal_in_rail(at);
         // A deliberate move: saved once it settles (P3).
         self.schedule_checkpoint(cx);
@@ -2067,6 +2302,12 @@ impl ReaderView {
         match event {
             InputEvent::Change => {
                 self.filter_text = input.read(cx).value().to_string();
+                // Clearing the query brings the browsing folds back.
+                if !self.searching() {
+                    if let Some(folds) = &mut self.tree_folds {
+                        folds.end_search();
+                    }
+                }
                 self.rail_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
@@ -2161,6 +2402,24 @@ impl ReaderView {
         // In a text field every other key types (spec §4).
         if in_filter || in_find || modifiers.modified() {
             return;
+        }
+        // The Files tree's own keys while it has focus (hub 1238).
+        if self.tree_focus.is_focused(window) {
+            let key = match keystroke.key.as_str() {
+                "up" => Some(tree::Key::Up),
+                "down" => Some(tree::Key::Down),
+                "home" => Some(tree::Key::Home),
+                "end" => Some(tree::Key::End),
+                "left" => Some(tree::Key::Left),
+                "right" => Some(tree::Key::Right),
+                "enter" => Some(tree::Key::Enter),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.tree_key(key, window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         let handled = match keystroke.key.as_str() {
             "[" => {
@@ -2505,45 +2764,96 @@ impl ReaderView {
 
     /// The file rail (wide) or the picker's list (narrow): filter field and
     /// the filtered entries, the current one marked.
-    fn render_files(&self, picker: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_files(
+        &self,
+        picker: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
         let theme = cx.theme().clone();
-        let rows = Rc::new(self.visible_rows());
+        let rows = Rc::new(self.tree_rows());
         let entries = ready.entries.clone();
-        // The same parents the code headers show (hub 1215).
-        let parents = ready.parents.clone();
-        let current = ready.current;
         let view = cx.entity().downgrade();
         let count = rows.len();
         let counts = Rc::new(self.review.counts());
-        let rail_viewed = Rc::new(self.viewed.clone());
+        let marks: Rc<Vec<tree::Mark>> =
+            Rc::new(entries.iter().map(|e| self.mark_of(&e.path)).collect());
+        let filtered = self.searching() || self.unviewed_only;
+        let tree_focused = self.tree_focus.contains_focused(window, cx);
+        let cursor = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+            .filter(|_| tree_focused);
+        let inks = self.kind_inks(cx);
+        let matching = self.tree_shown(ready).iter().filter(|&&s| s).count();
+        let count_text = tree::header_count(matching, entries.len());
         let list = if count == 0 {
-            div()
+            let empty = tree::empty(&self.filter_text, self.unviewed_only);
+            v_flex()
                 .p_3()
+                .gap_2()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(files::no_match_text(&self.filter_text))
+                .children(empty.map(|empty| {
+                    let action = empty.action;
+                    v_flex().gap_2().child(empty.text).child(
+                        Button::new("reader-tree-empty")
+                            .xsmall()
+                            .ghost()
+                            .label(action)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if action != "Clear search" {
+                                    this.unviewed_only = false;
+                                }
+                                if action != "Show viewed files" {
+                                    this.filter
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    this.filter_text.clear();
+                                    if let Some(folds) = &mut this.tree_folds {
+                                        folds.end_search();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }))
                 .into_any_element()
         } else {
+            let look_view = view.clone();
             uniform_list(
                 "reader-files",
                 count,
                 move |range: Range<usize>, _window, cx| {
+                    let look = tree_rail::Context {
+                        view: &look_view,
+                        inks,
+                        cursor,
+                        filtered,
+                    };
                     range
-                        .filter_map(|row| {
-                            let at = *rows.get(row)?;
-                            let unresolved = counts.get(&entries[at].path).map(|c| c.0);
-                            Some(file_row(
-                                (&entries[at], parents.get(at).map_or("", String::as_str)),
-                                at,
-                                current == Some(at),
-                                unresolved,
-                                rail_viewed.contains(&entries[at].path),
-                                &view,
-                                cx,
-                            ))
+                        .filter_map(|ix| {
+                            Some(match rows.get(ix)? {
+                                tree::Row::Folder(folder) => {
+                                    tree_rail::folder_row(ix, folder, &look, cx)
+                                }
+                                tree::Row::Leaf(leaf) => {
+                                    let entry = entries.get(leaf.entry)?;
+                                    let unresolved = counts.get(&entry.path).map(|c| c.0);
+                                    tree_rail::leaf_row(
+                                        ix,
+                                        leaf,
+                                        entry,
+                                        marks[leaf.entry],
+                                        unresolved,
+                                        &look,
+                                        cx,
+                                    )
+                                }
+                            })
                         })
                         .collect::<Vec<_>>()
                 },
@@ -2553,6 +2863,40 @@ impl ReaderView {
             .min_h_0()
             .into_any_element()
         };
+        // One tab stop for the whole tree; its keys are the reader's
+        // (`on_key_down`), so they reach it wherever the row is.
+        let list = div()
+            .id("reader-tree")
+            .role(gpui::Role::Tree)
+            .aria_label("Files")
+            .track_focus(&self.tree_focus)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.rail_hovered = *hovered;
+            }))
+            .child(list);
+        let unviewed_only = self.unviewed_only;
+        let filters = h_flex()
+            .px_3()
+            .pb_1()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                gpui_component::checkbox::Checkbox::new("reader-unviewed-only")
+                    .small()
+                    .label(tree::UNVIEWED_ONLY)
+                    .checked(unviewed_only)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.unviewed_only = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(count_text);
         let threads_nav = self.nav == threads::Nav::Threads;
         let tab =
             |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
@@ -2642,6 +2986,7 @@ impl ReaderView {
                             .py_1p5()
                             .child(Input::new(&self.filter).small().cleanable(true)),
                     )
+                    .child(filters)
                     .child(list)
                 })
                 .when(threads_nav, |nav| nav.child(self.render_threads(cx)))
@@ -3028,82 +3373,6 @@ fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {
         .collect()
 }
 
-/// One rail row: the file and the folders its header shows too.
-fn file_row(
-    (entry, parent): (&FileEntry, &str),
-    at: usize,
-    current: bool,
-    unresolved: Option<usize>,
-    viewed: bool,
-    view: &WeakEntity<ReaderView>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let name = files::short_name(&entry.path).to_owned();
-    // The header's folders, not the whole directory cut at the rail's
-    // edge; the full path is the tooltip and the accessible name.
-    let dir = parent.to_owned();
-    let view = view.clone();
-    let muted = entry.state != FileState::Shown;
-    let path: SharedString = entry.path.clone().into();
-    // The check mark is a shape; the accessible name says it (1169 #5).
-    let name_text = if viewed {
-        format!("{}. {}", entry.path, copy::VIEWED)
-    } else {
-        entry.path.clone()
-    };
-    h_flex()
-        .id(("reader-file", at))
-        .role(gpui::Role::Button)
-        .aria_label(name_text)
-        .w_full()
-        .gap_2()
-        .px_3()
-        .py_0p5()
-        .text_sm()
-        .cursor_pointer()
-        .when(current, |row| row.bg(theme.accent))
-        .hover(|row| row.bg(theme.list_hover))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
-        })
-        .on_click(move |_, window, cx| {
-            let _ = view.update(cx, |this, cx| this.go_to_file(at, window, cx));
-        })
-        .child(
-            div()
-                .flex_none()
-                .when(muted, |name| name.text_color(theme.muted_foreground))
-                .child(name),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(dir),
-        )
-        // "(1)": known unresolved threads on this file (R29).
-        .children(unresolved.filter(|n| *n > 0).map(|n| {
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("({n})"))
-        }))
-        // Viewed: a check mark, a shape rather than a colour.
-        .when(viewed, |row| {
-            row.child(
-                gpui_component::Icon::new(gpui_component::IconName::Check)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            )
-        })
-        .into_any_element()
-}
-
 /// Each file's Show for its hidden threads, and the header that takes
 /// focus after a file-level card is hidden (hub 1219 A).
 struct HeaderShows {
@@ -3277,12 +3546,12 @@ impl Render for ReaderView {
         };
         // One-file comparisons need no permanent rail (R14).
         let rail = if !narrow && many {
-            self.render_files(false, cx)
+            self.render_files(false, window, cx)
         } else {
             None
         };
         let picker = if (narrow || !many) && self.picker_open {
-            self.render_files(true, cx)
+            self.render_files(true, window, cx)
         } else {
             None
         };

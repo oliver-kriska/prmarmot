@@ -106,6 +106,46 @@ pub(crate) fn line_fills(scheme: Option<&Resolved>, look: Look) -> Option<Drawn>
     Some(drawn(scheme?, look))
 }
 
+/// The Files tree's change-kind letters (hub 1238, ruling 1234): text
+/// inks, never a row wash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KindInks {
+    pub added: u32,
+    pub removed: u32,
+    /// M: the app's warning ink.
+    pub modified: u32,
+    /// R and C: the app's link ink, told apart by letter.
+    pub moved: u32,
+}
+
+/// The tree's letters: A and D from the chosen diff colours (`base`: a
+/// built-in's key, a user scheme's parent's, `None` for the app's own), M
+/// warning, R and C link; each held to 4.5:1 on the rail's idle, hover and
+/// current rows (`rows`), stepping toward the text ink.
+pub(crate) fn kind_inks(
+    base: Option<&str>,
+    dark: bool,
+    app: [u32; 4],
+    text: u32,
+    rows: &[u32; 3],
+) -> KindInks {
+    let [success, danger, warning, link] = app;
+    let (added, removed) = match (base, dark) {
+        (Some("review"), false) => (0x1A7F37, 0xD1242F),
+        (Some("review"), true) => (0x3FB950, 0xF85149),
+        (Some("blue-orange"), false) => (0x0969DA, 0xBC4C00),
+        (Some("blue-orange"), true) => (0x58A6FF, 0xF0883E),
+        _ => (success, danger),
+    };
+    let held = |ink| crate::design::passing_ink(ink, text, rows);
+    KindInks {
+        added: held(added),
+        removed: held(removed),
+        modified: held(warning),
+        moved: held(link),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +361,30 @@ mod tests {
             let roles: Vec<Role> = scheme.inks.iter().map(|(role, _, _)| *role).collect();
             for (_, role) in KIT_ROLES {
                 assert!(roles.contains(&role));
+            }
+        }
+    }
+
+    /// Hub 1238: Review's letters keep their own inks where they read, the
+    /// app's warning steps toward the text until it reads, and every ink
+    /// reads 4.5:1 on all three rows.
+    #[test]
+    fn kind_letters_read_on_every_rail_row() {
+        use prmarmot_local::themes::contrast_ratio;
+        let rows = [0xFFFFFF, 0xF3F4F6, 0xDDF4FF];
+        let app = [0x22C55E, 0xEF4444, 0xEAB308, 0x2563EB];
+        let review = kind_inks(Some("review"), false, app, 0x1F2328, &rows);
+        // D reads as given; A misses 4.5:1 on the blue current row by a
+        // hair and steps one notch toward the text.
+        assert_eq!(review.removed, 0xD1242F);
+        assert_eq!(review.added, 0x1A7E37);
+        let own = kind_inks(None, false, app, 0x1F2328, &rows);
+        assert_ne!(own.modified, 0xEAB308, "a light yellow is stepped");
+        for inks in [review, own] {
+            for ink in [inks.added, inks.removed, inks.modified, inks.moved] {
+                for row in rows {
+                    assert!(contrast_ratio(ink, row) >= 4.5, "{ink:06X} on {row:06X}");
+                }
             }
         }
     }

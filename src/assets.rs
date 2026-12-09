@@ -31,6 +31,10 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/book-open.svg"),
     ),
     (
+        "icons/circle-check.svg",
+        include_bytes!("../assets/icons/circle-check.svg"),
+    ),
+    (
         "icons/close.svg",
         include_bytes!("../assets/icons/close.svg"),
     ),
@@ -65,6 +69,10 @@ const ICONS: &[(&str, &[u8])] = &[
     (
         "icons/search.svg",
         include_bytes!("../assets/icons/search.svg"),
+    ),
+    (
+        "icons/undo-2.svg",
+        include_bytes!("../assets/icons/undo-2.svg"),
     ),
 ];
 

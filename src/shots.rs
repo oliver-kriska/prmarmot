@@ -249,6 +249,27 @@ struct Reader {
     name: String,
 }
 
+/// One step on the Files tree (hub 1238).
+#[derive(Clone, Copy)]
+pub(crate) enum TreeOp {
+    /// Type this in the path field.
+    Filter(&'static str),
+    /// Tick Unviewed only.
+    UnviewedOnly,
+    /// Mark this file viewed, as its header checkbox does.
+    View(&'static str),
+    /// Open or close the folder kept by this outer path.
+    Fold(&'static str, bool),
+    /// Give the tree keyboard focus.
+    Focus,
+    /// Open the narrow picker.
+    Picker,
+    /// A key in the tree.
+    Key(prmarmot_core::reader::tree::Key),
+    /// Read this file, as Threads or `,` `.` would.
+    Jump(&'static str),
+}
+
 /// What a scene does once the changes are shown.
 #[derive(Clone, Copy)]
 enum Act {
@@ -259,6 +280,8 @@ enum Act {
     Select(&'static str, usize, usize),
     /// Hide these threads by hand, as each card's Hide does.
     Hide(&'static [&'static str]),
+    /// Steps on the Files tree, in order (hub 1238).
+    Tree(&'static [TreeOp]),
     /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
@@ -349,6 +372,15 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
             })
             .expect("find");
+        }
+        Act::Tree(ops) => {
+            for op in ops {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_tree(*op, window, cx));
+                })
+                .expect("tree");
+                cx.run_until_parked();
+            }
         }
         Act::CollapseThenHide(id) => {
             let step = |cx: &mut HeadlessAppContext, what: &str| {
@@ -529,6 +561,98 @@ fn review_scheme() {
         };
         assert!(reader(scene, &fixture).exists());
     }
+}
+
+/// Hub 1238: the Files list as a tree. Open, viewed marks and folds with
+/// the keyboard cursor, a path filter, Unviewed only, an empty filter, the
+/// narrow picker, and dark.
+#[test]
+fn files_tree() {
+    use prmarmot_core::reader::tree::Key;
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+
+    const MARKED: &[TreeOp] = &[
+        TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+        TreeOp::View("src/tools/rust-analyzer/crates/hir-def/src/attrs.rs"),
+        TreeOp::View("src/tools/rust-analyzer/crates/hir-def/src/lib.rs"),
+        TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+        TreeOp::Fold("src/tools/rust-analyzer/crates/hir-expand", false),
+        TreeOp::Focus,
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+    ];
+
+    let scenes: Vec<(&str, f32, &'static [TreeOp])> = vec![
+        ("tree-open-light", 1440., &[]),
+        ("tree-marked-light", 1440., MARKED),
+        ("tree-marked-dark", 1440., MARKED),
+        ("tree-filter-light", 1440., &[TreeOp::Filter("lib.rs")]),
+        (
+            "tree-unviewed-light",
+            1440.,
+            &[
+                TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+                TreeOp::View("src/tools/rust-analyzer/Cargo.toml"),
+                TreeOp::UnviewedOnly,
+            ],
+        ),
+        ("tree-empty-light", 1440., &[TreeOp::Filter("zzz-nothing")]),
+        (
+            "tree-reading-light",
+            1440.,
+            &[
+                TreeOp::Jump("src/tools/rust-analyzer/crates/hir-ty/src/lower.rs"),
+                TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+            ],
+        ),
+        ("tree-picker-light", 760., &[TreeOp::Picker]),
+    ];
+    for (name, width, ops) in scenes {
+        reader(
+            Reader {
+                theme: if name.ends_with("dark") {
+                    "dark"
+                } else {
+                    "light"
+                },
+                colors: "review",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Tree(ops),
+                width,
+                height: 1000.,
+                name: name.into(),
+            },
+            &fixture,
+        );
+    }
+}
+
+/// Hub 1238: above 200 files only the way to the entry file opens.
+#[test]
+fn files_tree_compact() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; compact tree skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: "tree-compact-light".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Review b8ef629 #8: Collapse all leaves focus on a chevron that still
