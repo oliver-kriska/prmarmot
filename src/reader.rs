@@ -3656,6 +3656,32 @@ mod emphasis_tests {
         assert_eq!(paths, [SharedString::from("src/a.rs")]);
     }
 
+    /// R23: context the patch does not carry is never made up. Between two
+    /// hunks the reader holds nothing, so it shows the patch's own lines
+    /// and the numbers jump over the stretch it cannot show.
+    #[test]
+    fn context_between_hunks_is_never_synthesized() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1,2 +1,2 @@\n top\n-one\n+uno\n\
+                    @@ -40,2 +40,2 @@\n-forty\n+cuarenta\n end\n";
+        let file = DiffFile::parse(text).unwrap().remove(0);
+        let lines: Vec<(usize, &str)> = file
+            .source_lines()
+            .map(|(at, text)| (at.line(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (1, "top"),
+                (2, "one"),
+                (2, "uno"),
+                (40, "forty"),
+                (40, "cuarenta"),
+                (41, "end")
+            ]
+        );
+    }
+
     /// R22: GitHub's file limit offers the browser and never a later page;
     /// a failed page offers Try again; a verified, complete list says
     /// nothing.

@@ -527,6 +527,32 @@ pub fn place_text(thread: &Thread) -> String {
 /// Where the Threads list starts a file heading: at each row whose file
 /// (or section) differs from the row above, so one file's threads sit
 /// under one heading instead of repeating its name on every row.
+/// Where one thread's card goes (R25): on its verified line, or under its
+/// file's header (1162). Each card is keyed by its own thread ID, so two
+/// threads on one line are two cards.
+fn card_annotation(
+    id: &SharedString,
+    path: &str,
+    placement: Placement,
+    listed: bool,
+) -> Option<DiffAnnotation> {
+    match placement {
+        Placement::Line { side, line } => Some(DiffAnnotation::line(
+            ElementId::Name(id.clone()),
+            DiffLinePosition::new(
+                SharedString::from(path.to_owned()),
+                diff_side(side),
+                line as usize,
+            ),
+        )),
+        other if review::under_header(other, listed) => Some(DiffAnnotation::file(
+            ElementId::Name(id.clone()),
+            SharedString::from(path.to_owned()),
+        )),
+        _ => None,
+    }
+}
+
 pub fn heading_starts(keys: &[&str]) -> Vec<bool> {
     keys.iter()
         .enumerate()
@@ -978,17 +1004,9 @@ impl super::ReaderView {
             }
             let placement = self.placement_of(thread, cx);
             let id = SharedString::from(thread.id.clone());
-            let annotation = match placement {
-                Placement::Line { side, line } => DiffAnnotation::line(
-                    ElementId::Name(id.clone()),
-                    DiffLinePosition::new(thread.path.clone(), diff_side(side), line as usize),
-                ),
-                // A file subject, or a thread whose file holds no code to
-                // place it in: under that file's header (1162).
-                other if review::under_header(other, self.listed(&thread.path)) => {
-                    DiffAnnotation::file(ElementId::Name(id.clone()), thread.path.clone())
-                }
-                _ => continue,
+            let listed = self.listed(&thread.path);
+            let Some(annotation) = card_annotation(&id, &thread.path, placement, listed) else {
+                continue;
             };
             annotations.push(annotation);
             cards.insert(
@@ -1611,6 +1629,30 @@ mod tests {
     use super::*;
     use prmarmot_core::github::GhError;
 
+    /// R25: two threads on one line are two cards, each under its own ID
+    /// at that line; a thread on another revision gets no card on the code.
+    #[test]
+    fn two_threads_on_one_line_are_two_cards() {
+        use prmarmot_core::reader::place::Side;
+        use prmarmot_core::reader::review::Unplaced;
+        let on_12 = Placement::Line {
+            side: Side::New,
+            line: 12,
+        };
+        let (a, b) = (SharedString::from("PRRT_a"), SharedString::from("PRRT_b"));
+        let first = card_annotation(&a, "src/x.rs", on_12, true).unwrap();
+        let second = card_annotation(&b, "src/x.rs", on_12, true).unwrap();
+        assert_ne!(first.id(), second.id());
+        assert_eq!(first.position(), second.position());
+        assert_eq!(first.position().map(|at| at.line()), Some(12));
+        let other = Placement::Unplaced(Unplaced::OtherRevision);
+        assert!(card_annotation(&a, "src/x.rs", other, true).is_none());
+        // A file subject sits under its listed header, and nowhere unlisted.
+        assert!(card_annotation(&a, "src/x.rs", Placement::File, true)
+            .is_some_and(|card| card.position().is_none()));
+        assert!(card_annotation(&a, "src/x.rs", Placement::File, false).is_none());
+    }
+
     #[test]
     fn comments_fold_one_by_one_or_all_at_once_and_hide_but_for_the_chosen() {
         let mut folds = CardFolds::default();
@@ -1677,6 +1719,40 @@ mod tests {
             replies_complete: true,
             replies_cursor: None,
         }
+    }
+
+    /// R26: an Earlier versions card says so, names the line on the
+    /// version it was left on, and once opened shows GitHub's excerpt of
+    /// that code. A card on the current code shows no excerpt.
+    #[test]
+    fn an_earlier_versions_card_names_its_original_line_and_shows_its_excerpt() {
+        let mut old = thread("t1", "src/a.rs", 40, false);
+        old.outdated = true;
+        old.line = None;
+        old.excerpt = Some("@@ -38,3 +38,3 @@\n-let x = 1;".into());
+        let card = |thread: &Thread, placement, expanded: bool| {
+            let mut review = Review::default();
+            review.add_page(Ok(page(vec![thread.clone()], None, "h")), true);
+            if expanded {
+                review.toggle(&thread.id);
+            }
+            Card::of(thread, &review, placement, None)
+        };
+        let shut = card(&old, Placement::Earlier, false);
+        assert_eq!(shut.reason, Some(copy::ON_EARLIER_VERSION));
+        let place = copy::earlier_place(Some(Side::New), None, Some(40));
+        assert_eq!(shut.location, format!("src/a.rs \u{b7} {place}"));
+        assert_eq!(shut.excerpt, None, "shut, it shows its first line only");
+        let open = card(&old, Placement::Earlier, true);
+        assert_eq!(open.excerpt, old.excerpt);
+        let current = thread("t2", "src/a.rs", 3, false);
+        let mut current = current;
+        current.excerpt = Some("@@ -1 +1 @@".into());
+        let on_line = Placement::Line {
+            side: Side::New,
+            line: 3,
+        };
+        assert_eq!(card(&current, on_line, true).excerpt, None);
     }
 
     /// N3: a card can always be opened to whatever its closed first line
