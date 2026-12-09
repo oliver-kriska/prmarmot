@@ -18,6 +18,7 @@ mod markdown;
 pub mod more;
 pub mod places;
 mod threads;
+mod top_file;
 mod tree_rail;
 mod word_marks;
 
@@ -33,7 +34,7 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity,
+    canvas, div, point, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
@@ -165,6 +166,8 @@ struct Ready {
     /// The file the rail marks: the last explicit destination, or the file
     /// whose line is verified at the top of the viewport (R13).
     current: Option<usize>,
+    /// An explicit move's file, held until the reader scrolls (hub 1318).
+    hold: Option<top_file::Hold>,
     /// Where the code rests and whether the reader moved it (N6, P10, Q3).
     motion: places::Motion<(SharedString, usize)>,
     /// The line last seen at the top and its anchor: what a fold's reflow
@@ -210,7 +213,15 @@ pub struct Defaults {
     pub comments: Comments,
 }
 
+/// Hub 1318, for the harness: a painted header instance as its path, its
+/// top and height, and its visible top and bottom.
+#[cfg(all(test, feature = "shots"))]
+pub(crate) type ShotHeader = (String, f32, f32, f32, f32);
+
 pub struct ReaderView {
+    /// What the code pane painted last: its file headers, from which the
+    /// current file is read (hub 1318).
+    painted: Rc<RefCell<top_file::Painted>>,
     /// A change step whose landing is not laid out yet: its number, its
     /// direction and where the top was before it (R16). Settled two frames
     /// on, when the kit reports the new top line.
@@ -397,7 +408,7 @@ impl ReaderView {
                     }
                 }
             }
-            TreeOp::Rerender => {}
+            TreeOp::Rerender | TreeOp::Hover(..) => {}
             TreeOp::Changed(path) => {
                 Rc::make_mut(&mut self.viewed).remove(path);
                 Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
@@ -473,6 +484,91 @@ impl ReaderView {
             self.settle_change_step(step, cx);
         }
         self.notice.as_ref().map(|n| n.text.to_string())
+    }
+
+    /// Hub 1318: press a reader key with focus in the code, as a person
+    /// would after clicking it (the harness posts no keystrokes).
+    pub(crate) fn shots_press(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Body::Ready(ready) = &self.body {
+            ready.state.focus_handle(cx).focus(window, cx);
+        }
+        let event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("key"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        self.on_key_down(&event, window, cx);
+    }
+
+    /// Hub 1318: the files marked Viewed, sorted.
+    pub(crate) fn shots_viewed(&self) -> Vec<String> {
+        let mut viewed: Vec<String> = self.viewed.iter().cloned().collect();
+        viewed.sort();
+        viewed
+    }
+
+    /// Hub 1318: the file headers the code pane painted last, raw: the
+    /// pane's top, then each instance in paint order as its path, its top
+    /// and height, and its visible top and bottom.
+    pub(crate) fn shots_headers(&self) -> (f32, Vec<ShotHeader>) {
+        let Body::Ready(ready) = &self.body else {
+            return (0., Vec::new());
+        };
+        let painted = self.painted.borrow();
+        let headers = painted
+            .headers
+            .iter()
+            .map(|h| {
+                (
+                    ready
+                        .entries
+                        .get(h.file)
+                        .map_or_else(String::new, |e| e.path.clone()),
+                    f32::from(h.bounds.top()),
+                    f32::from(h.bounds.size.height),
+                    f32::from(h.visible.top()),
+                    f32::from(h.visible.bottom()),
+                )
+            })
+            .collect();
+        (painted.top.map_or(0., f32::from), headers)
+    }
+
+    /// Hub 1302 probe: the file the tree names (the current file, which
+    /// `v` and `,` `.` also act on), and the top line on each side.
+    /// The file an explicit move holds, if any (hub 1332).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_held(&self) -> Option<String> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let hold = ready.hold.as_ref()?;
+        ready.entries.get(hold.file).map(|e| e.path.clone())
+    }
+
+    pub(crate) fn shots_follow(&self, cx: &App) -> (Option<String>, String, String) {
+        let Body::Ready(ready) = &self.body else {
+            return (None, String::new(), String::new());
+        };
+        let state = ready.state.read(cx);
+        let side = |side| {
+            state.top_visible_line(side).map_or("-".to_owned(), |p| {
+                format!("{}:{}", files::short_name(p.path()), p.line())
+            })
+        };
+        (
+            ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|entry| entry.path.clone()),
+            side(DiffSide::Modified),
+            side(DiffSide::Original),
+        )
     }
 
     /// The code's top line on the new side, as drawn.
@@ -596,6 +692,7 @@ impl ReaderView {
             picker_open: false,
             find: None,
             change_step: None,
+            painted: Rc::default(),
             change_steps: 0,
             notice: None,
             focus_after: None,
@@ -1218,6 +1315,7 @@ impl ReaderView {
                 // top line is (Q3).
                 DiffEvent::Scrolled => {
                     this.reader_input();
+                    this.held_input(cx);
                     this.follow_viewport(cx);
                 }
                 // A file without code has nothing to expand into: the
@@ -1232,7 +1330,10 @@ impl ReaderView {
             }
         });
         // Keyboard and scrollbar moves notify the state rather than emit.
-        let observe = cx.observe(&state, |this, _, cx| this.follow_viewport(cx));
+        let observe = cx.observe_in(&state, window, |this, _, _, cx| {
+            this.held_input(cx);
+            this.follow_viewport(cx);
+        });
         #[cfg(feature = "perf")]
         {
             let opened = self.opened;
@@ -1267,6 +1368,7 @@ impl ReaderView {
             evidence: batch.evidence,
             paged,
             current: None,
+            hold: None,
             motion: places::Motion::default(),
             last_top: None,
             _events: events,
@@ -1826,25 +1928,54 @@ impl ReaderView {
         if fill_top(ready, cx).is_some_and(|top| ready.fills.stale(&ready.entries, top)) {
             cx.notify();
         }
-        let state = ready.state.read(cx);
-        let top = state
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| state.top_visible_line(DiffSide::Original));
-        let Some(top) = top else {
+    }
+
+    /// Reader input reached the code (a wheel packet, a key or scrollbar
+    /// move that notified the state while no scroll of ours settles): a
+    /// held file is let go if the next paint shows the code moved (hub 1318).
+    fn held_input(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
             return;
         };
-        let Some(at) = rail_follows(&ready.index, Some(top.path().as_ref()), ready.current) else {
+        if ready.motion.settling() {
+            return;
+        }
+        if let Some(hold) = ready.hold.as_mut().filter(|hold| hold.input.is_none()) {
+            let mut painted = self.painted.borrow_mut();
+            hold.input = Some(painted.layout());
+            painted.look = true;
+            cx.notify();
+        }
+    }
+
+    /// After a paint of the code: the current file is the file whose header
+    /// the top shows (hub 1318, Amp's ruling a), unless an explicit move
+    /// holds its file (ruling b) and the reader has not moved the code since.
+    fn follow_painted(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let (top, layout) = {
+            let mut painted = self.painted.borrow_mut();
+            let top = painted.top_file();
+            painted.seen = top;
+            painted.look = false;
+            (top, painted.layout())
+        };
+        if let Some(hold) = ready.hold.as_mut() {
+            if !top_file::release(hold, &layout) {
+                return;
+            }
+            ready.hold = None;
+        }
+        let top = top
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.as_str());
+        let Some(at) = rail_follows(&ready.index, top, ready.current) else {
             return;
         };
         #[cfg(feature = "perf")]
-        crate::perf::set_context(format!(
-            "file {at}{} {top:?}",
-            if ready.current != Some(at) {
-                " (new file)"
-            } else {
-                ""
-            }
-        ));
+        crate::perf::set_context(format!("file {at} (new file) {top:?}"));
         ready.current = Some(at);
         self.reveal_in_rail(at);
         cx.notify();
@@ -1950,7 +2081,7 @@ impl ReaderView {
             return;
         };
         let path = entry.path.clone();
-        ready.current = Some(at);
+        ready.hold(at);
         self.visit.moved_in_code();
         self.tree_cursor = Some(path.clone());
         ready
@@ -1990,9 +2121,13 @@ impl ReaderView {
 
     fn step_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.moved_to_code(cx);
-        let Body::Ready(ready) = &self.body else {
+        let Body::Ready(ready) = &mut self.body else {
             return;
         };
+        // A change step ends an explicit file hold (hub 1332, Amp): the
+        // kit gives no file for where it lands, so the painted top leads.
+        ready.hold = None;
+        self.painted.borrow_mut().look = true;
         let state = ready.state.clone();
         // A step pressed before the last one landed starts where that
         // one started.
@@ -2087,7 +2222,7 @@ impl ReaderView {
         }
         let shown = entries[at].state == FileState::Shown;
         ready.entries = Rc::new(entries);
-        ready.current = Some(at);
+        ready.hold(at);
         if shown && places::returns_to_place(self.held_return.as_deref(), &entry.path, &self.visit)
         {
             // The saved line is in now: go on to it, as resume said; still
@@ -2442,6 +2577,7 @@ impl ReaderView {
         };
         bar.current = Some(at);
         let position = bar.hits[at].0.clone();
+        ready.hold_path(position.path());
         self.visit.moved_in_code();
         ready
             .state
@@ -3021,6 +3157,7 @@ impl ReaderView {
             .filter(|_| tree_focused)
             .and_then(|path| tree::locate(&rows, path));
         let inks = self.kind_inks(cx);
+        let stroke = crate::code_colors::current_stroke(&cx.theme().colors);
         // While pages remain the counts are of what is loaded (review
         // 0c5ed7a M3), as the batches notice says.
         let partial = entries.len() < ready.pull.changed_files;
@@ -3065,6 +3202,7 @@ impl ReaderView {
                     let look = tree_rail::Context {
                         view: &look_view,
                         inks,
+                        stroke,
                         cursor,
                         filtered,
                         partial,
@@ -3247,6 +3385,11 @@ impl ReaderView {
         let index = ready.index.clone();
         let parents = ready.parents.clone();
         let view = cx.entity().downgrade();
+        // Hub 1318: every header says where it was painted, and the current
+        // file's header carries the tree's current stroke.
+        let painted = self.painted.clone();
+        let current = ready.current;
+        let stroke = crate::code_colors::current_stroke(&cx.theme().colors);
         let url: SharedString = self.target.url.clone().into();
         // While a reload or a later page is on its way, Load file waits: that
         // batch was admitted against the usage when it started (N2).
@@ -3417,7 +3560,7 @@ impl ReaderView {
             _ => None,
         };
         let marker_view = view.clone();
-        Diff::new(&ready.state)
+        let diff = Diff::new(&ready.state)
             .span_highlights(layered(
                 ready
                     .words
@@ -3433,8 +3576,20 @@ impl ReaderView {
             .render_header(move |file, window, cx| {
                 let narrow = is_narrow(f32::from(window.viewport_size().width));
                 header(
-                    file, &entries, &index, &parents, &kept, paging, narrow, &counts, &viewed,
-                    &shows, &view, &url, cx,
+                    file,
+                    &entries,
+                    &index,
+                    &parents,
+                    &kept,
+                    paging,
+                    narrow,
+                    &counts,
+                    &viewed,
+                    &shows,
+                    &view,
+                    &url,
+                    (current, stroke, &painted),
+                    cx,
                 )
             })
             .annotations(annotations)
@@ -3489,7 +3644,41 @@ impl ReaderView {
                         .into_any_element()
                 }
             })
+            .size_full();
+        let begin = self.painted.clone();
+        let end = self.painted.clone();
+        let follow = cx.entity().downgrade();
+        div()
+            .relative()
             .size_full()
+            // Before the code: a new frame of the pane, from its top edge,
+            // where the kit pins the top file's header (hub 1318).
+            .child(
+                canvas(
+                    move |bounds, _, _| begin.borrow_mut().begin(bounds.top()),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(diff)
+            // After it: every header has said where it was painted. Look
+            // again when the top shows another file or input waits on it.
+            .child(
+                canvas(
+                    move |_, _, cx| {
+                        if end.borrow().wants_look() {
+                            let view = follow.clone();
+                            cx.defer(move |cx| {
+                                let _ = view.update(cx, |this, cx| this.follow_painted(cx));
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .into_any_element()
     }
 }
@@ -3580,6 +3769,17 @@ fn keep_task<T>(tasks: &mut VecDeque<(String, T)>, path: String, task: T) {
         tasks.pop_front();
     }
     tasks.push_back((path, task));
+}
+
+/// A file header's title (hub 1198 #4, 1318 c): the file's name, the
+/// distinguishing parent when its name is listed more than once, and the
+/// full path the title's hover and accessible name give.
+fn header_title(path: &str, parent: &str) -> (String, String, SharedString) {
+    (
+        files::short_name(path).to_owned(),
+        parent.to_owned(),
+        path.to_owned().into(),
+    )
 }
 
 fn parents_of(entries: &[FileEntry]) -> Vec<String> {
@@ -3688,6 +3888,7 @@ fn header(
     shows: &HeaderShows,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
+    (current, stroke, painted): (Option<usize>, u32, &Rc<RefCell<top_file::Painted>>),
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -3736,9 +3937,41 @@ fn header(
                 let _ = view.update(cx, |this, cx| this.toggle_viewed(at, cx));
             })
     };
+    let painted = painted.clone();
     v_flex()
         .w_full()
         .min_w_0()
+        .relative()
+        // Hub 1318: where this header was painted and what of it its clip
+        // shows; the pinned copy and the row both draw it.
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    painted.borrow_mut().record(top_file::PaintedHeader {
+                        file: at,
+                        bounds,
+                        visible,
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        // The current file's header carries the tree row's stroke, just
+        // before its name; no layout moves (Amp's ruling b, d).
+        .when(current == Some(at), |header| {
+            header.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-6.))
+                    .w(px(2.))
+                    .bg(gpui::rgb(stroke)),
+            )
+        })
         .child(
             h_flex()
                 .w_full()
@@ -3749,8 +3982,8 @@ fn header(
                 // sets the status apart, and narrow drops the kind, which the
                 // counts already say.
                 .child({
-                    let parent = parents.get(at).cloned().unwrap_or_default();
-                    let full: SharedString = entry.path.clone().into();
+                    let (name, parent, full) =
+                        header_title(&entry.path, parents.get(at).map_or("", String::as_str));
                     h_flex()
                         .id(("reader-header-path", at))
                         .min_w_0()
@@ -3767,7 +4000,7 @@ fn header(
                                 .max_w_full()
                                 .truncate()
                                 .font_family(theme.mono_font_family.clone())
-                                .child(files::short_name(&entry.path).to_owned()),
+                                .child(name),
                         )
                         .when(!parent.is_empty(), |row| {
                             row.child(quiet(parent).min_w_0().truncate())
@@ -4026,6 +4259,31 @@ fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
 fn own_scroll(ready: &mut Ready) {
     ready.motion.own_scroll();
+    // What moves now is ours: a pending wheel cannot release a held file
+    // on its strength (hub 1318).
+    if let Some(hold) = ready.hold.as_mut() {
+        hold.input = None;
+    }
+}
+
+impl Ready {
+    /// An explicit move to `at` (hub 1318, Amp's ruling b): the current file
+    /// for the tree, `v` and the file keys until the reader scrolls, even
+    /// where the code cannot bring it to the top.
+    fn hold(&mut self, at: usize) {
+        self.current = Some(at);
+        self.hold = Some(top_file::Hold {
+            file: at,
+            input: None,
+        });
+    }
+
+    /// [`Ready::hold`] by path, for a move to a line.
+    pub(super) fn hold_path(&mut self, path: &str) {
+        if let Some(&at) = self.index.get(path) {
+            self.hold(at);
+        }
+    }
 }
 
 /// The failed page Try again fetches: none while a reload or another Try
@@ -4672,6 +4930,41 @@ mod emphasis_tests {
         assert_eq!(rail_follows(&index, None, Some(1)), None);
         assert_eq!(rail_follows(&index, Some("src/gone.rs"), Some(1)), None);
         assert_eq!(rail_follows(&index, Some("src/a.rs"), None), Some(0));
+    }
+
+    /// Hub 1318 (Amp's ruling c): #167106 lists two lib.rs; their headers
+    /// read apart by the distinguishing parent, and each gives its full path
+    /// on hover and as its accessible name.
+    #[test]
+    fn two_files_with_one_name_have_headers_that_read_apart() {
+        use prmarmot_core::reader::files::FileState;
+        use prmarmot_core::reader::patch::ChangeKind;
+        let entry = |path: &str| FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let entries = [
+            entry("compiler/rustc_driver_impl/src/diagnostics.rs"),
+            entry("compiler/rustc_driver_impl/src/lib.rs"),
+            entry("src/librustdoc/lib.rs"),
+        ];
+        let parents = parents_of(&entries);
+        let title = |at: usize| header_title(&entries[at].path, &parents[at]);
+        let (first, second) = (title(1), title(2));
+        assert_eq!(first.0, "lib.rs");
+        assert_eq!(second.0, "lib.rs");
+        assert_ne!((&first.0, &first.1), (&second.0, &second.1));
+        assert!(!first.1.is_empty() && !second.1.is_empty());
+        assert_eq!(first.2.as_ref(), "compiler/rustc_driver_impl/src/lib.rs");
+        assert_eq!(second.2.as_ref(), "src/librustdoc/lib.rs");
+        println!("two lib.rs: {:?} / {:?}", first, second);
     }
 
     #[test]

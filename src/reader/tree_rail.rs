@@ -4,7 +4,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    canvas, div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
 };
 use gpui::{StatefulInteractiveElement, Styled, WeakEntity};
 use gpui_component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -43,6 +43,8 @@ pub(super) struct Context<'a> {
     /// The keyboard cursor's row, drawn with a ring while the tree has
     /// focus; independent of the current file's tint.
     pub cursor: Option<usize>,
+    /// The current file's stroke (`code_colors::current_stroke`).
+    pub stroke: u32,
     /// A filter is in force: collapsed counts say "matches".
     pub filtered: bool,
     /// Pages remain: counts say "loaded".
@@ -75,12 +77,25 @@ fn indent(depth: usize, cx: &App) -> impl IntoElement {
         }))
 }
 
-/// The row shell both kinds share: id, height, tint, hover, ring, roles.
-fn shell(ix: usize, current: bool, cursor: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+/// The row shell both kinds share: id, height, stroke, hover, ring, roles.
+///
+/// Hub 1318 (Amp's ruling d): three states that never stand in for each
+/// other. The current file has a 2 pt stroke inset at the row's leading
+/// edge; hover alone fills the row; the keyboard cursor alone has the ring.
+/// Stroke and ring are overlays, so no state moves the row's content, and
+/// hovering the current row keeps its stroke.
+fn shell(
+    ix: usize,
+    current: bool,
+    cursor: bool,
+    stroke: u32,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
     h_flex()
         .id(("reader-tree", ix))
         .role(gpui::Role::TreeItem)
+        .relative()
         .h(px(TREE_ROW_HEIGHT))
         .w_full()
         .flex_none()
@@ -88,14 +103,38 @@ fn shell(ix: usize, current: bool, cursor: bool, cx: &App) -> gpui::Stateful<gpu
         .gap_1()
         .text_sm()
         .cursor_pointer()
+        // The current row keeps a quiet tint under its stroke, so the eye
+        // pairs the stroke at the rail's edge with its name across the
+        // guides (hub 1332, Amp); a hover's fill replaces the tint while
+        // the stroke stays.
         .when(current, |row| row.bg(theme.accent))
         .hover(|row| row.bg(theme.list_hover))
+        .when(current, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .top(px(CURRENT_INSET))
+                    .bottom(px(CURRENT_INSET))
+                    .left(px(CURRENT_INSET))
+                    .w(px(CURRENT_STROKE))
+                    .rounded(px(1.))
+                    .bg(gpui::rgb(stroke)),
+            )
+        })
         .when(cursor, |row| {
-            row.border_1()
-                .border_color(theme.ring)
-                .aria_active_descendant()
+            row.aria_active_descendant().child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme.ring),
+            )
         })
 }
+
+/// The current file's stroke: its width and its inset from the row's edges.
+const CURRENT_STROKE: f32 = 2.;
+const CURRENT_INSET: f32 = 2.;
 
 /// A file: Viewed slot, guides, name, unresolved count, change letter.
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +186,7 @@ pub(super) fn leaf_row(
                     .text_color(theme.muted_foreground),
             ),
         });
-    shell(ix, leaf.current, look.cursor == Some(ix), cx)
+    shell(ix, leaf.current, look.cursor == Some(ix), look.stroke, cx)
         .aria_level(leaf.depth + 1)
         .aria_label(spoken)
         .tooltip(move |window, cx| {
@@ -162,14 +201,7 @@ pub(super) fn leaf_row(
         .child(slot)
         .child(indent(leaf.depth, cx))
         .child(div().w(px(DISCLOSURE)).flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(quiet, |name| name.text_color(theme.muted_foreground))
-                .child(name),
-        )
+        .child(name_cell(&name, quiet, cx))
         // "(1)": known unresolved threads on this file (R29).
         .children(unresolved.filter(|n| *n > 0).map(|n| {
             div()
@@ -191,6 +223,59 @@ pub(super) fn leaf_row(
         .into_any_element()
 }
 
+/// A leaf's name, cut in the middle by drawn width (hub 1302, Amp): core's
+/// `fit_name` keeps the extension and the stem's last characters whole and
+/// gives way at the front, measured here with the row's own font at the
+/// width the cell gets at layout (the rail, or the full-width picker). So
+/// `proc_macro_generated_packed.rs` and `.stderr` stay apart in a narrow
+/// rail. The row's spoken name and its tooltip keep the whole path; the
+/// filter matches the path, never this text.
+fn name_cell(name: &str, quiet: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let name = SharedString::from(name.to_owned());
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .when(quiet, |cell| cell.text_color(theme.muted_foreground))
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let size = style.font_size.to_pixels(window.rem_size());
+                    let height = style.line_height_in_pixels(window.rem_size());
+                    let shape = |text: &str| {
+                        window.text_system().shape_line(
+                            SharedString::from(text.to_owned()),
+                            size,
+                            &[style.to_run(text.len())],
+                            None,
+                        )
+                    };
+                    let text = prmarmot_core::reader::files::fit_name(
+                        &name,
+                        f32::from(bounds.size.width),
+                        |text| f32::from(shape(text).width),
+                    );
+                    (shape(&text), height)
+                },
+                |bounds, (line, height), window, cx| {
+                    let top = bounds.origin.y + (bounds.size.height - height) / 2.;
+                    let _ = line.paint(
+                        gpui::point(bounds.origin.x, top),
+                        height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .size_full(),
+        )
+}
+
 /// A folder: empty slot, guides, chevron, quiet name; its count when
 /// closed, and "Reading" when the file being read is inside.
 pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -> AnyElement {
@@ -202,7 +287,7 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
     let tip: SharedString = folder.path.clone().into();
     // Closed with the file being read inside: the current row's quiet tint
     // (only the nearest shown ancestor can be closed around it).
-    shell(ix, folder.reading, look.cursor == Some(ix), cx)
+    shell(ix, folder.reading, look.cursor == Some(ix), look.stroke, cx)
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
         .aria_label(tree::folder_name(folder, look.filtered, look.partial))

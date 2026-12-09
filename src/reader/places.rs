@@ -289,6 +289,12 @@ impl<T: PartialEq> Motion<T> {
         self.settling = false;
     }
 
+    /// A scroll or rebuild of ours not yet followed by the reader's own
+    /// input: the kit's top line may still be from before it (hub 1302).
+    pub fn settling(&self) -> bool {
+        self.settling
+    }
+
     /// The top line now; whether the reader moved the code to it.
     pub fn at(&mut self, top: T) -> bool {
         if self.settling {
