@@ -253,7 +253,8 @@ fn marker_key(path: &str, side: Side, line: u32) -> String {
 /// row, review b8ef629 #2); Split gives each side its own cell.
 pub type RowOf<'a> = &'a dyn Fn(&str, Side, u32) -> (Side, u32);
 
-/// Every line on a row of its own: Split, and the tests' default.
+/// Every line on a row of its own, as Split draws them.
+#[cfg(test)]
 pub fn own_row(_: &str, side: Side, line: u32) -> (Side, u32) {
     (side, line)
 }
