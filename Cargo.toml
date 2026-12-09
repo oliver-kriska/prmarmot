@@ -43,7 +43,10 @@ prmarmot-local = { path = "local", features = ["http"] }
 # GPUI Fast (github.com/longbridge/gpui-fast): GPUI with retained views and
 # scroll layers, which cut a scrolled frame from ~6.9 to ~2.4 ms of main-thread
 # CPU. gpui-component's `gpui-fast` feature builds the components on it; the
-# four pins move together. Render code that reads state outside entities and
+# four pins below move together, and with them a fifth: the optional
+# gpui-fast-apple that only the `shots` feature builds (further down). Only
+# `make shots` compiles it, so run that after a bump too.
+# Render code that reads state outside entities and
 # globals (the clock, an Rc<RefCell>) must notify the view that draws it.
 # The kit's default feature is upstream GPUI (`gpui-pre`); with the defaults
 # on it is compiled beside GPUI Fast, so they stay off. Linux's X11 and
