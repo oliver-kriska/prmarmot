@@ -207,7 +207,24 @@ fn heading(line: &str) -> Option<&str> {
     Some(rest.trim().trim_end_matches('#').trim_end())
 }
 
+/// A paragraph line without what marks its hard break: trailing spaces,
+/// and one unescaped backslash, except on the last line, where a backslash
+/// is the text's own (review nit: `C:\dir\` kept its backslashes).
+fn hard_break_trimmed(line: &str, last: bool) -> &str {
+    let line = line.trim_end_matches(' ');
+    let run = line.len() - line.trim_end_matches('\\').len();
+    if !last && run % 2 == 1 {
+        &line[..line.len() - 1]
+    } else {
+        line
+    }
+}
+
 fn rule(line: &str) -> bool {
+    // Four spaces of indent is code, not a rule (review nit).
+    if line.len() - line.trim_start_matches(' ').len() > 3 {
+        return false;
+    }
     let trimmed = line.trim();
     let Some(ch) = trimmed.chars().next() else {
         return false;
@@ -412,7 +429,7 @@ impl Parser<'_> {
                 out.push(Inline::Text(lines[n..].join("\n")));
                 break;
             }
-            let line = line.trim_end_matches(' ').trim_end_matches('\\');
+            let line = hard_break_trimmed(line, n + 1 == lines.len());
             out.extend(self.inlines(line, 0));
         }
         out
@@ -684,7 +701,10 @@ fn starts_block(line: &str) -> bool {
         || heading(line).is_some()
         || quote(line).is_some()
         || rule(line)
-        || list_marker(line).is_some_and(|(_, column)| column < line.len())
+        // Only a bullet or `1.` interrupts a paragraph, so "in 2024\n7. July"
+        // stays one paragraph (CommonMark; review nit).
+        || list_marker(line)
+            .is_some_and(|(start, column)| column < line.len() && matches!(start, None | Some(1)))
 }
 
 /// The `alt` attribute of an HTML tag's attribute text, quoted or bare;
@@ -944,6 +964,27 @@ mod tests {
                 Block::Paragraph(vec![text("three")]),
             ]
         );
+    }
+
+    /// Review nits: only an unescaped backslash before a line break is a
+    /// hard break; the last line keeps its backslash; a rule takes at most
+    /// three spaces of indent; only `1.` starts an ordered list inside a
+    /// paragraph.
+    #[test]
+    fn line_end_backslashes_rules_and_interrupting_numbers() {
+        // `C:\dir\\` (an escaped backslash), then a path on the last line.
+        let paths = plain_text(&parse("C:\\dir\\\\\nnext\nC:\\dir\\", false));
+        assert_eq!(paths, "C:\\dir\\\nnext\nC:\\dir\\");
+        // One unescaped backslash before a break is the break itself.
+        let hard = plain_text(&parse("hard\\\nbreak", false));
+        assert_eq!(hard, "hard\nbreak");
+        assert!(!matches!(parse("    ---", false)[0], Block::Rule));
+        assert_eq!(
+            parse("in 2024\n7. July", false).len(),
+            1,
+            "7. does not interrupt"
+        );
+        assert_eq!(parse("steps:\n1. one", false).len(), 2, "1. does");
     }
 
     #[test]
