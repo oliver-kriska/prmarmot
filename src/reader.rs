@@ -779,20 +779,7 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
-        match &ready.stopped {
-            Some(Stopped::PageFailed { error, .. }) => Some(page_failed_notice(error)),
-            Some(Stopped::SourceCap) => Some(Notice {
-                text: copy::source_cap(ready.entries.len()).into(),
-                action: Some(NoticeAction::OpenInBrowser),
-            }),
-            // Paged by number and the head couldn't be re-read afterwards:
-            // the files may span two revisions, so say so (R22).
-            None if ready.evidence == Evidence::Unverified => Some(Notice {
-                text: copy::UNVERIFIED_REVISION.into(),
-                action: Some(NoticeAction::LoadLatest),
-            }),
-            None => None,
-        }
+        paging_notice(ready.stopped.as_ref(), ready.evidence, ready.entries.len())
     }
 
     /// Threads answered for another head: say the code is not the latest
@@ -1768,10 +1755,7 @@ impl ReaderView {
         let started = Instant::now();
         let query = bar.input.read(cx).value().to_string();
         let state = ready.state.read(cx);
-        let lines = state
-            .files()
-            .iter()
-            .flat_map(|file| file.source_lines().map(|(_, text)| text.as_ref()));
+        let lines = find_lines(state.files());
         let previous = bar.current.and_then(|at| bar.hits.get(at).cloned());
         bar.hits.clear();
         bar.truncated = false;
@@ -1899,18 +1883,7 @@ impl ReaderView {
             return;
         };
         ready.motion.own_scroll();
-        let paths: Vec<SharedString> = ready
-            .files
-            .iter()
-            .map(|file| file.path().clone())
-            .filter(|path| {
-                !ready
-                    .index
-                    .get(path.as_str())
-                    .and_then(|&at| ready.entries.get(at))
-                    .is_some_and(|entry| entry.note().is_some())
-            })
-            .collect();
+        let paths = loaded_paths(&ready.files, &ready.entries, &ready.index);
         ready.state.update(cx, |state, cx| {
             state.set_files_collapsed(paths, collapse, cx)
         });
@@ -2576,6 +2549,35 @@ impl ReaderView {
     }
 }
 
+/// The text Find searches (R17): every admitted file's code lines, both
+/// sides, an unchanged line once; never headers, hunk lines, cards or the
+/// placeholder of a file whose code is not loaded.
+fn find_lines<'a>(files: impl IntoIterator<Item = &'a DiffFile>) -> impl Iterator<Item = &'a str> {
+    files
+        .into_iter()
+        .flat_map(|file| file.source_lines().map(|(_, text)| text.as_ref()))
+}
+
+/// The files Collapse/Expand loaded acts on (R21): those whose code is in
+/// the reader. A header that stands in for code it does not hold (deferred,
+/// withheld, unsupported) is left as it is, and nothing is fetched.
+fn loaded_paths(
+    files: &[DiffFile],
+    entries: &[FileEntry],
+    index: &HashMap<SharedString, usize>,
+) -> Vec<SharedString> {
+    files
+        .iter()
+        .map(|file| file.path().clone())
+        .filter(|path| {
+            !index
+                .get(path.as_str())
+                .and_then(|&at| entries.get(at))
+                .is_some_and(|entry| entry.note().is_some())
+        })
+        .collect()
+}
+
 /// The file the rail marks once the view settles on `top`'s file (R13):
 /// `None` while a header-only stretch is at the top, for a path the list
 /// does not hold, or when the mark is already there.
@@ -3074,6 +3076,26 @@ fn page_to_retry(refresh_in_flight: bool, stopped: Option<&Stopped>) -> Option<u
 
 /// A later manifest page that failed: Try again, unless it was refused for
 /// size, which only the browser can show (§7, N10).
+/// What paging that stopped says, and the one action it offers (R22).
+/// GitHub's own file limit offers the browser, never Load more: there is
+/// no later page to ask for.
+fn paging_notice(stopped: Option<&Stopped>, evidence: Evidence, listed: usize) -> Option<Notice> {
+    match stopped {
+        Some(Stopped::PageFailed { error, .. }) => Some(page_failed_notice(error)),
+        Some(Stopped::SourceCap) => Some(Notice {
+            text: copy::source_cap(listed).into(),
+            action: Some(NoticeAction::OpenInBrowser),
+        }),
+        // Paged by number and the head couldn't be re-read afterwards:
+        // the files may span two revisions, so say so (R22).
+        None if evidence == Evidence::Unverified => Some(Notice {
+            text: copy::UNVERIFIED_REVISION.into(),
+            action: Some(NoticeAction::LoadLatest),
+        }),
+        None => None,
+    }
+}
+
 fn page_failed_notice(error: &ReaderError) -> Notice {
     if copy::retry_helps(error) {
         Notice {
@@ -3571,6 +3593,113 @@ mod moved_tests {
 #[cfg(test)]
 mod emphasis_tests {
     use super::*;
+
+    /// R17: Find sees both sides of a change and an unchanged line once,
+    /// and none of the diff's own chrome or a deferred file's placeholder.
+    #[test]
+    fn find_searches_code_lines_once_and_no_chrome() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1,3 +1,3 @@ fn main\n keep\n-old line\n+new line\n tail\n";
+        let file = DiffFile::parse(text).unwrap().remove(0);
+        let entry = FileEntry {
+            path: "Cargo.lock".into(),
+            former_path: None,
+            kind: prmarmot_core::reader::patch::ChangeKind::Modified,
+            additions: 4,
+            deletions: 2,
+            state: prmarmot_core::reader::files::FileState::Deferred(
+                prmarmot_core::reader::admission::Deferred::Lockfile,
+            ),
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let placeholder = DiffFile::parse(&prmarmot_core::reader::files::placeholder_diff(&entry))
+            .unwrap()
+            .remove(0);
+        let files = [file, placeholder];
+        let lines: Vec<&str> = find_lines(&files).collect();
+        assert_eq!(lines, ["keep", "old line", "new line", "tail"]);
+    }
+
+    /// R21: Collapse/Expand loaded acts on files whose code is loaded and
+    /// leaves a deferred file's header alone.
+    #[test]
+    fn collapse_loaded_acts_only_on_files_whose_code_is_loaded() {
+        use prmarmot_core::reader::files::FileState;
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1 +1 @@\n-old\n+new\n";
+        let shown = FileEntry {
+            path: "src/a.rs".into(),
+            former_path: None,
+            kind: prmarmot_core::reader::patch::ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let lock = FileEntry {
+            path: "Cargo.lock".into(),
+            state: FileState::Deferred(prmarmot_core::reader::admission::Deferred::Lockfile),
+            ..shown.clone()
+        };
+        let files = vec![
+            DiffFile::parse(text).unwrap().remove(0),
+            DiffFile::parse(&prmarmot_core::reader::files::placeholder_diff(&lock))
+                .unwrap()
+                .remove(0),
+        ];
+        let entries = [shown, lock];
+        let paths = loaded_paths(&files, &entries, &index_of(&entries));
+        assert_eq!(paths, [SharedString::from("src/a.rs")]);
+    }
+
+    /// R22: GitHub's file limit offers the browser and never a later page;
+    /// a failed page offers Try again; a verified, complete list says
+    /// nothing.
+    #[test]
+    fn the_file_limit_offers_the_browser_never_a_later_page() {
+        let cap = paging_notice(Some(&Stopped::SourceCap), Evidence::Pinned, 3000).unwrap();
+        assert!(cap.action == Some(NoticeAction::OpenInBrowser));
+        assert!(paging_notice(None, Evidence::Pinned, 12).is_none());
+        assert!(paging_notice(None, Evidence::HeadUnchanged, 12).is_none());
+        let unverified = paging_notice(None, Evidence::Unverified, 12).unwrap();
+        assert!(unverified.action == Some(NoticeAction::LoadLatest));
+    }
+
+    /// R15: Previous/Next file steps from the file the view settled on
+    /// (R13), and a deferred file's header counts as a stop, since it stays
+    /// listed in order with its reason.
+    #[test]
+    fn file_stepping_starts_from_the_followed_file_and_stops_at_deferred_headers() {
+        use prmarmot_core::reader::admission::Deferred;
+        use prmarmot_core::reader::files::{step, FileState};
+        use prmarmot_core::reader::patch::ChangeKind;
+        let entry = |path: &str, state| FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let entries = [
+            entry("src/a.rs", FileState::Shown),
+            entry("Cargo.lock", FileState::Deferred(Deferred::Lockfile)),
+            entry("src/b.rs", FileState::Shown),
+        ];
+        let index = index_of(&entries);
+        let current = rail_follows(&index, Some("src/a.rs"), None);
+        assert_eq!(step(entries.len(), current, true), Some(1));
+        let current = rail_follows(&index, Some("Cargo.lock"), current);
+        assert_eq!(step(entries.len(), current, true), Some(2));
+        assert_eq!(step(entries.len(), current, false), Some(0));
+    }
 
     /// R13: the rail marks the file at the top of the view, keeps its mark
     /// over a header-only stretch, and ignores a path the list lacks.
