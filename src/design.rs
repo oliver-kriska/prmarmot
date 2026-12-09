@@ -869,11 +869,104 @@ fn style_from(value: serde_json::Value) -> Option<gpui_component::highlighter::T
     serde_json::from_value(value).ok()
 }
 
+/// Whether `ink` at `alpha` reads 4.5:1 on every row, judged as drawn.
+fn reads_on_rows(ink: u32, alpha: f64, rows: &[u32; 3]) -> bool {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    rows.iter()
+        .all(|row| contrast_ratio(blend(ink, *row, alpha), *row) >= 4.5)
+}
+
+/// The nearest opaque ink to `ink` on the way to `toward` that reads on
+/// every row, in 1 % steps. When even `toward` does not, black or white,
+/// whichever reads best (hub 1209 #1: the fallback is checked too).
+fn passing_ink(ink: u32, toward: u32, rows: &[u32; 3]) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    (0..=100)
+        .map(|step| blend(toward, ink, f64::from(step) / 100.0))
+        .find(|candidate| reads_on_rows(*candidate, 1.0, rows))
+        .unwrap_or_else(|| {
+            let worst = |ink: u32| {
+                rows.iter()
+                    .map(|row| contrast_ratio(ink, *row))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            if worst(0x000000) >= worst(0xFFFFFF) {
+                0x000000
+            } else {
+                0xFFFFFF
+            }
+        })
+}
+
+/// `style` (or none) in a new ink: its font style and weight kept, upright
+/// where it names no font style.
+fn restyled(
+    style: Option<gpui_component::highlighter::ThemeStyle>,
+    ink: u32,
+) -> Option<gpui_component::highlighter::ThemeStyle> {
+    let mut value = style
+        .and_then(|style| serde_json::to_value(style).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    value["color"] = serde_json::json!(format!("#{ink:06x}"));
+    if value
+        .get("font_style")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        value["font_style"] = serde_json::json!("normal");
+    }
+    style_from(value)
+}
+
+/// The comment, doc-comment and attribute styles for a user colour set
+/// (hub 1209 #1, Amp 1207); `None` leaves the theme's style for that role
+/// as it is.
+pub(crate) fn user_syntax(
+    file: Option<&gpui_component::highlighter::SyntaxColors>,
+    dark: bool,
+    look: [u32; 5],
+) -> [Option<gpui_component::highlighter::ThemeStyle>; 3] {
+    let (comment, attribute) = code_inks(dark, look);
+    let [background, foreground, _, success, danger] = look;
+    let rows = code_rows(background, success, danger);
+    // Each role alone: the file's ink kept when it reads on every row,
+    // moved toward the text ink just far enough when it does not, the
+    // reader's default where the file names none. Style and weight stay.
+    let role = |given: Option<gpui_component::highlighter::ThemeStyle>, default: Option<u32>| {
+        let explicit = given
+            .map(gpui::HighlightStyle::from)
+            .and_then(|style| style.color)
+            .map(|ink| (hex(ink), f64::from(ink.a)));
+        match explicit {
+            Some((ink, alpha)) if reads_on_rows(ink, alpha, &rows) => given,
+            Some((ink, _)) => restyled(given, passing_ink(ink, foreground, &rows)),
+            None => default.and_then(|ink| restyled(given, passing_ink(ink, foreground, &rows))),
+        }
+    };
+    match file {
+        Some(file) => [
+            role(file.comment, Some(comment)),
+            role(file.comment_doc, Some(comment)),
+            role(file.attribute, attribute),
+        ],
+        None => [
+            syntax_style(comment),
+            syntax_style(comment),
+            attribute.and_then(syntax_style),
+        ],
+    }
+}
+
 /// Code's comment and attribute inks for the look (hub 1198 #2). Light:
 /// comments in the look's muted ink and attributes in ochre, both upright.
 /// Dark: the kit's comment ink, attributes untouched. Each moves toward
 /// the text ink where a colour set needs it to keep 4.5:1 on every row.
-pub(crate) fn apply_syntax_inks(cx: &mut App) {
+/// A user colour set's own inks follow [`user_syntax`]; the file is never
+/// rewritten.
+pub(crate) fn apply_syntax_inks(
+    cx: &mut App,
+    file: Option<&gpui_component::highlighter::SyntaxColors>,
+) {
     let theme = Theme::global_mut(cx);
     let t = &theme.colors;
     let look = [
@@ -884,16 +977,16 @@ pub(crate) fn apply_syntax_inks(cx: &mut App) {
         t.danger,
     ]
     .map(hex);
-    let (comment, attribute) = code_inks(theme.mode.is_dark(), look);
+    let [comment, comment_doc, attribute] = user_syntax(file, theme.mode.is_dark(), look);
     let mut highlight = (*theme.highlight_theme).clone();
     let syntax = &mut highlight.style.syntax;
-    if let Some(style) = syntax_style(comment) {
-        syntax.comment = Some(style);
-        syntax.comment_doc = Some(style);
-    }
-    if let Some(attribute) = attribute {
-        if let Some(style) = syntax_style(attribute) {
-            syntax.attribute = Some(style);
+    for (role, style) in [
+        (&mut syntax.comment, comment),
+        (&mut syntax.comment_doc, comment_doc),
+        (&mut syntax.attribute, attribute),
+    ] {
+        if style.is_some() {
+            *role = style;
         }
     }
     theme.highlight_theme = std::sync::Arc::new(highlight);
@@ -1395,6 +1488,61 @@ mod contrast {
         // A colour set whose muted ink misses moves toward its text ink.
         let faint = readable_ink(0xBBBBBB, 0x000000, &[0xFFFFFF]);
         assert!(ratio(faint, 0xFFFFFF) >= 4.5 && faint != 0x000000);
+    }
+
+    /// Hub 1209 #1: a user colour set's own comment and doc-comment inks.
+    /// An ink that reads 4.5:1 on every row stays exactly, italic and all;
+    /// one that fails on the removed rows only moves toward the text ink,
+    /// just far enough, and keeps its weight; an attribute the file leaves
+    /// out takes the reader's default.
+    #[test]
+    fn a_user_sets_own_syntax_inks_stay_unless_a_row_cannot_read_them() {
+        use gpui_component::highlighter::SyntaxColors;
+        use prmarmot_local::themes::{blend, contrast_ratio};
+        let style = |json| style_from(json).expect("a style");
+        let mut file = SyntaxColors::default();
+        file.comment = Some(style(
+            serde_json::json!({"color": "#57606a", "font_style": "italic"}),
+        ));
+        file.comment_doc = Some(style(
+            serde_json::json!({"color": "#8c4cc0", "font_weight": 700}),
+        ));
+        let look = [0xFFFFFF, 0x1F2328, 0x57606A, 0x2DA44E, 0x6E0000];
+        let rows = code_rows(look[0], look[3], look[4]);
+        let [comment, doc, attribute] = user_syntax(Some(&file), false, look);
+        assert_eq!(comment, file.comment, "a passing ink is kept exactly");
+        let doc: gpui::HighlightStyle = doc.expect("the doc comment is corrected").into();
+        let ink = hex(doc.color.expect("an ink"));
+        assert_ne!(ink, 0x8C4CC0);
+        assert!(rows.iter().all(|row| contrast_ratio(ink, *row) >= 4.5));
+        // Just far enough: one step less toward the text ink fails a row.
+        let closer = (0..=100)
+            .map(|step| blend(look[1], 0x8C4CC0, f64::from(step) / 100.0))
+            .position(|c| c == ink)
+            .expect("on the way to the text ink");
+        let before = blend(look[1], 0x8C4CC0, (closer as f64 - 1.0) / 100.0);
+        assert!(rows.iter().any(|row| contrast_ratio(before, *row) < 4.5));
+        assert_eq!(doc.font_weight, Some(gpui::FontWeight::BOLD), "bold kept");
+        let attribute: gpui::HighlightStyle = attribute.expect("the default").into();
+        assert_eq!(
+            hex(attribute.color.unwrap()),
+            code_inks(false, look).1.unwrap()
+        );
+        // A translucent ink is judged as it is drawn.
+        let mut faint = SyntaxColors::default();
+        faint.comment = Some(style(serde_json::json!({"color": "#57606a40"})));
+        assert_ne!(user_syntax(Some(&faint), false, look)[0], faint.comment);
+    }
+
+    /// Hub 1209 #1: the fallback is checked too; where the text ink itself
+    /// cannot read on every row, a neutral that does is used.
+    #[test]
+    fn a_fallback_that_cannot_read_gives_way_to_a_neutral_that_can() {
+        let rows = [0x777777, 0x777777, 0x777777];
+        let ink = passing_ink(0x808080, 0x7A7A7A, &rows);
+        assert!(rows
+            .iter()
+            .all(|row| prmarmot_local::themes::contrast_ratio(ink, *row) >= 4.5));
     }
 
     /// S6 (review 11fc2f9): a kit whose style no longer reads this shape

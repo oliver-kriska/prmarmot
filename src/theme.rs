@@ -91,6 +91,15 @@ impl ThemePref {
         // A built-in set is solid colours; a theme file's config may carry
         // gradients, which `apply_config` resolved into the tokens.
         let from_file = user.is_some();
+        // The file's own syntax inks, as written: read again after the
+        // look is applied (hub 1209 #1).
+        let file_syntax = user.as_ref().map(|config| {
+            config
+                .highlight
+                .as_ref()
+                .map(|h| h.syntax.clone())
+                .unwrap_or_default()
+        });
         match (user, built_in) {
             (Some(config), _) => {
                 Theme::global_mut(cx).apply_config(&config);
@@ -109,7 +118,7 @@ impl ThemePref {
         }
         crate::design::apply_geometry(cx, skin);
         crate::design::apply_skin(cx, skin);
-        crate::design::apply_syntax_inks(cx);
+        crate::design::apply_syntax_inks(cx, file_syntax.as_ref());
         // The table paints its body, header band and selection from the
         // theme's tokens, not its colours. A built-in set projects every
         // token from its palette (critique 2026-10-21: Classic kept the
