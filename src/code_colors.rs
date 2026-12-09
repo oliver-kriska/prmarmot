@@ -98,6 +98,7 @@ pub(crate) const KIT_ROLES: [(&str, Role); 41] = [
 
 impl CodePalette {
     /// The palette's own ink for `role`.
+    #[cfg(test)]
     pub fn ink(&self, role: Role, dark: bool) -> u32 {
         self.inks
             .iter()
