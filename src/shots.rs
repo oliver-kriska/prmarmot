@@ -485,6 +485,20 @@ fn hidden_threads() {
         height: 1000.,
         name: "hidden-all-unified-light".into(),
     });
+    // Hub 1229 #1: the same views with nothing hidden, to compare the
+    // code columns with the hidden ones above.
+    for (layout, split, width) in [("unified", false, 1440.), ("split-narrow", true, 1000.)] {
+        scenes.push(Reader {
+            theme: "light",
+            colors: "review",
+            split,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width,
+            height: 1000.,
+            name: format!("hidden-none-{layout}-light"),
+        });
+    }
     for scene in scenes {
         assert!(reader(scene, &fixture).exists());
     }

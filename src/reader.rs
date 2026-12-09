@@ -2737,6 +2737,20 @@ impl ReaderView {
                 .map(|m| (m.key().into(), (m.ids.clone(), m.name().into())))
                 .collect(),
         );
+        // Hub 1229 #1: an inert marker keeps the lane while no thread is
+        // hidden, so Hide and Show never move the code. Its key is not in
+        // `marker_ids`, so it draws an empty cell: no control, no name.
+        let keep_lane =
+            threads::lane_anchor(&hideables, &markers, &row).map(|(path, side, line)| {
+                DiffGutterMarker::new(
+                    ElementId::Name("marker-lane-kept".into()),
+                    DiffLinePosition::new(
+                        SharedString::from(path),
+                        threads::diff_side_of(side),
+                        line as usize,
+                    ),
+                )
+            });
         let gutter: Vec<DiffGutterMarker> = markers
             .iter()
             .map(|m| {
@@ -2750,6 +2764,7 @@ impl ReaderView {
                 )
                 .with_label(m.name())
             })
+            .chain(keep_lane)
             .collect();
         let marker_focus = match &focus_after {
             Some(threads::FocusAfter::Marker(key)) => {

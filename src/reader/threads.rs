@@ -287,6 +287,30 @@ pub fn hidden_markers(threads: &[Hideable], folds: &CardFolds, row: RowOf) -> Ve
     markers
 }
 
+/// Hub 1229 #1: where an inert marker keeps the marker lane, so code does
+/// not move when a thread is hidden or shown. The lane depends on whether
+/// any thread has a place on a drawn line, never on how many are hidden:
+/// the first such thread's own row, when no hidden marker already holds
+/// the lane. None without such a thread (outdated, file-level, unplaced
+/// and not-loaded threads never reserve it). The reader draws nothing in
+/// it: no control, no name, no click target.
+pub fn lane_anchor(
+    threads: &[Hideable],
+    markers: &[HiddenMarker],
+    row: RowOf,
+) -> Option<(String, Side, u32)> {
+    if !markers.is_empty() {
+        return None;
+    }
+    threads.iter().find_map(|thread| match thread.placement {
+        Placement::Line { side, line } => {
+            let (side, line) = row(&thread.path, side, line);
+            Some((thread.path.clone(), side, line))
+        }
+        _ => None,
+    })
+}
+
 /// A file header's Show while threads of that file are hidden by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderShow {
@@ -2081,6 +2105,58 @@ mod tests {
             2,
             "Split: a cell per side"
         );
+    }
+
+    /// Hub 1229 #1: the lane is kept by the first thread with a place on
+    /// a line, on its own drawn row, until a hidden marker holds it; never
+    /// for threads without a line.
+    #[test]
+    fn the_marker_lane_is_kept_by_a_thread_on_a_line() {
+        let earlier = Hideable {
+            placement: Placement::Earlier,
+            ..on_line("e", "x.rs", 3)
+        };
+        let file = Hideable {
+            placement: Placement::File,
+            ..on_line("f", "x.rs", 4)
+        };
+        let unified = |_: &str, side: Side, line: u32| match (side, line) {
+            (Side::Old, 10) => (Side::New, 12),
+            other => other,
+        };
+        assert_eq!(lane_anchor(&[], &[], &unified), None);
+        assert_eq!(
+            lane_anchor(&[earlier.clone(), file.clone()], &[], &unified),
+            None,
+            "no thread on a line, no lane"
+        );
+        let old = Hideable {
+            placement: Placement::Line {
+                side: Side::Old,
+                line: 10,
+            },
+            ..on_line("a", "y.rs", 10)
+        };
+        let threads = [earlier, file, old, on_line("b", "z.rs", 7)];
+        assert_eq!(
+            lane_anchor(&threads, &[], &unified),
+            Some(("y.rs".to_owned(), Side::New, 12)),
+            "the first thread on a line, at its drawn row"
+        );
+        let mut folds = CardFolds::default();
+        hidden(&mut folds, &["b"]);
+        let markers = hidden_markers(&threads, &folds, &unified);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            lane_anchor(&threads, &markers, &unified),
+            None,
+            "a hidden marker holds it"
+        );
+        // Hide all draws no marker; the lane stays.
+        folds.mode = Comments::Hidden;
+        let markers = hidden_markers(&threads, &folds, &unified);
+        assert!(markers.is_empty());
+        assert!(lane_anchor(&threads, &markers, &unified).is_some());
     }
 
     /// Review b8ef629 #3: the header's Show goes to the first thread as
