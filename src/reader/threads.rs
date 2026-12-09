@@ -976,8 +976,7 @@ impl super::ReaderView {
                         .checked(include)
                         .label("Include resolved")
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.review.include_resolved = *checked;
-                            cx.notify();
+                            this.set_include_resolved(*checked, cx);
                         })),
                 ),
             )
@@ -1074,6 +1073,39 @@ pub(super) fn render_card(
             .label("Open thread in browser")
             .on_click(move |_, _, cx| {
                 crate::open::open_web_url(cx, &link);
+            })
+    });
+    // The comments' links, for the keyboard: a menu next to the card's
+    // other exits; a click on a link in the text opens it as well.
+    let card_links = if card.expanded {
+        prmarmot_core::reader::comment::links(
+            std::iter::once(card.body.blocks.as_slice()).chain(
+                card.replies
+                    .iter()
+                    .map(|(_, _, body, _)| body.blocks.as_slice()),
+            ),
+        )
+    } else {
+        Vec::new()
+    };
+    let links = (!card_links.is_empty()).then(|| {
+        use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+        Button::new(SharedString::from(format!("thread-links-{id}")))
+            .xsmall()
+            .ghost()
+            .label(format!("Links ({})", card_links.len()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for link in &card_links {
+                    let url = link.url.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(prmarmot_core::reader::comment::link_label(link))
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    );
+                }
+                menu
             })
     });
     let replies_view = view.clone();
@@ -1205,6 +1237,7 @@ pub(super) fn render_card(
                 .gap_1()
                 .children(toggle)
                 .children(more)
+                .children(links)
                 .children(browser),
         )
         .into_any_element()

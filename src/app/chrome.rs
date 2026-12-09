@@ -624,68 +624,7 @@ impl RootView {
                         .icon(gpui_component::IconName::ChevronDown)
                         .tooltip("Recent reads")
                         .dropdown_menu(move |menu, window, cx| {
-                            let view = menu_view.clone();
-                            let Some(root) = view.upgrade() else {
-                                return menu;
-                            };
-                            let places = root.read(cx).state.read(cx).recent_places();
-                            let now = chrono::Utc::now();
-                            let mut menu = menu.label("Recent reads");
-                            if root.read(cx).state.read(cx).reading_session_only {
-                                // A failed write keeps places in memory only (§6).
-                                menu = menu.label(crate::reader::places::SESSION_ONLY);
-                            }
-                            for place in &places {
-                                let label = crate::reader::places::recent_label(
-                                    place,
-                                    &crate::reader::places::age(place.visited_at, now),
-                                );
-                                let view = view.clone();
-                                let place = place.clone();
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    move |_, window, cx| {
-                                        let place = place.clone();
-                                        let _ = view.update(cx, |this, cx| {
-                                            this.open_place(place, window, cx)
-                                        });
-                                    },
-                                ));
-                            }
-                            let forget_view = view.clone();
-                            let forget = places.clone();
-                            menu.separator()
-                                .submenu("Forget this place", window, cx, move |mut sub, _, _| {
-                                    for place in &forget {
-                                        let view = forget_view.clone();
-                                        let id = place.pr_id.clone();
-                                        sub = sub.item(
-                                            PopupMenuItem::new(format!(
-                                                "{} #{}",
-                                                place.repo, place.number
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.state.update(cx, |state, cx| {
-                                                        state.forget_place(&id, cx)
-                                                    });
-                                                });
-                                            }),
-                                        );
-                                    }
-                                    sub
-                                })
-                                .item(
-                                    PopupMenuItem::new(
-                                        "Clear reading history for this account\u{2026}",
-                                    )
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.confirm_clear_places(window, cx)
-                                            });
-                                        },
-                                    ),
-                                )
+                            recent_reads_menu(menu_view.clone(), menu, window, cx)
                         }),
                 ),
         )
@@ -1468,5 +1407,65 @@ pub(super) fn view_toggle(
                             .child(count.to_string()),
                     )
                 }),
+        )
+}
+
+/// The Recent reads menu (R36, R45): every saved place newest first, then
+/// Forget this place and Clear. The board's chevron and the reader's
+/// Recent reads both draw this one.
+pub(crate) fn recent_reads_menu(
+    view: gpui::WeakEntity<RootView>,
+    menu: gpui_component::menu::PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu {
+    let Some(root) = view.upgrade() else {
+        return menu;
+    };
+    let places = root.read(cx).state.read(cx).recent_places();
+    let now = chrono::Utc::now();
+    let mut menu = menu.label("Recent reads");
+    if root.read(cx).state.read(cx).reading_session_only {
+        // A failed write keeps places in memory only (§6).
+        menu = menu.label(crate::reader::places::SESSION_ONLY);
+    }
+    for place in &places {
+        let label = crate::reader::places::recent_label(
+            place,
+            &crate::reader::places::age(place.visited_at, now),
+        );
+        let view = view.clone();
+        let place = place.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let place = place.clone();
+            let _ = view.update(cx, |this, cx| this.open_place(place, window, cx));
+        }));
+    }
+    let forget_view = view.clone();
+    let forget = places.clone();
+    menu.separator()
+        .submenu("Forget this place", window, cx, move |mut sub, _, _| {
+            for place in &forget {
+                let view = forget_view.clone();
+                let id = place.pr_id.clone();
+                sub = sub.item(
+                    PopupMenuItem::new(format!("{} #{}", place.repo, place.number)).on_click(
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state
+                                    .update(cx, |state, cx| state.forget_place(&id, cx))
+                            });
+                        },
+                    ),
+                );
+            }
+            sub
+        })
+        .item(
+            PopupMenuItem::new("Clear reading history for this account\u{2026}").on_click(
+                move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.confirm_clear_places(window, cx));
+                },
+            ),
         )
 }

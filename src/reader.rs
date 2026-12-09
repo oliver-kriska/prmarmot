@@ -74,12 +74,28 @@ pub struct ReaderTarget {
     pub came_from: Option<u64>,
 }
 
+/// The window's Recent reads: whether there is any, and its menu.
+#[derive(Clone)]
+pub struct RecentReads {
+    pub any: std::rc::Rc<dyn Fn(&App) -> bool>,
+    pub menu: std::rc::Rc<MenuBuilder>,
+}
+
+/// Fills a dropdown menu.
+pub type MenuBuilder = dyn Fn(
+    gpui_component::menu::PopupMenu,
+    &mut Window,
+    &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu;
+
 pub enum ReaderEvent {
     /// Leave for the board.
     Back,
     /// Switch to another layer of the stack or tree (R49): the window
     /// saves this reader's place, releases it and opens that PR.
     OpenLayer(u64),
+    /// Include resolved changed: the menu bar's tick follows it.
+    ResolvedChanged,
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
     /// Check sign-in after a denial: the window opens Settings, which shows
@@ -203,6 +219,8 @@ pub struct ReaderView {
     thread_resumed: bool,
     /// The debounced checkpoint after deliberate navigation.
     _checkpoint: Option<Task<()>>,
+    /// Recent reads, drawn by the window that owns the places (R36).
+    recent: Option<RecentReads>,
     #[cfg_attr(not(feature = "perf"), allow(dead_code))]
     opened: Instant,
     #[cfg(feature = "perf")]
@@ -256,6 +274,7 @@ impl ReaderView {
             resumed: false,
             thread_resumed: false,
             _checkpoint: None,
+            recent: None,
             _review: None,
             _replies: None,
             loads: load::Generations::default(),
@@ -522,6 +541,23 @@ impl ReaderView {
                 cx.emit(ReaderEvent::Checkpoint);
             });
         }));
+    }
+
+    /// Recent reads in the toolbar (wide) or More (narrow).
+    pub fn set_recent(&mut self, recent: RecentReads) {
+        self.recent = Some(recent);
+    }
+
+    /// Whether resolved threads are listed (the Threads list's checkbox and
+    /// View → Include Resolved Threads).
+    pub fn include_resolved(&self) -> bool {
+        self.review.include_resolved
+    }
+
+    pub fn set_include_resolved(&mut self, include: bool, cx: &mut Context<Self>) {
+        self.review.include_resolved = include;
+        cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
     }
 
     /// What this reader was opened on.
@@ -1486,7 +1522,7 @@ impl ReaderView {
         window.viewport_size().width < px(NARROW)
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (reference, title, branches) = match &self.body {
             Body::Ready(ready) => identity(&ready.pull),
@@ -1565,14 +1601,31 @@ impl ReaderView {
                         crate::open::open_web_url(cx, &this.target.url);
                     })),
             )
+            .children(
+                self.recent
+                    .clone()
+                    .filter(|recent| !narrow && (recent.any)(cx))
+                    .map(|recent| {
+                        Button::new("reader-recent")
+                            .small()
+                            .ghost()
+                            .label("Recent reads")
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, window, cx| (recent.menu)(menu, window, cx))
+                    }),
+            )
             .child({
                 let view = cx.entity().downgrade();
+                let recent = self
+                    .recent
+                    .clone()
+                    .filter(|recent| narrow && (recent.any)(cx));
                 Button::new("reader-more")
                     .small()
                     .ghost()
                     .label("More")
                     .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, _, cx| {
+                    .dropdown_menu(move |mut menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
                         for entry in more::MORE {
                             let Some(item) = *entry else {
@@ -1588,6 +1641,15 @@ impl ReaderView {
                                         let _ = view
                                             .update(cx, |this, cx| this.run_more(item, window, cx));
                                     }),
+                            );
+                        }
+                        // Narrow: Recent reads moves into More (spec §2).
+                        if let Some(recent) = recent.clone() {
+                            menu = menu.separator().submenu(
+                                "Recent reads",
+                                window,
+                                cx,
+                                move |menu, window, cx| (recent.menu)(menu, window, cx),
                             );
                         }
                         menu
@@ -2163,7 +2225,7 @@ impl Render for ReaderView {
             .min_h_0()
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(narrow, cx))
             .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))
             .children(buttons)

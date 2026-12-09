@@ -137,6 +137,17 @@ pub fn age(visited: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// "{ref} · {path} · {age}" or "{ref} · {age}" (spec §5, Recent reads).
+/// A Recent reads entry in the menu bar: no age, so the menu is rebuilt
+/// only when the places change, not as time passes.
+pub fn menu_label(place: &Place) -> String {
+    let reference = format!("{} #{}", place.repo, place.number);
+    if place.anchor.path.is_empty() {
+        reference
+    } else {
+        format!("{reference} \u{b7} {}", place.anchor.path)
+    }
+}
+
 pub fn recent_label(place: &Place, age: &str) -> String {
     let reference = format!("{} #{}", place.repo, place.number);
     match place.anchor.kind {

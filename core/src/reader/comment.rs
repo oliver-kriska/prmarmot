@@ -716,9 +716,110 @@ fn block_text(block: &Block, out: &mut String) {
     }
 }
 
+/// A card's links, for the keyboard: at most this many are listed.
+pub const MAX_CARD_LINKS: usize = 20;
+
+/// One link a comment holds: its words and its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRef {
+    pub label: String,
+    pub url: String,
+}
+
+/// The links in these comments, in reading order, each address once, at
+/// most `MAX_CARD_LINKS` (R56-R58: links reachable without a mouse).
+pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef> {
+    fn inlines(items: &[Inline], out: &mut Vec<LinkRef>) {
+        for item in items {
+            if out.len() >= MAX_CARD_LINKS {
+                return;
+            }
+            match item {
+                Inline::Link { label, url } => {
+                    if !out.iter().any(|link| &link.url == url) {
+                        let mut words = String::new();
+                        inline_text(label, &mut words);
+                        out.push(LinkRef {
+                            label: words,
+                            url: url.clone(),
+                        });
+                    }
+                }
+                Inline::Emphasis(inner) | Inline::Strong(inner) => inlines(inner, out),
+                _ => {}
+            }
+        }
+    }
+    fn blocks(items: &[Block], out: &mut Vec<LinkRef>) {
+        for block in items {
+            match block {
+                Block::Paragraph(items) | Block::Heading(items) => inlines(items, out),
+                Block::Quote(inner) => blocks(inner, out),
+                Block::List { items, .. } => {
+                    for item in items {
+                        blocks(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for comment in comments {
+        blocks(comment, &mut out);
+    }
+    out
+}
+
+/// A link as the card's Links menu names it: its words and its host, or
+/// the address alone when the words are the address.
+pub fn link_label(link: &LinkRef) -> String {
+    let host = link
+        .url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+        .unwrap_or(&link.url);
+    if link.label.trim().is_empty() || link.label == link.url {
+        link.url.clone()
+    } else {
+        format!("{} \u{b7} {host}", link.label.trim())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_links_are_listed_once_in_order_and_bounded() {
+        let root = parse(
+            "See [the doc](https://docs.example/a) and <https://x.example/b>, **[again](https://docs.example/a)**.",
+            false,
+        );
+        let reply = parse(
+            "> [quoted](https://q.example/c?x=1)\n\n- [item](https://l.example/d)",
+            false,
+        );
+        let found = links([root.as_slice(), reply.as_slice()]);
+        let urls: Vec<&str> = found.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://docs.example/a",
+                "https://x.example/b",
+                "https://q.example/c?x=1",
+                "https://l.example/d"
+            ]
+        );
+        assert_eq!(link_label(&found[0]), "the doc \u{b7} docs.example");
+        assert_eq!(link_label(&found[1]), "https://x.example/b");
+        assert_eq!(link_label(&found[2]), "quoted \u{b7} q.example");
+        let many: String = (0..40)
+            .map(|n| format!("[l{n}](https://m.example/{n}) "))
+            .collect();
+        let many = parse(&many, false);
+        assert_eq!(links([many.as_slice()]).len(), MAX_CARD_LINKS);
+    }
 
     fn text(s: &str) -> Inline {
         Inline::Text(s.into())

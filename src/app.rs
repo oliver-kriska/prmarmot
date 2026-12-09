@@ -68,8 +68,26 @@ gpui::actions!(
         OpenWebsite,
         OpenReleaseNotes,
         ReportProblem,
+        ContinueReading,
+        ClearReadingHistory,
+        ToggleIncludeResolved,
     ]
 );
+
+/// View → Recent reads: open the saved place at this position, newest
+/// first (spec §4 menus; the menu bar is the keyboard and VoiceOver route).
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = prmarmot, no_json)]
+pub struct OpenRecentRead {
+    pub index: usize,
+}
+
+/// View → Recent reads → Forget this place: forget the one at this position.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = prmarmot, no_json)]
+pub struct ForgetRecentRead {
+    pub index: usize,
+}
 
 const ALL_REPOS_LABEL: &str = "All repositories";
 
@@ -300,7 +318,7 @@ pub struct RootView {
     /// The view the search box's placeholder was last written for.
     placeholder_mode: Mode,
     /// The (view, all repositories) the menu bar was last built for.
-    menus_for: Option<(Mode, bool, bool)>,
+    menus_for: Option<(Mode, bool, Option<bool>, Vec<String>)>,
     /// The words typed in the search box.
     filter_text: String,
     /// The search box's chips, ANDed with the typed words.
@@ -2280,6 +2298,38 @@ impl RootView {
         self.show_reader(target, window, cx);
     }
 
+    /// View → Continue reading (`None`) or a Recent reads entry by position.
+    fn continue_reading(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self
+            .state
+            .read(cx)
+            .recent_places()
+            .get(index.unwrap_or(0))
+            .cloned();
+        if let Some(place) = place {
+            self.open_place(place, window, cx);
+        }
+    }
+
+    /// View → Recent reads → Forget this place, by position.
+    fn forget_recent(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self
+            .state
+            .read(cx)
+            .recent_places()
+            .get(index)
+            .map(|place| place.pr_id.clone());
+        if let Some(id) = id {
+            self.state
+                .update(cx, |state, cx| state.forget_place(&id, cx));
+        }
+    }
+
     fn show_reader(
         &mut self,
         target: crate::reader::ReaderTarget,
@@ -2308,11 +2358,26 @@ impl RootView {
                     }
                 }
                 crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
+                crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
                 crate::reader::ReaderEvent::OpenLayer(number) => {
                     this.open_layer(*number, window, cx)
                 }
             },
         );
+        let root = cx.entity().downgrade();
+        let any_root = root.clone();
+        reader.update(cx, |reader, _| {
+            reader.set_recent(crate::reader::RecentReads {
+                any: std::rc::Rc::new(move |cx| {
+                    any_root.upgrade().is_some_and(|root| {
+                        !root.read(cx).state.read(cx).recent_places().is_empty()
+                    })
+                }),
+                menu: std::rc::Rc::new(move |menu, window, cx| {
+                    chrome::recent_reads_menu(root.clone(), menu, window, cx)
+                }),
+            })
+        });
         self.reader = Some((reader, subscription));
         self.sync_menus(cx);
         // The board is hidden from now on, not from the next tick: its
@@ -2353,11 +2418,20 @@ impl RootView {
     /// is open (View → Refresh reads "Reload changes" there, spec §4).
     fn sync_menus(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let menus = (state.mode, state.scope.is_all(), self.reader.is_some());
-        if self.menus_for != Some(menus) {
-            self.menus_for = Some(menus);
+        let recent: Vec<String> = state
+            .recent_places()
+            .iter()
+            .map(crate::reader::places::menu_label)
+            .collect();
+        let reading = self
+            .reader
+            .as_ref()
+            .map(|(reader, _)| reader.read(cx).include_resolved());
+        let menus = (state.mode, state.scope.is_all(), reading, recent);
+        if self.menus_for.as_ref() != Some(&menus) {
             let first_view = self.first_view_title(menus.1, cx);
-            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2);
+            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3);
+            self.menus_for = Some(menus);
         }
     }
 
@@ -3043,6 +3117,28 @@ impl RootView {
                     this.show_about(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleIncludeResolved, _, cx| {
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    reader.update(cx, |reader, cx| {
+                        let include = !reader.include_resolved();
+                        reader.set_include_resolved(include, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
+                this.continue_reading(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
+                this.continue_reading(Some(action.index), window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &ForgetRecentRead, _, cx| {
+                this.forget_recent(action.index, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearReadingHistory, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.confirm_clear_places(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.show_shortcuts(window, cx);
@@ -3182,6 +3278,28 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.show_about(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleIncludeResolved, _, cx| {
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    reader.update(cx, |reader, cx| {
+                        let include = !reader.include_resolved();
+                        reader.set_include_resolved(include, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
+                this.continue_reading(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
+                this.continue_reading(Some(action.index), window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &ForgetRecentRead, _, cx| {
+                this.forget_recent(action.index, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearReadingHistory, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.confirm_clear_places(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {

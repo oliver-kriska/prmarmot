@@ -113,7 +113,8 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         Mode::Authored,
         true,
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
-        false,
+        None,
+        &[],
     );
 }
 
@@ -126,7 +127,9 @@ pub(crate) fn set_app_menus(
     mode: Mode,
     all_repos: bool,
     first_view: &'static str,
-    reading: bool,
+    // While a reader is open: whether it lists resolved threads.
+    reading: Option<bool>,
+    recent: &[String],
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus(vec![
@@ -170,9 +173,20 @@ pub(crate) fn set_app_menus(
                     .disabled(all_repos),
                 MenuItem::separator(),
                 MenuItem::action(
-                    app::RootView::refresh_menu_label(reading),
+                    app::RootView::refresh_menu_label(reading.is_some()),
                     app::RefreshBoard,
                 ),
+                MenuItem::separator(),
+                MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
+                    .checked(reading == Some(true))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Continue reading", app::ContinueReading)
+                    .disabled(recent.is_empty()),
+                MenuItem::submenu(Menu {
+                    name: "Recent reads".into(),
+                    items: recent_reads_items(recent),
+                    disabled: recent.is_empty(),
+                }),
             ],
             disabled: false,
         },
@@ -410,9 +424,67 @@ fn consume_update_failure(paths: &config::UpdatePaths) -> Option<String> {
         .map(|receipt| receipt.message)
 }
 
+/// View → Recent reads: every saved place, then Forget this place and Clear
+/// reading history for this account (R36, R45).
+fn recent_reads_items(recent: &[String]) -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = recent
+        .iter()
+        .enumerate()
+        .map(|(index, label)| MenuItem::action(label.clone(), app::OpenRecentRead { index }))
+        .collect();
+    items.push(MenuItem::separator());
+    items.push(MenuItem::submenu(Menu {
+        name: "Forget this place".into(),
+        items: recent
+            .iter()
+            .enumerate()
+            .map(|(index, label)| MenuItem::action(label.clone(), app::ForgetRecentRead { index }))
+            .collect(),
+        disabled: recent.is_empty(),
+    }));
+    items.push(MenuItem::action(
+        "Clear reading history for this account\u{2026}",
+        app::ClearReadingHistory,
+    ));
+    items
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn recent_reads_in_the_menu_bar_open_forget_and_clear_by_position() {
+        let recent = vec![
+            "tools/demo #42 \u{b7} src/a.rs".to_owned(),
+            "tools/demo #41".to_owned(),
+        ];
+        let items = recent_reads_items(&recent);
+        let is = |item: &MenuItem, label: &str, expected: &dyn gpui::Action| match item {
+            MenuItem::Action { name, action, .. } => {
+                name.as_ref() == label && action.partial_eq(expected)
+            }
+            _ => false,
+        };
+        assert_eq!(items.len(), 5);
+        assert!(is(&items[0], &recent[0], &app::OpenRecentRead { index: 0 }));
+        assert!(is(&items[1], &recent[1], &app::OpenRecentRead { index: 1 }));
+        assert!(matches!(items[2], MenuItem::Separator));
+        let MenuItem::Submenu(forget) = &items[3] else {
+            panic!("no Forget submenu");
+        };
+        assert_eq!(forget.name.as_ref(), "Forget this place");
+        assert!(is(
+            &forget.items[1],
+            &recent[1],
+            &app::ForgetRecentRead { index: 1 }
+        ));
+        assert!(is(
+            &items[4],
+            "Clear reading history for this account\u{2026}",
+            &app::ClearReadingHistory
+        ));
+    }
 
     #[test]
     fn cli_scope_is_explicit_and_last_flag_wins() {
