@@ -193,35 +193,85 @@ pub fn short_name(path: &str) -> &str {
 }
 
 /// The folders the rail and the header both show beside a file's name
-/// (hub 1215, Amp's rule): for a name listed more than once, the first
-/// folder that differs from the other paths with that name after their
-/// common prefix ("simd.rs · rustc_codegen_gcc"), extended only as far as a
-/// collision that remains needs. A name listed once shows its own folder;
-/// a file at the root shows nothing. The full path stays in the tooltip,
-/// the accessible name and path search.
-pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&str]) -> &'a str {
-    let Some((parent, name)) = path.rsplit_once('/') else {
-        return "";
-    };
-    let mine: Vec<&str> = parent.split('/').collect();
-    let last = mine.len() - 1;
-    // How many leading folders this path shares with each rival.
-    let shared = listed
+/// (hub 1215, Amp's rule): for a name listed more than once, the folder
+/// where this path parts from the rival it shares most with, extended to
+/// the left only while two labels of that name would still read the same
+/// (review b8ef629 #6: `lib/f.rs` and `lib/lib/f.rs` read `lib` and
+/// `lib/lib`, and a rival that parts early never widens the label to the
+/// whole directory). A name listed once shows its own folder; a file at
+/// the root shows nothing. The full path stays in the tooltip, the
+/// accessible name and path search.
+pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&'a str]) -> &'a str {
+    let name = short_name(path);
+    let mut group: Vec<&str> = listed
         .iter()
-        .filter(|other| **other != path && short_name(other) == name)
-        .map(|other| {
-            let theirs = other.rsplit_once('/').map_or("", |(dir, _)| dir);
-            mine.iter()
-                .zip(theirs.split('/').filter(|f| !f.is_empty()))
-                .take_while(|(a, b)| **a == *b)
-                .count()
-        });
-    let (from, to) = shared
-        .fold(None, |span: Option<(usize, usize)>, n| {
-            Some(span.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))))
+        .copied()
+        .filter(|other| *other != path && short_name(other) == name)
+        .collect();
+    group.insert(0, path);
+    let mut unique: Vec<&str> = Vec::with_capacity(group.len());
+    for each in group {
+        if !unique.contains(&each) {
+            unique.push(each);
+        }
+    }
+    group_labels(&unique)[0]
+}
+
+/// Labels for paths that share one file name, in order.
+fn group_labels<'a>(group: &[&'a str]) -> Vec<&'a str> {
+    let dirs: Vec<Option<&str>> = group
+        .iter()
+        .map(|path| path.rsplit_once('/').map(|(dir, _)| dir))
+        .collect();
+    let split: Vec<Vec<&str>> = dirs
+        .iter()
+        .map(|dir| dir.map_or_else(Vec::new, |dir| dir.split('/').collect()))
+        .collect();
+    // Each label is folders `from..=to`: `to` is where the path parts
+    // from the rival it shares most with (its own last folder at most).
+    let mut spans: Vec<(usize, usize)> = split
+        .iter()
+        .enumerate()
+        .map(|(i, mine)| {
+            let last = mine.len().saturating_sub(1);
+            let parts_at = split
+                .iter()
+                .enumerate()
+                .filter(|(j, theirs)| *j != i && **theirs != *mine)
+                .map(|(_, theirs)| {
+                    mine.iter()
+                        .zip(theirs.iter().filter(|f| !f.is_empty()))
+                        .take_while(|(a, b)| *a == *b)
+                        .count()
+                })
+                .max()
+                .unwrap_or(last);
+            (parts_at.min(last), parts_at.min(last))
         })
-        .map_or((last, last), |(lo, hi)| (lo.min(last), hi.min(last)));
-    folders(parent, from, to)
+        .collect();
+    let label = |i: usize, spans: &[(usize, usize)]| -> &'a str {
+        dirs[i].map_or("", |dir| folders(dir, spans[i].0, spans[i].1))
+    };
+    // Widen colliding labels leftwards, one folder a round; bounded by the
+    // deepest path, so it always ends.
+    let depth = split.iter().map(Vec::len).max().unwrap_or(0);
+    for _ in 0..depth {
+        let labels: Vec<&str> = (0..group.len()).map(|i| label(i, &spans)).collect();
+        let mut widened = false;
+        for i in 0..group.len() {
+            let collides =
+                (0..group.len()).any(|j| j != i && labels[j] == labels[i] && split[j] != split[i]);
+            if collides && spans[i].0 > 0 {
+                spans[i].0 -= 1;
+                widened = true;
+            }
+        }
+        if !widened {
+            break;
+        }
+    }
+    (0..group.len()).map(|i| label(i, &spans)).collect()
 }
 
 /// Folders `from..=to` of `dir`, as a slice of it.
@@ -241,19 +291,51 @@ fn folders(dir: &str, from: usize, to: usize) -> &str {
 /// each path is compared only with the paths sharing its name, so a
 /// listing costs one pass, not one pass per header.
 pub fn distinguishing_parents<'a>(paths: &[&'a str]) -> Vec<&'a str> {
-    let mut by_name: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    // Each name's distinct paths, in first-listed order.
+    let mut by_name: std::collections::HashMap<&str, Vec<&'a str>> =
+        std::collections::HashMap::new();
     for path in paths {
-        by_name.entry(short_name(path)).or_default().push(path);
+        let group = by_name.entry(short_name(path)).or_default();
+        if !group.contains(path) {
+            group.push(path);
+        }
     }
+    let labels: std::collections::HashMap<&str, Vec<&'a str>> = by_name
+        .iter()
+        .map(|(name, group)| (*name, group_labels(group)))
+        .collect();
     paths
         .iter()
-        .map(|path| distinguishing_parent(path, &by_name[short_name(path)]))
+        .map(|path| {
+            let name = short_name(path);
+            let at = by_name[name].iter().position(|p| p == path).unwrap_or(0);
+            labels[name][at]
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review b8ef629 #6: a path whose folders begin a rival's no longer
+    /// reads the same as it, and a rival that parts early no longer widens
+    /// the label to the whole directory.
+    #[test]
+    fn labels_tell_nested_twins_apart_and_stay_short() {
+        let nested = ["lib/f.rs", "lib/lib/f.rs"];
+        assert_eq!(distinguishing_parents(&nested), ["lib", "lib/lib"]);
+        let modules = ["x/mod.rs", "x/x/mod.rs"];
+        assert_eq!(distinguishing_parents(&modules), ["x", "x/x"]);
+        let spread = ["a/b/c/d/e/g/f.rs", "z/f.rs", "a/b/c/d/e/h/f.rs"];
+        assert_eq!(distinguishing_parents(&spread), ["g", "z", "h"]);
+        for (i, path) in spread.iter().enumerate() {
+            assert_eq!(
+                distinguishing_parent(path, &spread),
+                distinguishing_parents(&spread)[i]
+            );
+        }
+    }
 
     /// Review nit (11fc2f9): the headers' parents come from one pass over
     /// the listing, and say what the per-path rule says.
@@ -275,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_shows_the_fewest_parents_that_tell_a_file_apart() {
+    fn a_header_shows_the_folder_that_tells_a_file_apart() {
         let listed = [
             "core/src/reader/copy.rs",
             "src/reader/copy.rs",
@@ -308,7 +390,7 @@ mod tests {
     /// three simd.rs name their backends; a collision that remains takes
     /// the next folders, and only there.
     #[test]
-    fn duplicate_names_keep_the_first_folder_that_differs() {
+    fn duplicate_names_show_where_each_parts_from_its_closest_rival() {
         let listed = [
             "compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs",
             "compiler/rustc_codegen_gcc/src/builder.rs",
@@ -350,7 +432,9 @@ mod tests {
                 "intrinsic",
             ]
         );
-        // A collision left after the first folder extends only there.
+        // Each label is the folder where the path parts from its closest
+        // rival (review b8ef629 #6); twins inside one folder read alike
+        // only if nothing tells them apart, which widens them leftwards.
         let nested = [
             "a/x/p/f.rs",
             "a/x/q/f.rs",
@@ -358,10 +442,7 @@ mod tests {
             "lib/g.rs",
             "lib/x/g.rs",
         ];
-        assert_eq!(
-            distinguishing_parents(&nested),
-            ["x/p", "x/q", "y", "lib", "x"]
-        );
+        assert_eq!(distinguishing_parents(&nested), ["p", "q", "y", "lib", "x"]);
     }
 
     fn entry(path: &str, former: Option<&str>) -> FileEntry {
