@@ -1169,7 +1169,7 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return;
         };
-        let Some(Stopped::PageFailed { page, .. }) = ready.stopped.clone() else {
+        let Some(page) = page_to_retry(self._refresh.is_some(), ready.stopped.as_ref()) else {
             return;
         };
         let pull = ready.pull.clone();
@@ -2481,6 +2481,15 @@ fn left_rest<T: PartialEq>(rest: &mut Option<T>, top: T) -> bool {
     }
 }
 
+/// The failed page Try again fetches: none while a reload or another Try
+/// again is in flight, which it would otherwise cancel (review nit).
+fn page_to_retry(refresh_in_flight: bool, stopped: Option<&Stopped>) -> Option<usize> {
+    match stopped {
+        Some(Stopped::PageFailed { page, .. }) if !refresh_in_flight => Some(*page),
+        _ => None,
+    }
+}
+
 /// A later manifest page that failed: Try again, unless it was refused for
 /// size, which only the browser can show (§7, N10).
 fn page_failed_notice(error: &ReaderError) -> Notice {
@@ -2761,6 +2770,19 @@ mod page_tests {
         let other = page_failed_notice(&ReaderError::Gh(GhError::Timeout("x".into())));
         assert_eq!(&*other.text, copy::NEXT_PAGE_FAILED);
         assert!(matches!(other.action, Some(NoticeAction::TryAgainPage)));
+    }
+
+    /// Review nit: Try again never starts while a reload is in flight,
+    /// which it would cancel without a word.
+    #[test]
+    fn try_again_waits_for_a_reload_in_flight() {
+        let failed = Stopped::PageFailed {
+            page: 3,
+            error: ReaderError::Gh(GhError::Timeout("x".into())),
+        };
+        assert_eq!(page_to_retry(false, Some(&failed)), Some(3));
+        assert_eq!(page_to_retry(true, Some(&failed)), None);
+        assert_eq!(page_to_retry(false, None), None);
     }
 }
 
