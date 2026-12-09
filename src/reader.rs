@@ -1927,7 +1927,8 @@ impl ReaderView {
             // Mark the current file viewed, or unmark it.
             "v" => {
                 if let Body::Ready(ready) = &self.body {
-                    if let Some(at) = ready.current {
+                    let in_code = ready.state.focus_handle(cx).contains_focused(window, cx);
+                    if let Some(at) = viewed_key_target(in_code, ready.current) {
                         self.toggle_viewed(at, cx);
                     }
                 }
@@ -2873,6 +2874,12 @@ fn code_key_action(name: &str) -> bool {
 }
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
+/// The file `v` marks: the current file, and only with focus in the code
+/// (Q6). The rail, the Threads list and the find field leave it alone.
+fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
+    current.filter(|_| in_code)
+}
+
 fn own_scroll(ready: &mut Ready) {
     ready.motion.own_scroll();
 }
@@ -3275,6 +3282,13 @@ mod moved_tests {
     /// by keyboard, scrollbar or wheel alike.
     /// P3: the code's keys end our own scroll's settling; the reader's
     /// own commands (which scroll for themselves) do not.
+    #[test]
+    fn v_marks_the_current_file_only_from_the_code() {
+        assert_eq!(viewed_key_target(true, Some(3)), Some(3));
+        assert_eq!(viewed_key_target(false, Some(3)), None);
+        assert_eq!(viewed_key_target(true, None), None);
+    }
+
     #[test]
     fn the_codes_key_actions_are_reader_input() {
         assert!(code_key_action("diff::PageDown"));
