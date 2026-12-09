@@ -191,14 +191,32 @@ fn reader_fixture() -> Option<PathBuf> {
 /// fixture through the real provider and the offline demo `gh`.
 struct Reader {
     theme: &'static str,
+    /// `reader_colors`, as the config file says it.
+    colors: &'static str,
     split: bool,
+    /// Done to the loaded reader before the frame is drawn.
+    act: Act,
     width: f32,
     height: f32,
     name: String,
 }
 
+/// What a scene does once the changes are shown.
+#[derive(Clone, Copy)]
+enum Act {
+    Nothing,
+    /// Find this text; the first match is current.
+    Find(&'static str),
+    /// Select these new-side lines of the file at this path.
+    Select(&'static str, usize, usize),
+}
+
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
-    let home = isolate(&demo_config(scene.theme));
+    let home = isolate(&format!(
+        "reader_colors = {:?}\n{}",
+        scene.colors,
+        demo_config(scene.theme)
+    ));
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
     let (file, _) = crate::config::ConfigWarnings::load();
     let look = crate::skin::Look::from_file(&file);
@@ -260,7 +278,31 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
     }
-    let path = shoot(&mut cx, window.into(), &scene.name);
+    let any: AnyWindowHandle = window.into();
+    match scene.act {
+        Act::Nothing => {}
+        Act::Find(query) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
+            })
+            .expect("find");
+        }
+        Act::Select(path, start, end) => {
+            cx.update(|cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_select(
+                        path,
+                        gpui_component::diff::DiffSide::Modified,
+                        start,
+                        end,
+                        cx,
+                    )
+                })
+            });
+        }
+    }
+    cx.run_until_parked();
+    let path = shoot(&mut cx, any, &scene.name);
     std::env::remove_var("PRMARMOT_DEMO_READER");
     let _ = std::fs::remove_dir_all(home);
     path
@@ -278,7 +320,9 @@ fn reader_unified_light_and_dark() {
     for theme in ["light", "dark"] {
         let scene = Reader {
             theme,
+            colors: "app",
             split: false,
+            act: Act::Nothing,
             width: 1440.,
             height: 1000.,
             name: format!("reader-{id}-unified-{theme}"),
@@ -291,5 +335,80 @@ fn reader_unified_light_and_dark() {
 fn board_light_and_dark() {
     for theme in ["light", "dark"] {
         assert!(board(theme).exists());
+    }
+}
+
+/// Hub 1222/1240 (c): the throwaway Blue/orange row fills. Unified and
+/// Split, both appearances; the top of the fixture holds a pure addition,
+/// a replacement with word fills and a pure removal. A narrow Split wraps
+/// rows; Find shows its marks and current match over the fills; a
+/// selected line sits over them.
+#[test]
+fn row_fills_blue_orange() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let ci = "src/tools/rust-analyzer/.github/workflows/ci.yaml";
+    let mut scenes = Vec::new();
+    for theme in ["light", "dark"] {
+        for (layout, split, width) in [
+            ("unified", false, 1440.),
+            ("split", true, 1440.),
+            ("split-narrow", true, 1000.),
+        ] {
+            scenes.push(Reader {
+                theme,
+                colors: "blue-orange",
+                split,
+                act: Act::Nothing,
+                width,
+                height: 1000.,
+                name: format!("fills-blue-orange-{layout}-{theme}"),
+            });
+        }
+        scenes.push(Reader {
+            theme,
+            colors: "blue-orange",
+            split: false,
+            act: Act::Find("proc-macro-srv-cli"),
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-blue-orange-find-{theme}"),
+        });
+        scenes.push(Reader {
+            theme,
+            colors: "blue-orange",
+            split: false,
+            act: Act::Select(ci, 78, 79),
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-blue-orange-selected-{theme}"),
+        });
+    }
+    for scene in scenes {
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// Hub 1240 (e): Review beside Use app colours on the same hunks (the
+/// app scenes are `reader_unified_light_and_dark`).
+#[test]
+fn review_scheme() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            colors: "review",
+            split: false,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-review-unified-{theme}"),
+        };
+        assert!(reader(scene, &fixture).exists());
     }
 }

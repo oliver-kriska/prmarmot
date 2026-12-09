@@ -311,6 +311,35 @@ impl ReaderView {
     pub(crate) fn shown(&self) -> bool {
         matches!(self.body, Body::Ready(_))
     }
+
+    /// Find `query`, as typing it in the find bar does.
+    pub(crate) fn shots_find(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+        if let Some(bar) = &self.find {
+            let query = query.to_owned();
+            bar.input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+        self.run_find(true, cx);
+    }
+
+    /// Select lines `start..=end` of `path` on one side, as a drag does.
+    pub(crate) fn shots_select(
+        &mut self,
+        path: &str,
+        side: DiffSide,
+        start: usize,
+        end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Body::Ready(ready) = &self.body {
+            let range = gpui_component::diff::DiffLineRange::new(path.to_owned(), side, start, end);
+            ready
+                .state
+                .update(cx, |state, cx| state.set_selected_lines(Some(range), cx));
+        }
+        cx.notify();
+    }
 }
 
 impl Focusable for ReaderView {
