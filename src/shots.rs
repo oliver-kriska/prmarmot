@@ -344,6 +344,15 @@ enum Act {
     /// Review 0c5ed7a L4: hide this thread, then its header's Show; for a
     /// thread with no place on the code, focus lands on its Threads entry.
     HideThenShow(&'static str),
+    /// Hub 1302: wheel the code down `count` steps of `step` points, then
+    /// back up, recording what the tree names and saving each frame.
+    ScrollProbe {
+        step: f32,
+        count: usize,
+    },
+    /// Hub 1302: read this file, as the tree, Threads or `,` `.` would; the
+    /// tree must name it once drawn, and after the top is read again.
+    JumpFollows(&'static str),
     /// R16 (hub 1296): change steps, `true` forward, each with the notice
     /// it must leave (`None`: an ordinary step says nothing).
     StepChanges(&'static [(bool, Option<&'static str>)]),
@@ -593,6 +602,96 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                     if *forward { "forward" } else { "back" }
                 );
                 assert_eq!(said.as_deref(), *want, "step {n}");
+            }
+        }
+        Act::JumpFollows(path) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump(path), window, cx)
+                });
+            })
+            .expect("jump");
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update_window(any, |_, window, cx| {
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("draw");
+                cx.run_until_parked();
+            }
+            let drawn = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx))
+                .expect("follow");
+            let settled = cx
+                .update_window(any, |_, _, cx| {
+                    view.update(cx, |reader, cx| {
+                        reader.shots_refollow(cx);
+                        reader.shots_follow(cx)
+                    })
+                })
+                .expect("refollow");
+            println!("shots: jump to {path}: drawn {drawn:?}; after layout {settled:?}");
+            shoot(&mut cx, any, &format!("{}-landed", scene.name));
+            assert_eq!(
+                drawn.0.as_deref(),
+                Some(path),
+                "the tree names the file before"
+            );
+            assert_eq!(
+                settled.0.as_deref(),
+                Some(path),
+                "after the top is read again"
+            );
+        }
+        Act::ScrollProbe { step, count } => {
+            let dir = out_dir().join(format!("{}-probe", scene.name));
+            std::fs::create_dir_all(&dir).expect("probe dir");
+            let mut n = 0usize;
+            for (sign, label) in [(-1f32, "down"), (1f32, "up")] {
+                for _ in 0..count {
+                    cx.update_window(any, |_, window, cx| {
+                        let event = gpui::ScrollEvent {
+                            position: gpui::point(gpui::px(800.), gpui::px(300.)),
+                            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                gpui::px(0.),
+                                gpui::px(sign * step),
+                            )),
+                            modifiers: gpui::Modifiers::default(),
+                            touch_phase: gpui::TouchPhase::Moved,
+                            source: gpui::ScrollSource::Pointer,
+                        };
+                        window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+                    })
+                    .expect("wheel");
+                    cx.run_until_parked();
+                    let image = {
+                        for _ in 0..2 {
+                            cx.update_window(any, |_, window, cx| {
+                                window.refresh();
+                                let arena = window.draw(cx);
+                                arena.clear(cx);
+                            })
+                            .expect("draw");
+                            cx.run_until_parked();
+                        }
+                        cx.capture_screenshot(any).expect("capture")
+                    };
+                    let (current, new, old) = cx
+                        .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx))
+                        .expect("follow");
+                    println!(
+                        "probe {n:03} {label} tree={} new={new} old={old}",
+                        current
+                            .as_deref()
+                            .map_or("-", prmarmot_core::reader::files::short_name)
+                    );
+                    image
+                        .save(dir.join(format!("{n:03}.png")))
+                        .expect("probe png");
+                    n += 1;
+                }
             }
         }
         Act::HideThenShow(id) => {
@@ -917,6 +1016,81 @@ fn files_tree_long_names() {
             &fixture,
         );
     }
+}
+
+/// Hub 1302: jumping to a file below the view leaves the tree on it, not
+/// on the file before it (the kit names the line above a landing until it
+/// is laid out).
+#[test]
+fn a_jump_leaves_the_tree_on_its_file() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_NAMES").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_NAMES unset; jump follow skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::JumpFollows("tests/ui/resolve/proc_macro_generated_packed.rs"),
+            width: 1200.,
+            height: 640.,
+            name: "jump-follows-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1302: a deleted file at the code's top is the file the tree names,
+/// though it has no line on the new side.
+#[test]
+fn a_deleted_file_at_the_top_is_the_tree_s() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_DELETED").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_DELETED unset; deleted-file follow skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::JumpFollows("src/old_module.rs"),
+            width: 1200.,
+            height: 640.,
+            name: "deleted-follows-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1302 investigation: across #167106's diagnostics.rs -> lib.rs
+/// boundary, wheel down and back up in quarter-row steps and record which
+/// file the tree names against the drawn pinned header (saved per step).
+#[test]
+#[ignore = "an investigation probe (hub 1302), about two minutes: run by name"]
+fn files_follow_probe() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_NAMES").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_NAMES unset; follow probe skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::ScrollProbe {
+                step: 6.,
+                count: 64,
+            },
+            width: 1200.,
+            height: 640.,
+            name: "follow-probe-light".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Hub 1238: above 200 files only the way to the entry file opens.

@@ -53,6 +53,7 @@ use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
+use prmarmot_core::reader::patch::ChangeKind;
 use prmarmot_core::reader::review;
 use prmarmot_core::reader::{anchor, copy, tree};
 
@@ -211,6 +212,9 @@ pub struct Defaults {
 }
 
 pub struct ReaderView {
+    /// The latest state change whose top line is read again after layout
+    /// (hub 1302).
+    refollow: u64,
     /// A change step whose landing is not laid out yet: its number, its
     /// direction and where the top was before it (R16). Settled two frames
     /// on, when the kit reports the new top line.
@@ -475,6 +479,34 @@ impl ReaderView {
         self.notice.as_ref().map(|n| n.text.to_string())
     }
 
+    /// What the refollow callback does after layout (the harness runs no
+    /// frame callbacks).
+    pub(crate) fn shots_refollow(&mut self, cx: &mut Context<Self>) {
+        self.follow_rail(cx);
+    }
+
+    /// Hub 1302 probe: the file the tree names (the current file, which
+    /// `v` and `,` `.` also act on), and the top line on each side.
+    pub(crate) fn shots_follow(&self, cx: &App) -> (Option<String>, String, String) {
+        let Body::Ready(ready) = &self.body else {
+            return (None, String::new(), String::new());
+        };
+        let state = ready.state.read(cx);
+        let side = |side| {
+            state.top_visible_line(side).map_or("-".to_owned(), |p| {
+                format!("{}:{}", files::short_name(p.path()), p.line())
+            })
+        };
+        (
+            ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|entry| entry.path.clone()),
+            side(DiffSide::Modified),
+            side(DiffSide::Original),
+        )
+    }
+
     /// The code's top line on the new side, as drawn.
     pub(crate) fn shots_top_line(&self, cx: &App) -> Option<(String, usize)> {
         match &self.body {
@@ -596,6 +628,7 @@ impl ReaderView {
             picker_open: false,
             find: None,
             change_step: None,
+            refollow: 0,
             change_steps: 0,
             notice: None,
             focus_after: None,
@@ -1232,7 +1265,10 @@ impl ReaderView {
             }
         });
         // Keyboard and scrollbar moves notify the state rather than emit.
-        let observe = cx.observe(&state, |this, _, cx| this.follow_viewport(cx));
+        let observe = cx.observe_in(&state, window, |this, _, window, cx| {
+            this.follow_viewport(cx);
+            this.schedule_refollow(window, cx);
+        });
         #[cfg(feature = "perf")]
         {
             let opened = self.opened;
@@ -1826,14 +1862,59 @@ impl ReaderView {
         if fill_top(ready, cx).is_some_and(|top| ready.fills.stale(&ready.entries, top)) {
             cx.notify();
         }
-        let state = ready.state.read(cx);
-        let top = state
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| state.top_visible_line(DiffSide::Original));
-        let Some(top) = top else {
+        // A move of ours (a file, thread or match jump, a fold, a rebuild)
+        // is not read here: until the list lays the landing out, the kit
+        // names the line above it from last frame's rows, which put the
+        // tree on the file before a jumped-to one (hub 1302). Its own
+        // choice of file stands; the refollow after layout reads the top.
+        if ready.motion.settling() {
+            return;
+        }
+        self.follow_rail(cx);
+    }
+
+    /// Hub 1302: reads the top line again once the frame after a state
+    /// change has been laid out (the callbacks run before a frame's draw,
+    /// so the second sees the first's layout). A later change replaces an
+    /// earlier one's refollow.
+    fn schedule_refollow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refollow += 1;
+        let generation = self.refollow;
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.refollow == generation {
+                            this.follow_rail(cx);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    /// The tree's current file follows the file at the code's top: the
+    /// first row in view with a new-side line, else an old-side one.
+    fn follow_rail(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
             return;
         };
-        let Some(at) = rail_follows(&ready.index, Some(top.path().as_ref()), ready.current) else {
+        let state = ready.state.read(cx);
+        let place = |side| {
+            state
+                .top_visible_line(side)
+                .and_then(|p| Some((*ready.index.get(p.path())?, p.line())))
+        };
+        let top = followed_file(
+            place(DiffSide::Modified),
+            place(DiffSide::Original),
+            &ready.entries,
+        );
+        let top = top
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.as_str());
+        let Some(at) = rail_follows(&ready.index, top, ready.current) else {
             return;
         };
         #[cfg(feature = "perf")]
@@ -3529,6 +3610,32 @@ fn loaded_paths(
 /// The file the rail marks once the view settles on `top`'s file (R13):
 /// `None` while a header-only stretch is at the top, for a path the list
 /// does not hold, or when the mark is already there.
+/// The file the tree follows (hub 1302): the file at the code's top. The
+/// kit answers per side: the first row in view with a line on that side,
+/// else the last line of it above the view. The new side decides, except
+/// that a deleted file has no new side, so the new side's walk passes it to
+/// the next file while the deleted file is what the top shows: it is the
+/// top when the old side names it short of its last line (the kit's
+/// fallback names the last line above the view, never an earlier one).
+fn followed_file(
+    new: Option<(usize, usize)>,
+    old: Option<(usize, usize)>,
+    entries: &[FileEntry],
+) -> Option<usize> {
+    match (new, old) {
+        (Some((new_file, _)), Some((old_file, line)))
+            if old_file < new_file
+                && entries.get(old_file).is_some_and(|entry| {
+                    entry.kind == ChangeKind::Removed && line < entry.deletions
+                }) =>
+        {
+            Some(old_file)
+        }
+        (Some((new_file, _)), _) => Some(new_file),
+        (None, old) => old.map(|(file, _)| file),
+    }
+}
+
 fn rail_follows(
     index: &HashMap<SharedString, usize>,
     top: Option<&str>,
@@ -4781,5 +4888,48 @@ mod change_step_tests {
         // Nothing to compare: the paging notice stands.
         assert_eq!(change_step_notice(true, None, at(0, 1)), None);
         assert_eq!(change_step_notice(false, at(0, 1), None), None);
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+
+    fn entry(path: &str, kind: ChangeKind, deletions: usize) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind,
+            additions: 0,
+            deletions,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        }
+    }
+
+    /// Hub 1302: a deleted file at the top is followed though the new
+    /// side's walk passes it; the old side's fallback (the last line above
+    /// the view) is not; otherwise the new side decides.
+    #[test]
+    fn a_deleted_file_at_the_top_is_followed() {
+        let entries = [
+            entry("src/lib.rs", ChangeKind::Modified, 4),
+            entry("src/old_module.rs", ChangeKind::Removed, 3),
+            entry("src/renamed.rs", ChangeKind::Renamed, 1),
+        ];
+        // old_module.rs's first lines at the top, renamed.rs's below.
+        assert_eq!(followed_file(Some((2, 1)), Some((1, 1)), &entries), Some(1));
+        assert_eq!(followed_file(Some((2, 1)), Some((1, 2)), &entries), Some(1));
+        // Its last line: the kit's fallback from above the view looks the
+        // same, so the new side decides.
+        assert_eq!(followed_file(Some((2, 1)), Some((1, 3)), &entries), Some(2));
+        // A modified file's old side above never wins.
+        assert_eq!(followed_file(Some((2, 1)), Some((0, 1)), &entries), Some(2));
+        // Same file both sides, or no new side at all.
+        assert_eq!(followed_file(Some((0, 9)), Some((0, 7)), &entries), Some(0));
+        assert_eq!(followed_file(None, Some((1, 1)), &entries), Some(1));
+        assert_eq!(followed_file(None, None, &entries), None);
     }
 }
