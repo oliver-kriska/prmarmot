@@ -399,6 +399,29 @@ mod tests {
         }
     }
 
+    /// R49: a layer switch A → B → A keeps both places. Leaving A saves
+    /// A's line; B opens at its own; coming back to A finds A's line, and
+    /// saving A again leaves B's untouched.
+    #[test]
+    fn a_layer_switch_keeps_both_places() {
+        let mut places = Places::default();
+        let mut a = place(41);
+        a.anchor.line = Some(40);
+        let mut b = place(42);
+        b.anchor.line = Some(7);
+        places.save(b, at(0)).unwrap();
+        places.save(a, at(0)).unwrap();
+        let line = |places: &Places, id: &str| places.get(id, at(0)).and_then(|p| p.anchor.line);
+        assert_eq!(line(&places, "PR_41"), Some(40));
+        assert_eq!(line(&places, "PR_42"), Some(7));
+        let mut a_again = place(41);
+        a_again.anchor.line = Some(55);
+        places.save(a_again, at(0)).unwrap();
+        assert_eq!(line(&places, "PR_41"), Some(55));
+        assert_eq!(line(&places, "PR_42"), Some(7));
+        assert_eq!(places.len(), 2);
+    }
+
     /// R43: there is no "finished". A place on the last line of the last
     /// file is saved like any other; with the store full, revisiting a
     /// pull request there evicts nothing and keeps its order.
