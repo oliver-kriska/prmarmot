@@ -180,26 +180,74 @@ pub fn visit_place(
     }
 }
 
-/// What counts about a visit: whether the code was deliberately moved and
-/// whether Threads were deliberately visited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How a thread came to be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadOpen {
+    /// Reopening the saved thread on resume: neither a move nor a visit
+    /// (R42, R31).
+    Resume,
+    /// Read threads landing on its entry thread: a visit, but the landing
+    /// is automatic and never replaces a saved place (R39, R42).
+    Entry,
+    /// A thread the reader chose: a place even when it is not on the code
+    /// (R39), and a visit.
+    Chosen,
+}
+
+/// What this visit has done. It belongs to the reader, not to the loaded
+/// code, so Reload and Load latest keep it (P2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Visit {
+    /// The code was deliberately moved.
     pub moved: bool,
+    /// Threads were deliberately visited (R31).
     pub threads_visited: bool,
+    /// The thread opened last: the saved target until a move in the code.
+    pub thread: Option<String>,
+    /// A thread was chosen this visit.
+    pub chose_thread: bool,
 }
 
 impl Visit {
-    /// After opening a thread: a deliberate open is a move and a visit
-    /// (R39, R31); reopening a saved thread on resume is neither (R42).
-    pub fn after_thread_open(self, deliberate: bool, lands_in_code: bool) -> Visit {
-        if !deliberate {
-            return self;
-        }
-        Visit {
-            moved: self.moved || lands_in_code,
-            threads_visited: true,
+    /// A deliberate move in the code replaces the thread target (R39).
+    pub fn moved_in_code(&mut self) {
+        self.moved = true;
+        self.thread = None;
+    }
+
+    pub fn open_thread(&mut self, id: &str, how: ThreadOpen, lands_in_code: bool) {
+        self.thread = Some(id.to_owned());
+        match how {
+            ThreadOpen::Resume => {}
+            ThreadOpen::Entry => self.threads_visited = true,
+            ThreadOpen::Chosen => {
+                self.threads_visited = true;
+                self.chose_thread = true;
+                self.moved |= lands_in_code;
+            }
         }
     }
+
+    /// Whether this visit saves a new place instead of keeping the saved
+    /// one (R42).
+    pub fn replaces_saved(&self) -> bool {
+        self.moved || self.chose_thread
+    }
+}
+
+/// Reload and Load latest rebuild the code at its top, an automatic
+/// landing (R42): the place this visit chose so far, `here`, becomes the
+/// saved one and the rebuilt view starts unmoved (P2). `None` when the
+/// visit chose nothing yet.
+pub fn after_rebuild(visit: &Visit, here: Option<Place>) -> Option<(Place, Visit)> {
+    if !visit.replaces_saved() {
+        return None;
+    }
+    let after = Visit {
+        threads_visited: visit.threads_visited,
+        ..Visit::default()
+    };
+    here.map(|place| (place, after))
 }
 
 #[cfg(test)]
@@ -280,23 +328,85 @@ mod tests {
 
     #[test]
     fn reopening_a_saved_thread_is_neither_a_move_nor_a_visit() {
-        let fresh = Visit::default();
-        assert_eq!(fresh.after_thread_open(false, true), fresh);
-        assert_eq!(
-            fresh.after_thread_open(true, true),
-            Visit {
-                moved: true,
-                threads_visited: true
-            }
+        let mut visit = Visit::default();
+        visit.open_thread("T", ThreadOpen::Resume, true);
+        assert_eq!(visit.thread.as_deref(), Some("T"));
+        assert!(!visit.moved && !visit.threads_visited && !visit.replaces_saved());
+        // P10: the saved place comes back as it was.
+        let saved = checkpoint(
+            &pull(),
+            line_anchor("src/a.rs", Side::New, 12, None),
+            None,
+            Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
         );
-        // Opened in Threads (no line in code): a visit, not a move.
-        assert_eq!(
-            fresh.after_thread_open(true, false),
-            Visit {
-                moved: false,
-                threads_visited: true
-            }
+        let kept = visit_place(Some(&saved), visit.replaces_saved(), None, || None).unwrap();
+        assert_eq!(kept.anchor, saved.anchor);
+    }
+
+    /// P4: a thread the reader chose is a place even off the code; the
+    /// Read threads entry is a visit but not a choice, so a saved place
+    /// keeps its anchor and its cutoff.
+    #[test]
+    fn a_chosen_thread_replaces_the_saved_place_and_an_entry_does_not() {
+        let mut chosen = Visit::default();
+        chosen.open_thread("T", ThreadOpen::Chosen, false);
+        assert!(chosen.threads_visited && chosen.replaces_saved() && !chosen.moved);
+        chosen.open_thread("U", ThreadOpen::Chosen, true);
+        assert!(chosen.moved);
+        assert_eq!(chosen.thread.as_deref(), Some("U"));
+
+        let mut entry = Visit::default();
+        entry.open_thread("T", ThreadOpen::Entry, true);
+        assert!(entry.threads_visited && !entry.replaces_saved() && !entry.moved);
+        let cutoff = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let mut saved = checkpoint(
+            &pull(),
+            line_anchor("src/a.rs", Side::New, 12, None),
+            None,
+            Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
         );
+        saved.threads_visit_cutoff = Some(cutoff);
+        let kept =
+            visit_place(Some(&saved), entry.replaces_saved(), Some(cutoff), || None).unwrap();
+        assert_eq!(kept.anchor, saved.anchor);
+        assert_eq!(kept.threads_visit_cutoff, Some(cutoff));
+    }
+
+    /// P2: Reload and Load latest rebuild the code at its top. What the
+    /// visit chose before is kept; the rebuilt view's own landing is not.
+    #[test]
+    fn a_rebuild_keeps_the_place_chosen_before_it() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let file7 = checkpoint(
+            &pull(),
+            line_anchor("src/g.rs", Side::New, 70, None),
+            None,
+            now,
+        );
+        let mut visit = Visit {
+            threads_visited: true,
+            ..Visit::default()
+        };
+        visit.moved_in_code();
+        let (kept, after) = after_rebuild(&visit, Some(file7.clone())).unwrap();
+        assert_eq!(kept.anchor, file7.anchor);
+        assert!(!after.replaces_saved() && after.threads_visited);
+        // Back, without touching the rebuilt code: file 7, not the top.
+        let top = || Some(checkpoint(&pull(), header_anchor("src/a.rs"), None, now));
+        let saved = visit_place(Some(&kept), after.replaces_saved(), None, top).unwrap();
+        assert_eq!(saved.anchor, file7.anchor);
+        // An unmoved visit has nothing of its own to keep.
+        assert!(after_rebuild(&Visit::default(), Some(file7)).is_none());
+    }
+
+    /// P3: any move in the code replaces the thread target.
+    #[test]
+    fn a_move_in_the_code_replaces_the_thread() {
+        let mut visit = Visit::default();
+        visit.open_thread("T", ThreadOpen::Chosen, true);
+        visit.moved_in_code();
+        assert_eq!(visit.thread, None);
+        assert!(visit.moved && visit.replaces_saved() && visit.threads_visited);
     }
 
     #[test]

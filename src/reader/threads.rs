@@ -655,8 +655,8 @@ impl super::ReaderView {
         self.review.current = Some(id.to_owned());
         if self.review.expanded.contains(id) {
             self.first_replies(id, window, cx);
-            self.thread_target = Some(id.to_owned());
-            self.threads_visited = true;
+            self.visit
+                .open_thread(id, places::ThreadOpen::Chosen, false);
             self.schedule_checkpoint(cx);
         }
         cx.notify();
@@ -715,14 +715,14 @@ impl super::ReaderView {
 
     /// Reveal a thread: its card on the code when it has a place there,
     /// otherwise open in the Threads list, never on a guessed line.
-    /// Open a thread: on its line, at its file, or in Threads. `deliberate`
-    /// is false only for reopening a saved thread on resume, which neither
-    /// moves nor visits (R42, R31).
+    /// Open a thread: on its line, at its file, or in Threads. `how` says
+    /// whether it was chosen, the Read threads entry, or the saved thread
+    /// reopened on resume (R39, R42, R31).
     pub(super) fn go_to_thread(
         &mut self,
         id: &str,
         placement: Placement,
-        deliberate: bool,
+        how: places::ThreadOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -733,18 +733,10 @@ impl super::ReaderView {
         if self.review.thread(id).is_some() {
             self.review.expanded.insert(id.to_owned());
             self.first_replies(id, window, cx);
-            // An explicitly opened thread is a place (R39), and a visit.
-            self.thread_target = Some(id.to_owned());
-            let before = places::Visit {
-                moved: matches!(&self.body, Body::Ready(ready) if ready.moved),
-                threads_visited: self.threads_visited,
-            };
-            let after = before.after_thread_open(deliberate, in_code);
-            self.threads_visited = after.threads_visited;
-            if let Body::Ready(ready) = &mut self.body {
-                ready.moved = after.moved;
-            }
-            if deliberate {
+            // A chosen thread is a place (R39) and a visit; reopening the
+            // saved one is neither, and the Read threads entry is a visit.
+            self.visit.open_thread(id, how, in_code);
+            if how == places::ThreadOpen::Chosen {
                 self.schedule_checkpoint(cx);
             }
         }
@@ -757,6 +749,8 @@ impl super::ReaderView {
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                // Our own scroll: not a move away from the thread (P10).
+                super::own_scroll(ready);
                 ready.state.focus_handle(cx).focus(window, cx);
                 self.picker_open = false;
             }
@@ -764,12 +758,18 @@ impl super::ReaderView {
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+                super::own_scroll(ready);
                 ready.state.focus_handle(cx).focus(window, cx);
                 self.picker_open = false;
             }
             _ => {
                 // Shown in Threads, where its reason and conversation are.
+                // Reopening the saved thread there is not a visit (P10).
+                let visited = self.visit.threads_visited;
                 self.show_list(Nav::Threads, window);
+                if how == places::ThreadOpen::Resume {
+                    self.visit.threads_visited = visited;
+                }
             }
         }
         cx.notify();
@@ -786,7 +786,13 @@ impl super::ReaderView {
         match step(&items, self.review.current.as_deref(), forward) {
             Some(at) => {
                 let item = items[at].clone();
-                self.go_to_thread(&item.id, item.placement, true, window, cx);
+                self.go_to_thread(
+                    &item.id,
+                    item.placement,
+                    places::ThreadOpen::Chosen,
+                    window,
+                    cx,
+                );
             }
             None => cx.notify(),
         }
@@ -813,7 +819,7 @@ impl super::ReaderView {
                     .map_or(Placement::Unplaced(review::Unplaced::NotLoaded), |i| {
                         i.placement
                     });
-                self.go_to_thread(&id, placement, true, window, cx);
+                self.go_to_thread(&id, placement, places::ThreadOpen::Entry, window, cx);
             }
             None => {
                 self.show_list(Nav::Threads, window);
@@ -934,7 +940,13 @@ impl super::ReaderView {
                                 let id = id.clone();
                                 let _ = row_view.update(cx, |this, cx| {
                                     if in_code {
-                                        this.go_to_thread(&id, placement, true, window, cx);
+                                        this.go_to_thread(
+                                            &id,
+                                            placement,
+                                            places::ThreadOpen::Chosen,
+                                            window,
+                                            cx,
+                                        );
                                     } else {
                                         this.toggle_thread(&id, window, cx);
                                     }

@@ -2161,11 +2161,10 @@ impl RootView {
             return;
         };
         // `d` reads or resumes the selected row (spec §4); Read threads
-        // goes to its threads instead (R39).
+        // lands on its threads instead but keeps the saved place and its
+        // cutoff (R39, R31, P4).
         let mut target = target;
-        if !threads {
-            target.resume = self.state.read(cx).place(&row.id).cloned();
-        }
+        target.resume = self.state.read(cx).place(&row.id).cloned();
         self.reader_row = Some(row.id.clone());
         self.show_reader(target, window, cx);
     }
