@@ -4,6 +4,8 @@
 //! reader is a header-only placeholder whose header says why.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use gpui_component::diff::{DiffFile, DiffParseOptions};
 use prmarmot_core::github::diff::{self, Fetched, ReaderError, Stopped};
@@ -88,15 +90,33 @@ pub fn more(
     pull: &PullIdentity,
     page: usize,
     budget: &Budget,
-    mut used: Used,
+    used: Used,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Batch, Used), ReaderError> {
     let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
         provider.get_text(path, query, accept, max)
     };
     let (files, stopped, evidence) = diff::fetch_more(&get, pull, page, cancelled)?;
-    let batch = admit_manifest(&files, budget, &mut used, evidence, stopped, cancelled)?;
-    Ok((batch, used))
+    admit_more(&files, budget, used, evidence, stopped, cancelled)
+}
+
+/// Admit a later page's files against the reader's usage when the request
+/// started; returns what this batch itself charged.
+fn admit_more(
+    files: &[ManifestFile],
+    budget: &Budget,
+    mut used: Used,
+    evidence: Evidence,
+    stopped: Option<Stopped>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Batch, Used), ReaderError> {
+    let start = used;
+    let batch = admit_manifest(files, budget, &mut used, evidence, stopped, cancelled)?;
+    let charged = Used {
+        bytes: used.bytes - start.bytes,
+        lines: used.lines - start.lines,
+    };
+    Ok((batch, charged))
 }
 
 fn admit_manifest(
@@ -256,6 +276,31 @@ pub fn describe(budget: &Budget) -> String {
     )
 }
 
+/// The code stream's load generations (spec §7: "never accumulate old
+/// workers"). Each open, reload or Try again gets its own cancel flag, and
+/// starting one sets the flag of the one it replaces, so that worker stops at
+/// its next request or file instead of paging on for nobody.
+#[derive(Debug, Default)]
+pub struct Generations {
+    current: Option<Arc<AtomicBool>>,
+}
+
+impl Generations {
+    pub fn start(&mut self) -> Arc<AtomicBool> {
+        self.stop();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.current = Some(flag.clone());
+        flag
+    }
+
+    /// Stop the generation in flight, if any.
+    pub fn stop(&self) {
+        if let Some(flag) = &self.current {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +318,53 @@ mod tests {
             metadata_only: false,
             mode_changed: false,
         }
+    }
+
+    /// N1: each load generation has its own flag; starting the next one
+    /// stops the one it replaces, and stopping the stream stops the last.
+    #[test]
+    fn a_new_generation_stops_the_one_it_replaces() {
+        let mut stream = Generations::default();
+        let first = stream.start();
+        let second = stream.start();
+        assert!(
+            first.load(Ordering::Relaxed),
+            "the replaced load keeps running"
+        );
+        assert!(!second.load(Ordering::Relaxed));
+        stream.stop();
+        assert!(second.load(Ordering::Relaxed));
+    }
+
+    /// N2: a Try again result reports only its own charge, so the reader
+    /// adds it to whatever a Load file charged meanwhile.
+    #[test]
+    fn a_later_page_reports_only_what_it_charged() {
+        let file = ManifestFile {
+            path: "a.rs".into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
+        };
+        let before = Used {
+            bytes: 5_000,
+            lines: 50,
+        };
+        let (batch, charged) = admit_more(
+            &[file],
+            &Budget::DEFAULT,
+            before,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(batch.files.len(), 1);
+        assert!(charged.lines > 0 && charged.lines < 10, "{charged:?}");
+        assert!(charged.bytes < 1_000, "{charged:?}");
     }
 
     #[test]

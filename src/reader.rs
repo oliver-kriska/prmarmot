@@ -19,7 +19,7 @@ mod threads;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -110,6 +110,10 @@ struct Ready {
     /// top: the widget re-anchors on the first code line, which would slide
     /// the first header and hunk under the pinned header bar.
     moved: bool,
+    /// The top line where our own last rebuild left the code, once laid
+    /// out: a different top line later is the reader moving, by any input
+    /// (N6). Cleared by each rebuild of ours.
+    rest: Option<(SharedString, usize)>,
     _events: Subscription,
     _observe: Subscription,
 }
@@ -160,10 +164,14 @@ pub struct ReaderView {
     nav: threads::Nav,
     _review: Option<Task<()>>,
     _replies: Option<Task<()>>,
-    /// Set when the view goes away, so a load still running stops at its
-    /// next request or parse instead of finishing for nobody (spec §7).
-    cancel: Arc<AtomicBool>,
+    /// One cancel flag per load: a reload or Try again stops the load it
+    /// replaces, and the view going away stops the last, each at its next
+    /// request or parse instead of finishing for nobody (spec §7, N1).
+    loads: load::Generations,
     _load: Option<Task<()>>,
+    /// The load in `_load` is a reload from a failed or empty page, so the
+    /// threads it finds stale are asked for again (N14); never on first open.
+    reloading: bool,
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
@@ -183,7 +191,7 @@ impl Focusable for ReaderView {
 
 impl Drop for ReaderView {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.loads.stop();
     }
 }
 
@@ -198,7 +206,6 @@ impl ReaderView {
         let noun = provider.noun().choose("pull request", "merge request");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let cancel = Arc::new(AtomicBool::new(false));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by path"));
         let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
         let mut this = Self {
@@ -218,8 +225,9 @@ impl ReaderView {
             nav: threads::Nav::Files,
             _review: None,
             _replies: None,
-            cancel,
+            loads: load::Generations::default(),
             _load: None,
+            reloading: false,
             _refresh: None,
             _filter_events: filter_events,
             opened: Instant::now(),
@@ -257,7 +265,7 @@ impl ReaderView {
         let repo = self.target.repo.clone();
         let number = self.target.number;
         let provider = self.provider.clone();
-        let cancel = self.cancel.clone();
+        let cancel = self.loads.start();
         let budget = budget();
         cx.spawn_in(window, async move |this, cx| {
             let opened = cx
@@ -277,22 +285,32 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) {
         self._load = None;
+        let take_focus = self.focus_is_ours(window, cx);
+        let mut head = None;
         self.body = match opened {
             Err(error) => Body::Failed(
                 copy::failure(&error, self.noun),
                 copy::about_sign_in(&error),
             ),
-            // Empty only when GitHub also counts no files: a scan that finds
-            // nothing in a non-empty comparison is not "no changes" (R23).
-            Ok(opened) if opened.batch.entries.is_empty() && opened.pull.changed_files == 0 => {
-                Body::Empty(opened.pull)
-            }
-            Ok(opened) if opened.batch.entries.is_empty() => {
-                Body::Failed(copy::COULD_NOT_LOAD.into(), false)
-            }
-            Ok(opened) => Body::Ready(Box::new(self.ready(opened, window, cx))),
+            Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
+                Outcome::Empty => Body::Empty(opened.pull),
+                Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
+                Outcome::Ready => {
+                    head = Some(opened.pull.head_oid.clone());
+                    Body::Ready(Box::new(self.ready(opened, take_focus, window, cx)))
+                }
+            },
         };
         self.notice = self.stopped_notice();
+        // A reload from a failed or empty page: threads answered for another
+        // head, or refused, are asked for again (N14).
+        let reloading = std::mem::take(&mut self.reloading);
+        if let Some(head) = head.filter(|_| reloading) {
+            let answered = self.review.answered_head.as_deref();
+            if review_stale(&self.review.status, answered, &head) {
+                self.restart_review(window, cx);
+            }
+        }
         self.enter_threads(window, cx);
         cx.notify();
     }
@@ -300,6 +318,7 @@ impl ReaderView {
     fn ready(
         &mut self,
         opened: load::Opened,
+        take_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Ready {
@@ -322,7 +341,11 @@ impl ReaderView {
             keep_top(&mut state, cx);
             state
         });
-        state.focus_handle(cx).focus(window, cx);
+        // New code takes focus only from the old code, the reader itself or
+        // nowhere: never from the file filter, Find or a dialog (R52, N7).
+        if take_focus {
+            state.focus_handle(cx).focus(window, cx);
+        }
         let events = cx.subscribe_in(&state, window, |this, state, event: &DiffEvent, _, cx| {
             match event {
                 DiffEvent::Scrolled => {
@@ -374,6 +397,7 @@ impl ReaderView {
             paged,
             current: None,
             moved: false,
+            rest: None,
             _events: events,
             _observe: observe,
         }
@@ -384,10 +408,7 @@ impl ReaderView {
             return None;
         };
         match &ready.stopped {
-            Some(Stopped::PageFailed { .. }) => Some(Notice {
-                text: copy::NEXT_PAGE_FAILED.into(),
-                action: Some(NoticeAction::TryAgainPage),
-            }),
+            Some(Stopped::PageFailed { error, .. }) => Some(page_failed_notice(error)),
             Some(Stopped::SourceCap) => Some(Notice {
                 text: copy::source_cap(ready.entries.len()).into(),
                 action: Some(NoticeAction::OpenInBrowser),
@@ -402,8 +423,16 @@ impl ReaderView {
         }
     }
 
-    /// The rail follows the file whose line is verified at the top of the
-    /// viewport; a header-only stretch leaves the last mark (R13).
+    /// Whether focus is where new code may take it from: the code shown
+    /// now, the reader itself, or nowhere (N7).
+    fn focus_is_ours(&self, window: &Window, cx: &App) -> bool {
+        let in_code = match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx).contains_focused(window, cx),
+            _ => false,
+        };
+        in_code || self.focus.is_focused(window) || window.focused(cx).is_none()
+    }
+
     fn mark_moved(&mut self) {
         if let Body::Ready(ready) = &mut self.body {
             ready.moved = true;
@@ -422,6 +451,8 @@ impl ReaderView {
             .is_some_and(|entry| entry.note().is_some())
     }
 
+    /// The rail follows the file whose line is verified at the top of the
+    /// viewport; a header-only stretch leaves the last mark (R13).
     fn follow_viewport(&mut self, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &mut self.body else {
             return;
@@ -433,6 +464,9 @@ impl ReaderView {
         let Some(top) = top else {
             return;
         };
+        if !ready.moved && left_rest(&mut ready.rest, (top.path().clone(), top.line())) {
+            ready.moved = true;
+        }
         let Some(&at) = ready.index.get(top.path()) else {
             return;
         };
@@ -570,6 +604,9 @@ impl ReaderView {
     }
 
     fn load_file(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self._refresh.is_some() {
+            return;
+        }
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -618,6 +655,7 @@ impl ReaderView {
         if !matches!(self.body, Body::Ready(_)) {
             self.body = Body::Loading;
             self.notice = None;
+            self.reloading = true;
             self._load = Some(self.spawn_open(window, cx));
             cx.notify();
             return;
@@ -625,7 +663,7 @@ impl ReaderView {
         let repo = self.target.repo.clone();
         let number = self.target.number;
         let provider = self.provider.clone();
-        let cancel = self.cancel.clone();
+        let cancel = self.loads.start();
         let budget = budget();
         self.notice = Some(Notice {
             text: copy::LOADING.into(),
@@ -641,23 +679,33 @@ impl ReaderView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this._refresh = None;
                 match opened {
-                    Ok(opened) if !opened.batch.entries.is_empty() => {
-                        let moved = this.review.answered_head.as_deref()
-                            != Some(opened.pull.head_oid.as_str());
-                        let ready = this.ready(opened, window, cx);
-                        this.body = Body::Ready(Box::new(ready));
-                        this.notice = this.stopped_notice();
-                        // Threads are placed against the head being read:
-                        // a new head asks for them again.
-                        if moved {
-                            this.restart_review(window, cx);
+                    Ok(opened) => {
+                        match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
+                            Outcome::Ready => {
+                                let moved = this.review.answered_head.as_deref()
+                                    != Some(opened.pull.head_oid.as_str());
+                                let take_focus = this.focus_is_ours(window, cx);
+                                let ready = this.ready(opened, take_focus, window, cx);
+                                this.body = Body::Ready(Box::new(ready));
+                                this.notice = this.stopped_notice();
+                                // Threads are placed against the head being read:
+                                // a new head asks for them again.
+                                if moved {
+                                    this.restart_review(window, cx);
+                                }
+                            }
+                            // GitHub now counts no files: say so, as an open would.
+                            Outcome::Empty => {
+                                this.body = Body::Empty(opened.pull);
+                                this.notice = None;
+                            }
+                            Outcome::NotLoaded => {
+                                this.notice = Some(Notice {
+                                    text: copy::COULD_NOT_LOAD.into(),
+                                    action: None,
+                                })
+                            }
                         }
-                    }
-                    Ok(_) => {
-                        this.notice = Some(Notice {
-                            text: copy::COULD_NOT_LOAD.into(),
-                            action: None,
-                        })
                     }
                     Err(error) => {
                         this.notice = Some(Notice {
@@ -684,7 +732,7 @@ impl ReaderView {
         let pull = ready.pull.clone();
         let used = ready.used;
         let provider = self.provider.clone();
-        let cancel = self.cancel.clone();
+        let cancel = self.loads.start();
         let budget = budget();
         self.notice = Some(Notice {
             text: copy::batches_loaded(ready.entries.len(), ready.pull.changed_files).into(),
@@ -711,13 +759,16 @@ impl ReaderView {
             return;
         };
         let notice = match more {
-            Ok((batch, used)) => {
+            // The batch's own charge, added to what a Load file charged
+            // while it was on its way (N2).
+            Ok((batch, charged)) => {
                 let headers = header_only_paths(&batch.entries);
                 let mut entries = (*ready.entries).clone();
                 entries.extend(batch.entries);
                 ready.files.extend(batch.files);
                 ready.deferred.extend(batch.deferred);
-                ready.used = used;
+                ready.used.bytes += charged.bytes;
+                ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
                 ready.evidence = batch.evidence;
                 ready.index = Rc::new(index_of(&entries));
@@ -731,6 +782,8 @@ impl ReaderView {
                         keep_top(state, cx);
                     }
                 });
+                // Our own rebuild: the next layout sets a new rest.
+                ready.rest = None;
                 None
             }
             // A newer head: keep the verified code and offer the new one.
@@ -738,10 +791,7 @@ impl ReaderView {
                 text: copy::changed_reading(noun, &short_rev(&ready.pull)).into(),
                 action: Some(NoticeAction::LoadLatest),
             }),
-            Err(_) => Some(Notice {
-                text: copy::NEXT_PAGE_FAILED.into(),
-                action: Some(NoticeAction::TryAgainPage),
-            }),
+            Err(error) => Some(page_failed_notice(&error)),
         };
         self.notice = notice.or_else(|| self.stopped_notice());
         // New code arrived: the matches are counted again over all of it.
@@ -983,11 +1033,23 @@ impl ReaderView {
     }
 
     fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.narrow(window) {
-            self.picker_open = true;
-        }
+        // The filter is drawn only over Files (N5).
+        self.show_list(threads::Nav::Files, window);
         self.filter.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    /// Show Files or Threads: in the rail when it is on screen, otherwise in
+    /// the picker, so the list always appears (N4).
+    pub(super) fn show_list(&mut self, nav: threads::Nav, window: &Window) {
+        self.nav = nav;
+        let (files, ready) = match &self.body {
+            Body::Ready(ready) => (ready.entries.len(), true),
+            _ => (0, false),
+        };
+        if needs_picker(self.narrow(window), files, ready) {
+            self.picker_open = true;
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1005,16 +1067,16 @@ impl ReaderView {
             return;
         }
         if keystroke.key == "escape" && !modifiers.modified() {
-            // Dismiss the topmost first: find bar, filter, picker, then the
-            // reader.
-            if in_find {
-                self.close_find(window, cx);
-            } else if in_filter || self.picker_open {
-                self.picker_open = false;
-                self.focus_code(window, cx);
-                cx.notify();
-            } else {
-                cx.emit(ReaderEvent::Back);
+            // Dismiss the topmost first, one layer per press: the find bar
+            // being typed in, the list, the find bar, then the reader (N9).
+            match escape_layer(in_find, self.find.is_some(), in_filter, self.picker_open) {
+                Layer::Find => self.close_find(window, cx),
+                Layer::List => {
+                    self.picker_open = false;
+                    self.focus_code(window, cx);
+                    cx.notify();
+                }
+                Layer::Reader => cx.emit(ReaderEvent::Back),
             }
             cx.stop_propagation();
             return;
@@ -1397,6 +1459,10 @@ impl ReaderView {
                         this.nav = nav;
                         if nav == threads::Nav::Files {
                             this.filter.update(cx, |input, cx| input.focus(window, cx));
+                        } else if this.filter.read(cx).focus_handle(cx).is_focused(window) {
+                            // The filter is not drawn over Threads: focus
+                            // must not stay in it (N5).
+                            this.focus_code(window, cx);
                         }
                         cx.notify();
                     }))
@@ -1464,6 +1530,9 @@ impl ReaderView {
         let index = ready.index.clone();
         let view = cx.entity().downgrade();
         let url: SharedString = self.target.url.clone().into();
+        // While a reload or a later page is on its way, Load file waits: that
+        // batch was admitted against the usage when it started (N2).
+        let paging = self._refresh.is_some();
         let kept: Rc<Vec<bool>> = Rc::new(
             entries
                 .iter()
@@ -1498,7 +1567,9 @@ impl ReaderView {
             .soft_wrap(split)
             .sticky_header(true)
             .render_header(move |file, _window, cx| {
-                header(file, &entries, &index, &kept, &counts, &view, &url, cx)
+                header(
+                    file, &entries, &index, &kept, paging, &counts, &view, &url, cx,
+                )
             })
             .annotations(annotations)
             .render_annotation(move |annotation, _window, cx| {
@@ -1626,6 +1697,7 @@ fn header(
     entries: &[FileEntry],
     index: &HashMap<SharedString, usize>,
     kept: &[bool],
+    paging: bool,
     counts: &HashMap<String, (usize, bool)>,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
@@ -1643,6 +1715,7 @@ fn header(
         Button::new(("reader-load-file", at))
             .xsmall()
             .label("Load file")
+            .disabled(paging)
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| this.load_file(at, cx));
             })
@@ -1836,6 +1909,89 @@ impl ReaderView {
     }
 }
 
+/// Whether the reader left the top line it rested at; the first call after
+/// a rebuild of ours only records it.
+fn left_rest<T: PartialEq>(rest: &mut Option<T>, top: T) -> bool {
+    match rest {
+        Some(at) => *at != top,
+        None => {
+            *rest = Some(top);
+            false
+        }
+    }
+}
+
+/// A later manifest page that failed: Try again, unless it was refused for
+/// size, which only the browser can show (§7, N10).
+fn page_failed_notice(error: &ReaderError) -> Notice {
+    if copy::retry_helps(error) {
+        Notice {
+            text: copy::NEXT_PAGE_FAILED.into(),
+            action: Some(NoticeAction::TryAgainPage),
+        }
+    } else {
+        Notice {
+            text: copy::TOO_LARGE_REST.into(),
+            action: Some(NoticeAction::OpenInBrowser),
+        }
+    }
+}
+
+/// What one Escape closes (R51: one layer per press, the last to Board).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Find,
+    List,
+    Reader,
+}
+
+fn escape_layer(in_find: bool, find_open: bool, in_filter: bool, picker_open: bool) -> Layer {
+    if in_find {
+        Layer::Find
+    } else if in_filter || picker_open {
+        Layer::List
+    } else if find_open {
+        Layer::Find
+    } else {
+        Layer::Reader
+    }
+}
+
+/// Whether Files or Threads can only be shown in the picker: no rail is on
+/// screen in a narrow window, for one file, or before the code is in (R14).
+fn needs_picker(narrow: bool, files: usize, ready: bool) -> bool {
+    narrow || files <= 1 || !ready
+}
+
+/// What an answer from GitHub becomes, on open and on reload alike (R23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ready,
+    /// GitHub also counts no files: an empty comparison.
+    Empty,
+    /// Files are counted but none came: never "no changes".
+    NotLoaded,
+}
+
+fn outcome(entries: usize, changed_files: usize) -> Outcome {
+    match (entries, changed_files) {
+        (0, 0) => Outcome::Empty,
+        (0, _) => Outcome::NotLoaded,
+        _ => Outcome::Ready,
+    }
+}
+
+/// Whether threads must be asked for again for `head` (R8, N14): answered
+/// for another head, or failed; a first page still on its way is left to
+/// arrive and be placed against the head it names.
+fn review_stale(status: &threads::Status, answered: Option<&str>, head: &str) -> bool {
+    match status {
+        threads::Status::Loading => false,
+        threads::Status::Failed { .. } => true,
+        threads::Status::Loaded => answered != Some(head),
+    }
+}
+
 fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl IntoElement {
     div()
         .size_full()
@@ -1948,5 +2104,105 @@ mod find_status_tests {
             find_status_text(0, false, None, None).as_deref(),
             Some(copy::NO_MATCHES)
         );
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    /// N14: a reload answers the same way an open does: Empty only when
+    /// GitHub also counts no files, a failure when files are counted but
+    /// none came.
+    #[test]
+    fn reload_and_open_read_an_empty_answer_alike() {
+        assert_eq!(outcome(0, 0), Outcome::Empty);
+        assert_eq!(outcome(0, 3), Outcome::NotLoaded);
+        assert_eq!(outcome(2, 2), Outcome::Ready);
+    }
+
+    /// N14: a reader whose review was answered for another head, or failed,
+    /// asks for threads again after a reload; one still loading is left to
+    /// finish.
+    #[test]
+    fn a_reload_asks_for_threads_again_only_when_they_are_stale() {
+        use threads::Status;
+        assert!(review_stale(&Status::Loaded, Some("old"), "new"));
+        assert!(!review_stale(&Status::Loaded, Some("new"), "new"));
+        assert!(review_stale(&Status::Loaded, None, "new"));
+        let failed = Status::Failed {
+            text: copy::THREADS_FAILED,
+            denied: false,
+            retry: true,
+        };
+        assert!(review_stale(&failed, Some("new"), "new"));
+        assert!(!review_stale(&Status::Loading, None, "new"));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    /// N9: Escape pops one layer per press, and an open find bar is a layer
+    /// wherever focus is; only the last press leaves for the board.
+    #[test]
+    fn escape_closes_the_find_bar_before_leaving() {
+        // Focus in the code, find bar open: close it, stay.
+        assert_eq!(escape_layer(false, true, false, false), Layer::Find);
+        assert_eq!(escape_layer(true, true, false, false), Layer::Find);
+        // The picker over the code goes first, then the find bar under it.
+        assert_eq!(escape_layer(false, true, false, true), Layer::List);
+        assert_eq!(escape_layer(false, false, true, false), Layer::List);
+        assert_eq!(escape_layer(false, false, false, false), Layer::Reader);
+    }
+
+    /// N4, N5: with no rail on screen (narrow window, one file, or no code
+    /// yet), showing Files or Threads opens the picker; with a rail it does
+    /// not.
+    #[test]
+    fn the_list_opens_as_a_picker_whenever_no_rail_is_shown() {
+        assert!(!needs_picker(false, 3, true));
+        assert!(needs_picker(true, 3, true));
+        assert!(needs_picker(false, 1, true));
+        assert!(needs_picker(false, 3, false));
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use prmarmot_core::github::GhError;
+
+    /// N10: a later manifest page refused for size routes to the browser
+    /// with the remaining-changes sentence; any other failure offers Try
+    /// again.
+    #[test]
+    fn a_page_too_large_routes_to_the_browser() {
+        let large = page_failed_notice(&ReaderError::TooLarge);
+        assert_eq!(&*large.text, copy::TOO_LARGE_REST);
+        assert!(matches!(large.action, Some(NoticeAction::OpenInBrowser)));
+        let other = page_failed_notice(&ReaderError::Gh(GhError::Timeout("x".into())));
+        assert_eq!(&*other.text, copy::NEXT_PAGE_FAILED);
+        assert!(matches!(other.action, Some(NoticeAction::TryAgainPage)));
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    /// N6: the first layout after one of our own rebuilds sets where the
+    /// reader rests; any later top line that differs is the reader moving,
+    /// by keyboard, scrollbar or wheel alike.
+    #[test]
+    fn a_new_top_line_after_the_first_layout_is_a_move() {
+        let mut rest = None;
+        assert!(!left_rest(&mut rest, ("a.rs", 1)));
+        assert!(!left_rest(&mut rest, ("a.rs", 1)));
+        assert!(left_rest(&mut rest, ("a.rs", 40)));
+        // A rebuild of ours clears the rest; its first layout is not a move.
+        let mut rest = None;
+        assert!(!left_rest(&mut rest, ("b.rs", 1)));
     }
 }

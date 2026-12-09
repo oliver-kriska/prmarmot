@@ -147,15 +147,13 @@ impl ReaderView {
     pub(super) fn run_more(&mut self, item: MoreItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MoreItem::Files | MoreItem::Threads => {
-                self.nav = if item == MoreItem::Files {
+                let nav = if item == MoreItem::Files {
                     threads::Nav::Files
                 } else {
                     threads::Nav::Threads
                 };
-                // Below the rail width the list lives in the picker.
-                if self.narrow(window) {
-                    self.picker_open = true;
-                }
+                // Without a rail on screen the list lives in the picker.
+                self.show_list(nav, window);
                 cx.notify();
             }
             MoreItem::FindFile => self.open_filter(window, cx),

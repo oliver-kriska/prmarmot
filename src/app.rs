@@ -382,6 +382,24 @@ pub struct RootView {
     onboarding: Entity<crate::onboarding::OnboardingView>,
 }
 
+/// A dialog's way back: the root view, asked at close where focus belongs.
+#[derive(Clone)]
+pub(crate) struct ReturnFocus(gpui::WeakEntity<RootView>);
+
+impl ReturnFocus {
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        let view = self.0.clone();
+        // Deferred: a dialog can close from inside the root view's own update,
+        // where reading it would panic.
+        window.defer(cx, move |window, cx| {
+            if let Some(view) = view.upgrade() {
+                let target = view.read(cx).focus_target(cx);
+                target.focus(window, cx);
+            }
+        });
+    }
+}
+
 impl RootView {
     pub fn new(
         state: Entity<AppState>,
@@ -2128,7 +2146,14 @@ impl RootView {
 
     /// Where a dialog's focus goes back to: the reader's code while a reader
     /// is open (spec R51), otherwise the table.
-    pub(crate) fn return_focus(&self, cx: &App) -> gpui::FocusHandle {
+    /// Where focus goes when a dialog closes, decided at close: a reload that
+    /// finished meanwhile has replaced the code a handle taken at open would
+    /// name (N7, earlier finding #10).
+    pub(crate) fn return_focus(&self, cx: &Context<Self>) -> ReturnFocus {
+        ReturnFocus(cx.entity().downgrade())
+    }
+
+    fn focus_target(&self, cx: &App) -> gpui::FocusHandle {
         match &self.reader {
             Some((reader, _)) => reader.read(cx).code_focus(cx),
             None => self.table.focus_handle(cx),
@@ -2838,7 +2863,10 @@ impl RootView {
             .on_action({
                 let reader = reader.clone();
                 move |_: &RefreshBoard, window, cx| {
-                    reader.update(cx, |reader, cx| reader.reload_from_menu(window, cx));
+                    // Never behind a dialog: its result would land unseen (N7).
+                    if !window.has_active_dialog(cx) {
+                        reader.update(cx, |reader, cx| reader.reload_from_menu(window, cx));
+                    }
                 }
             })
             // Mod-F / Edit → Find: Find in loaded changes, never the hidden

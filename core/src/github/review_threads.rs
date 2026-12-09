@@ -51,6 +51,9 @@ pub struct ThreadPage {
     pub next: Option<String>,
     /// The head GitHub answered for, to set against the reader's revision.
     pub head_oid: Option<String>,
+    /// GitHub left something out of this page (errors beside data, or a
+    /// node it could not give): the list must not count itself complete.
+    pub partial: bool,
 }
 
 /// One page of a thread's replies.
@@ -100,11 +103,26 @@ fn invalid(what: &str) -> ReaderError {
     ReaderError::Gh(GhError::Parse(format!("review threads: {what}")))
 }
 
+/// With no data where it should be, GitHub's own `errors` say why (a
+/// denial, a missing object); only an answer without them is a bad shape.
+fn missing(body: &Value, what: &str) -> ReaderError {
+    match super::query::check_graphql_errors(body) {
+        Err(error) => ReaderError::Gh(error),
+        Ok(()) => invalid(what),
+    }
+}
+
+fn has_errors(body: &Value) -> bool {
+    body.get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
+}
+
 pub fn parse_threads(body: &Value) -> Result<ThreadPage, ReaderError> {
     let pull = body
         .pointer("/data/repository/pullRequest")
         .filter(|v| !v.is_null())
-        .ok_or_else(|| invalid("no pull request in the response"))?;
+        .ok_or_else(|| missing(body, "no pull request in the response"))?;
     let threads = pull
         .get("reviewThreads")
         .ok_or_else(|| invalid("no reviewThreads"))?;
@@ -118,6 +136,7 @@ pub fn parse_threads(body: &Value) -> Result<ThreadPage, ReaderError> {
         total: count(threads.get("totalCount")),
         next: next_cursor(threads),
         head_oid: text(pull.get("headRefOid")),
+        partial: has_errors(body) || nodes.iter().any(Value::is_null),
     })
 }
 
@@ -125,7 +144,7 @@ pub fn parse_replies(body: &Value) -> Result<ReplyPage, ReaderError> {
     let comments = body
         .pointer("/data/node/comments")
         .filter(|v| !v.is_null())
-        .ok_or_else(|| invalid("no thread in the response"))?;
+        .ok_or_else(|| missing(body, "no thread in the response"))?;
     let nodes = comments
         .get("nodes")
         .and_then(Value::as_array)
@@ -308,6 +327,60 @@ mod tests {
                 ]
             }
         }}}})
+    }
+
+    /// N8: an answer that carries GraphQL `errors` instead of the pull
+    /// request is read as those errors, so a denial reads as one.
+    #[test]
+    fn graphql_errors_are_read_not_taken_for_a_bad_shape() {
+        use crate::reader::copy::{review_failure, THREADS_DENIED, THREADS_FAILED};
+        // Live shape (gh api graphql, 2026-12-09, a pull number that does not
+        // exist in rust-lang/rust): data with a null pull request, plus errors.
+        let missing = json!({"data":{"repository":{"pullRequest":null}},"errors":[{
+            "type":"NOT_FOUND","path":["repository","pullRequest"],
+            "locations":[{"line":1,"column":56}],
+            "message":"Could not resolve to a PullRequest with the number of 999999999."}]});
+        let error = parse_threads(&missing).unwrap_err();
+        assert!(
+            matches!(&error, ReaderError::Gh(GhError::GraphqlErrors(m)) if m[0].contains("Could not resolve")),
+            "{error:?}"
+        );
+        assert_eq!(review_failure(&error), (THREADS_FAILED, false));
+        // Hand-written after GitHub's documented error form (not captured
+        // live: producing it needs a token made for the purpose).
+        for message in [
+            "Resource not accessible by personal access token",
+            "Resource protected by organization SAML enforcement. You must grant your \
+             Personal Access token access to this organization.",
+        ] {
+            let denied = json!({"data":{"repository":null},"errors":[{
+                "type":"FORBIDDEN","path":["repository"],"message": message}]});
+            let error = parse_threads(&denied).unwrap_err();
+            assert_eq!(review_failure(&error), (THREADS_DENIED, true), "{message}");
+        }
+        // Replies read the same way.
+        let gone = json!({"data":{"node":null},"errors":[{"type":"FORBIDDEN",
+            "message":"Resource not accessible by personal access token"}]});
+        assert!(matches!(
+            parse_replies(&gone),
+            Err(ReaderError::Gh(GhError::GraphqlErrors(_)))
+        ));
+    }
+
+    /// N8: errors beside data, or a node GitHub could not give, make the page
+    /// partial, so the list never counts itself complete over the gap.
+    #[test]
+    fn a_page_with_errors_or_missing_nodes_is_partial() {
+        let whole = json!({"data":{"repository":{"pullRequest":{"headRefOid":"h",
+            "reviewThreads":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},
+            "nodes":[]}}}}});
+        assert!(!parse_threads(&whole).unwrap().partial);
+        // The fixture page holds a null node.
+        assert!(parse_threads(&page()).unwrap().partial);
+        let mut with_errors = whole.clone();
+        with_errors["errors"] = json!([{"type":"FORBIDDEN","path":["repository","pullRequest",
+            "reviewThreads","nodes",3],"message":"Resource not accessible"}]);
+        assert!(parse_threads(&with_errors).unwrap().partial);
     }
 
     /// Image privacy, counted (R32): a page whose comments carry images in

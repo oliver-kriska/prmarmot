@@ -102,6 +102,13 @@ pub fn about_sign_in(error: &crate::github::diff::ReaderError) -> bool {
     )
 }
 
+/// Whether asking again could succeed (R34: retry only when actionable). A
+/// refusal for size would be refused again; the browser is the way on
+/// (§7, N10).
+pub fn retry_helps(error: &crate::github::diff::ReaderError) -> bool {
+    !matches!(error, crate::github::diff::ReaderError::TooLarge)
+}
+
 /// The Check sign-in action's label (spec §5).
 pub const CHECK_SIGN_IN: &str = "Check sign-in";
 
@@ -203,7 +210,10 @@ pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str
         }) => true,
         ReaderError::Gh(GhError::GraphqlErrors(messages)) => messages.iter().any(|m| {
             let m = m.to_lowercase();
-            m.contains("forbidden") || m.contains("not accessible") || m.contains("permission")
+            m.contains("forbidden")
+                || m.contains("not accessible")
+                || m.contains("permission")
+                || m.contains("saml")
         }),
         _ => false,
     };
@@ -217,6 +227,18 @@ pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N10: a refusal for size is not retried: the same request would be
+    /// refused again, so the way on is the browser.
+    #[test]
+    fn a_size_refusal_is_not_offered_again() {
+        assert!(!retry_helps(&ReaderError::TooLarge));
+        assert!(retry_helps(&ReaderError::Gh(GhError::Timeout("x".into()))));
+        assert!(retry_helps(&ReaderError::Gh(GhError::Http {
+            status: 502,
+            message: String::new()
+        })));
+    }
 
     #[test]
     fn cards_and_comments_have_spoken_names() {

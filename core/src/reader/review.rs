@@ -101,9 +101,15 @@ pub struct ReviewIndex {
 }
 
 impl ReviewIndex {
-    /// Add one page. Threads already present are skipped; threads past the
-    /// per-reader bounds are refused and mark the index capped.
+    /// Add one page. Threads already present are skipped; the first thread
+    /// past the per-reader bounds is refused, marks the index capped and ends
+    /// admission.
     pub fn add_page(&mut self, page: Vec<Thread>, last_page: bool) {
+        // Held threads are the first N in GitHub's order: after a refusal
+        // nothing later is admitted, or the set would have a hole (N11).
+        if self.capped {
+            return;
+        }
         for mut thread in page {
             if !self.seen.insert(thread.id.clone()) {
                 continue;
@@ -119,7 +125,7 @@ impl ReviewIndex {
             {
                 self.seen.remove(&thread.id);
                 self.capped = true;
-                continue;
+                break;
             }
             self.comments += cost;
             self.bytes += bytes;
@@ -347,7 +353,12 @@ pub fn thread_order(
         (
             group,
             manifest(&t.path).unwrap_or(usize::MAX),
-            t.line.unwrap_or(0),
+            // Earlier versions are read by their original range (N13).
+            if group == Group::Earlier {
+                t.original_line.or(t.line).unwrap_or(0)
+            } else {
+                t.line.unwrap_or(0)
+            },
             side,
             t.id.clone(),
         )
@@ -532,6 +543,38 @@ mod tests {
         assert!(index.bytes() <= MAX_REVIEW_BYTES);
     }
 
+    /// N11: the held threads are always the first N in GitHub's order: a
+    /// thread refused for size stops admission, so a lighter one after it
+    /// cannot leave a hole that "the first N" and Shift+N would hide.
+    #[test]
+    fn a_refused_thread_stops_admission_so_the_held_set_has_no_hole() {
+        let with_replies = |id: &str, replies: usize| {
+            let mut thread = thread(id, "x.rs", 1, Side::New);
+            thread.replies = (0..replies)
+                .map(|n| comment(&format!("{id}-r{n}"), Some("kai"), Some(t(11))))
+                .collect();
+            thread
+        };
+        let mut index = ReviewIndex::default();
+        let mut first: Vec<Thread> = (0..9).map(|n| with_replies(&format!("a{n}"), 39)).collect();
+        first.push(with_replies("b", 29));
+        index.add_page(first, false);
+        assert_eq!(index.comments, MAX_COMMENTS_PER_READER - 10);
+        // 40 comments do not fit; the 1-comment thread after it would.
+        index.add_page(
+            vec![with_replies("heavy", 39), with_replies("light", 0)],
+            false,
+        );
+        assert!(index.capped);
+        let ids: Vec<&str> = index.threads().iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains(&"light"), "{ids:?}");
+        assert_eq!(ids.len(), 10);
+        // Nothing later is admitted either.
+        index.add_page(vec![with_replies("later", 0)], true);
+        assert_eq!(index.threads().len(), 10);
+        assert!(!index.complete);
+    }
+
     #[test]
     fn replies_past_the_byte_ceiling_are_refused() {
         use crate::reader::admission::{MAX_COMMENT_BYTES, MAX_REVIEW_BYTES};
@@ -634,6 +677,23 @@ mod tests {
         }
         assert_eq!(index.threads().len(), MAX_THREADS_PER_READER);
         assert!(index.capped && !index.may_load_more() && !index.complete);
+    }
+
+    /// N13: outdated threads usually come with `line: null`; under Earlier
+    /// versions they are ordered by the end of their original range.
+    #[test]
+    fn earlier_threads_are_ordered_by_their_original_range() {
+        let outdated = |id: &str, original: u32| {
+            let mut thread = thread(id, "x.rs", 1, Side::New);
+            thread.outdated = true;
+            thread.line = None;
+            thread.original_line = Some(original);
+            thread
+        };
+        let threads = vec![outdated("A", 90), outdated("B", 5), outdated("C", 40)];
+        let order = thread_order(&threads, |_| Some(0), |_| false);
+        let ids: Vec<&str> = order.iter().map(|&i| threads[i].id.as_str()).collect();
+        assert_eq!(ids, ["B", "C", "A"]);
     }
 
     #[test]

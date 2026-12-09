@@ -21,7 +21,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledEx
 use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::github::review_threads::{self, ReplyPage, ThreadPage};
 use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
-use prmarmot_core::reader::comment::{self, Block};
+use prmarmot_core::reader::comment::{self, Block, Inline};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::review::{
@@ -33,7 +33,12 @@ use prmarmot_core::reader::review::{
 pub enum Status {
     Loading,
     Loaded,
-    Failed { text: &'static str, denied: bool },
+    /// `retry`: whether asking again could succeed (not for size, N10).
+    Failed {
+        text: &'static str,
+        denied: bool,
+        retry: bool,
+    },
 }
 
 /// A later page or a thread's replies.
@@ -41,6 +46,8 @@ pub enum Status {
 pub enum Paging {
     Loading,
     Failed,
+    /// Refused for size: asking again would be refused again (N10).
+    Refused,
 }
 
 /// Everything the reader knows about its pull request's review threads.
@@ -70,14 +77,46 @@ pub struct Review {
 pub struct ParsedBody {
     pub blocks: Vec<Block>,
     pub first: String,
+    /// The first line says it all: one plain paragraph of one line, no link
+    /// to follow, nothing cut. Otherwise a closed card offers to open (N3).
+    pub whole: bool,
 }
 
 impl ParsedBody {
     pub fn of(comment: &prmarmot_core::reader::review::Comment) -> ParsedBody {
         let blocks = comment::parse(&comment.body, comment.body_truncated);
-        let first = first_line(&comment::plain_text(&blocks));
-        ParsedBody { blocks, first }
+        let plain = comment::plain_text(&blocks);
+        let first = first_line(&plain);
+        let plain_paragraph = match blocks.as_slice() {
+            [Block::Paragraph(inlines)] => !inlines
+                .iter()
+                .any(|i| matches!(i, Inline::Link { .. } | Inline::Break)),
+            _ => false,
+        };
+        let whole = plain_paragraph && first == plain && !comment.body_truncated;
+        ParsedBody {
+            blocks,
+            first,
+            whole,
+        }
     }
+}
+
+/// How a later page or replies request failed: retried, or not (N10).
+fn paging_failure(error: &ReaderError) -> Paging {
+    if copy::retry_helps(error) {
+        Paging::Failed
+    } else {
+        Paging::Refused
+    }
+}
+
+/// The way on from a refused first page of threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recover {
+    Retry,
+    SignIn,
+    Browser,
 }
 
 impl Default for Review {
@@ -110,7 +149,9 @@ impl Review {
                     // Pages from two heads place nothing (R25).
                     self.answered_head = None;
                 }
-                let last = page.next.is_none();
+                // A page GitHub answered only in part never completes the
+                // list (N8).
+                let last = page.next.is_none() && !page.partial;
                 self.index.add_page(page.threads, last);
                 self.parse_bodies();
                 self.next = page.next.filter(|_| self.index.may_load_more());
@@ -119,9 +160,14 @@ impl Review {
             }
             Err(error) if first => {
                 let (text, denied) = copy::review_failure(&error);
-                self.status = Status::Failed { text, denied };
+                let retry = !denied && copy::retry_helps(&error);
+                self.status = Status::Failed {
+                    text,
+                    denied,
+                    retry,
+                };
             }
-            Err(_) => self.more = Some(Paging::Failed),
+            Err(error) => self.more = Some(paging_failure(&error)),
         }
     }
 
@@ -132,8 +178,9 @@ impl Review {
                 self.parse_bodies();
                 self.replies.remove(thread_id);
             }
-            Err(_) => {
-                self.replies.insert(thread_id.to_owned(), Paging::Failed);
+            Err(error) => {
+                self.replies
+                    .insert(thread_id.to_owned(), paging_failure(&error));
             }
         }
     }
@@ -384,12 +431,13 @@ pub struct Card {
     pub excerpt: Option<String>,
     /// Author, time, body and whether the body was cut, oldest first.
     pub replies: Vec<(String, String, Rc<ParsedBody>, bool)>,
-    pub hidden_replies: usize,
     pub replies_state: Option<Paging>,
     pub more_replies: bool,
     pub cap: Option<String>,
     pub permalink: Option<String>,
     pub current: bool,
+    /// The open/close control's label, when the card has anything to open.
+    pub toggle: Option<&'static str>,
 }
 
 impl Card {
@@ -418,10 +466,17 @@ impl Card {
         } else {
             Vec::new()
         };
-        let held = thread.replies.len();
-        let more_on_github = thread
-            .total_comments
-            .map_or(0, |total| total.saturating_sub(1 + held));
+        let has_replies =
+            !thread.replies.is_empty() || thread.total_comments.is_some_and(|n| n > 1);
+        let hides = !body.whole || root.is_some_and(|c| c.body_truncated);
+        let toggle = (thread.resolved || has_replies || hides || expanded).then_some(
+            match (thread.resolved, has_replies, expanded) {
+                (false, true, false) => "Show replies",
+                (false, true, true) => "Hide replies",
+                (_, _, false) => "Show thread",
+                (_, _, true) => "Hide thread",
+            },
+        );
         Card {
             id: thread.id.clone(),
             resolved: thread.resolved,
@@ -441,12 +496,12 @@ impl Card {
                 .flatten()
                 .filter(|_| reason.is_some()),
             replies,
-            hidden_replies: held + more_on_github,
             replies_state: review.replies.get(&thread.id).copied(),
             more_replies: more_replies(thread),
             cap: conversation_cap(thread),
             permalink: root.and_then(|c| c.permalink.clone()),
             current: review.current.as_deref() == Some(thread.id.as_str()),
+            toggle,
         }
     }
 }
@@ -641,10 +696,7 @@ impl super::ReaderView {
             }
             _ => {
                 // Shown in Threads, where its reason and conversation are.
-                self.nav = Nav::Threads;
-                if self.narrow(window) {
-                    self.picker_open = true;
-                }
+                self.show_list(Nav::Threads, window);
             }
         }
         cx.notify();
@@ -691,9 +743,7 @@ impl super::ReaderView {
                 self.go_to_thread(&id, placement, window, cx);
             }
             None => {
-                if self.narrow(window) {
-                    self.picker_open = true;
-                }
+                self.show_list(Nav::Threads, window);
                 cx.notify();
             }
         }
@@ -819,10 +869,12 @@ impl super::ReaderView {
             );
         }
         let coverage = self.review.coverage_text();
-        // A refusal offers Try again; a denial offers Check sign-in (T row).
+        // A refusal offers Try again, a denial Check sign-in (T row), and a
+        // refusal for size the browser (N10).
         let retry = match &self.review.status {
-            Status::Failed { denied: false, .. } => Some(("Try again", false)),
-            Status::Failed { denied: true, .. } => Some((copy::CHECK_SIGN_IN, true)),
+            Status::Failed { denied: true, .. } => Some((copy::CHECK_SIGN_IN, Recover::SignIn)),
+            Status::Failed { retry: true, .. } => Some(("Try again", Recover::Retry)),
+            Status::Failed { .. } => Some(("Open in browser", Recover::Browser)),
             _ => None,
         };
         let more = self
@@ -832,6 +884,8 @@ impl super::ReaderView {
             .then_some(match self.review.more {
                 Some(Paging::Loading) => (copy::LOADING_THREADS, false),
                 Some(Paging::Failed) => (copy::THREADS_FAILED, true),
+                // Refused for size: say so; the list keeps what it has.
+                Some(Paging::Refused) => (copy::THREADS_FAILED, false),
                 None => ("Load more threads", true),
             });
         v_flex()
@@ -862,16 +916,16 @@ impl super::ReaderView {
                     .text_color(theme.muted_foreground)
                     .child(text)
             }))
-            .children(retry.map(|(label, sign_in)| {
+            .children(retry.map(|(label, recover)| {
                 h_flex().px_3().child(
                     Button::new("reader-threads-retry")
                         .xsmall()
                         .label(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if sign_in {
-                                cx.emit(super::ReaderEvent::CheckSignIn);
-                            } else {
-                                this.restart_review(window, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| match recover {
+                            Recover::SignIn => cx.emit(super::ReaderEvent::CheckSignIn),
+                            Recover::Retry => this.restart_review(window, cx),
+                            Recover::Browser => {
+                                crate::open::open_web_url(cx, &this.target.url);
                             }
                         })),
                 )
@@ -923,19 +977,12 @@ pub(super) fn render_card(
     }
     let id = card.id.clone();
     let toggle_view = view.clone();
-    let toggle_label = match (card.resolved, card.expanded) {
-        (true, false) => "Show thread",
-        (true, true) => "Hide thread",
-        (false, false) => "Show replies",
-        (false, true) => "Hide replies",
-    };
-    let show_toggle = card.resolved || card.hidden_replies > 0 || card.expanded;
-    let toggle = show_toggle.then(|| {
+    let toggle = card.toggle.map(|label| {
         let id = id.clone();
         Button::new(SharedString::from(format!("thread-toggle-{id}")))
             .xsmall()
             .ghost()
-            .label(toggle_label)
+            .label(label)
             .on_click(move |_, window, cx| {
                 let _ = toggle_view.update(cx, |this, cx| this.toggle_thread(&id, window, cx));
             })
@@ -955,6 +1002,7 @@ pub(super) fn render_card(
         let (label, enabled) = match card.replies_state {
             Some(Paging::Loading) => (copy::LOADING_REPLIES, false),
             Some(Paging::Failed) => ("Try again", true),
+            Some(Paging::Refused) => (copy::REPLIES_FAILED, false),
             None => ("Load more replies", true),
         };
         Button::new(SharedString::from(format!("thread-more-{id}")))
@@ -967,6 +1015,8 @@ pub(super) fn render_card(
     });
     let replies_failed =
         (card.replies_state == Some(Paging::Failed)).then_some(copy::REPLIES_FAILED);
+    // Refused for size: the label says it; "Open thread in browser" is the
+    // way on (N10).
     let quiet = |text: String| div().text_xs().text_color(muted).child(text);
     let folded = card.resolved && !card.expanded;
     let name = copy::thread_name(
@@ -1113,13 +1163,93 @@ mod tests {
         }
     }
 
+    /// N3: a card can always be opened to whatever its closed first line
+    /// hides, and names what it opens: a thread with no replies never says
+    /// "replies".
+    #[test]
+    fn a_single_comment_card_opens_when_its_comment_is_longer_than_a_line() {
+        let line = Placement::Line {
+            side: Side::New,
+            line: 3,
+        };
+        let card = |thread: &Thread, expanded: bool| {
+            let mut review = Review::default();
+            review.add_page(Ok(page(vec![thread.clone()], None, "h")), true);
+            if expanded {
+                review.toggle(&thread.id);
+            }
+            let card = Card::of(thread, &review, line, None);
+            card.toggle
+        };
+        // One line, nothing hidden: no toggle.
+        let short = thread("t1", "a.rs", 3, false);
+        assert_eq!(card(&short, false), None);
+        // Several paragraphs: Show thread, then Hide thread.
+        let mut long = thread("t2", "a.rs", 3, false);
+        long.root.as_mut().unwrap().body = "Two things.\n\nFirst, the timeout.".into();
+        assert_eq!(card(&long, false), Some("Show thread"));
+        assert_eq!(card(&long, true), Some("Hide thread"));
+        // A cut comment or a suggestion has more than its first line too.
+        let mut cut = thread("t3", "a.rs", 3, false);
+        cut.root.as_mut().unwrap().body_truncated = true;
+        assert_eq!(card(&cut, false), Some("Show thread"));
+        let mut suggestion = thread("t4", "a.rs", 3, false);
+        suggestion.root.as_mut().unwrap().body = "```suggestion\nlet x = 1;\n```".into();
+        assert_eq!(card(&suggestion, false), Some("Show thread"));
+        // With replies the toggle names them.
+        let mut replied = thread("t5", "a.rs", 3, false);
+        replied.total_comments = Some(3);
+        assert_eq!(card(&replied, false), Some("Show replies"));
+        assert_eq!(card(&replied, true), Some("Hide replies"));
+    }
+
     fn page(threads: Vec<Thread>, next: Option<&str>, head: &str) -> ThreadPage {
         ThreadPage {
             threads,
             total: None,
             next: next.map(str::to_owned),
             head_oid: Some(head.into()),
+            partial: false,
         }
+    }
+
+    /// N10: a refusal for size offers the browser, never a Try again that
+    /// would be refused again; first page, later page and replies alike.
+    #[test]
+    fn a_size_refusal_offers_the_browser_not_a_retry() {
+        let mut first = Review::default();
+        first.add_page(Err(ReaderError::TooLarge), true);
+        assert!(matches!(first.status, Status::Failed { retry: false, .. }));
+        let mut later = Review::default();
+        later.add_page(
+            Ok(page(vec![thread("t1", "a.rs", 1, false)], Some("c"), "h")),
+            true,
+        );
+        later.add_page(Err(ReaderError::TooLarge), false);
+        assert_eq!(later.more, Some(Paging::Refused));
+        later.add_replies("t1", Err(ReaderError::TooLarge));
+        assert_eq!(later.replies.get("t1"), Some(&Paging::Refused));
+        // Anything else is worth another try.
+        later.add_page(Err(ReaderError::Gh(GhError::Timeout("x".into()))), false);
+        assert_eq!(later.more, Some(Paging::Failed));
+    }
+
+    /// N8: a last page GitHub answered only in part leaves the list
+    /// incomplete, so no count or "No unresolved review threads" is claimed
+    /// over the gap.
+    #[test]
+    fn a_partial_last_page_never_completes_the_list() {
+        let mut review = Review::default();
+        let mut last = page(vec![thread("t1", "a.rs", 1, false)], None, "h");
+        last.partial = true;
+        review.add_page(Ok(last), true);
+        assert!(!review.index.complete);
+        let mut whole = Review::default();
+        whole.add_page(
+            Ok(page(vec![thread("t1", "a.rs", 1, false)], None, "h")),
+            true,
+        );
+        assert!(whole.index.complete);
     }
 
     #[test]
@@ -1152,7 +1282,8 @@ mod tests {
             review.status,
             Status::Failed {
                 text: copy::THREADS_DENIED,
-                denied: true
+                denied: true,
+                retry: false,
             }
         );
         assert!(review.counts().is_empty(), "unknown is not zero");
