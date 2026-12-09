@@ -562,8 +562,11 @@ pub(crate) fn way_out_border(t: &gpui_component::theme::ThemeColor) -> Hsla {
 
 /// Overwrite the active colours with one palette's tokens. Status hues are
 /// tuned as *text* colors (they render as dots + short text, never filled
-/// slabs); every text token meets WCAG AA (4.5:1) on every surface it is
-/// drawn on — asserted by the `contrast` test below.
+/// slabs); every text token meets WCAG AA (4.5:1) on the surfaces the test
+/// below pairs it with. Two exceptions are kept and stated, not hidden:
+/// Classic's selection tint (the test lists its ratios), and the reader's
+/// selected diff lines, where the kit draws the sign and the code over the
+/// global selection fill with no local ink (hub 1246 #7).
 pub(crate) fn apply_palette(cx: &mut App, p: &Palette) {
     paint(&mut Theme::global_mut(cx).colors, p);
 }
@@ -1352,7 +1355,7 @@ mod contrast {
     }
 
     #[test]
-    fn every_text_token_meets_wcag_aa_on_every_surface_it_is_drawn_on() {
+    fn text_tokens_meet_wcag_aa_on_the_surfaces_checked() {
         let mut failures = Vec::new();
         for (name, set) in BUILT_IN {
             // Classic's selection tint predates this check and is kept as it
