@@ -392,6 +392,18 @@ pub fn hidden_marker_name(count: usize, side: crate::reader::place::Side, line: 
     }
 }
 
+/// The marker's accessible name: [`hidden_marker_name`] and its file,
+/// since a screen reader announces it without the file around it (as
+/// [`thread_menu_name`] does). The tooltip stays the short name.
+pub fn hidden_marker_accessible_name(
+    count: usize,
+    side: crate::reader::place::Side,
+    line: u32,
+    path: &str,
+) -> String {
+    format!("{}, {path}", hidden_marker_name(count, side, line))
+}
+
 /// A file header's action while threads of that file are hidden: "Show 1
 /// hidden thread", "Show 3 hidden threads".
 pub fn show_hidden_threads(count: usize) -> String {
@@ -526,6 +538,18 @@ mod tests {
         );
         assert_eq!(thread_place(None, None, Some(3)), "File");
         assert_eq!(thread_place(Some(Side::New), None, None), "File");
+    }
+
+    /// Review b8ef629 nit: a screen reader hears the marker without the
+    /// file around it, so its accessible name carries the path, as the
+    /// thread menu's does; the tooltip stays short.
+    #[test]
+    fn a_hidden_markers_accessible_name_carries_its_file() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            hidden_marker_accessible_name(1, Side::New, 10, "src/a.rs"),
+            "Show hidden thread at new line 10, src/a.rs"
+        );
     }
 
     #[test]

@@ -2779,10 +2779,14 @@ impl ReaderView {
             },
             handle: self.header_focus.clone(),
         });
-        let marker_ids: Rc<HashMap<SharedString, (Vec<String>, SharedString)>> = Rc::new(
+        type MarkerNames = (Vec<String>, SharedString, SharedString);
+        let marker_ids: Rc<HashMap<SharedString, MarkerNames>> = Rc::new(
             markers
                 .iter()
-                .map(|m| (m.key().into(), (m.ids.clone(), m.name().into())))
+                .map(|m| {
+                    let names = (m.ids.clone(), m.name().into(), m.accessible_name().into());
+                    (m.key().into(), names)
+                })
                 .collect(),
         );
         // Hub 1229 #1: an inert marker keeps the lane while no thread is
@@ -2861,14 +2865,14 @@ impl ReaderView {
                 let ElementId::Name(key) = marker.id() else {
                     return div().into_any_element();
                 };
-                let Some((ids, name)) = marker_ids.get(key).cloned() else {
+                let Some((ids, name, spoken)) = marker_ids.get(key).cloned() else {
                     return div().into_any_element();
                 };
                 let view = marker_view.clone();
                 let button = Button::new(marker.id().clone())
                     .xsmall()
                     .ghost()
-                    .accessibility_label(name.clone())
+                    .accessibility_label(spoken)
                     .tooltip(name)
                     .when_some(
                         marker_focus
@@ -2883,7 +2887,7 @@ impl ReaderView {
                 // One thread: Lucide's outline speech bubble (hub 1229 #2:
                 // eye-off read as "hide this"); several: how many, alone,
                 // as bubble and count do not fit the xsmall lane legibly.
-                if marker_ids.get(key).is_some_and(|(ids, _)| ids.len() > 1) {
+                if marker_ids.get(key).is_some_and(|(ids, _, _)| ids.len() > 1) {
                     button
                         .label(marker_ids[key].0.len().to_string())
                         .into_any_element()

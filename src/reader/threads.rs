@@ -254,9 +254,14 @@ impl HiddenMarker {
         marker_key(&self.path, self.side, self.line)
     }
 
-    /// Its tooltip and accessible name.
+    /// Its tooltip.
     pub fn name(&self) -> String {
         copy::hidden_marker_name(self.ids.len(), self.side, self.line)
+    }
+
+    /// Its accessible name: the tooltip and the file.
+    pub fn accessible_name(&self) -> String {
+        copy::hidden_marker_accessible_name(self.ids.len(), self.side, self.line, &self.path)
     }
 }
 
