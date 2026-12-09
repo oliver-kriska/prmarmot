@@ -113,7 +113,12 @@ pub fn safe_link(raw: &str) -> Option<String> {
     if url.is_empty() || url.len() > MAX_LINK_BYTES {
         return None;
     }
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // A backslash is a slash to a browser and not to this check, and a
+    // format character can reorder or hide what the address reads as (P9).
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\' || is_format(c))
+    {
         return None;
     }
     let lower = url.to_ascii_lowercase();
@@ -121,11 +126,33 @@ pub fn safe_link(raw: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    if host.is_empty() || host.starts_with(':') || host.starts_with('.') {
+    // Userinfo (`text@host`) makes the address read as one host and go to
+    // another; a host outside ASCII can pass for one it is not (P9).
+    if host.is_empty()
+        || host.starts_with(':')
+        || host.starts_with('.')
+        || host.contains('@')
+        || !host.is_ascii()
+    {
         return None;
     }
     Some(url.to_owned())
+}
+
+/// Unicode format characters that change how an address reads: bidi
+/// controls, zero-width characters, the soft hyphen and the BOM.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 struct Parser<'b> {
@@ -793,6 +820,43 @@ pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef
     out
 }
 
+/// The host a link really goes to, when its words read as an address on
+/// another host (`[https://github.com/x](https://evil.example)`): drawn
+/// after the words so the target is seen before it opens (P9, R32).
+pub fn disguised_host(label: &str, url: &str) -> Option<String> {
+    let target = host_part(url.split_once("://")?.1);
+    let label = label.trim();
+    let named = match label.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            host_part(rest)
+        }
+        Some(_) => return None,
+        None => {
+            if label.contains(char::is_whitespace) || !label.is_ascii() {
+                return None;
+            }
+            let host = host_part(label);
+            let tld = host.rsplit('.').next().unwrap_or("");
+            if !host.contains('.') || tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                return None;
+            }
+            host
+        }
+    };
+    (named != target).then_some(target)
+}
+
+/// An authority's host, lowercased, without port or a leading `www.`.
+fn host_part(rest: &str) -> String {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
+}
+
 /// A link as the card's Links menu names it: its words and its host, or
 /// the address alone when the words are the address.
 pub fn link_label(link: &LinkRef) -> String {
@@ -811,6 +875,30 @@ pub fn link_label(link: &LinkRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P9: words that read as one address over a link to another show
+    /// where it really goes; ordinary words and honest addresses do not.
+    #[test]
+    fn a_link_whose_words_name_another_host_shows_its_host() {
+        assert_eq!(
+            disguised_host("https://github.com/org/repo", "https://evil.example/x"),
+            Some("evil.example".into())
+        );
+        assert_eq!(
+            disguised_host("github.com/org/repo", "https://evil.example"),
+            Some("evil.example".into())
+        );
+        assert_eq!(
+            disguised_host("www.GitHub.com/a", "https://github.com/b"),
+            None
+        );
+        assert_eq!(
+            disguised_host("https://github.com/a", "https://github.com/b"),
+            None
+        );
+        assert_eq!(disguised_host("the design note", "https://x.example"), None);
+        assert_eq!(disguised_host("v1.2 notes", "https://x.example"), None);
+    }
 
     #[test]
     fn a_cards_links_are_listed_once_in_order_and_bounded() {
@@ -920,9 +1008,19 @@ mod tests {
             "https://exa mple.com",
             "https://example.com/\u{0}",
             "data:text/html,hi",
+            // P9: targets that are not where they read as going.
+            "https://github.com@evil.example/",
+            "https://evil.example\\@github.com/",
+            "https://evil.example\\github.com",
+            "https://github.com/a\u{202e}gpj.exe",
+            "https://git\u{200b}hub.com/",
+            "https://g\u{ef}thub.com/",
         ] {
             assert_eq!(safe_link(bad), None, "{bad}");
         }
+        // A path may still carry an @ or other letters.
+        assert!(safe_link("https://github.com/@octocat").is_some());
+        assert!(safe_link("https://example.com/caf\u{e9}").is_some());
         assert_eq!(
             safe_link(" HTTPS://Example.com/x "),
             Some("HTTPS://Example.com/x".into())

@@ -11,6 +11,7 @@ use gpui::{
     InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
     StyledText, UnderlineStyle,
 };
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
@@ -87,7 +88,21 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
                     flat,
                 );
                 if flat.text.len() > start {
+                    let words = flat.text[start..].to_owned();
                     flat.links.push((start..flat.text.len(), url.clone()));
+                    // Words naming another address: where it really goes,
+                    // seen before it opens (P9).
+                    if let Some(host) = prmarmot_core::reader::comment::disguised_host(&words, url)
+                    {
+                        push(
+                            flat,
+                            &format!(" ({host})"),
+                            Marks {
+                                link: false,
+                                ..marks
+                            },
+                        );
+                    }
                 }
             }
             Inline::Image { alt } => push(
@@ -265,7 +280,18 @@ fn paragraph(id: &str, inlines: &[Inline], base: Marks, cx: &App) -> AnyElement 
     let text = if ranges.is_empty() {
         styled.into_any_element()
     } else {
+        // Every link names its exact target before it is clicked (P9).
+        let tips: Vec<(Range<usize>, SharedString)> = ranges
+            .iter()
+            .cloned()
+            .zip(urls.iter().map(|url| SharedString::from(url.clone())))
+            .collect();
         InteractiveText::new(SharedString::from(format!("md-{id}")), styled)
+            .tooltip(move |index, window, cx| {
+                tips.iter()
+                    .find(|(range, _)| range.contains(&index))
+                    .map(|(_, url)| Tooltip::new(url.clone()).build(window, cx))
+            })
             .on_click(ranges, move |index, _, cx| {
                 if let Some(url) = urls.get(index) {
                     // A deliberate click on an http(s) link, nothing else.
@@ -328,6 +354,18 @@ mod tests {
         for pair in flat.spans.windows(2) {
             assert!(pair[0].0.end <= pair[1].0.start);
         }
+    }
+
+    /// P9: words that read as another address show where the link goes,
+    /// outside the clickable range.
+    #[test]
+    fn a_disguised_link_shows_its_real_host() {
+        let flat = flatten(
+            &first("[https://github.com/a](https://evil.example/x) and [docs](https://e.org)"),
+            Marks::default(),
+        );
+        assert_eq!(flat.text, "https://github.com/a (evil.example) and docs");
+        assert_eq!(flat.links[0].0, 0..20);
     }
 
     #[test]
