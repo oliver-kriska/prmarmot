@@ -30,18 +30,56 @@ use std::rc::Rc;
 /// Rows Tab can land in, each with a focus handle that is no Tab stop of
 /// its own (hub 1203 C): the fixed rows, then one per board section.
 const MAX_FOLLOW_ROWS: usize = 48;
-/// Where the Section order rows start among them.
+/// Where the Section order rows start among them, after the fixed rows.
 const FOLLOW_SECTION_ROWS: usize = 24;
+
+/// The fixed rows Tab can land in, each its own focus handle (S10: named,
+/// not numbered, so no two rows share one and none is left unused).
+#[derive(Clone, Copy)]
+enum Row {
+    Account,
+    Look,
+    Appearance,
+    Skin,
+    Colours,
+    ThemesFolder,
+    DetailsPosition,
+    ReaderLayout,
+    ReaderSyntax,
+    ReaderResolved,
+    ReaderComments,
+    SectionOrderReset,
+    Notifications,
+    NotificationSound,
+    DockBadge,
+    UpdateChecks,
+    Advanced,
+    NotifyAll,
+    ConfigPath,
+    Reviewers,
+    Refresh,
+    IssuePattern,
+    IssueUrl,
+}
+
+impl Row {
+    const COUNT: usize = Row::IssueUrl as usize + 1;
+}
+
+const _: () = assert!(Row::COUNT <= FOLLOW_SECTION_ROWS);
 /// Room kept for a focus ring outside its control.
 const RING_MARGIN: f32 = 4.;
 
+/// The Reading changes section's heading, and its key for `jump`.
+const READING_SECTION: &str = "Reading changes";
+
 /// The rows the four text fields sit in.
-fn field_row(label: &str) -> usize {
+fn field_row(label: &str) -> Row {
     match label {
-        "Reviewer suggestions" => 19,
-        "Refresh interval" => 20,
-        "Issue ID regular expression" => 21,
-        _ => 22,
+        "Reviewer suggestions" => Row::Reviewers,
+        "Refresh interval" => Row::Refresh,
+        "Issue ID regular expression" => Row::IssuePattern,
+        _ => Row::IssueUrl,
     }
 }
 
@@ -69,6 +107,12 @@ fn reveal(view: Viewport, top: f32, bottom: f32, offset: f32) -> Option<f32> {
     };
     let next = (offset + shift).clamp(-view.max, 0.);
     (next != offset).then_some(next)
+}
+
+/// The offset that brings a part whose top is at `top` to the top of the
+/// form, within how far the form scrolls.
+fn to_top(view: Viewport, top: f32, offset: f32) -> f32 {
+    (offset + view.top - top).clamp(-view.max, 0.)
 }
 
 /// Reveal a row only when focus has moved since the last look: a manual
@@ -282,6 +326,10 @@ pub struct SettingsView {
     /// revealed.
     follow: Vec<FocusHandle>,
     followed: Rc<std::cell::RefCell<Option<FocusHandle>>>,
+    /// The part, by its label, to bring to the top of the form when next
+    /// laid out (S10: keyed to the part, not its place among the form's
+    /// children, which Preview and Advanced change).
+    jump: Rc<std::cell::Cell<Option<&'static str>>>,
     me: gpui::WeakEntity<Self>,
     env: EnvOverrides,
     path: String,
@@ -417,6 +465,7 @@ impl SettingsView {
             reader_first: cx.focus_handle(),
             follow: (0..MAX_FOLLOW_ROWS).map(|_| cx.focus_handle()).collect(),
             followed: Rc::default(),
+            jump: Rc::default(),
             me: cx.entity().downgrade(),
             env,
             path: config::config_path().display().to_string(),
@@ -649,24 +698,60 @@ impl SettingsView {
             cx.emit(SettingsEvent::Back);
         }
         self.error_field = Some(field);
-        // Indices are direct children of settings-scroll (the header, Account
-        // and Look come first); Advanced fields are siblings so either input
-        // can be revealed independently.
-        let (input, index) = match field {
-            "Reviewer suggestions" => (&self.reviewers, 3),
-            "Refresh interval" => (&self.refresh, 5),
-            "Issue ID regular expression" => (&self.issue_pattern, 15),
-            _ => (&self.issue_url, 16),
+        let input = match field {
+            "Reviewer suggestions" => &self.reviewers,
+            "Refresh interval" => &self.refresh,
+            "Issue ID regular expression" => &self.issue_pattern,
+            _ => &self.issue_url,
         };
         input.update(cx, |input, cx| input.focus(window, cx));
-        self.scroll.scroll_to_top_of_item(index);
+        self.jump.set(Some(field));
         self.show_error(error, cx);
+    }
+
+    /// A part of the form that `jump` can bring to the top by its label.
+    fn anchored(&self, label: &'static str, part: impl IntoElement) -> gpui::AnyElement {
+        let jump = self.jump.clone();
+        let scroll = self.scroll.clone();
+        let me = self.me.clone();
+        let probe = gpui::canvas(
+            move |bounds, _, cx| {
+                if jump.get() != Some(label) {
+                    return;
+                }
+                jump.set(None);
+                let area = scroll.bounds();
+                let view = Viewport {
+                    top: f32::from(area.top()),
+                    bottom: f32::from(area.bottom()),
+                    max: f32::from(scroll.max_offset().y),
+                };
+                let offset = scroll.offset();
+                let y = to_top(view, f32::from(bounds.top()), f32::from(offset.y));
+                scroll.set_offset(gpui::point(offset.x, px(y)));
+                // The form keeps its last frame until told (GPUI Fast).
+                cx.defer(move |cx| {
+                    let _ = me.update(cx, |_, cx| cx.notify());
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div().relative().child(part).child(probe).into_any_element()
     }
 
     /// One row of the form that keeps the control focused in it in view:
     /// when Tab moves focus into the row, the form scrolls just enough to
     /// show it and its ring (hub 1203 C).
-    fn follow(&self, ix: usize, row: impl IntoElement) -> gpui::AnyElement {
+    fn follow(&self, row: Row, part: impl IntoElement) -> gpui::AnyElement {
+        self.follow_slot(row as usize, part)
+    }
+
+    /// The same, by slot: a Section order row is `FOLLOW_SECTION_ROWS` on.
+    fn follow_slot(&self, ix: usize, row: impl IntoElement) -> gpui::AnyElement {
         let Some(handle) = self.follow.get(ix).cloned() else {
             return row.into_any_element();
         };
@@ -722,11 +807,7 @@ impl SettingsView {
     /// Open at Reading changes: its heading at the top of the form, focus
     /// on its first control (More > Reading settings, hub 1198 #5).
     pub fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Direct children of settings-scroll, as in the field errors above:
-        // the header, Account, Look, Reviewer suggestions, the note, Refresh
-        // interval, Board, then Reading changes.
-        const READING_SECTION: usize = 7;
-        self.scroll.scroll_to_top_of_item(READING_SECTION);
+        self.jump.set(Some(READING_SECTION));
         self.reader_first.focus(window, cx);
         cx.notify();
     }
@@ -769,7 +850,7 @@ impl SettingsView {
             .when(self.account.is_some(), |block| {
                 block.child(
                     self.follow(
-                        0,
+                        Row::Account,
                         crate::skin::quiet(Button::new("settings-disconnect"), cx)
                             .small()
                             .label("Disconnect")
@@ -837,7 +918,7 @@ impl SettingsView {
                     .child(heading("Section order"))
                     .child(
                         self.follow(
-                            11,
+                            Row::SectionOrderReset,
                             Button::new("settings-section-order-reset")
                                 .small()
                                 .ghost()
@@ -862,7 +943,7 @@ impl SettingsView {
                     .enumerate()
                     .map(|(ix, kind)| {
                         let name = section_name(kind);
-                        self.follow(
+                        self.follow_slot(
                             FOLLOW_SECTION_ROWS + ix,
                             h_flex()
                                 .gap_2()
@@ -920,7 +1001,7 @@ impl SettingsView {
         env_name: Option<&'static str>,
         cx: &App,
     ) -> impl IntoElement {
-        self.follow(
+        let row = self.follow(
             field_row(label),
             v_flex()
                 .gap_1()
@@ -966,7 +1047,8 @@ impl SettingsView {
                             .child(self.error.clone().unwrap_or_default()),
                     )
                 }),
-        )
+        );
+        self.anchored(label, row)
     }
 }
 
@@ -1017,7 +1099,7 @@ impl Render for SettingsView {
                         v_flex()
                             .gap_2()
                             .when(!self.previewing && self.can_preview, |section| section.child(
-                                self.follow(1, h_flex().justify_between().child(heading("Look")).child(
+                                self.follow(Row::Look, h_flex().justify_between().child(heading("Look")).child(
                                     Button::new("settings-preview").small().ghost()
                                         .label("Preview on board")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1029,7 +1111,7 @@ impl Render for SettingsView {
                                 )),
                             ))
                             .child(
-                                self.follow(2, h_flex()
+                                self.follow(Row::Appearance, h_flex()
                                     .justify_between()
                                     .items_center()
                                     .child(
@@ -1083,7 +1165,7 @@ impl Render for SettingsView {
                                 v_flex()
                                     .gap_2()
                                     .child("Skin")
-                                    .child(self.follow(3, h_flex().gap_3().children(
+                                    .child(self.follow(Row::Skin, h_flex().gap_3().children(
                                         Skin::ALL.into_iter().enumerate().map(|(ix, skin)| {
                                             self.skin_choice(ix, skin, cx)
                                         }),
@@ -1103,7 +1185,7 @@ impl Render for SettingsView {
                                 v_flex()
                                     .gap_1()
                                     .child(
-                                        self.follow(4, h_flex()
+                                        self.follow(Row::Colours, h_flex()
                                             .justify_between()
                                             .items_center()
                                             .child("Colours")
@@ -1129,7 +1211,7 @@ impl Render for SettingsView {
                                                     .child("Classic, Studio and Mineral are built in. A theme file saved in the themes folder is listed here by its name."),
                                             )
                                             .child(
-                                                self.follow(5, Button::new("show-themes-folder")
+                                                self.follow(Row::ThemesFolder, Button::new("show-themes-folder")
                                                     .xsmall()
                                                     .ghost()
                                                     .flex_shrink_0()
@@ -1172,7 +1254,7 @@ impl Render for SettingsView {
                             .gap_1()
                             .child(heading("Details position"))
                             .child(
-                                self.follow(6, ButtonGroup::new("settings-details-position")
+                                self.follow(Row::DetailsPosition, ButtonGroup::new("settings-details-position")
                                     .small()
                                     .compact()
                                     .children(DetailsPosition::ALL.into_iter().enumerate().map(|(ix, position)| {
@@ -1203,7 +1285,7 @@ impl Render for SettingsView {
                     .child(self.render_reader(cx))
                     .child(self.render_section_order(cx))
                     .child(
-                        self.follow(12, h_flex()
+                        self.follow(Row::Notifications, h_flex()
                             .justify_between()
                             .child("Desktop notifications")
                             .child(
@@ -1218,7 +1300,7 @@ impl Render for SettingsView {
                             )),
                     )
                     .child(
-                        self.follow(13, h_flex()
+                        self.follow(Row::NotificationSound, h_flex()
                             .justify_between()
                             .child("Notification sound")
                             .child(
@@ -1234,7 +1316,7 @@ impl Render for SettingsView {
                             )),
                     )
                     .child(
-                        self.follow(14, h_flex()
+                        self.follow(Row::DockBadge, h_flex()
                             .justify_between()
                             .child("Dock attention badge")
                             .child(
@@ -1249,7 +1331,7 @@ impl Render for SettingsView {
                             )),
                     )
                     .child(
-                        self.follow(15, h_flex()
+                        self.follow(Row::UpdateChecks, h_flex()
                             .justify_between()
                             .child("Check for updates automatically")
                             .child(
@@ -1265,7 +1347,7 @@ impl Render for SettingsView {
                             )),
                     )
                     .child(
-                        self.follow(16, h_flex().child(Button::new("settings-advanced")
+                        self.follow(Row::Advanced, h_flex().child(Button::new("settings-advanced")
                             .small()
                             .ghost()
                             .icon(if self.advanced {
@@ -1281,7 +1363,7 @@ impl Render for SettingsView {
                     )
                     .when(self.advanced, |form| {
                         form.child(
-                            self.follow(17, h_flex()
+                            self.follow(Row::NotifyAll, h_flex()
                                 .justify_between()
                                 .child(noun.choose("Notify for every PR entering Needs action", "Notify for every MR entering Needs action"))
                                 .child(
@@ -1326,7 +1408,7 @@ impl Render for SettingsView {
                                                 .child(self.path.clone()),
                                         )
                                         .child(
-                                            self.follow(18, h_flex().child(crate::skin::quiet(Button::new("settings-copy-path"), cx)
+                                            self.follow(Row::ConfigPath, h_flex().child(crate::skin::quiet(Button::new("settings-copy-path"), cx)
                                                 .small()
                                                 .label(if self.path_copied { "Copied" } else { "Copy path" })
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1402,7 +1484,7 @@ impl ReaderSection {
 }
 
 impl SettingsView {
-    fn render_reader(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_reader(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
         let caption = |text: gpui::SharedString| {
             div()
@@ -1411,12 +1493,12 @@ impl SettingsView {
                 .child(text)
         };
         let reader = self.reader;
-        v_flex()
+        let section = v_flex()
             .gap_2()
-            .child(heading("Reading changes"))
+            .child(heading(READING_SECTION))
             .child(
                 self.follow(
-                    7,
+                    Row::ReaderLayout,
                     h_flex().justify_between().child("Layout").child(
                         ButtonGroup::new("settings-reader-layout")
                             .small()
@@ -1447,7 +1529,7 @@ impl SettingsView {
             ))
             .child(
                 self.follow(
-                    8,
+                    Row::ReaderSyntax,
                     h_flex().justify_between().child("Syntax colouring").child(
                         segment(Button::new("settings-reader-syntax"), reader.syntax, cx)
                             .small()
@@ -1463,7 +1545,7 @@ impl SettingsView {
             .child(caption(prmarmot_core::reader::copy::syntax_bound().into()))
             .child(
                 self.follow(
-                    9,
+                    Row::ReaderResolved,
                     h_flex()
                         .justify_between()
                         .child("Include resolved threads")
@@ -1481,7 +1563,7 @@ impl SettingsView {
             )
             .child(
                 self.follow(
-                    10,
+                    Row::ReaderComments,
                     h_flex().justify_between().child("Comments").child(
                         ButtonGroup::new("settings-reader-comments")
                             .small()
@@ -1512,7 +1594,8 @@ impl SettingsView {
             )
             .child(caption(
                 "How each visit starts. More in the reader changes it for that visit only.".into(),
-            ))
+            ));
+        self.anchored(READING_SECTION, section)
     }
 }
 
@@ -1584,6 +1667,26 @@ mod tests {
 
     /// Hub 1203 C: Tab scrolls just enough to show the focused control and
     /// its ring inside the form; a control already in view never moves.
+    /// S10 (review 11fc2f9): a field error or More > Reading settings
+    /// brings its part to the top wherever it sits now, measured from the
+    /// part itself; the form never scrolls past either end.
+    #[test]
+    fn a_jump_brings_its_part_to_the_top_within_the_form() {
+        let view = Viewport {
+            top: 100.,
+            bottom: 600.,
+            max: 900.,
+        };
+        // A part 400 below the form's top, the form at its top.
+        assert_eq!(to_top(view, 500., 0.), -400.);
+        // Already scrolled 300: it moves the rest of the way.
+        assert_eq!(to_top(view, 200., -300.), -400.);
+        // Near the end: as far as the form goes.
+        assert_eq!(to_top(view, 1_200., 0.), -900.);
+        // Above the view: back up.
+        assert_eq!(to_top(view, 50., -300.), -250.);
+    }
+
     #[test]
     fn focus_follow_scrolls_only_as_far_as_the_control_needs() {
         // A viewport from 100 to 400, scrolled 0 of a possible 600.
@@ -1632,30 +1735,10 @@ mod tests {
     /// Every row the form wraps has a handle, the section rows included.
     #[test]
     fn every_followed_row_has_its_own_handle() {
-        let fixed = [
-            "Reviewer suggestions",
-            "Refresh interval",
-            "Issue ID regular expression",
-            "Issue URL template",
-        ]
-        .map(field_row);
-        assert!(fixed.iter().all(|&ix| ix < FOLLOW_SECTION_ROWS));
-        let mut seen = fixed.to_vec();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), 4);
+        // The fixed rows are a Row each (unique by construction; an unused
+        // one fails the build's dead-code lint), then the sections.
         let sections = prmarmot_core::layout::SectionOrder::default().kinds().len();
         assert!(FOLLOW_SECTION_ROWS + sections <= MAX_FOLLOW_ROWS);
-        let source: String = include_str!("settings.rs")
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        for ix in 0..19 {
-            assert!(
-                source.contains(&format!("self.follow({ix},")),
-                "row {ix} unused"
-            );
-        }
     }
 
     #[test]
