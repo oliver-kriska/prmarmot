@@ -455,7 +455,26 @@ pub fn reader_comments(file: &FileConfig) -> ReaderComments {
 
 fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
     let value = value.as_ref().filter(|v| !v.is_bool())?;
-    Some(format!("ignoring {key} = {value}: use true or false"))
+    Some(format!(
+        "ignoring {key} = {}: use true or false",
+        one_line(value)
+    ))
+}
+
+/// A value as the banner names it: on one line, a string escaped and cut
+/// short, a list or table by kind only.
+fn one_line(value: &toml::Value) -> String {
+    const MAX_CHARS: usize = 24;
+    match value {
+        toml::Value::String(text) => {
+            let cut: String = text.chars().take(MAX_CHARS).collect();
+            let more = if cut.len() < text.len() { "…" } else { "" };
+            format!("{cut:?}{more}")
+        }
+        toml::Value::Array(_) => "a list".into(),
+        toml::Value::Table(_) => "a table".into(),
+        other => other.to_string(),
+    }
 }
 
 fn reader_comments_warning(file: &FileConfig) -> Option<String> {
@@ -1109,6 +1128,23 @@ pub fn state_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review nit (11fc2f9): a reader_* warning stays one line in the
+    /// banner, whatever the file holds.
+    #[test]
+    fn a_reader_bool_warning_is_one_line() {
+        for text in [
+            "reader_syntax = \"\"\"on\nplease\"\"\"",
+            "reader_syntax = [1, 2]",
+            "reader_syntax = { a = 1, b = \"x\" }",
+            "reader_syntax = \"yes\"",
+        ] {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let warning = reader_bool_warning("reader_syntax", &file.reader_syntax).unwrap();
+            assert!(!warning.contains('\n'), "{text}: {warning:?}");
+            assert!(warning.chars().count() <= 80, "{text}: {warning:?}");
+        }
+    }
 
     #[test]
     fn every_ignored_value_is_its_own_line() {
