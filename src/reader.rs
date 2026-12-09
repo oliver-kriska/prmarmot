@@ -591,7 +591,7 @@ impl ReaderView {
                 self.restart_review(window, cx);
             }
             // Every reload is the reader's own (Q1).
-            self.seed_for(&head, true, cx);
+            self.reseed_viewed(cx);
         }
         self.apply_viewed(true, cx);
         self.apply_resume(window, cx);
@@ -599,13 +599,12 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// GitHub's marks belong to one head: read them again for another, and
-    /// on every Reload the reader asks for (Q1).
-    fn seed_for(&mut self, head: &str, asked: bool, cx: &mut Context<Self>) {
-        let cached = self.github_viewed.as_ref().map(|(h, _)| h.as_str());
-        if reads_marks_again(cached, head, asked) {
-            self.spawn_viewed_seed(cx);
-        }
+    /// The forge's Viewed marks are read again on every Reload, same head
+    /// or not: they may have changed on the website (Q1). A rebuild of our
+    /// own (layout, colours) never comes here, so it reuses what was read
+    /// (review b8ef629: the old "not asked" branch had no caller).
+    fn reseed_viewed(&mut self, cx: &mut Context<Self>) {
+        self.spawn_viewed_seed(cx);
     }
 
     /// Settle the Viewed ticks against the files and GitHub's marks for
@@ -1697,13 +1696,12 @@ impl ReaderView {
                                     this.thread_resumed = true;
                                 }
                                 let take_focus = this.focus_is_ours(window, cx);
-                                let head = opened.pull.head_oid.clone();
                                 let ready = this.ready(opened, take_focus, window, cx);
                                 this.body = Body::Ready(Box::new(ready));
                                 this.notice = this.stopped_notice();
                                 // The rebuilt code has every file open:
                                 // Viewed is settled as on an open (Q1).
-                                this.seed_for(&head, true, cx);
+                                this.reseed_viewed(cx);
                                 this.apply_viewed(true, cx);
                                 // Threads are placed against the head being read:
                                 // a new head asks for them again.
@@ -3735,12 +3733,6 @@ fn listing_complete(stopped: Option<&Stopped>, listed: usize, counted: usize) ->
     stopped.is_none() && listed >= counted
 }
 
-/// Whether to read the forge's Viewed marks again for `head`: always when
-/// the reader asked (a Reload), else only for a head not read yet.
-fn reads_marks_again(cached: Option<&str>, head: &str, asked: bool) -> bool {
-    asked || cached != Some(head)
-}
-
 #[cfg(test)]
 mod reload_tests {
     use super::*;
@@ -3772,17 +3764,6 @@ mod reload_tests {
             tasks.back(),
             Some(&(format!("f{}", MAX_WORD_TASKS + 1), MAX_WORD_TASKS + 11))
         );
-    }
-
-    /// Q1 (review 11fc2f9): a Reload the reader asks for reads the forge's
-    /// marks again even on the same head (they may have changed on the
-    /// website); a rebuild of our own reuses what was read for that head.
-    #[test]
-    fn a_reload_reads_the_forges_marks_again_and_a_rebuild_reuses_them() {
-        assert!(reads_marks_again(Some("h"), "h", true));
-        assert!(!reads_marks_again(Some("h"), "h", false));
-        assert!(reads_marks_again(Some("old"), "h", false));
-        assert!(reads_marks_again(None, "h", false));
     }
 
     /// N14: a reload answers the same way an open does: Empty only when
@@ -4037,11 +4018,12 @@ mod emphasis_tests {
         assert_eq!(paths, [SharedString::from("src/a.rs")]);
     }
 
-    /// R23: context the patch does not carry is never made up. Between two
-    /// hunks the reader holds nothing, so it shows the patch's own lines
-    /// and the numbers jump over the stretch it cannot show.
+    /// R23 rests on the kit: the reader hands it only the patch, and its
+    /// parse makes up no context between two hunks, so the numbers jump
+    /// over the stretch nobody fetched. This pins the kit's behaviour for
+    /// a kit bump; no reader code is under test (review b8ef629).
     #[test]
-    fn context_between_hunks_is_never_synthesized() {
+    fn the_kits_parse_makes_up_no_context_between_hunks() {
         let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
                     @@ -1,2 +1,2 @@\n top\n-one\n+uno\n\
                     @@ -40,2 +40,2 @@\n-forty\n+cuarenta\n end\n";

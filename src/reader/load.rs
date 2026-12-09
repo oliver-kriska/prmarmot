@@ -462,11 +462,12 @@ mod tests {
         assert!(second.load(Ordering::Relaxed));
     }
 
-    /// R4: A, then B, then A again. The first A's late work stays stopped:
-    /// opening A again starts a fresh generation instead of reviving the
-    /// old one, so nothing A started before B is installed after it.
+    /// R4's counter: every start stops the generation before it and gets a
+    /// fresh flag, so A, B, A again leaves the first A stopped. That late
+    /// work checks this flag before installing is the loaders' part and is
+    /// not modelled here (review b8ef629).
     #[test]
-    fn reopening_a_pull_request_never_revives_its_earlier_load() {
+    fn each_start_stops_the_generation_before_it() {
         let mut stream = Generations::default();
         let a = stream.start();
         let b = stream.start();

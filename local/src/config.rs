@@ -464,7 +464,9 @@ pub fn reader_comments(file: &FileConfig) -> ReaderComments {
 /// The diff reader's code colours (`reader_colors`, hub 1219).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ReaderColors {
-    /// The colour set's own syntax inks, exactly as before.
+    /// The colour set's own syntax inks. For the built-in colour sets this
+    /// draws exactly as before; a user theme's comment, doc and attribute
+    /// inks are now kept where they read at 4.5:1 (review b8ef629 #9).
     #[default]
     App,
     /// The reader's Review scheme.

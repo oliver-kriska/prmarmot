@@ -231,10 +231,12 @@ mod tests {
         assert_eq!(word_ink(0x1F2328, Some(0xA8E2CF), 0xA8E2CF), 0x000000);
     }
 
-    /// "Use app colours" is today's rendering: nothing is laid over the
-    /// colour set's own inks and the reader draws no fills of its own.
+    /// "Use app colours" brings no syntax or fills of its own; Review and
+    /// Blue/orange do. That App draws exactly as before holds for the
+    /// built-in colour sets only: a user theme's inks are now kept where
+    /// they read (review b8ef629 claim 5), so this is no pixel claim.
     #[test]
-    fn app_colours_lay_nothing_over_the_look() {
+    fn app_colours_bring_no_syntax_or_fills_of_their_own() {
         let scheme = |colors: &ReaderColors, dark| {
             colors
                 .built_in()

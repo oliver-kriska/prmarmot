@@ -399,11 +399,11 @@ mod tests {
         }
     }
 
-    /// R49: a layer switch A → B → A keeps both places. Leaving A saves
-    /// A's line; B opens at its own; coming back to A finds A's line, and
-    /// saving A again leaves B's untouched.
+    /// R49's store: places are kept per pull request, so saving A again
+    /// leaves B's untouched. A stack-layer switch A → B → A relies on it;
+    /// the app's switch itself is not modelled here (review b8ef629).
     #[test]
-    fn a_layer_switch_keeps_both_places() {
+    fn places_are_kept_per_pull_request() {
         let mut places = Places::default();
         let mut a = place(41);
         a.anchor.line = Some(40);

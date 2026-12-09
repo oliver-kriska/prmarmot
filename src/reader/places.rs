@@ -895,12 +895,12 @@ mod tests {
         assert!(!motion.at(("b.rs", 20)));
     }
 
-    /// R42: an open that failed or was cancelled had no code to move in,
-    /// so its visit is a peek: nothing is written, and the place saved
-    /// before it stays as it was (Back writes only `Some`, and only a
-    /// confirmed close or merge removes a place).
+    /// R42's rule: a visit with no move writes nothing, so the place saved
+    /// before stays (Back writes only `Some`). A failed or cancelled open
+    /// relies on it, having had no code to move in; the open itself is not
+    /// modelled here (review b8ef629).
     #[test]
-    fn a_failed_or_cancelled_open_keeps_the_saved_place() {
+    fn a_visit_without_a_move_writes_no_place() {
         let then = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
         let saved = checkpoint(
             &pull(),

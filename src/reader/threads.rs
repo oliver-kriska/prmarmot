@@ -2332,8 +2332,8 @@ mod tests {
         assert_eq!(after_hide(&line, &folds, &own_row), FocusAfter::Code);
     }
 
-    /// A Reload, a later page of threads and a folded file keep which
-    /// threads are hidden for the visit.
+    /// A Reload and a later page of threads keep which threads are hidden
+    /// for the visit.
     #[test]
     fn hidden_threads_survive_a_reload_and_a_later_page() {
         let mut review = Review::default();
@@ -2694,21 +2694,19 @@ mod tests {
         assert_eq!(review.counts().get("x.rs"), Some(&(1, true)));
     }
 
-    /// R39: a place saved on a thread left on an earlier version reopens
-    /// it: the thread is held whatever its placement, so resume finds it
-    /// and says so, rather than reporting it gone.
+    /// R39: a thread left on an earlier version (no line any more) is still
+    /// held, so a place saved on it finds it on resume instead of
+    /// reporting it gone. The claim under test is the holding; how resume
+    /// words a found thread is core's (review b8ef629).
     #[test]
-    fn a_saved_earlier_versions_thread_is_found_on_resume() {
-        use prmarmot_core::reader::resume::ThreadResume;
+    fn an_earlier_versions_thread_is_held_for_resume() {
         let mut old = thread("PRRT_old", "src/a.rs", 40, false);
         old.outdated = true;
         old.line = None;
         let mut review = Review::default();
         review.add_page(Ok(page(vec![old], None, "h")), true);
-        let held = review.thread("PRRT_old").is_some();
-        let found = ThreadResume::of(held, review.index.complete);
-        assert_eq!(found, ThreadResume::Found);
-        assert_eq!(found.text(), copy::RESUMED_AT_THREAD);
+        let held = review.thread("PRRT_old").expect("held");
+        assert!(held.outdated && held.line.is_none());
     }
 
     /// R31: opening a card is not a new baseline. A thread new since the
