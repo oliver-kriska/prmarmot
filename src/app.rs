@@ -72,6 +72,9 @@ gpui::actions!(
         ReadChanges,
         ClearReadingHistory,
         ToggleIncludeResolved,
+        ExpandAllComments,
+        CollapseAllComments,
+        HideAllComments,
     ]
 );
 
@@ -2140,6 +2143,14 @@ impl RootView {
         self.open_reader_at(false, window, cx);
     }
 
+    /// View → Expand / Collapse All Comments, Hide Comments: the open
+    /// reader's cards.
+    fn set_reader_comments(&mut self, mode: crate::reader::Comments, cx: &mut Context<Self>) {
+        if let Some((reader, _)) = self.reader.as_ref() {
+            reader.update(cx, |reader, cx| reader.set_comments(mode, cx));
+        }
+    }
+
     /// Mod-Enter, from the key or View → Read Changes: the selected row's
     /// changes, on the board only, and never for several rows.
     fn read_changes_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2445,10 +2456,10 @@ impl RootView {
             .iter()
             .map(crate::reader::places::menu_label)
             .collect();
-        let reading = self
-            .reader
-            .as_ref()
-            .map(|(reader, _)| reader.read(cx).include_resolved());
+        let reading = self.reader.as_ref().map(|(reader, _)| {
+            let reader = reader.read(cx);
+            (reader.include_resolved(), reader.comments())
+        });
         let reads_changes = state.transport.reads_changes();
         let menus = (
             state.mode,
@@ -3174,6 +3185,15 @@ impl RootView {
                     });
                 }
             }))
+            .on_action(cx.listener(|this, _: &ExpandAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HideAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, cx)
+            }))
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
             }))
@@ -3340,6 +3360,15 @@ impl Render for RootView {
                     });
                 }
             }))
+            .on_action(cx.listener(|this, _: &ExpandAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HideAllComments, _, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, cx)
+            }))
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
             }))
@@ -3440,7 +3469,13 @@ impl Render for RootView {
 /// What the menu bar was last built from: view, all repositories, the
 /// reader's resolved choice, recent reads and whether the provider reads
 /// changes.
-type MenuKey = (Mode, bool, Option<bool>, Vec<String>, bool);
+type MenuKey = (
+    Mode,
+    bool,
+    Option<(bool, crate::reader::Comments)>,
+    Vec<String>,
+    bool,
+);
 
 /// Whether Mod-Enter (⌘⏎, Ctrl+Enter elsewhere) reads the selected row's
 /// changes: the board's second key for `d` (Oliver, 2026-12-09). Only on

@@ -299,6 +299,31 @@ pub fn viewed_count(viewed: usize, total: usize) -> String {
     format!("{viewed} of {total} viewed")
 }
 
+/// The same while the file list is still coming: "2 viewed among 40 listed".
+pub fn viewed_among(viewed: usize, listed: usize) -> String {
+    format!("{viewed} viewed among {listed} listed")
+}
+
+/// More → Comments (this visit), View → the same: what the code now shows.
+pub const COMMENTS_EXPANDED: &str = "Comments expanded.";
+pub const COMMENTS_COLLAPSED: &str = "Comments collapsed to one line each.";
+pub const COMMENTS_HIDDEN: &str = "Comments hidden from the code. The Threads list still has them.";
+/// A card's own controls (design 1169 #4).
+pub const COLLAPSE_THREAD: &str = "Collapse thread";
+pub const EXPAND_THREAD: &str = "Expand thread";
+pub const HIDE_THREAD: &str = "Hide thread";
+/// A collapsed card's state, for its accessible name.
+pub const COLLAPSED: &str = "Collapsed";
+
+/// A collapsed card's reply count: "1 reply", "3 replies".
+pub fn reply_count(count: usize) -> String {
+    if count == 1 {
+        "1 reply".to_owned()
+    } else {
+        format!("{count} replies")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

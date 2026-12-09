@@ -18,6 +18,8 @@ pub mod more;
 pub mod places;
 mod threads;
 
+pub use threads::Comments;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -687,6 +689,68 @@ impl ReaderView {
         self.review.include_resolved = include;
         cx.emit(ReaderEvent::ResolvedChanged);
         cx.notify();
+    }
+
+    /// How comments on the code are drawn (View menu's tick).
+    pub fn comments(&self) -> Comments {
+        self.review.folds.mode
+    }
+
+    /// All comments at once: expanded, collapsed or hidden. The line being
+    /// read stays where it is while the cards change height.
+    pub fn set_comments(&mut self, mode: Comments, cx: &mut Context<Self>) {
+        self.hold_line(cx, |this| this.review.folds.set_mode(mode));
+        self.notice = Some(Notice {
+            text: match mode {
+                Comments::Expanded => copy::COMMENTS_EXPANDED,
+                Comments::Collapsed => copy::COMMENTS_COLLAPSED,
+                Comments::Hidden => copy::COMMENTS_HIDDEN,
+            }
+            .into(),
+            action: None,
+        });
+        cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// Hide thread: the card leaves the code; focus goes to the reader so
+    /// it is not left on a control that no longer exists.
+    pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        self.hold_line(cx, |this| this.review.folds.hide(&id));
+        if let Body::Ready(ready) = &self.body {
+            ready.state.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// One card collapsed or expanded, from its disclosure.
+    pub(crate) fn toggle_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        self.hold_line(cx, |this| this.review.folds.toggle(&id));
+        cx.notify();
+    }
+
+    /// Change what the cards look like without moving the line at the top:
+    /// cards sit inside their line's row, so putting the same line back at
+    /// the top keeps it through the re-measure.
+    fn hold_line(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Self)) {
+        let top = match &self.body {
+            Body::Ready(ready) => {
+                let state = ready.state.read(cx);
+                state
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| state.top_visible_line(DiffSide::Original))
+            }
+            _ => None,
+        };
+        change(self);
+        if let (Some(top), Body::Ready(ready)) = (top, &mut self.body) {
+            ready
+                .state
+                .update(cx, |state, cx| state.scroll_to_line(top, cx));
+            own_scroll(ready);
+        }
     }
 
     /// What this reader was opened on.
@@ -1825,22 +1889,25 @@ impl ReaderView {
                             })),
                     ),
             )
-            .child(
-                Button::new("reader-reload")
-                    .small()
-                    .ghost()
-                    .label("Reload changes")
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-            )
-            .child(
-                Button::new("reader-browser")
-                    .small()
-                    .ghost()
-                    .label("Open in browser")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        crate::open::open_web_url(cx, &this.target.url);
-                    })),
-            )
+            // Narrow: these two move into More (design 1169 #6).
+            .when(!narrow, |bar| {
+                bar.child(
+                    Button::new("reader-reload")
+                        .small()
+                        .ghost()
+                        .label("Reload changes")
+                        .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                )
+                .child(
+                    Button::new("reader-browser")
+                        .small()
+                        .ghost()
+                        .label("Open in browser")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::open::open_web_url(cx, &this.target.url);
+                        })),
+                )
+            })
             .children(
                 self.recent
                     .clone()
@@ -1867,29 +1934,35 @@ impl ReaderView {
                     .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
-                        for entry in more::MORE {
-                            let Some(item) = *entry else {
+                        let entries = more::more_entries(narrow);
+                        let shortcuts = entries.len() - 1;
+                        for (ix, entry) in entries.into_iter().enumerate() {
+                            // Narrow: Recent reads goes in before Shortcuts.
+                            if ix == shortcuts {
+                                if let Some(recent) = recent.clone() {
+                                    menu = menu.submenu(
+                                        "Recent reads",
+                                        window,
+                                        cx,
+                                        move |menu, window, cx| (recent.menu)(menu, window, cx),
+                                    );
+                                }
+                            }
+                            let Some(item) = entry else {
                                 menu = menu.separator();
                                 continue;
                             };
                             let view = view.clone();
                             let enabled = bounds.is_some_and(|b| more::enabled(item, b));
+                            let checked = bounds.is_some_and(|b| more::checked(item, b));
                             menu = menu.item(
                                 PopupMenuItem::new(item.label())
+                                    .checked(checked)
                                     .disabled(!enabled)
                                     .on_click(move |_, window, cx| {
                                         let _ = view
                                             .update(cx, |this, cx| this.run_more(item, window, cx));
                                     }),
-                            );
-                        }
-                        // Narrow: Recent reads moves into More (spec §2).
-                        if let Some(recent) = recent.clone() {
-                            menu = menu.separator().submenu(
-                                "Recent reads",
-                                window,
-                                cx,
-                                move |menu, window, cx| (recent.menu)(menu, window, cx),
                             );
                         }
                         menu
@@ -1933,7 +2006,7 @@ impl ReaderView {
         )
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_status(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
@@ -1945,14 +2018,30 @@ impl ReaderView {
             .count();
         // Against GitHub's own count, not what the pages delivered.
         let of = ready.pull.changed_files.max(ready.entries.len());
-        let mut text = format!("{shown} of {of} files shown · {} lines", ready.used.lines);
-        if ready.paged {
-            text.push_str(&format!(" · {}", copy::files_loaded(ready.entries.len())));
-        }
-        if !self.viewed.is_empty() {
-            text.push_str(&format!(" · {}", copy::viewed_count(self.viewed.len(), of)));
-        }
-        let last = ready.entries.len().saturating_sub(1);
+        let footer = more::Footer {
+            shown,
+            of,
+            lines: ready.used.lines,
+            listed: if ready.paged { ready.entries.len() } else { of },
+            viewed: self.viewed.len(),
+        };
+        let text = more::footer_text(footer, narrow);
+        // The steps for the list beside the code (1169 #6): files and
+        // changes with Files, files and threads with Threads; narrow keeps
+        // the second pair only. Disabled at a bound.
+        let bounds = self.more_bounds(cx);
+        let threads = self.nav == threads::Nav::Threads;
+        let steps = more::footer_items(threads, narrow).iter().map(|&item| {
+            Button::new(SharedString::from(format!(
+                "reader-footer-{}",
+                item.label()
+            )))
+            .xsmall()
+            .ghost()
+            .label(item.label())
+            .disabled(!more::enabled(item, bounds))
+            .on_click(cx.listener(move |this, _, window, cx| this.run_more(item, window, cx)))
+        });
         Some(
             h_flex()
                 .w_full()
@@ -1964,54 +2053,7 @@ impl ReaderView {
                 .border_t_1()
                 .border_color(theme.border)
                 .child(div().flex_1().min_w_0().truncate().child(text))
-                .child(
-                    Button::new("reader-collapse-all")
-                        .xsmall()
-                        .ghost()
-                        .label("Collapse loaded files")
-                        .on_click(cx.listener(|this, _, _, cx| this.fold_loaded(true, cx))),
-                )
-                .child(
-                    Button::new("reader-expand-all")
-                        .xsmall()
-                        .ghost()
-                        .label("Expand loaded files")
-                        .on_click(cx.listener(|this, _, _, cx| this.fold_loaded(false, cx))),
-                )
-                .child(
-                    Button::new("reader-prev-change")
-                        .xsmall()
-                        .ghost()
-                        .label("Previous change")
-                        .on_click(cx.listener(|this, _, _, cx| this.step_change(false, cx))),
-                )
-                .child(
-                    Button::new("reader-next-change")
-                        .xsmall()
-                        .ghost()
-                        .label("Next change")
-                        .on_click(cx.listener(|this, _, _, cx| this.step_change(true, cx))),
-                )
-                .child(
-                    Button::new("reader-prev-file")
-                        .xsmall()
-                        .ghost()
-                        .label("Previous file")
-                        .disabled(ready.current == Some(0))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.step_file(false, window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("reader-next-file")
-                        .xsmall()
-                        .ghost()
-                        .label("Next file")
-                        .disabled(ready.current == Some(last))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.step_file(true, window, cx)),
-                        ),
-                ),
+                .children(steps),
         )
     }
 
@@ -2487,7 +2529,7 @@ impl Render for ReaderView {
                 .children(threads_button)
         });
         let notice = self.render_notice(cx);
-        let status = self.render_status(cx);
+        let status = self.render_status(narrow, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")

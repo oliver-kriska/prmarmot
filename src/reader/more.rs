@@ -3,9 +3,9 @@
 //! menu list). One list each, so the menu, the sheet and the tests agree.
 
 use gpui::{App, Context, Window};
-use prmarmot_core::reader::files;
+use prmarmot_core::reader::{copy, files};
 
-use super::{threads, Body, ReaderEvent, ReaderView};
+use super::{threads, Body, Comments, ReaderEvent, ReaderView};
 
 /// A More menu entry. Back to board, Unified and Split stay on the toolbar
 /// itself; everything else the spec lists for More is here.
@@ -23,31 +23,102 @@ pub enum MoreItem {
     NextThread,
     CollapseLoaded,
     ExpandLoaded,
+    ExpandComments,
+    CollapseComments,
+    HideComments,
     Reload,
     OpenInBrowser,
     Shortcuts,
 }
 
+/// More in order for the window's width; `None` draws a separator.
+pub fn more_entries(narrow: bool) -> Vec<Option<MoreItem>> {
+    let mut entries = MORE.to_vec();
+    if narrow {
+        // Reload and Open in browser leave the toolbar for More, before
+        // Shortcuts (Recent reads joins them as a submenu).
+        let at = entries.len() - 1;
+        entries.splice(
+            at..at,
+            [Some(MoreItem::Reload), Some(MoreItem::OpenInBrowser), None],
+        );
+    }
+    entries
+}
+
+/// Whether an entry carries a check: the comments mode in force.
+pub fn checked(item: MoreItem, bounds: Bounds) -> bool {
+    match item {
+        MoreItem::ExpandComments => bounds.comments == Comments::Expanded,
+        MoreItem::CollapseComments => bounds.comments == Comments::Collapsed,
+        MoreItem::HideComments => bounds.comments == Comments::Hidden,
+        _ => false,
+    }
+}
+
+/// What the footer counts.
+#[derive(Debug, Clone, Copy)]
+pub struct Footer {
+    pub shown: usize,
+    /// GitHub's own count of changed files.
+    pub of: usize,
+    pub lines: usize,
+    /// Files the manifest has listed so far.
+    pub listed: usize,
+    pub viewed: usize,
+}
+
+/// "91 of 93 files shown · 12,006 lines · 2 of 93 viewed" (design 1169 #6);
+/// narrow drops the line count.
+pub fn footer_text(footer: Footer, narrow: bool) -> String {
+    let mut parts = vec![format!("{} of {} files shown", footer.shown, footer.of)];
+    if !narrow {
+        parts.push(format!("{} lines", grouped(footer.lines)));
+    }
+    if footer.listed < footer.of {
+        parts.push(copy::files_loaded(footer.listed));
+        parts.push(copy::viewed_among(footer.viewed, footer.listed));
+    } else {
+        parts.push(copy::viewed_count(footer.viewed, footer.of));
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// 12006 → "12,006".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, digit) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// The menu in order; `None` draws a separator.
-pub const MORE: &[Option<MoreItem>] = &[
+const MORE: &[Option<MoreItem>] = &[
     Some(MoreItem::Files),
     Some(MoreItem::Threads),
     None,
     Some(MoreItem::FindFile),
     Some(MoreItem::FindInChanges),
     None,
-    Some(MoreItem::PreviousChange),
-    Some(MoreItem::NextChange),
     Some(MoreItem::PreviousFile),
     Some(MoreItem::NextFile),
+    Some(MoreItem::PreviousChange),
+    Some(MoreItem::NextChange),
     Some(MoreItem::PreviousThread),
     Some(MoreItem::NextThread),
     None,
+    // Comments (this visit): one checked.
+    Some(MoreItem::ExpandComments),
+    Some(MoreItem::CollapseComments),
+    Some(MoreItem::HideComments),
+    None,
     Some(MoreItem::CollapseLoaded),
     Some(MoreItem::ExpandLoaded),
-    None,
-    Some(MoreItem::Reload),
-    Some(MoreItem::OpenInBrowser),
     None,
     Some(MoreItem::Shortcuts),
 ];
@@ -68,10 +139,25 @@ impl MoreItem {
             Self::NextThread => "Next thread",
             Self::CollapseLoaded => "Collapse loaded files",
             Self::ExpandLoaded => "Expand loaded files",
+            Self::ExpandComments => "Expand all comments",
+            Self::CollapseComments => "Collapse all comments",
+            Self::HideComments => "Hide all comments",
             Self::Reload => "Reload changes",
             Self::OpenInBrowser => "Open in browser",
             Self::Shortcuts => "Keyboard shortcuts",
         }
+    }
+}
+
+/// The footer's steps for the list beside the code: changes and files with
+/// Files, threads with Threads (1162). Folding loaded files lives in More.
+pub fn footer_items(threads: bool, narrow: bool) -> &'static [MoreItem] {
+    use MoreItem::*;
+    match (threads, narrow) {
+        (false, false) => &[PreviousFile, NextFile, PreviousChange, NextChange],
+        (true, false) => &[PreviousFile, NextFile, PreviousThread, NextThread],
+        (false, true) => &[PreviousChange, NextChange],
+        (true, true) => &[PreviousThread, NextThread],
     }
 }
 
@@ -99,6 +185,7 @@ pub struct Bounds {
     pub ready: bool,
     pub files: (bool, bool),
     pub threads: (bool, bool),
+    pub comments: Comments,
 }
 
 /// Whether an entry would do something now. A direction at its bound is
@@ -117,7 +204,10 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         | MoreItem::PreviousChange
         | MoreItem::NextChange
         | MoreItem::CollapseLoaded
-        | MoreItem::ExpandLoaded => bounds.ready,
+        | MoreItem::ExpandLoaded
+        | MoreItem::ExpandComments
+        | MoreItem::CollapseComments
+        | MoreItem::HideComments => bounds.ready,
         MoreItem::PreviousFile => bounds.ready && bounds.files.0,
         MoreItem::NextFile => bounds.ready && bounds.files.1,
         MoreItem::PreviousThread => bounds.threads.0,
@@ -143,6 +233,7 @@ impl ReaderView {
             ready,
             files,
             threads: (thread(false), thread(true)),
+            comments: self.review.folds.mode,
         }
     }
 
@@ -172,6 +263,9 @@ impl ReaderView {
             MoreItem::CollapseLoaded | MoreItem::ExpandLoaded => {
                 self.fold_loaded(item == MoreItem::CollapseLoaded, cx)
             }
+            MoreItem::ExpandComments => self.set_comments(super::Comments::Expanded, cx),
+            MoreItem::CollapseComments => self.set_comments(super::Comments::Collapsed, cx),
+            MoreItem::HideComments => self.set_comments(super::Comments::Hidden, cx),
             MoreItem::Reload => self.reload(window, cx),
             MoreItem::OpenInBrowser => {
                 crate::open::open_web_url(cx, &self.target.url);
@@ -186,13 +280,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_footer_steps_through_what_the_list_beside_it_lists() {
+        use MoreItem::*;
+        assert_eq!(
+            footer_items(false, false),
+            [PreviousFile, NextFile, PreviousChange, NextChange]
+        );
+        assert_eq!(
+            footer_items(true, false),
+            [PreviousFile, NextFile, PreviousThread, NextThread]
+        );
+        // Narrow: only the labelled pair of the list beside the code.
+        assert_eq!(footer_items(false, true), [PreviousChange, NextChange]);
+        assert_eq!(footer_items(true, true), [PreviousThread, NextThread]);
+    }
+
+    #[test]
     fn a_direction_is_disabled_at_its_bound() {
         let middle = Bounds {
             ready: true,
             files: (true, true),
             threads: (true, true),
+            comments: Comments::Expanded,
         };
-        assert!(MORE.iter().flatten().all(|&item| enabled(item, middle)));
+        assert!(more_entries(true)
+            .iter()
+            .flatten()
+            .all(|&item| enabled(item, middle)));
         let first = Bounds {
             files: (false, true),
             threads: (false, true),
@@ -215,8 +329,9 @@ mod tests {
             ready: false,
             files: (false, false),
             threads: (false, false),
+            comments: Comments::Expanded,
         };
-        let offered: Vec<&str> = MORE
+        let offered: Vec<&str> = more_entries(true)
             .iter()
             .flatten()
             .filter(|&&item| enabled(item, loading))
@@ -236,32 +351,82 @@ mod tests {
 
     #[test]
     fn more_lists_the_spec_entries_once_in_order() {
-        let labels: Vec<&str> = MORE.iter().flatten().map(|item| item.label()).collect();
+        let labels = |narrow| -> Vec<&str> {
+            more_entries(narrow)
+                .iter()
+                .flatten()
+                .map(|item| item.label())
+                .collect()
+        };
+        // Design 1169 #6: Find, Navigate, Comments, file folds, Shortcuts.
+        let wide = [
+            "Files",
+            "Threads",
+            "Find file by path",
+            "Find in loaded changes",
+            "Previous file",
+            "Next file",
+            "Previous change",
+            "Next change",
+            "Previous thread",
+            "Next thread",
+            "Expand all comments",
+            "Collapse all comments",
+            "Hide all comments",
+            "Collapse loaded files",
+            "Expand loaded files",
+            "Keyboard shortcuts",
+        ];
+        assert_eq!(labels(false), wide);
+        // Narrow: Reload and Open in browser move in before Shortcuts.
+        let mut narrow = wide[..wide.len() - 1].to_vec();
+        narrow.extend(["Reload changes", "Open in browser", "Keyboard shortcuts"]);
+        assert_eq!(labels(true), narrow);
+        for list in [more_entries(false), more_entries(true)] {
+            // No separator at either end or twice in a row.
+            assert!(list.first().unwrap().is_some() && list.last().unwrap().is_some());
+            assert!(list
+                .windows(2)
+                .all(|pair| pair[0].is_some() || pair[1].is_some()));
+        }
+    }
+
+    #[test]
+    fn the_active_comments_mode_is_checked() {
+        let bounds = Bounds {
+            ready: true,
+            files: (true, true),
+            threads: (true, true),
+            comments: Comments::Collapsed,
+        };
+        assert!(checked(MoreItem::CollapseComments, bounds));
+        assert!(!checked(MoreItem::ExpandComments, bounds));
+        assert!(!checked(MoreItem::NextFile, bounds));
+    }
+
+    #[test]
+    fn the_footer_says_coverage_and_viewed_and_drops_lines_when_narrow() {
+        let full = Footer {
+            shown: 91,
+            of: 93,
+            lines: 12_006,
+            listed: 93,
+            viewed: 2,
+        };
         assert_eq!(
-            labels,
-            [
-                "Files",
-                "Threads",
-                "Find file by path",
-                "Find in loaded changes",
-                "Previous change",
-                "Next change",
-                "Previous file",
-                "Next file",
-                "Previous thread",
-                "Next thread",
-                "Collapse loaded files",
-                "Expand loaded files",
-                "Reload changes",
-                "Open in browser",
-                "Keyboard shortcuts",
-            ]
+            footer_text(full, false),
+            "91 of 93 files shown \u{b7} 12,006 lines \u{b7} 2 of 93 viewed"
         );
-        // No separator at either end or twice in a row.
-        assert!(MORE.first().unwrap().is_some() && MORE.last().unwrap().is_some());
-        assert!(MORE
-            .windows(2)
-            .all(|pair| pair[0].is_some() || pair[1].is_some()));
+        assert_eq!(
+            footer_text(full, true),
+            "91 of 93 files shown \u{b7} 2 of 93 viewed"
+        );
+        // While the list is still coming: counted among the files listed.
+        let partial = Footer { listed: 40, ..full };
+        assert_eq!(
+            footer_text(partial, true),
+            "91 of 93 files shown \u{b7} 40 files loaded so far. \u{b7} 2 viewed among 40 listed"
+        );
     }
 
     #[test]

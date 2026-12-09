@@ -26,6 +26,7 @@ use prmarmot_core::reader::copy;
 use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::review::{
     self, Comment, FileShown, Placement, ReviewIndex, Thread, Turn, MAX_COMMENTS_PER_THREAD,
+    MAX_THREADS_PER_READER,
 };
 
 /// The first page's state: the Threads list shows it, never the code.
@@ -78,6 +79,83 @@ pub struct Review {
     /// Replies requests waiting for the one in flight (N17); each held thread
     /// at most once, so bounded by the threads held.
     pub waiting: VecDeque<String>,
+    /// Comments expanded, collapsed or hidden, and cards folded by hand.
+    pub folds: CardFolds,
+}
+
+/// How cards on the code are drawn for this visit (Oliver, 2026-12-09;
+/// design 1169 #4): as today, one line each, or not at all (the header
+/// still counts them, the Threads list lists them, and choosing one or
+/// stepping to it shows that one).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Comments {
+    #[default]
+    Expanded,
+    Collapsed,
+    Hidden,
+}
+
+/// The comments mode, each card the reader collapsed, expanded or hid by
+/// hand since (bounded by the threads held), and the one thread chosen or
+/// stepped to, which shows even when hidden.
+#[derive(Debug, Clone, Default)]
+pub struct CardFolds {
+    pub mode: Comments,
+    by_hand: HashMap<String, Comments>,
+    revealed: Option<String>,
+}
+
+impl CardFolds {
+    fn state(&self, id: &str) -> Comments {
+        self.by_hand.get(id).copied().unwrap_or(self.mode)
+    }
+
+    /// A card shows one line, not its conversation.
+    pub fn folded(&self, id: &str) -> bool {
+        self.state(id) == Comments::Collapsed
+    }
+
+    /// A card is on the code: unless hidden, all at once or by hand; the
+    /// thread chosen or stepped to shows anyway.
+    pub fn shown(&self, id: &str) -> bool {
+        self.state(id) != Comments::Hidden || self.revealed.as_deref() == Some(id)
+    }
+
+    fn set(&mut self, id: &str, state: Comments) {
+        if self.by_hand.len() < MAX_THREADS_PER_READER || self.by_hand.contains_key(id) {
+            self.by_hand.insert(id.to_owned(), state);
+        }
+    }
+
+    /// Collapse thread / Expand thread on one card.
+    pub fn toggle(&mut self, id: &str) {
+        let next = if self.folded(id) {
+            Comments::Expanded
+        } else {
+            Comments::Collapsed
+        };
+        self.set(id, next);
+    }
+
+    /// Hide thread on one card: off the code until chosen again.
+    pub fn hide(&mut self, id: &str) {
+        self.set(id, Comments::Hidden);
+        if self.revealed.as_deref() == Some(id) {
+            self.revealed = None;
+        }
+    }
+
+    /// The thread chosen in the list or stepped to shows, whatever the mode.
+    pub fn reveal(&mut self, id: &str) {
+        self.revealed = Some(id.to_owned());
+    }
+
+    /// All at once: the hand-made exceptions go.
+    pub fn set_mode(&mut self, mode: Comments) {
+        self.mode = mode;
+        self.by_hand.clear();
+        self.revealed = None;
+    }
 }
 
 /// A comment body as cards draw it: inert blocks, and the first line for a
@@ -145,6 +223,7 @@ impl Default for Review {
             current: None,
             bodies: HashMap::new(),
             waiting: VecDeque::new(),
+            folds: CardFolds::default(),
         }
     }
 }
@@ -506,6 +585,10 @@ pub struct Card {
     pub current: bool,
     /// The open/close control's label, when the card has anything to open.
     pub toggle: Option<&'static str>,
+    /// One line only: state, author, first words, reply count (Oliver).
+    pub folded: bool,
+    /// Replies, as GitHub counts them when it said.
+    pub reply_count: usize,
 }
 
 impl Card {
@@ -541,8 +624,9 @@ impl Card {
             match (thread.resolved, has_replies, expanded) {
                 (false, true, false) => "Show replies",
                 (false, true, true) => "Hide replies",
-                (_, _, false) => "Show thread",
-                (_, _, true) => "Hide thread",
+                // "Hide thread" now takes a card off the code (1169 #4).
+                (_, _, false) => "Show conversation",
+                (_, _, true) => "Hide conversation",
             },
         );
         Card {
@@ -571,6 +655,11 @@ impl Card {
             permalink: root.and_then(|c| c.permalink.clone()),
             current: review.current.as_deref() == Some(thread.id.as_str()),
             toggle,
+            folded: review.folds.folded(&thread.id),
+            reply_count: thread
+                .total_comments
+                .map(|n| n.saturating_sub(1))
+                .unwrap_or(thread.replies.len()),
         }
     }
 }
@@ -616,10 +705,13 @@ impl super::ReaderView {
     /// A new comparison or Try again: the list starts over.
     pub(super) fn restart_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let keep = (self.review.include_resolved, self.review.current.take());
+        // The comments choice is the visit's: a reload keeps it.
+        let folds = std::mem::take(&mut self.review.folds);
         self.review = Review {
             include_resolved: keep.0,
             current: keep.1,
             prior_cutoff: self.review.prior_cutoff,
+            folds,
             ..Review::default()
         };
         self._replies = None;
@@ -761,6 +853,9 @@ impl super::ReaderView {
         cx: &mut Context<Self>,
     ) {
         self.review.current = Some(id.to_owned());
+        // Chosen or stepped to: shown even when comments are hidden, and in
+        // a folded (viewed) file, which opens without losing its mark.
+        self.review.folds.reveal(id);
         let path = self.review.thread(id).map(|t| t.path.clone());
         let under_header = path
             .as_deref()
@@ -782,10 +877,14 @@ impl super::ReaderView {
         };
         match (placement, path) {
             (Placement::Line { side, line }, Some(path)) => {
+                let file = SharedString::from(path.clone());
                 let position = DiffLinePosition::new(path, diff_side(side), line as usize);
-                ready
-                    .state
-                    .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                ready.state.update(cx, |state, cx| {
+                    if state.is_file_collapsed(&file) {
+                        state.set_file_collapsed(&file, false, cx);
+                    }
+                    state.scroll_to_line(position, cx)
+                });
                 // Our own scroll: not a move away from the thread (P10).
                 super::own_scroll(ready);
                 ready.state.focus_handle(cx).focus(window, cx);
@@ -874,7 +973,7 @@ impl super::ReaderView {
         let mut annotations = Vec::new();
         let mut cards = HashMap::new();
         for thread in self.review.index.threads() {
-            if !self.review.shows(thread) {
+            if !self.review.shows(thread) || !self.review.folds.shown(&thread.id) {
                 continue;
             }
             let placement = self.placement_of(thread, cx);
@@ -1156,6 +1255,94 @@ pub(super) fn render_card(
         heading.push(activity.to_owned());
     }
     let id = card.id.clone();
+    let fold_view = view.clone();
+    let fold_id = id.clone();
+    let fold = Button::new(SharedString::from(format!("thread-fold-{id}")))
+        .xsmall()
+        .ghost()
+        .icon(if card.folded {
+            gpui_component::IconName::ChevronRight
+        } else {
+            gpui_component::IconName::ChevronDown
+        })
+        .label(if card.folded {
+            copy::EXPAND_THREAD
+        } else {
+            copy::COLLAPSE_THREAD
+        })
+        .on_click(move |_, _, cx| {
+            let _ = fold_view.update(cx, |this, cx| this.toggle_card(&fold_id, cx));
+        });
+    let hide_view = view.clone();
+    let hide_id = id.clone();
+    let hide = Button::new(SharedString::from(format!("thread-hide-{id}")))
+        .xsmall()
+        .ghost()
+        .label(copy::HIDE_THREAD)
+        .on_click(move |_, window, cx| {
+            let _ = hide_view.update(cx, |this, cx| this.hide_card(&hide_id, window, cx));
+        });
+    if card.folded {
+        // One line: state, author, the first words, how many replies.
+        let mut name = copy::thread_name(
+            status,
+            card.turn.map(|t| t.text()),
+            &card.location,
+            &card.author,
+        );
+        name.push_str(". ");
+        name.push_str(copy::COLLAPSED);
+        return h_flex()
+            .id(SharedString::from(format!("thread-card-{id}")))
+            .role(gpui::Role::Group)
+            .aria_label(name)
+            .aria_expanded(false)
+            .my_0p5()
+            .mx_2()
+            .px_2()
+            .py_0p5()
+            .gap_2()
+            .max_w(px(760.))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(if card.current {
+                theme.ring
+            } else {
+                theme.border
+            })
+            .bg(theme.secondary)
+            .text_xs()
+            .child(fold)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(heading.join(" \u{b7} ")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(card.author.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.foreground)
+                    .child(card.body.first.clone()),
+            )
+            .when(card.reply_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_color(muted)
+                        .child(copy::reply_count(card.reply_count)),
+                )
+            })
+            .into_any_element();
+    }
     let toggle_view = view.clone();
     let toggle = card.toggle.map(|label| {
         let id = id.clone();
@@ -1343,10 +1530,12 @@ pub(super) fn render_card(
         .child(
             h_flex()
                 .gap_1()
+                .child(fold)
                 .children(toggle)
                 .children(more)
                 .children(links)
-                .children(browser),
+                .children(browser)
+                .child(hide),
         )
         .into_any_element()
 }
@@ -1355,6 +1544,33 @@ pub(super) fn render_card(
 mod tests {
     use super::*;
     use prmarmot_core::github::GhError;
+
+    #[test]
+    fn comments_fold_one_by_one_or_all_at_once_and_hide_but_for_the_chosen() {
+        let mut folds = CardFolds::default();
+        assert!(!folds.folded("a") && folds.shown("a"));
+        folds.toggle("a");
+        assert!(folds.folded("a") && !folds.folded("b"));
+        folds.set_mode(Comments::Collapsed);
+        assert!(folds.folded("a") && folds.folded("b"));
+        folds.toggle("b");
+        assert!(!folds.folded("b"), "one expanded by hand");
+        folds.set_mode(Comments::Expanded);
+        assert!(!folds.folded("a") && !folds.folded("b"), "all at once wins");
+        // Hide thread on one card; choosing it shows it again.
+        folds.hide("a");
+        assert!(!folds.shown("a") && folds.shown("b"));
+        folds.reveal("a");
+        assert!(folds.shown("a"));
+        folds.hide("a");
+        assert!(!folds.shown("a"), "hiding the chosen card hides it");
+        folds.set_mode(Comments::Hidden);
+        assert!(!folds.shown("a") && !folds.shown("b"));
+        folds.reveal("b");
+        assert!(folds.shown("b") && !folds.shown("a"));
+        folds.set_mode(Comments::Expanded);
+        assert!(folds.shown("a"), "all at once forgets the hidden card");
+    }
 
     #[test]
     fn the_threads_list_names_each_file_once() {
@@ -1418,18 +1634,18 @@ mod tests {
         // One line, nothing hidden: no toggle.
         let short = thread("t1", "a.rs", 3, false);
         assert_eq!(card(&short, false), None);
-        // Several paragraphs: Show thread, then Hide thread.
+        // Several paragraphs: Show conversation, then Hide conversation.
         let mut long = thread("t2", "a.rs", 3, false);
         long.root.as_mut().unwrap().body = "Two things.\n\nFirst, the timeout.".into();
-        assert_eq!(card(&long, false), Some("Show thread"));
-        assert_eq!(card(&long, true), Some("Hide thread"));
+        assert_eq!(card(&long, false), Some("Show conversation"));
+        assert_eq!(card(&long, true), Some("Hide conversation"));
         // A cut comment or a suggestion has more than its first line too.
         let mut cut = thread("t3", "a.rs", 3, false);
         cut.root.as_mut().unwrap().body_truncated = true;
-        assert_eq!(card(&cut, false), Some("Show thread"));
+        assert_eq!(card(&cut, false), Some("Show conversation"));
         let mut suggestion = thread("t4", "a.rs", 3, false);
         suggestion.root.as_mut().unwrap().body = "```suggestion\nlet x = 1;\n```".into();
-        assert_eq!(card(&suggestion, false), Some("Show thread"));
+        assert_eq!(card(&suggestion, false), Some("Show conversation"));
         // With replies the toggle names them.
         let mut replied = thread("t5", "a.rs", 3, false);
         replied.total_comments = Some(3);

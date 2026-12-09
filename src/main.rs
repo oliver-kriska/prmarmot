@@ -135,8 +135,9 @@ pub(crate) fn set_app_menus(
     mode: Mode,
     all_repos: bool,
     first_view: &'static str,
-    // While a reader is open: whether it lists resolved threads.
-    reading: Option<bool>,
+    // While a reader is open: whether it lists resolved threads, and how
+    // its comments are drawn.
+    reading: Option<(bool, reader::Comments)>,
     recent: &[String],
     // Whether this provider has a reader at all.
     reads_changes: bool,
@@ -188,7 +189,16 @@ pub(crate) fn set_app_menus(
                 ),
                 MenuItem::separator(),
                 MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
-                    .checked(reading == Some(true))
+                    .checked(reading.is_some_and(|r| r.0))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Expand All Comments", app::ExpandAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Expanded))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Collapse All Comments", app::CollapseAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Collapsed))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Hide All Comments", app::HideAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Hidden))
                     .disabled(reading.is_none()),
                 MenuItem::action("Read Changes", app::ReadChanges)
                     .disabled(reading.is_some() || !reads_changes),
