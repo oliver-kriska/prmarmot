@@ -184,6 +184,7 @@ impl From<AppConfig> for FileConfig {
             reader_syntax: None,
             reader_resolved: None,
             reader_comments: None,
+            reader_colors: None,
             colors: None,
             skin: None,
             auth: config.auth.map(|auth| AuthSection {
