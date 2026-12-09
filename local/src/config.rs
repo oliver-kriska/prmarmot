@@ -505,12 +505,9 @@ impl ReaderColors {
         let key = key.trim();
         if let Some((prefix, stem)) = key.split_once(':') {
             let stem = stem.trim();
-            // A bare file stem: never a path, a hidden file or empty.
-            let plain = !stem.is_empty()
-                && stem.chars().count() <= crate::diff_schemes::MAX_NAME_CHARS
-                && !stem.starts_with('.')
-                && !stem.contains(['/', '\\'])
-                && !stem.chars().any(char::is_control);
+            // A bare file stem: never a path, a hidden file or empty; the
+            // same rule the folder's listing applies.
+            let plain = crate::diff_schemes::stem_problem(stem).is_none();
             return (prefix.eq_ignore_ascii_case("user") && plain)
                 .then(|| Self::User(stem.to_owned()));
         }

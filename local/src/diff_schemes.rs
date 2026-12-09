@@ -226,6 +226,27 @@ pub const MAX_PALETTE_ENTRIES: usize = 64;
 /// A scheme's name, a palette name or a `user:` file name, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
+/// Why a file stem can't be a `user:` choice, or `None` when it can. One
+/// rule for the folder's listing and the config (review 0c5ed7a M2): a
+/// stem the config would refuse is never offered, so a choice that saves
+/// always reads back after a restart.
+pub fn stem_problem(stem: &str) -> Option<String> {
+    let why = if stem.is_empty() {
+        "the name is empty".to_owned()
+    } else if stem.starts_with('.') {
+        "the name is hidden".to_owned()
+    } else if stem != stem.trim() {
+        "the name starts or ends with a space".to_owned()
+    } else if stem.chars().count() > MAX_NAME_CHARS {
+        format!("the name is longer than {MAX_NAME_CHARS} characters")
+    } else if stem.contains(['/', '\\']) || stem.chars().any(char::is_control) {
+        "the name has a slash or a control character".to_owned()
+    } else {
+        return None;
+    };
+    Some(why)
+}
+
 /// The folder user schemes live in: `themes/diffs` beside `config.toml`.
 pub fn schemes_dir() -> PathBuf {
     crate::themes::themes_dir().join("diffs")
@@ -362,6 +383,12 @@ pub fn list_schemes_in(dir: &Path) -> SchemeListing {
             path.extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         })
+        // Hidden files (a dot first, macOS `._x.json` copies) are skipped.
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
         .collect();
     files.sort();
     if files.len() > MAX_SCHEME_FILES {
@@ -381,6 +408,12 @@ pub fn list_schemes_in(dir: &Path) -> SchemeListing {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if let Some(why) = stem_problem(&stem) {
+            listing
+                .problems
+                .push(format!("ignoring diff colours {file}: {why}"));
+            continue;
+        }
         match read_scheme(&path).and_then(|text| parse_scheme(&stem, &file, &text)) {
             Ok((scheme, problems)) => {
                 listing.problems.extend(problems);
@@ -901,6 +934,60 @@ mod tests {
             list_schemes_in(&dir.join("missing")),
             SchemeListing::default()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review 0c5ed7a M2: one rule for the folder and the config. Every
+    /// file the folder lists can be saved as `user:<stem>` and read back;
+    /// a name the config would refuse is named, a hidden file skipped.
+    #[test]
+    fn every_listed_file_is_one_the_config_reads_back() {
+        let dir = std::env::temp_dir().join(format!("prmarmot-stems-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = "s".repeat(MAX_NAME_CHARS + 1);
+        for (stem, name) in [
+            ("sea-glass", "Sea glass"),
+            (".mine", "Mine"),
+            ("._sea-glass", "Apple double"),
+            ("Sea ", "Trailing"),
+            (" Sea", "Leading"),
+            (long.as_str(), "Long"),
+            ("a\\b", "Backslash"),
+            ("tab\tbed", "Tab"),
+        ] {
+            std::fs::write(
+                dir.join(format!("{stem}.json")),
+                format!(r#"{{"name": "{name}", "light": {{}}}}"#),
+            )
+            .unwrap();
+        }
+        let listing = list_schemes_in(&dir);
+        let stems: Vec<&str> = listing.schemes.iter().map(|s| s.stem.as_str()).collect();
+        assert_eq!(stems, ["sea-glass"], "{:?}", listing.problems);
+        for stem in &stems {
+            let file: crate::config::FileConfig =
+                toml::from_str(&format!("reader_colors = \"user:{stem}\"")).unwrap();
+            assert_eq!(
+                crate::config::reader_colors(&file),
+                crate::config::ReaderColors::User((*stem).to_owned())
+            );
+        }
+        let said = listing.problems.join("\n");
+        assert!(
+            !said.contains("._sea-glass") && !said.contains(".mine"),
+            "{said}"
+        );
+        for file in [
+            "Sea .json",
+            " Sea.json",
+            "a\\b.json",
+            "tab\tbed.json",
+            &format!("{long}.json"),
+        ] {
+            assert!(said.contains(file), "{file:?} not named in\n{said}");
+        }
+        assert_eq!(listing.problems.len(), 5, "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
