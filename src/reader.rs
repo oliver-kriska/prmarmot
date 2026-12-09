@@ -162,6 +162,9 @@ struct Ready {
     current: Option<usize>,
     /// Where the code rests and whether the reader moved it (N6, P10, Q3).
     motion: places::Motion<(SharedString, usize)>,
+    /// The line last seen at the top and its anchor: what a fold's reflow
+    /// leaves behind is held from here (hub 1209 #2).
+    last_top: Option<((SharedString, usize), prmarmot_core::reader::place::Anchor)>,
     _events: Subscription,
     _observe: Subscription,
 }
@@ -766,6 +769,7 @@ impl ReaderView {
             paged,
             current: None,
             motion: places::Motion::default(),
+            last_top: None,
             _events: events,
             _observe: observe,
         }
@@ -1004,7 +1008,7 @@ impl ReaderView {
         cx: &App,
     ) -> Option<prmarmot_core::reader::place::Place> {
         let (code, thread) = if self.visit.moved {
-            (self.top_anchor(ready, cx)?, self.visit.thread.as_deref())
+            self.visit.moved_place(self.top_anchor(ready, cx))?
         } else {
             let thread_file = self
                 .visit
@@ -1228,20 +1232,30 @@ impl ReaderView {
         // A top line other than where our own last scroll or rebuild left
         // it is the reader moving, by any input: wheel, keys, scrollbar
         // (P3). It replaces a thread target and is saved once it settles.
-        let left = match &mut self.body {
+        let (left, reflowed) = match &mut self.body {
             Body::Ready(ready) => {
                 let state = ready.state.read(cx);
-                ready.motion.folds(fold_fingerprint(&ready.files, state));
-                state
+                let reflowed = ready.motion.folds(fold_fingerprint(&ready.files, state));
+                let left = state
                     .top_visible_line(DiffSide::Modified)
                     .or_else(|| state.top_visible_line(DiffSide::Original))
-                    .is_some_and(|top| ready.motion.at((top.path().clone(), top.line())))
+                    .is_some_and(|top| ready.motion.at((top.path().clone(), top.line())));
+                (left, reflowed)
             }
-            _ => false,
+            _ => (false, false),
         };
+        // A fold by any path (the kit's chevron, Viewed, a late seed,
+        // Collapse all) keeps the line reached before it (hub 1209 #2).
+        if reflowed {
+            if let Body::Ready(ready) = &self.body {
+                let before = ready.last_top.as_ref().map(|(_, anchor)| anchor.clone());
+                self.visit.reflowed(before);
+            }
+        }
         if left {
             self.moved_to_code(cx);
         }
+        self.note_top(cx);
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -1268,6 +1282,32 @@ impl ReaderView {
             ready.current = Some(at);
             self.reveal_in_rail(at);
             cx.notify();
+        }
+    }
+
+    /// Remember the line at the top, and its anchor when it changed.
+    fn note_top(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.read(cx);
+        let Some(top) = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original))
+        else {
+            return;
+        };
+        let key = (top.path().clone(), top.line());
+        if ready
+            .last_top
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == key)
+        {
+            return;
+        }
+        let anchor = self.top_anchor(ready, cx);
+        if let (Body::Ready(ready), Some(anchor)) = (&mut self.body, anchor) {
+            ready.last_top = Some((key, anchor));
         }
     }
 
@@ -1849,11 +1889,18 @@ impl ReaderView {
 
     /// Collapse or expand every loaded file at once (R21). Files that show
     /// only their header stay folded; nothing is fetched.
+    /// Collapse or Expand all loaded files: a fold, not a move. Where
+    /// reading stopped stays as it was (hub 1209 #2).
     fn fold_loaded(&mut self, collapse: bool, cx: &mut Context<Self>) {
-        self.moved_to_code(cx);
+        let before = match &self.body {
+            Body::Ready(ready) => self.top_anchor(ready, cx),
+            _ => return,
+        };
+        places::bulk_fold(&mut self.visit, before);
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
+        ready.motion.own_scroll();
         let paths: Vec<SharedString> = ready
             .files
             .iter()

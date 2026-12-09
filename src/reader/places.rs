@@ -274,11 +274,14 @@ impl<T: PartialEq> Motion<T> {
     /// the top line it moves is a new rest, whoever asked for the fold (the
     /// kit's header chevron, a late Viewed seed), so a fold is never a move
     /// (S1, hub 1200).
-    pub fn folds(&mut self, folds: u64) {
-        if self.folds.is_some_and(|before| before != folds) {
+    /// Whether the folds changed since the last look.
+    pub fn folds(&mut self, folds: u64) -> bool {
+        let changed = self.folds.is_some_and(|before| before != folds);
+        if changed {
             self.own_scroll();
         }
         self.folds = Some(folds);
+        changed
     }
 
     /// A code key or a wheel packet from the reader.
@@ -492,6 +495,9 @@ pub struct Visit {
     /// The file whose Viewed mark was toggled last, saved as its header
     /// when nothing else names a place.
     pub header: Option<String>,
+    /// The line deliberately reached before a fold reflowed the code: the
+    /// place's line until the next deliberate move (hub 1209 #2).
+    pub held: Option<Anchor>,
 }
 
 impl Visit {
@@ -500,6 +506,23 @@ impl Visit {
         self.moved = true;
         self.qualified = true;
         self.thread = None;
+        self.held = None;
+    }
+
+    /// A fold (one file's, or Collapse/Expand all) reflowed the code: what
+    /// is visible changed, not where reading stopped. The line reached
+    /// before it, `before`, stays the place's line; nothing else changes
+    /// (hub 1209 #2). Before any deliberate move there is nothing to hold.
+    pub fn reflowed(&mut self, before: Option<Anchor>) {
+        if self.moved && self.held.is_none() {
+            self.held = before;
+        }
+    }
+
+    /// The line and thread a moved visit saves: the line held across a
+    /// fold, else the line now at the top.
+    pub fn moved_place(&self, top: Option<Anchor>) -> Option<(Anchor, Option<&str>)> {
+        Some((self.held.clone().or(top)?, self.thread.as_deref()))
     }
 
     pub fn open_thread(&mut self, id: &str, how: ThreadOpen, lands_in_code: bool) {
@@ -512,6 +535,7 @@ impl Visit {
                 self.chose_thread = true;
                 self.qualified = true;
                 self.moved |= lands_in_code;
+                self.held = None;
             }
         }
     }
@@ -527,6 +551,12 @@ impl Visit {
     pub fn replaces_saved(&self) -> bool {
         self.moved || self.chose_thread
     }
+}
+
+/// Collapse or Expand all loaded files (More, View): a fold, not a move
+/// (hub 1209 #2). `before` is the line at the top before the reflow.
+pub fn bulk_fold(visit: &mut Visit, before: Option<Anchor>) {
+    visit.reflowed(before);
 }
 
 /// Load file on the file a resumed place points into, held on reopen,
@@ -676,6 +706,50 @@ mod tests {
         if motion.at(("src/c.rs", 3)) {
             visit.moved_in_code();
         }
+    }
+
+    /// Hub 1209 #2: a thread chosen, then every file collapsed, then Back
+    /// at once: Continue reopens that thread, with the line reached before
+    /// the reflow as its fallback, not the header that rose to the top.
+    #[test]
+    fn a_bulk_fold_keeps_the_chosen_thread_and_its_line() {
+        let reached = line_anchor("src/t.rs", Side::New, 12, None);
+        let risen = header_anchor("src/z.rs");
+        let mut visit = Visit::default();
+        visit.open_thread("PRRT_t", ThreadOpen::Chosen, true);
+        bulk_fold(&mut visit, Some(reached.clone()));
+        assert_eq!(visit.thread.as_deref(), Some("PRRT_t"));
+        assert!(visit.chose_thread);
+        assert_eq!(
+            visit.moved_place(Some(risen)),
+            Some((reached, Some("PRRT_t")))
+        );
+    }
+
+    /// Hub 1209 #2: an untouched open, a bulk fold and Back save nothing.
+    #[test]
+    fn an_untouched_open_folded_in_bulk_is_still_a_peek() {
+        let mut visit = Visit::default();
+        bulk_fold(&mut visit, Some(header_anchor("src/a.rs")));
+        assert!(!visit.qualified);
+        assert_eq!(visit_place(None, &visit, None, || unreachable!()), None);
+    }
+
+    /// Hub 1209 #2: a later deliberate move still sets the place, and a
+    /// single fold holds a line reached but not yet checkpointed (S1).
+    #[test]
+    fn a_held_line_gives_way_to_the_next_move_only() {
+        let reached = line_anchor("src/a.rs", Side::New, 40, None);
+        let later = line_anchor("src/b.rs", Side::New, 7, None);
+        let mut visit = Visit::default();
+        visit.moved_in_code();
+        // One file's fold, before any checkpoint.
+        visit.reflowed(Some(reached.clone()));
+        visit.reflowed(Some(header_anchor("src/c.rs")));
+        assert_eq!(visit.moved_place(None), Some((reached, None)));
+        bulk_fold(&mut visit, Some(header_anchor("src/d.rs")));
+        visit.moved_in_code();
+        assert_eq!(visit.moved_place(Some(later.clone())), Some((later, None)));
     }
 
     #[test]
