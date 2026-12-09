@@ -583,13 +583,19 @@ fn set_collapsed(
 /// removes the key so an untouched file stays as it was.
 pub fn persist_reader_layout(split: bool) {
     persist("reader_layout", move |doc| {
-        if split {
-            doc.insert("reader_layout", toml_edit::value("split"));
-        } else {
-            doc.remove("reader_layout");
-        }
+        set_reader_layout(doc, split);
         Ok(())
     });
+}
+
+/// Split is written as `reader_layout = "split"`; Unified, the default,
+/// removes the key (R6).
+fn set_reader_layout(doc: &mut toml_edit::DocumentMut, split: bool) {
+    if split {
+        doc.insert("reader_layout", toml_edit::value("split"));
+    } else {
+        doc.remove("reader_layout");
+    }
 }
 
 /// Persist the window size under `[window]`. It is written when the app
@@ -831,6 +837,20 @@ fn write_batch(path: &Path, batch: Vec<(String, ConfigEdit)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R6: the layout persists as the reader left it, and the rest of the
+    /// file stays as it was.
+    #[test]
+    fn the_reader_layout_is_written_and_unified_removes_it() {
+        let mut doc: toml_edit::DocumentMut =
+            "refresh_secs = 300 # five minutes\n".parse().unwrap();
+        set_reader_layout(&mut doc, true);
+        assert_eq!(doc["reader_layout"].as_str(), Some("split"));
+        let file: crate::config::FileConfig = toml::from_str(&doc.to_string()).unwrap();
+        assert!(crate::config::reader_split(&file));
+        set_reader_layout(&mut doc, false);
+        assert_eq!(doc.to_string(), "refresh_secs = 300 # five minutes\n");
+    }
     use crate::config::{normalized_pins, MAX_PINNED_REPOS};
 
     #[test]
