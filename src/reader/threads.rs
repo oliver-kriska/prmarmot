@@ -2031,6 +2031,68 @@ mod tests {
         assert_eq!(review.counts().get("x.rs"), Some(&(1, true)));
     }
 
+    /// R31: opening a card is not a new baseline. A thread new since the
+    /// previous Threads visit stays marked new while its card is opened and
+    /// shut; only the next deliberate visit moves the cutoff. (The reader
+    /// holds no handle on the board's attention state, so it cannot
+    /// acknowledge a board change either; only selecting a row does.)
+    #[test]
+    fn opening_a_card_keeps_its_new_badge_until_the_next_visit() {
+        use chrono::TimeZone;
+        let cutoff = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let mut fresh = thread("t1", "a.rs", 3, false);
+        fresh.root.as_mut().unwrap().created_at = Some(cutoff + chrono::Duration::hours(1));
+        let mut review = Review::default();
+        review.add_page(Ok(page(vec![fresh.clone()], None, "h")), true);
+        review.prior_cutoff = Some(cutoff);
+        let line = Placement::Line {
+            side: Side::New,
+            line: 3,
+        };
+        let badge = |review: &Review| Card::of(&fresh, review, line, None).activity;
+        let new = badge(&review);
+        assert!(new.is_some());
+        review.toggle(&fresh.id);
+        assert_eq!(badge(&review), new);
+        review.toggle(&fresh.id);
+        assert_eq!(badge(&review), new);
+        assert_eq!(review.prior_cutoff, Some(cutoff));
+    }
+
+    /// R28: a later page that sorts threads ahead of the current one keeps
+    /// the current thread by its ID, and stepping goes on from where that
+    /// thread now is, never from its old position.
+    #[test]
+    fn a_new_page_keeps_the_current_thread_by_id() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(
+                vec![thread("a", "a.rs", 3, false), thread("b", "b.rs", 5, false)],
+                Some("c1"),
+                "h",
+            )),
+            true,
+        );
+        review.current = Some("b".into());
+        let manifest = |path: &str| ["a.rs", "b.rs"].iter().position(|p| *p == path);
+        let place = |t: &Thread| Placement::Line {
+            side: Side::New,
+            line: t.line.unwrap(),
+        };
+        let before = items(&review, manifest, place);
+        assert_eq!(step(&before, review.current.as_deref(), false), Some(0));
+        review.add_page(
+            Ok(page(vec![thread("a0", "a.rs", 1, false)], None, "h")),
+            false,
+        );
+        let after = items(&review, manifest, place);
+        let ids: Vec<&str> = after.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["a0", "a", "b"]);
+        assert_eq!(review.current.as_deref(), Some("b"));
+        assert_eq!(step(&after, review.current.as_deref(), false), Some(1));
+        assert_eq!(step(&after, review.current.as_deref(), true), None);
+    }
+
     #[test]
     fn the_list_hides_resolved_until_asked_and_steps_without_wrapping() {
         let mut review = Review::default();

@@ -182,11 +182,7 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
         Block::Suggestion { text, complete } => {
             // Read-only replacement text: never an Apply, never the
             // clipboard on its own (R33).
-            let label = if text.is_empty() {
-                format!("{}: {}", copy::SUGGESTED_CHANGE, copy::REMOVE_THESE_LINES)
-            } else {
-                copy::SUGGESTED_CHANGE.to_owned()
-            };
+            let label = suggestion_label(text);
             v_flex()
                 .id(SharedString::from(format!("mds-{id}")))
                 .role(gpui::Role::Group)
@@ -310,6 +306,18 @@ fn paragraph(id: &str, inlines: &[Inline], base: Marks, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
+/// A suggested change's label (R33): it always says it is a suggestion,
+/// and one that only removes lines says so in words, since an empty
+/// replacement shows nothing else. Only the replacement is drawn; the
+/// original is the verified line the card sits on, never a copy.
+fn suggestion_label(text: &str) -> String {
+    if text.is_empty() {
+        format!("{}: {}", copy::SUGGESTED_CHANGE, copy::REMOVE_THESE_LINES)
+    } else {
+        copy::SUGGESTED_CHANGE.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +328,13 @@ mod tests {
             Some(Block::Paragraph(inlines)) => inlines,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// R33: a suggestion is labelled as one, and a removal says so.
+    #[test]
+    fn a_suggestion_is_labelled_and_a_removal_says_so_in_words() {
+        assert_eq!(suggestion_label("let x = 1;"), "Suggested change");
+        assert_eq!(suggestion_label(""), "Suggested change: Remove these lines");
     }
 
     #[test]
