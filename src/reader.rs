@@ -198,11 +198,6 @@ pub struct ReaderView {
     /// Syntax colouring (Settings, on by default); turning it off swaps in
     /// an empty highlighter, so nothing is parsed for it.
     syntax: bool,
-    /// A trial (hub 1165 B4): headers show the file name and the fewest
-    /// parent folders that tell it apart, the full path in the tooltip.
-    /// Off unless `PRMARMOT_READER_SHORT_HEADERS` is set; the full-path
-    /// header stays until Oliver chooses.
-    short_headers: bool,
     target: ReaderTarget,
     provider: Arc<dyn Provider>,
     body: Body,
@@ -322,7 +317,6 @@ impl ReaderView {
         });
         let mut this = Self {
             syntax: defaults.syntax,
-            short_headers: std::env::var_os("PRMARMOT_READER_SHORT_HEADERS").is_some(),
             target,
             provider,
             body: Body::Loading,
@@ -2435,15 +2429,16 @@ impl ReaderView {
         let viewed = Rc::new((self.viewed.clone(), self.viewed_changed.clone()));
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
-        let short = self.short_headers;
         Diff::new(&ready.state)
             .span_highlights(highlights.unwrap_or_default())
             .syntax_highlight(self.syntax)
             .soft_wrap(split)
             .sticky_header(true)
-            .render_header(move |file, _window, cx| {
+            .render_header(move |file, window, cx| {
+                let narrow = is_narrow(f32::from(window.viewport_size().width));
                 header(
-                    file, &entries, &index, &kept, paging, short, &counts, &viewed, &view, &url, cx,
+                    file, &entries, &index, &kept, paging, narrow, &counts, &viewed, &view, &url,
+                    cx,
                 )
             })
             .annotations(annotations)
@@ -2590,7 +2585,7 @@ fn header(
     index: &HashMap<SharedString, usize>,
     kept: &[bool],
     paging: bool,
-    short: bool,
+    narrow: bool,
     counts: &HashMap<String, (usize, bool)>,
     viewed: &(HashSet<String>, HashSet<String>),
     view: &WeakEntity<ReaderView>,
@@ -2650,7 +2645,12 @@ fn header(
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(if short {
+                // Hub 1198 #4: the short header by default. The name and its
+                // distinguishing parent stay together and shrink last (the
+                // full path on hover and as the accessible name); a rule
+                // sets the status apart, and narrow drops the kind, which the
+                // counts already say.
+                .child({
                     let listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
                     let parent = files::distinguishing_parent(&entry.path, &listed).to_owned();
                     let full: SharedString = entry.path.clone().into();
@@ -2664,21 +2664,26 @@ fn header(
                         })
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme.mono_font_family.clone())
                                 .child(files::short_name(&entry.path).to_owned()),
                         )
-                        .child(quiet(parent).min_w_0().truncate())
-                        .into_any_element()
-                } else {
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme.mono_font_family.clone())
-                        .child(entry.path.clone())
-                        .into_any_element()
+                        .when(!parent.is_empty(), |row| {
+                            row.child(quiet(parent).min_w_0().truncate())
+                        })
                 })
-                .child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
+                .child(
+                    div()
+                        .flex_none()
+                        .mx_1()
+                        .w(px(1.))
+                        .h(px(12.))
+                        .bg(theme.border),
+                )
+                .when(!narrow, |row| {
+                    row.child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
+                })
                 .child(quiet(files::counts_text(entry.additions, entry.deletions)).flex_none())
                 // Known unresolved threads; nothing while unknown (R29).
                 .children(
