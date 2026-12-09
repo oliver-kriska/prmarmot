@@ -259,6 +259,10 @@ enum Act {
     Select(&'static str, usize, usize),
     /// Hide these threads by hand, as each card's Hide does.
     Hide(&'static [&'static str]),
+    /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
+    /// chevron still draws, so it keeps focus), then Hide all (the card
+    /// goes, so the code takes focus). Asserts both.
+    CollapseThenHide(&'static str),
 }
 
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
@@ -345,6 +349,43 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
             })
             .expect("find");
+        }
+        Act::CollapseThenHide(id) => {
+            let step = |cx: &mut HeadlessAppContext, what: &str| {
+                for _ in 0..3 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+                let at = cx
+                    .update_window(any, |_, window, cx| view.read(cx).shots_focus(window, cx))
+                    .expect("focus");
+                println!("shots: after {what}, focus on {at}");
+                at
+            };
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_focus_card(id, window, cx));
+            })
+            .expect("focus card");
+            assert_eq!(step(&mut cx, "focusing the chevron"), "chevron");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.set_comments(crate::reader::Comments::Collapsed, window, cx)
+                });
+            })
+            .expect("collapse");
+            assert_eq!(step(&mut cx, "Collapse all"), "chevron");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.set_comments(crate::reader::Comments::Hidden, window, cx)
+                });
+            })
+            .expect("hide all");
+            assert_eq!(step(&mut cx, "Hide all"), "code");
         }
         Act::Hide(ids) => {
             cx.update_window(any, |_, window, cx| {
@@ -488,6 +529,29 @@ fn review_scheme() {
         };
         assert!(reader(scene, &fixture).exists());
     }
+}
+
+/// Review b8ef629 #8: Collapse all leaves focus on a chevron that still
+/// draws; Hide all hands it to the code.
+#[test]
+fn comments_all_at_once_keep_focus_on_what_still_draws() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::CollapseThenHide("PRRT_a"),
+            width: 1440.,
+            height: 1000.,
+            name: "focus-collapse-then-hide".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Hub 1240 (d): hidden threads. One hidden thread is the bubble in the

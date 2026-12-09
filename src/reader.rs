@@ -282,6 +282,10 @@ pub struct ReaderView {
     /// The code's own key actions (arrows, pages, Home, End): the reader's
     /// input, so the move they make is seen (P3).
     _keys: Subscription,
+    /// A control inside the code that stopped drawing (Hide all, Collapse
+    /// all, Hide thread) hands focus to the code; one that still draws,
+    /// such as a collapsed card's chevron, keeps it (review b8ef629 #8).
+    _focus_lost: Subscription,
     /// What this visit has done: moved, visited Threads (a complete
     /// snapshot then sets the next cutoff, R31), the thread opened last.
     /// It outlives a rebuild of the code (P2).
@@ -310,6 +314,28 @@ impl EventEmitter<ReaderEvent> for ReaderView {}
 impl ReaderView {
     pub(crate) fn shown(&self) -> bool {
         matches!(self.body, Body::Ready(_))
+    }
+
+    /// Put focus on this thread's chevron, as Show on its marker does.
+    pub(crate) fn shots_focus_card(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_to(threads::FocusAfter::Card(id.to_owned()), window, cx);
+        cx.notify();
+    }
+
+    /// Where focus is: a card's chevron, the code, or elsewhere.
+    pub(crate) fn shots_focus(&self, window: &Window, cx: &App) -> &'static str {
+        if self.card_focus.is_focused(window) {
+            return "chevron";
+        }
+        match &self.body {
+            Body::Ready(ready) if ready.state.focus_handle(cx).is_focused(window) => "code",
+            _ => "elsewhere",
+        }
     }
 
     /// Find `query`, as typing it in the find bar does.
@@ -371,6 +397,14 @@ impl ReaderView {
         let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
         // A bound key's action stops it before any key listener of ours;
         // observers still hear it, before the scroll it made is looked at.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            if let Body::Ready(ready) = &this.body {
+                let code = ready.state.focus_handle(cx);
+                if window.focus_lost_restore_target(cx).as_ref() == Some(&code) {
+                    code.focus(window, cx);
+                }
+            }
+        });
         let keys = cx.observe_keystrokes(|this, event, _, _| {
             if event
                 .action
@@ -426,6 +460,7 @@ impl ReaderView {
             _refresh: None,
             _filter_events: filter_events,
             _keys: keys,
+            _focus_lost: focus_lost,
             opened: Instant::now(),
             #[cfg(feature = "perf")]
             switch_started: None,
@@ -938,20 +973,11 @@ impl ReaderView {
 
     /// All comments at once: expanded, collapsed or hidden. The line being
     /// read stays where it is while the cards change height.
-    pub fn set_comments(&mut self, mode: Comments, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_comments(&mut self, mode: Comments, _window: &mut Window, cx: &mut Context<Self>) {
         self.hold_line(cx, |this| this.review.folds.set_mode(mode));
-        // Focus on a card control that Hide all or Collapse all took away
-        // goes to the code (Q11, S8).
-        if let Body::Ready(ready) = &self.body {
-            let code = ready.state.focus_handle(cx);
-            if focus_left_with_cards(
-                mode,
-                code.contains_focused(window, cx),
-                code.is_focused(window),
-            ) {
-                code.focus(window, cx);
-            }
-        }
+        // Focus on a card control that this took away goes to the code when
+        // the frame without it is drawn (`_focus_lost`); a control that
+        // still draws keeps it (Q11, S8; review b8ef629 #8).
         self.notice = Some(Notice {
             text: match mode {
                 Comments::Expanded => copy::COMMENTS_EXPANDED,
@@ -971,7 +997,13 @@ impl ReaderView {
     /// 1219 A).
     pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_owned();
-        self.hold_line(cx, |this| this.review.folds.hide(&id));
+        let mut took = true;
+        self.hold_line(cx, |this| took = this.review.folds.hide(&id));
+        if !took {
+            // Refused at the cap: the card stays, so focus stays on it.
+            self.say_card_states_full(cx);
+            return;
+        }
         let row = |path: &str, side, line| self.drawn_row(path, side, line);
         let after = self
             .hideables(cx)
@@ -1043,7 +1075,22 @@ impl ReaderView {
     /// One card collapsed or expanded, from its disclosure.
     pub(crate) fn toggle_card(&mut self, id: &str, cx: &mut Context<Self>) {
         let id = id.to_owned();
-        self.hold_line(cx, |this| this.review.folds.toggle(&id));
+        let mut took = true;
+        self.hold_line(cx, |this| took = this.review.folds.toggle(&id));
+        if !took {
+            self.say_card_states_full(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Why a card's own control did nothing (review b8ef629 #7).
+    fn say_card_states_full(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            text: copy::card_states_full(prmarmot_core::reader::review::MAX_THREADS_PER_READER)
+                .into(),
+            action: None,
+        });
         cx.notify();
     }
 
@@ -3402,13 +3449,6 @@ fn code_key_action(name: &str) -> bool {
     name.starts_with("diff::")
 }
 
-/// Whether hiding or collapsing every card takes focus away from a control
-/// inside the code (a card's button, which a collapsed card no longer
-/// draws; the header's checkbox goes back to the code too) (Q11, S8).
-fn focus_left_with_cards(mode: Comments, in_code: bool, on_code: bool) -> bool {
-    mode != Comments::Expanded && in_code && !on_code
-}
-
 /// The file `v` marks: the current file, and only with focus in the code
 /// (Q6). The rail, the Threads list and the find field leave it alone.
 fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
@@ -3914,20 +3954,6 @@ mod find_work_tests {
 #[cfg(test)]
 mod moved_tests {
     use super::*;
-
-    /// Q11, S8 (review 11fc2f9): hiding or collapsing every card takes
-    /// focus off a card control it no longer draws (a collapsed card keeps
-    /// only its header) and gives it to the code; focus already on the
-    /// code, or outside it, stays where it is.
-    #[test]
-    fn hiding_or_collapsing_comments_moves_focus_from_a_card_to_the_code() {
-        for mode in [Comments::Hidden, Comments::Collapsed] {
-            assert!(focus_left_with_cards(mode, true, false));
-            assert!(!focus_left_with_cards(mode, true, true));
-            assert!(!focus_left_with_cards(mode, false, false));
-        }
-        assert!(!focus_left_with_cards(Comments::Expanded, true, false));
-    }
 
     #[test]
     fn v_marks_the_current_file_only_from_the_code() {

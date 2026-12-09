@@ -363,6 +363,13 @@ pub const COMMENTS_HIDDEN: &str = "Comments hidden from the code. The Threads li
 pub const COLLAPSE_THREAD: &str = "Collapse thread";
 pub const EXPAND_THREAD: &str = "Expand thread";
 pub const HIDE_THREAD: &str = "Hide thread";
+/// A card's own control refused (review b8ef629 #7): this many threads
+/// already hold a state of their own, the most one visit keeps.
+pub fn card_states_full(held: usize) -> String {
+    format!(
+        "{held} threads already have their own setting. Choose Comments in More to reset them, then try again."
+    )
+}
 
 /// Hide all's control, kept in the footer while comments are hidden (hub
 /// 1219 A): the state, then the action that returns to the mode before.

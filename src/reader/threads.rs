@@ -124,28 +124,44 @@ impl CardFolds {
         self.state(id) != Comments::Hidden || self.revealed.as_deref() == Some(id)
     }
 
-    fn set(&mut self, id: &str, state: Comments) {
+    /// False when refused: [`MAX_THREADS_PER_READER`] cards already hold a
+    /// state of their own (review b8ef629 #7). A card set to the mode
+    /// itself keeps no entry, so it frees its slot.
+    #[must_use]
+    fn set(&mut self, id: &str, state: Comments) -> bool {
+        if state == self.mode {
+            self.by_hand.remove(id);
+            return true;
+        }
         if self.by_hand.len() < MAX_THREADS_PER_READER || self.by_hand.contains_key(id) {
             self.by_hand.insert(id.to_owned(), state);
+            return true;
         }
+        false
     }
 
-    /// Collapse thread / Expand thread on one card.
-    pub fn toggle(&mut self, id: &str) {
+    /// Collapse thread / Expand thread on one card; false when refused.
+    #[must_use]
+    pub fn toggle(&mut self, id: &str) -> bool {
         let next = if self.folded(id) {
             Comments::Expanded
         } else {
             Comments::Collapsed
         };
-        self.set(id, next);
+        self.set(id, next)
     }
 
-    /// Hide thread on one card: off the code until chosen again.
-    pub fn hide(&mut self, id: &str) {
-        self.set(id, Comments::Hidden);
+    /// Hide thread on one card: off the code until chosen again; false
+    /// when refused, and then nothing changes.
+    #[must_use]
+    pub fn hide(&mut self, id: &str) -> bool {
+        if !self.set(id, Comments::Hidden) {
+            return false;
+        }
         if self.revealed.as_deref() == Some(id) {
             self.revealed = None;
         }
+        true
     }
 
     /// Hidden by hand with Hide thread, while the others show: the threads
@@ -345,7 +361,7 @@ pub enum FocusAfter {
     Marker(String),
     /// The Show action in this file's header.
     Header(String),
-    /// The ⋯ of this thread's restored card.
+    /// The chevron of this thread's restored card (its first control).
     Card(String),
     /// The code.
     Code,
@@ -1992,20 +2008,20 @@ mod tests {
     fn comments_fold_one_by_one_or_all_at_once_and_hide_but_for_the_chosen() {
         let mut folds = CardFolds::default();
         assert!(!folds.folded("a") && folds.shown("a"));
-        folds.toggle("a");
+        assert!(folds.toggle("a"));
         assert!(folds.folded("a") && !folds.folded("b"));
         folds.set_mode(Comments::Collapsed);
         assert!(folds.folded("a") && folds.folded("b"));
-        folds.toggle("b");
+        assert!(folds.toggle("b"));
         assert!(!folds.folded("b"), "one expanded by hand");
         folds.set_mode(Comments::Expanded);
         assert!(!folds.folded("a") && !folds.folded("b"), "all at once wins");
         // Hide thread on one card; choosing it shows it again.
-        folds.hide("a");
+        assert!(folds.hide("a"));
         assert!(!folds.shown("a") && folds.shown("b"));
         folds.reveal("a");
         assert!(folds.shown("a"));
-        folds.hide("a");
+        assert!(folds.hide("a"));
         assert!(!folds.shown("a"), "hiding the chosen card hides it");
         folds.set_mode(Comments::Hidden);
         assert!(!folds.shown("a") && !folds.shown("b"));
@@ -2039,12 +2055,32 @@ mod tests {
 
     fn hidden(folds: &mut CardFolds, ids: &[&str]) {
         for id in ids {
-            folds.hide(id);
+            assert!(folds.hide(id));
         }
     }
 
     /// Hub 1219 A: a thread hidden by hand leaves a marker at its line;
     /// a shown one, and one only stepped to, leaves none.
+    /// Review b8ef629 #7: past the cap a Hide is refused and says so (the
+    /// caller keeps focus); a card set back to the mode frees its slot.
+    #[test]
+    fn a_hide_past_the_cap_is_refused_and_a_return_to_the_mode_frees_a_slot() {
+        let mut folds = CardFolds::default();
+        for n in 0..MAX_THREADS_PER_READER {
+            assert!(folds.hide(&format!("t{n}")));
+        }
+        assert!(!folds.hide("late"), "the cap refuses a new hand-made state");
+        assert!(folds.shown("late"));
+        assert!(folds.hide("t0"), "a card already held may change");
+        assert!(folds.toggle("t1"), "t1 hidden → collapsed");
+        assert!(
+            folds.toggle("t1"),
+            "t1 collapsed → expanded, the mode itself"
+        );
+        assert!(folds.hide("late"), "t1 back at the mode freed its slot");
+        assert!(!folds.shown("late"));
+    }
+
     #[test]
     fn a_thread_hidden_by_hand_has_a_marker_and_others_have_none() {
         let threads = [on_line("a", "x.rs", 10), on_line("b", "x.rs", 20)];
@@ -2060,7 +2096,7 @@ mod tests {
         folds.reveal("a");
         assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         // Shown from its marker: back, no marker.
-        folds.hide("a");
+        assert!(folds.hide("a"));
         folds.show("a");
         assert!(!folds.hidden_by_hand("a"));
         assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
@@ -2069,7 +2105,7 @@ mod tests {
             placement: Placement::Earlier,
             ..on_line("c", "x.rs", 30)
         };
-        folds.hide("c");
+        assert!(folds.hide("c"));
         assert!(hidden_markers(&[earlier], &folds, &own_row).is_empty());
     }
 
@@ -2277,7 +2313,7 @@ mod tests {
             ..on_line("f", "x.rs", 0)
         };
         let mut folds = CardFolds::default();
-        folds.hide("a");
+        assert!(folds.hide("a"));
         let markers = hidden_markers(std::slice::from_ref(&line), &folds, &own_row);
         assert_eq!(
             after_hide(&line, &folds, &own_row),
@@ -2304,7 +2340,7 @@ mod tests {
         review
             .index
             .add_page(vec![thread("a", "x.rs", 10, false)], false);
-        review.folds.hide("a");
+        assert!(review.folds.hide("a"));
         review
             .index
             .add_page(vec![thread("b", "x.rs", 20, false)], true);
