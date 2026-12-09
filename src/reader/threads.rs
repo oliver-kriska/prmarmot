@@ -583,8 +583,8 @@ pub struct Card {
     pub cap: Option<String>,
     pub permalink: Option<String>,
     pub current: bool,
-    /// The open/close control's label, when the card has anything to open.
-    pub toggle: Option<&'static str>,
+    /// The open/close control, when the card has anything to open.
+    pub toggle: Option<CardToggle>,
     /// One line only: state, author, first words, reply count (Oliver).
     pub folded: bool,
     /// Replies, as GitHub counts them when it said.
@@ -622,11 +622,11 @@ impl Card {
         let hides = !body.whole || root.is_some_and(|c| c.body_truncated);
         let toggle = (thread.resolved || has_replies || hides || expanded).then_some(
             match (thread.resolved, has_replies, expanded) {
-                (false, true, false) => "Show replies",
-                (false, true, true) => "Hide replies",
+                (false, true, false) => CardToggle::ShowReplies,
+                (false, true, true) => CardToggle::HideReplies,
                 // "Hide thread" now takes a card off the code (1169 #4).
-                (_, _, false) => "Show conversation",
-                (_, _, true) => "Hide conversation",
+                (_, _, false) => CardToggle::ShowConversation,
+                (_, _, true) => CardToggle::HideConversation,
             },
         );
         Card {
@@ -1234,7 +1234,6 @@ fn diff_side(side: Side) -> DiffSide {
     }
 }
 
-/// One thread's card, on the code or inside the Threads list (R27, R34).
 /// The disclosure chevron's name, for its label and tooltip.
 pub(super) fn fold_label(folded: bool) -> &'static str {
     if folded {
@@ -1244,12 +1243,25 @@ pub(super) fn fold_label(folded: bool) -> &'static str {
     }
 }
 
-/// The replies toggle, with the count when it shows them.
-pub(super) fn toggle_label(toggle: &str, replies: usize) -> String {
-    if toggle == "Show replies" && replies > 0 {
-        copy::show_replies(replies)
-    } else {
-        toggle.to_owned()
+/// A card's open/close control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardToggle {
+    ShowReplies,
+    HideReplies,
+    ShowConversation,
+    HideConversation,
+}
+
+impl CardToggle {
+    /// Its label: Show replies with the count when there are replies.
+    pub(super) fn label(self, replies: usize) -> String {
+        match self {
+            Self::ShowReplies if replies > 0 => copy::show_replies(replies),
+            Self::ShowReplies => copy::SHOW_REPLIES.into(),
+            Self::HideReplies => copy::HIDE_REPLIES.into(),
+            Self::ShowConversation => copy::SHOW_CONVERSATION.into(),
+            Self::HideConversation => copy::HIDE_CONVERSATION.into(),
+        }
     }
 }
 
@@ -1270,6 +1282,7 @@ pub(super) fn thread_menu(links: &[prmarmot_core::reader::comment::LinkRef]) -> 
         .collect()
 }
 
+/// One thread's card, on the code or inside the Threads list (R27, R34).
 pub(super) fn render_card(
     card: &Card,
     view: &WeakEntity<super::ReaderView>,
@@ -1370,12 +1383,12 @@ pub(super) fn render_card(
             .into_any_element();
     }
     let toggle_view = view.clone();
-    let toggle = card.toggle.map(|label| {
+    let toggle = card.toggle.map(|toggle| {
         let id = id.clone();
         Button::new(SharedString::from(format!("thread-toggle-{id}")))
             .xsmall()
             .ghost()
-            .label(toggle_label(label, card.reply_count))
+            .label(toggle.label(card.reply_count))
             .on_click(move |_, window, cx| {
                 let _ = toggle_view.update(cx, |this, cx| this.toggle_thread(&id, window, cx));
             })
@@ -1682,20 +1695,20 @@ mod tests {
         // Several paragraphs: Show conversation, then Hide conversation.
         let mut long = thread("t2", "a.rs", 3, false);
         long.root.as_mut().unwrap().body = "Two things.\n\nFirst, the timeout.".into();
-        assert_eq!(card(&long, false), Some("Show conversation"));
-        assert_eq!(card(&long, true), Some("Hide conversation"));
+        assert_eq!(card(&long, false), Some(CardToggle::ShowConversation));
+        assert_eq!(card(&long, true), Some(CardToggle::HideConversation));
         // A cut comment or a suggestion has more than its first line too.
         let mut cut = thread("t3", "a.rs", 3, false);
         cut.root.as_mut().unwrap().body_truncated = true;
-        assert_eq!(card(&cut, false), Some("Show conversation"));
+        assert_eq!(card(&cut, false), Some(CardToggle::ShowConversation));
         let mut suggestion = thread("t4", "a.rs", 3, false);
         suggestion.root.as_mut().unwrap().body = "```suggestion\nlet x = 1;\n```".into();
-        assert_eq!(card(&suggestion, false), Some("Show conversation"));
+        assert_eq!(card(&suggestion, false), Some(CardToggle::ShowConversation));
         // With replies the toggle names them.
         let mut replied = thread("t5", "a.rs", 3, false);
         replied.total_comments = Some(3);
-        assert_eq!(card(&replied, false), Some("Show replies"));
-        assert_eq!(card(&replied, true), Some("Hide replies"));
+        assert_eq!(card(&replied, false), Some(CardToggle::ShowReplies));
+        assert_eq!(card(&replied, true), Some(CardToggle::HideReplies));
     }
 
     /// Hub 1198 #6: the card keeps a labelled chevron, the replies toggle
@@ -1705,9 +1718,9 @@ mod tests {
     fn a_card_keeps_its_exits_in_line_and_the_rest_in_its_menu() {
         assert_eq!(fold_label(false), copy::COLLAPSE_THREAD);
         assert_eq!(fold_label(true), copy::EXPAND_THREAD);
-        assert_eq!(toggle_label("Show replies", 3), "Show replies (3)");
-        assert_eq!(toggle_label("Show replies", 0), "Show replies");
-        assert_eq!(toggle_label("Hide replies", 3), "Hide replies");
+        assert_eq!(CardToggle::ShowReplies.label(3), "Show replies (3)");
+        assert_eq!(CardToggle::ShowReplies.label(0), "Show replies");
+        assert_eq!(CardToggle::HideReplies.label(3), "Hide replies");
         assert_eq!(copy::THREAD_MENU, "Thread actions");
         let links = vec![prmarmot_core::reader::comment::LinkRef {
             label: "the issue".into(),

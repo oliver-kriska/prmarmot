@@ -663,18 +663,14 @@ mod tests {
     }
 
     /// Hub 1200 (Amp, call 1197): a Viewed toggle by click, by Space on the
-    /// focused checkbox or by `v` is one input. What each delivers to the
-    /// reader: Space first moves focus to the checkbox and the key itself
-    /// reaches the reader (it is not a code key: no input to the code);
-    /// every toggle folds the file by our own scroll, so the top line it
-    /// lands on is a new rest, never a move.
-    fn toggle_by(input: &str, visit: &mut Visit, motion: &mut Motion<(&'static str, u32)>) {
+    /// focused checkbox or by `v` is one input: all three call
+    /// `Reader::toggle_viewed`, so this one path stands for them (which
+    /// input reaches it is the listeners' business, not tested here).
+    /// Space is not a code key, so it is no input to the code; the toggle
+    /// folds the file by our own scroll, so the top line it lands on is a
+    /// new rest, never a move.
+    fn toggle(visit: &mut Visit, motion: &mut Motion<(&'static str, u32)>) {
         motion.at(("src/a.rs", 40));
-        match input {
-            "click" | "v" => {}
-            "space" => {}
-            _ => unreachable!(),
-        }
         visit.toggled_viewed("src/b.rs");
         motion.own_scroll();
         if motion.at(("src/c.rs", 3)) {
@@ -683,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn a_viewed_toggle_keeps_a_saved_line_by_every_input() {
+    fn a_viewed_toggle_keeps_a_saved_line() {
         let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
         let saved = checkpoint(
             &pull(),
@@ -691,25 +687,21 @@ mod tests {
             None,
             now,
         );
-        for input in ["click", "space", "v"] {
-            let mut visit = Visit::default();
-            let mut motion = Motion::default();
-            toggle_by(input, &mut visit, &mut motion);
-            let kept = visit_place(Some(&saved), &visit, None, || None).unwrap();
-            assert_eq!(kept.anchor, saved.anchor, "{input}");
-        }
+        let mut visit = Visit::default();
+        let mut motion = Motion::default();
+        toggle(&mut visit, &mut motion);
+        let kept = visit_place(Some(&saved), &visit, None, || None).unwrap();
+        assert_eq!(kept.anchor, saved.anchor);
     }
 
     #[test]
-    fn with_no_saved_place_a_viewed_toggle_saves_that_files_header_by_every_input() {
-        for input in ["click", "space", "v"] {
-            let mut visit = Visit::default();
-            let mut motion = Motion::default();
-            toggle_by(input, &mut visit, &mut motion);
-            assert!(visit.qualified && !visit.replaces_saved(), "{input}");
-            let place = unmoved_place(&visit, None, |_| true, "src/a.rs");
-            assert_eq!(place, (header_anchor("src/b.rs"), None), "{input}");
-        }
+    fn with_no_saved_place_a_viewed_toggle_saves_that_files_header() {
+        let mut visit = Visit::default();
+        let mut motion = Motion::default();
+        toggle(&mut visit, &mut motion);
+        assert!(visit.qualified && !visit.replaces_saved());
+        let place = unmoved_place(&visit, None, |_| true, "src/a.rs");
+        assert_eq!(place, (header_anchor("src/b.rs"), None));
         // Several toggles: the last one that went through.
         let mut visit = Visit::default();
         visit.toggled_viewed("src/b.rs");

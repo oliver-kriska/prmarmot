@@ -366,9 +366,15 @@ pub const HIDE_THREAD: &str = "Hide thread";
 /// The card's menu: Hide thread and the comments' links (hub 1198 #6).
 pub const THREAD_MENU: &str = "Thread actions";
 
+/// A card's open/close control: its replies, or its whole conversation.
+pub const SHOW_REPLIES: &str = "Show replies";
+pub const HIDE_REPLIES: &str = "Hide replies";
+pub const SHOW_CONVERSATION: &str = "Show conversation";
+pub const HIDE_CONVERSATION: &str = "Hide conversation";
+
 /// The replies toggle with how many there are: "Show replies (3)".
 pub fn show_replies(count: usize) -> String {
-    format!("Show replies ({count})")
+    format!("{SHOW_REPLIES} ({count})")
 }
 /// A collapsed card's state, for its accessible name.
 pub const COLLAPSED: &str = "Collapsed";
