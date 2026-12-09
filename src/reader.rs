@@ -207,6 +207,9 @@ pub struct ReaderView {
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
+    /// The code's own key actions (arrows, pages, Home, End): the reader's
+    /// input, so the move they make is seen (P3).
+    _keys: Subscription,
     /// What this visit has done: moved, visited Threads (a complete
     /// snapshot then sets the next cutoff, R31), the thread opened last.
     /// It outlives a rebuild of the code (P2).
@@ -252,6 +255,17 @@ impl ReaderView {
         focus.focus(window, cx);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by path"));
         let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
+        // A bound key's action stops it before any key listener of ours;
+        // observers still hear it, before the scroll it made is looked at.
+        let keys = cx.observe_keystrokes(|this, event, _, _| {
+            if event
+                .action
+                .as_ref()
+                .is_some_and(|action| code_key_action(action.name()))
+            {
+                this.reader_input();
+            }
+        });
         let mut this = Self {
             target,
             provider,
@@ -279,6 +293,7 @@ impl ReaderView {
             reloading: false,
             _refresh: None,
             _filter_events: filter_events,
+            _keys: keys,
             opened: Instant::now(),
             #[cfg(feature = "perf")]
             switch_started: None,
@@ -2280,9 +2295,6 @@ impl Render for ReaderView {
             .size_full()
             .min_h_0()
             .bg(theme.background)
-            // Before the code's own key bindings: a key is the reader's
-            // input, so the move it makes is seen (P3).
-            .capture_key_down(cx.listener(|this, _, _, _| this.reader_input()))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_toolbar(narrow, cx))
             .children(self.render_layers(narrow, cx))
@@ -2393,6 +2405,11 @@ impl ReaderView {
             )
             .into_any_element()
     }
+}
+
+/// One of the code's own key actions (its scrolling keys among them).
+fn code_key_action(name: &str) -> bool {
+    name.starts_with("diff::")
 }
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
@@ -2784,6 +2801,16 @@ mod moved_tests {
     /// N6: the first layout after one of our own rebuilds sets where the
     /// reader rests; any later top line that differs is the reader moving,
     /// by keyboard, scrollbar or wheel alike.
+    /// P3: the code's keys end our own scroll's settling; the reader's
+    /// own commands (which scroll for themselves) do not.
+    #[test]
+    fn the_codes_key_actions_are_reader_input() {
+        assert!(code_key_action("diff::PageDown"));
+        assert!(code_key_action("diff::ScrollDown"));
+        assert!(!code_key_action("prmarmot::ContinueReading"));
+        assert!(!code_key_action("input::Backspace"));
+    }
+
     #[test]
     fn a_new_top_line_after_the_first_layout_is_a_move() {
         let mut rest = None;
