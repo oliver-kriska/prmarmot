@@ -43,6 +43,8 @@ pub(super) struct Context<'a> {
     /// The keyboard cursor's row, drawn with a ring while the tree has
     /// focus; independent of the current file's tint.
     pub cursor: Option<usize>,
+    /// The current file's stroke (`code_colors::current_stroke`).
+    pub stroke: u32,
     /// A filter is in force: collapsed counts say "matches".
     pub filtered: bool,
     /// Pages remain: counts say "loaded".
@@ -75,12 +77,25 @@ fn indent(depth: usize, cx: &App) -> impl IntoElement {
         }))
 }
 
-/// The row shell both kinds share: id, height, tint, hover, ring, roles.
-fn shell(ix: usize, current: bool, cursor: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+/// The row shell both kinds share: id, height, stroke, hover, ring, roles.
+///
+/// Hub 1318 (Amp's ruling d): three states that never stand in for each
+/// other. The current file has a 2 pt stroke inset at the row's leading
+/// edge; hover alone fills the row; the keyboard cursor alone has the ring.
+/// Stroke and ring are overlays, so no state moves the row's content, and
+/// hovering the current row keeps its stroke.
+fn shell(
+    ix: usize,
+    current: bool,
+    cursor: bool,
+    stroke: u32,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
     h_flex()
         .id(("reader-tree", ix))
         .role(gpui::Role::TreeItem)
+        .relative()
         .h(px(TREE_ROW_HEIGHT))
         .w_full()
         .flex_none()
@@ -88,14 +103,33 @@ fn shell(ix: usize, current: bool, cursor: bool, cx: &App) -> gpui::Stateful<gpu
         .gap_1()
         .text_sm()
         .cursor_pointer()
-        .when(current, |row| row.bg(theme.accent))
         .hover(|row| row.bg(theme.list_hover))
+        .when(current, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .top(px(CURRENT_INSET))
+                    .bottom(px(CURRENT_INSET))
+                    .left(px(CURRENT_INSET))
+                    .w(px(CURRENT_STROKE))
+                    .rounded(px(1.))
+                    .bg(gpui::rgb(stroke)),
+            )
+        })
         .when(cursor, |row| {
-            row.border_1()
-                .border_color(theme.ring)
-                .aria_active_descendant()
+            row.aria_active_descendant().child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme.ring),
+            )
         })
 }
+
+/// The current file's stroke: its width and its inset from the row's edges.
+const CURRENT_STROKE: f32 = 2.;
+const CURRENT_INSET: f32 = 2.;
 
 /// A file: Viewed slot, guides, name, unresolved count, change letter.
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +181,7 @@ pub(super) fn leaf_row(
                     .text_color(theme.muted_foreground),
             ),
         });
-    shell(ix, leaf.current, look.cursor == Some(ix), cx)
+    shell(ix, leaf.current, look.cursor == Some(ix), look.stroke, cx)
         .aria_level(leaf.depth + 1)
         .aria_label(spoken)
         .tooltip(move |window, cx| {
@@ -248,7 +282,7 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
     let tip: SharedString = folder.path.clone().into();
     // Closed with the file being read inside: the current row's quiet tint
     // (only the nearest shown ancestor can be closed around it).
-    shell(ix, folder.reading, look.cursor == Some(ix), cx)
+    shell(ix, folder.reading, look.cursor == Some(ix), look.stroke, cx)
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
         .aria_label(tree::folder_name(folder, look.filtered, look.partial))

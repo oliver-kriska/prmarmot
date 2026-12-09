@@ -158,6 +158,18 @@ pub(crate) fn rail_rows(colors: &gpui_component::theme::ThemeColor) -> [u32; 3] 
     ]
 }
 
+/// The current file's stroke in the Files list and on its code header (hub
+/// 1318): the theme's primary, stepped toward the text ink until it reads
+/// 4.5:1 on the rail's idle, hover and current rows as drawn, past the
+/// 3:1 a non-text cue needs.
+pub(crate) fn current_stroke(colors: &gpui_component::theme::ThemeColor) -> u32 {
+    crate::design::passing_ink(
+        crate::design::hex(colors.primary),
+        crate::design::hex(colors.foreground),
+        &rail_rows(colors),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +448,40 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hub 1318: the current file's stroke reads at least 3:1 (non-text) on
+    /// every row surface the rail draws, in every built-in colour set, skin
+    /// and appearance; printed for the report.
+    #[test]
+    fn the_current_stroke_reads_on_every_rail_row() {
+        use prmarmot_local::config::Skin;
+        for (name, set) in BUILT_IN {
+            for dark in [false, true] {
+                for skin in [Skin::Classic, Skin::Glacier] {
+                    let t = painted(set, dark, skin);
+                    let stroke = current_stroke(&t);
+                    let rows = rail_rows(&t);
+                    let ratios: Vec<f64> = rows
+                        .iter()
+                        .map(|row| contrast_ratio(stroke, *row))
+                        .collect();
+                    println!(
+                        "stroke {name} {} {skin:?}: {stroke:06X} idle {:.2} hover {:.2} tint {:.2}",
+                        if dark { "dark" } else { "light" },
+                        ratios[0],
+                        ratios[1],
+                        ratios[2]
+                    );
+                    for ratio in ratios {
+                        assert!(
+                            ratio >= 3.0,
+                            "{name} {dark} {skin:?}: {stroke:06X} {ratio:.2}"
+                        );
                     }
                 }
             }

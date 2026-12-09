@@ -132,6 +132,21 @@ fn settle(cx: &mut HeadlessAppContext, limit: Duration, done: impl Fn(&mut gpui:
 }
 
 /// Draws the window's current frame and writes it as `<name>.png`.
+/// Hub 1318, the probe's own reading of a painted frame: of the headers
+/// whose name can be read (at least half of each shown), the one nearest
+/// the pane's top; the later painted (the pinned copy, painted over the
+/// rows) on a tie. `headers` holds each painted instance as path, top,
+/// height, visible top, visible bottom.
+fn painted_top(headers: &[crate::reader::ShotHeader]) -> Option<String> {
+    let mut readable: Vec<(usize, &crate::reader::ShotHeader)> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.4 - h.3 > 0. && 2. * (h.4 - h.3) >= h.2)
+        .collect();
+    readable.sort_by(|a, b| a.1 .3.total_cmp(&b.1 .3).then(b.0.cmp(&a.0)));
+    readable.first().map(|(_, h)| h.0.clone())
+}
+
 fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> PathBuf {
     cx.update_window(window, |_, window, cx| {
         window.refresh();
@@ -321,6 +336,8 @@ pub(crate) enum TreeOp {
     Rerender,
     /// This file changed since it was marked viewed.
     Changed(&'static str),
+    /// Rest the pointer here (window points), as a hover.
+    Hover(f32, f32),
 }
 
 /// What a scene does once the changes are shown.
@@ -344,15 +361,32 @@ enum Act {
     /// Review 0c5ed7a L4: hide this thread, then its header's Show; for a
     /// thread with no place on the code, focus lands on its Threads entry.
     HideThenShow(&'static str),
-    /// Hub 1302: wheel the code down `count` steps of `step` points, then
-    /// back up, recording what the tree names and saving each frame.
+    /// Hub 1302, 1318: wheel the code down `count` steps of `step` points,
+    /// then back up. At every step the current file (the tree's, `v`'s) must
+    /// be the file whose header the painted top shows; `frames` saves each.
     ScrollProbe {
         step: f32,
         count: usize,
+        frames: bool,
     },
-    /// Hub 1302: read this file, as the tree, Threads or `,` `.` would; the
-    /// tree must name it once drawn, and after the top is read again.
+    /// Hub 1302, 1318: read this file, as the tree, Threads or `,` `.`
+    /// would; it stays the current file once drawn, wherever the code could
+    /// bring it.
     JumpFollows(&'static str),
+    /// Hub 1318 (Amp's ruling b): read `file`, the last and short, from the
+    /// tree. It stays current where the code cannot bring it to the top, a
+    /// wheel at the end stop keeps it, `v` marks it alone, Previous goes to
+    /// `before`; a wheel that moves the code lets the top's file lead again.
+    HoldAtEnd {
+        file: &'static str,
+        before: &'static str,
+    },
+    /// Hub 1318: wheel down `steps` steps of `step` points, then press `v`
+    /// with focus in the code and say which file's Viewed mark changed.
+    WheelThenView {
+        step: f32,
+        steps: usize,
+    },
     /// R16 (hub 1296): change steps, `true` forward, each with the notice
     /// it must leave (`None`: an ordinary step says nothing).
     StepChanges(&'static [(bool, Option<&'static str>)]),
@@ -446,7 +480,16 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         Act::Tree(ops) => {
             for op in ops {
                 cx.update_window(any, |_, window, cx| {
-                    view.update(cx, |reader, cx| reader.shots_tree(*op, window, cx));
+                    if let TreeOp::Hover(x, y) = op {
+                        let event = gpui::MouseMoveEvent {
+                            position: gpui::point(gpui::px(*x), gpui::px(*y)),
+                            pressed_button: None,
+                            modifiers: gpui::Modifiers::default(),
+                        };
+                        window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                    } else {
+                        view.update(cx, |reader, cx| reader.shots_tree(*op, window, cx));
+                    }
                 })
                 .expect("tree");
                 cx.run_until_parked();
@@ -624,30 +667,200 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             let drawn = cx
                 .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx))
                 .expect("follow");
-            let settled = cx
-                .update_window(any, |_, _, cx| {
-                    view.update(cx, |reader, cx| {
-                        reader.shots_refollow(cx);
-                        reader.shots_follow(cx)
-                    })
-                })
-                .expect("refollow");
-            println!("shots: jump to {path}: drawn {drawn:?}; after layout {settled:?}");
+            let (_, headers) = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                .expect("headers");
+            println!(
+                "shots: jump to {path}: current {:?}; top header painted {:?}",
+                drawn.0,
+                painted_top(&headers)
+            );
             shoot(&mut cx, any, &format!("{}-landed", scene.name));
+            assert_eq!(drawn.0.as_deref(), Some(path), "the jump's file is current");
+        }
+        Act::HoldAtEnd { file, before } => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let wheel = |cx: &mut HeadlessAppContext, dy: f32| {
+                cx.update_window(any, |_, window, cx| {
+                    let event = gpui::ScrollEvent {
+                        position: gpui::point(gpui::px(800.), gpui::px(300.)),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+                        modifiers: gpui::Modifiers::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+                })
+                .expect("wheel");
+                cx.run_until_parked();
+            };
+            let current = |cx: &mut HeadlessAppContext| {
+                cx.update_window(any, |_, _, cx| view.read(cx).shots_follow(cx).0)
+                    .expect("follow")
+            };
+            let top = |cx: &mut HeadlessAppContext| {
+                let (_, headers) = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                    .expect("headers");
+                painted_top(&headers)
+            };
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump(file), window, cx)
+                });
+            })
+            .expect("jump");
+            cx.run_until_parked();
+            draw(&mut cx);
+            let landed = (current(&mut cx), top(&mut cx));
+            println!(
+                "shots: jump to {file}: current {:?}, top header painted {:?}",
+                landed.0, landed.1
+            );
+            shoot(&mut cx, any, &format!("{}-landed", scene.name));
+            assert_eq!(landed.0.as_deref(), Some(file), "the jump holds its file");
+            assert_ne!(
+                landed.1.as_deref(),
+                Some(file),
+                "the code could not bring it to the top"
+            );
+            // A wheel at the end stop moves nothing and keeps the hold.
+            for _ in 0..3 {
+                wheel(&mut cx, -40.);
+                draw(&mut cx);
+            }
             assert_eq!(
-                drawn.0.as_deref(),
-                Some(path),
-                "the tree names the file before"
+                current(&mut cx).as_deref(),
+                Some(file),
+                "a wheel at the end stop"
+            );
+            // `v` marks that file, and only it.
+            let before_v = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_viewed())
+                .expect("viewed");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_press("v", window, cx));
+            })
+            .expect("v");
+            cx.run_until_parked();
+            draw(&mut cx);
+            let after_v = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_viewed())
+                .expect("viewed");
+            let marked: Vec<&String> = after_v.iter().filter(|p| !before_v.contains(p)).collect();
+            println!("shots: v marked {marked:?}; current {:?}", current(&mut cx));
+            shoot(&mut cx, any, &format!("{}-viewed", scene.name));
+            assert_eq!(marked, vec![&file.to_owned()], "v marks the held file only");
+            assert_eq!(
+                current(&mut cx).as_deref(),
+                Some(file),
+                "the fold keeps the hold"
+            );
+            // Previous goes to its predecessor.
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_press(",", window, cx));
+            })
+            .expect(",");
+            cx.run_until_parked();
+            draw(&mut cx);
+            assert_eq!(current(&mut cx).as_deref(), Some(before), "Previous file");
+            // Back to the file, then a wheel that moves the code: the top's
+            // file leads again.
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump(file), window, cx)
+                });
+            })
+            .expect("jump");
+            cx.run_until_parked();
+            draw(&mut cx);
+            wheel(&mut cx, 120.);
+            draw(&mut cx);
+            let released = (current(&mut cx), top(&mut cx));
+            println!(
+                "shots: after a wheel up: current {:?}, top header painted {:?}",
+                released.0, released.1
             );
             assert_eq!(
-                settled.0.as_deref(),
-                Some(path),
-                "after the top is read again"
+                released.0, released.1,
+                "a moving wheel lets the top's file lead"
             );
         }
-        Act::ScrollProbe { step, count } => {
+        Act::WheelThenView { step, steps } => {
+            for _ in 0..steps {
+                cx.update_window(any, |_, window, cx| {
+                    let event = gpui::ScrollEvent {
+                        position: gpui::point(gpui::px(800.), gpui::px(300.)),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(
+                            gpui::px(0.),
+                            gpui::px(-step),
+                        )),
+                        modifiers: gpui::Modifiers::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+                })
+                .expect("wheel");
+                cx.run_until_parked();
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            }
+            shoot(&mut cx, any, &format!("{}-before", scene.name));
+            let (before, follow) = cx
+                .update_window(any, |_, _, cx| {
+                    let reader = view.read(cx);
+                    (reader.shots_viewed(), reader.shots_follow(cx))
+                })
+                .expect("viewed");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_press("v", window, cx));
+            })
+            .expect("v");
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update_window(any, |_, window, cx| {
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("draw");
+                cx.run_until_parked();
+            }
+            let after = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_viewed())
+                .expect("viewed");
+            let changed: Vec<&String> = after.iter().filter(|p| !before.contains(p)).collect();
+            println!("shots: after {steps} steps the follow read {follow:?}; v marked {changed:?}");
+            shoot(&mut cx, any, &format!("{}-after", scene.name));
+        }
+        Act::ScrollProbe {
+            step,
+            count,
+            frames,
+        } => {
             let dir = out_dir().join(format!("{}-probe", scene.name));
-            std::fs::create_dir_all(&dir).expect("probe dir");
+            if frames {
+                std::fs::create_dir_all(&dir).expect("probe dir");
+            }
+            let mut wrong = Vec::new();
             let mut n = 0usize;
             for (sign, label) in [(-1f32, "down"), (1f32, "up")] {
                 for _ in 0..count {
@@ -666,33 +879,52 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                     })
                     .expect("wheel");
                     cx.run_until_parked();
-                    let image = {
-                        for _ in 0..2 {
-                            cx.update_window(any, |_, window, cx| {
-                                window.refresh();
-                                let arena = window.draw(cx);
-                                arena.clear(cx);
-                            })
-                            .expect("draw");
-                            cx.run_until_parked();
-                        }
-                        cx.capture_screenshot(any).expect("capture")
-                    };
+                    for _ in 0..2 {
+                        cx.update_window(any, |_, window, cx| {
+                            window.refresh();
+                            let arena = window.draw(cx);
+                            arena.clear(cx);
+                        })
+                        .expect("draw");
+                        cx.run_until_parked();
+                    }
                     let (current, new, old) = cx
                         .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx))
                         .expect("follow");
+                    let (top, headers) = cx
+                        .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                        .expect("headers");
+                    let shown = painted_top(&headers);
+                    let short = |p: &str| prmarmot_core::reader::files::short_name(p).to_owned();
+                    // The header instances in the top slot, for the record:
+                    // the pinned copy's visible height and the next one's gap.
+                    let near: Vec<String> = headers
+                        .iter()
+                        .filter(|h| h.3 < top + 2. * h.2)
+                        .map(|h| format!("{}@{:+.1}/{:.1}", short(&h.0), h.1 - top, h.4 - h.3))
+                        .collect();
                     println!(
-                        "probe {n:03} {label} tree={} new={new} old={old}",
-                        current
-                            .as_deref()
-                            .map_or("-", prmarmot_core::reader::files::short_name)
+                        "probe {n:03} {label} tree={} header={} new={new} old={old} [{}]",
+                        current.as_deref().map_or("-".to_owned(), short),
+                        shown.as_deref().map_or("-".to_owned(), short),
+                        near.join(" ")
                     );
-                    image
-                        .save(dir.join(format!("{n:03}.png")))
-                        .expect("probe png");
+                    if current != shown {
+                        wrong.push(n);
+                    }
+                    if frames {
+                        cx.capture_screenshot(any)
+                            .expect("capture")
+                            .save(dir.join(format!("{n:03}.png")))
+                            .expect("probe png");
+                    }
                     n += 1;
                 }
             }
+            assert!(
+                wrong.is_empty(),
+                "the current file is not the painted top header at steps {wrong:?}"
+            );
         }
         Act::HideThenShow(id) => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -1065,11 +1297,11 @@ fn a_deleted_file_at_the_top_is_the_tree_s() {
     );
 }
 
-/// Hub 1302 investigation: across #167106's diagnostics.rs -> lib.rs
-/// boundary, wheel down and back up in quarter-row steps and record which
-/// file the tree names against the drawn pinned header (saved per step).
+/// Hub 1302, 1318: across #167106's diagnostics.rs -> lib.rs boundary,
+/// wheel down and back up in 6 pt steps; at every step the current file
+/// must be the file whose header the painted top shows (frames saved with
+/// PRMARMOT_SHOTS_PROBE_FRAMES).
 #[test]
-#[ignore = "an investigation probe (hub 1302), about two minutes: run by name"]
 fn files_follow_probe() {
     let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_NAMES").map(PathBuf::from) else {
         eprintln!("shots: PRMARMOT_SHOTS_NAMES unset; follow probe skipped");
@@ -1084,10 +1316,103 @@ fn files_follow_probe() {
             act: Act::ScrollProbe {
                 step: 6.,
                 count: 64,
+                frames: std::env::var_os("PRMARMOT_SHOTS_PROBE_FRAMES").is_some(),
             },
             width: 1200.,
             height: 640.,
             name: "follow-probe-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1318 (Amp's ruling d): the tree's three states at once. Current A
+/// (src/lib.rs, read from the tree: the stroke), keyboard focus C (the
+/// cursor two rows on, at new_module.rs... then old_module.rs: the ring),
+/// hover B (copied.rs: the fill); then the pointer on A itself, whose
+/// stroke must stay. Light and dark.
+#[test]
+fn files_tree_states() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; tree states skipped");
+        return;
+    };
+    use prmarmot_core::reader::tree::Key;
+    const STATES: &[TreeOp] = &[
+        TreeOp::Jump("src/lib.rs"),
+        TreeOp::Focus,
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+        TreeOp::Hover(150., 190.),
+    ];
+    const ON_CURRENT: &[TreeOp] = &[TreeOp::Jump("src/lib.rs"), TreeOp::Hover(150., 214.)];
+    for theme in ["light", "dark"] {
+        for (ops, what) in [(STATES, "states"), (ON_CURRENT, "hover-current")] {
+            reader(
+                Reader {
+                    theme,
+                    colors: "app",
+                    split: false,
+                    comments: crate::reader::Comments::Expanded,
+                    act: Act::Tree(ops),
+                    width: 1200.,
+                    height: 640.,
+                    name: format!("tree-{what}-{theme}"),
+                },
+                &fixture,
+            );
+        }
+    }
+}
+
+/// Hub 1318 (Amp's ruling b): the acceptance, on the fixture with every
+/// change kind, whose last file (src/renamed.rs) is short.
+#[test]
+fn a_jump_to_the_last_short_file_holds_it() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; hold at the end skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HoldAtEnd {
+                file: "src/renamed.rs",
+                before: "src/old_module.rs",
+            },
+            width: 1200.,
+            height: 640.,
+            name: "hold-at-end-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1318 probe: at #167106's step 49 (lib.rs's header drawn at the
+/// top), which file `v` marks.
+#[test]
+#[ignore = "an investigation probe (hub 1318): run by name"]
+fn files_v_at_step_49() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_NAMES").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_NAMES unset; v probe skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::WheelThenView {
+                step: 6.,
+                steps: 50,
+            },
+            width: 1200.,
+            height: 640.,
+            name: "v-at-49-light".into(),
         },
         &fixture,
     );
