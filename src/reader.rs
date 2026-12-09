@@ -11,6 +11,7 @@
 //! view, and the cancel flag stops the work itself at its next request or
 //! parse (spec §7).
 
+mod layer_bar;
 mod load;
 mod markdown;
 pub mod more;
@@ -65,11 +66,20 @@ pub struct ReaderTarget {
     /// Continue, Recent reads or Read on a row with a place: where to
     /// reopen (R35-R42). Read threads overrides it.
     pub resume: Option<prmarmot_core::reader::place::Place>,
+    /// The stack or branch tree around this PR among the loaded rows
+    /// (R47, R48); `None` outside one.
+    pub layers: Option<prmarmot_core::reader::layers::Layers>,
+    /// Opened by a layer switch from this PR: its failure page offers
+    /// Return to it (R49).
+    pub came_from: Option<u64>,
 }
 
 pub enum ReaderEvent {
     /// Leave for the board.
     Back,
+    /// Switch to another layer of the stack or tree (R49): the window
+    /// saves this reader's place, releases it and opens that PR.
+    OpenLayer(u64),
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
     /// Check sign-in after a denial: the window opens Settings, which shows
@@ -512,6 +522,11 @@ impl ReaderView {
                 cx.emit(ReaderEvent::Checkpoint);
             });
         }));
+    }
+
+    /// What this reader was opened on.
+    pub fn target(&self) -> &ReaderTarget {
+        &self.target
     }
 
     /// What to save for this visit (R38-R42): `None` unless the code is in.
@@ -1421,6 +1436,11 @@ impl ReaderView {
                 self.open_filter(window, cx);
                 true
             }
+            // Previous / next layer, or parent / child (spec §4, R47-R48).
+            "p" | "n" if self.target.layers.is_some() => {
+                self.step_layer(keystroke.key == "n", window, cx);
+                true
+            }
             // Measurement only: trackpad-like scrolling over the code.
             #[cfg(feature = "perf")]
             "=" => {
@@ -2144,6 +2164,7 @@ impl Render for ReaderView {
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_toolbar(cx))
+            .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))
             .children(buttons)
             .children(notice)
@@ -2194,6 +2215,25 @@ impl ReaderView {
                 .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
         };
         let url = self.target.url.clone();
+        // A layer switch that failed: Retry, Return to the layer it came
+        // from, or the board (R49).
+        let came_from = self.target.came_from;
+        let switched =
+            came_from.map(|_| prmarmot_core::reader::layers::could_not_open(self.target.number));
+        let return_button = came_from.map(|number| {
+            Button::new("reader-failed-return")
+                .small()
+                .ghost()
+                .label(prmarmot_core::reader::layers::return_to(number))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::OpenLayer(number))))
+        });
+        let board_button = came_from.map(|_| {
+            Button::new("reader-failed-board")
+                .small()
+                .ghost()
+                .label("Back to board")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back)))
+        });
         v_flex()
             .size_full()
             .items_center()
@@ -2201,17 +2241,25 @@ impl ReaderView {
             .gap_3()
             .p(px(24.))
             .text_color(theme.muted_foreground)
+            .children(switched)
             .child(text.to_owned())
             .child(
-                h_flex().gap_2().child(first).child(
-                    Button::new("reader-failed-browser")
-                        .small()
-                        .ghost()
-                        .label("Open in browser")
-                        .on_click(move |_, _, cx| {
-                            crate::open::open_web_url(cx, &url);
-                        }),
-                ),
+                h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .child(first)
+                    .children(return_button)
+                    .children(board_button)
+                    .child(
+                        Button::new("reader-failed-browser")
+                            .small()
+                            .ghost()
+                            .label("Open in browser")
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    ),
             )
             .into_any_element()
     }

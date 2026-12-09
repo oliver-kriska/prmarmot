@@ -2186,6 +2186,8 @@ impl RootView {
                 author: None,
                 threads: false,
                 resume: None,
+                layers: None,
+                came_from: None,
             },
         };
         target.resume = Some(place);
@@ -2202,6 +2204,82 @@ impl RootView {
         self.show_reader(target, window, cx);
     }
 
+    /// The stack or branch tree around a PR, from every loaded row
+    /// (R47, R48), not only the rows a filter shows.
+    fn layers_for(
+        &self,
+        repo: &str,
+        number: u64,
+        cx: &App,
+    ) -> Option<prmarmot_core::reader::layers::Layers> {
+        let rows = &self.state.read(cx).rows;
+        let row = rows
+            .iter()
+            .find(|row| row.repo == repo && row.number == number)?;
+        prmarmot_core::reader::layers::Layers::of(row, rows)
+    }
+
+    /// A layer switch (R49): save this reader's place, release it, and
+    /// open the other PR at its own place and comparison. The board-return
+    /// context stays the row the reading started from.
+    fn open_layer(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((reader, _)) = self.reader.as_ref() else {
+            return;
+        };
+        let (repo, from, url) = {
+            let target = reader.read(cx).target();
+            (target.repo.clone(), target.number, target.url.clone())
+        };
+        let leaving = reader.read(cx).place(cx);
+        let state = self.state.read(cx);
+        let me = state.me.clone();
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.repo == repo && row.number == number)
+            .cloned();
+        let mut target = match row
+            .as_ref()
+            .and_then(|row| reader_target(Some(row), true, me.as_deref()))
+        {
+            Some(target) => target,
+            // Gone from the board since: open it by number all the same.
+            None => crate::reader::ReaderTarget {
+                repo: repo.clone(),
+                number,
+                title: String::new(),
+                url: layer_url(&url, from, number).unwrap_or_else(|| {
+                    let host = state
+                        .reading
+                        .as_ref()
+                        .map(|reading| reading.namespace().host.clone())
+                        .unwrap_or_else(|| "github.com".into());
+                    format!("https://{host}/{repo}/pull/{number}")
+                }),
+                me,
+                author: None,
+                threads: false,
+                resume: None,
+                layers: None,
+                came_from: None,
+            },
+        };
+        target.resume = match row.as_ref() {
+            Some(row) => state.place(&row.id).cloned(),
+            None => state
+                .recent_places()
+                .into_iter()
+                .find(|place| place.repo == repo && place.number == number),
+        };
+        target.came_from = Some(from);
+        if let Some(leaving) = leaving {
+            self.state
+                .update(cx, |state, cx| state.save_place(leaving, cx));
+        }
+        self.reader = None;
+        self.show_reader(target, window, cx);
+    }
+
     fn show_reader(
         &mut self,
         target: crate::reader::ReaderTarget,
@@ -2210,6 +2288,8 @@ impl RootView {
     ) {
         let provider = self.state.read(cx).transport.clone();
         let mode = self.reader_mode;
+        let mut target = target;
+        target.layers = self.layers_for(&target.repo, target.number, cx);
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
         let subscription = cx.subscribe_in(
@@ -2228,6 +2308,9 @@ impl RootView {
                     }
                 }
                 crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
+                crate::reader::ReaderEvent::OpenLayer(number) => {
+                    this.open_layer(*number, window, cx)
+                }
             },
         );
         self.reader = Some((reader, subscription));
@@ -3198,7 +3281,16 @@ pub(crate) fn reader_target(
         author: row.author.clone(),
         threads: false,
         resume: None,
+        layers: None,
+        came_from: None,
     })
+}
+
+/// The browser address of another PR in the same repository, from this
+/// one's: only its trailing number changes.
+fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
+    let base = url.strip_suffix(&format!("/pull/{from}"))?;
+    Some(format!("{base}/pull/{to}"))
 }
 
 /// What "Read threads" opens: the same reader, entered at its first thread,
@@ -3216,7 +3308,20 @@ pub(crate) fn threads_target(
 
 #[cfg(test)]
 mod tests {
-    use super::{reader_target, repo_count_status, threads_target};
+    use super::{layer_url, reader_target, repo_count_status, threads_target};
+
+    #[test]
+    fn a_layer_url_changes_only_the_number() {
+        assert_eq!(
+            layer_url("https://github.com/tools/demo/pull/42", 42, 44).as_deref(),
+            Some("https://github.com/tools/demo/pull/44")
+        );
+        // Not ours to guess: the caller builds it from the host instead.
+        assert_eq!(
+            layer_url("https://github.com/tools/demo/pull/420", 42, 44),
+            None
+        );
+    }
     use prmarmot_core::board::BoardRow;
 
     fn row() -> BoardRow {

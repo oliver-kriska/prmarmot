@@ -10,6 +10,7 @@ pub mod comparison;
 pub mod copy;
 pub mod files;
 pub mod find;
+pub mod layers;
 pub mod patch;
 pub mod place;
 pub mod resume;
