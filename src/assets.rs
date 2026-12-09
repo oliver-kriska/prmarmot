@@ -39,6 +39,10 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/chevron-down.svg"),
     ),
     (
+        "icons/chevron-left.svg",
+        include_bytes!("../assets/icons/chevron-left.svg"),
+    ),
+    (
         "icons/chevron-right.svg",
         include_bytes!("../assets/icons/chevron-right.svg"),
     ),

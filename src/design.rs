@@ -549,6 +549,15 @@ pub(crate) const BUILT_IN: [(&str, &ColorSet); 3] = [
     ("mineral", &MINERAL),
 ];
 
+/// The border of the reader's way out (Back to board), as a palette token.
+/// The kit's default button border is `input`, which on Classic is 1.27:1
+/// (dark) and 1.49:1 (light) against the toolbar: too faint to read as a
+/// control. This one reaches 3:1 (WCAG 1.4.11) in every built-in palette;
+/// the reader draws it from the matching theme colour.
+pub(crate) fn way_out_border(p: &Palette) -> u32 {
+    p.muted_foreground
+}
+
 /// Overwrite the active colours with one palette's tokens. Status hues are
 /// tuned as *text* colors (they render as dots + short text, never filled
 /// slabs); every text token meets WCAG AA (4.5:1) on every surface it is
@@ -1111,6 +1120,16 @@ mod contrast {
                         "{name} {mode}: {tint_at}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_way_out_border_reaches_three_to_one_on_the_toolbar() {
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                let r = ratio(way_out_border(p), p.background);
+                assert!(r >= 3.0, "{name} {mode}: {r:.2}:1");
             }
         }
     }

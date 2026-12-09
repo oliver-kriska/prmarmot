@@ -1682,9 +1682,14 @@ impl ReaderView {
             .border_b_1()
             .border_color(theme.border)
             .child(
+                // The way out reads as a button in every look: the kit's
+                // bordered default style with a leading chevron, never ghost
+                // text that sinks into the toolbar.
                 Button::new("reader-back")
                     .small()
-                    .ghost()
+                    .icon(gpui_component::IconName::ChevronLeft)
+                    // design::way_out_border: 3:1 against the toolbar in every look.
+                    .border_color(cx.theme().muted_foreground)
                     .label("Back to board")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
             )
@@ -2441,7 +2446,9 @@ impl ReaderView {
         let board_button = came_from.map(|_| {
             Button::new("reader-failed-board")
                 .small()
-                .ghost()
+                .icon(gpui_component::IconName::ChevronLeft)
+                // design::way_out_border: 3:1 against the toolbar in every look.
+                .border_color(cx.theme().muted_foreground)
                 .label("Back to board")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back)))
         });
