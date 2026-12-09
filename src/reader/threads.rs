@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use super::Body;
+use super::{places, Body};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -709,29 +709,44 @@ impl super::ReaderView {
 
     /// Reveal a thread: its card on the code when it has a place there,
     /// otherwise open in the Threads list, never on a guessed line.
+    /// Open a thread: on its line, at its file, or in Threads. `deliberate`
+    /// is false only for reopening a saved thread on resume, which neither
+    /// moves nor visits (R42, R31).
     pub(super) fn go_to_thread(
         &mut self,
         id: &str,
         placement: Placement,
+        deliberate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.review.current = Some(id.to_owned());
+        let path = self.review.thread(id).map(|t| t.path.clone());
+        let in_code =
+            path.is_some() && matches!(placement, Placement::Line { .. } | Placement::File);
         if self.review.thread(id).is_some() {
             self.review.expanded.insert(id.to_owned());
             self.first_replies(id, window, cx);
             // An explicitly opened thread is a place (R39), and a visit.
             self.thread_target = Some(id.to_owned());
-            self.threads_visited = true;
-            self.schedule_checkpoint(cx);
+            let before = places::Visit {
+                moved: matches!(&self.body, Body::Ready(ready) if ready.moved),
+                threads_visited: self.threads_visited,
+            };
+            let after = before.after_thread_open(deliberate, in_code);
+            self.threads_visited = after.threads_visited;
+            if let Body::Ready(ready) = &mut self.body {
+                ready.moved = after.moved;
+            }
+            if deliberate {
+                self.schedule_checkpoint(cx);
+            }
         }
-        let path = self.review.thread(id).map(|t| t.path.clone());
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
         match (placement, path) {
             (Placement::Line { side, line }, Some(path)) => {
-                ready.moved = true;
                 let position = DiffLinePosition::new(path, diff_side(side), line as usize);
                 ready
                     .state
@@ -740,7 +755,6 @@ impl super::ReaderView {
                 self.picker_open = false;
             }
             (Placement::File, Some(path)) => {
-                ready.moved = true;
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_file(&path, cx));
@@ -766,7 +780,7 @@ impl super::ReaderView {
         match step(&items, self.review.current.as_deref(), forward) {
             Some(at) => {
                 let item = items[at].clone();
-                self.go_to_thread(&item.id, item.placement, window, cx);
+                self.go_to_thread(&item.id, item.placement, true, window, cx);
             }
             None => cx.notify(),
         }
@@ -793,7 +807,7 @@ impl super::ReaderView {
                     .map_or(Placement::Unplaced(review::Unplaced::NotLoaded), |i| {
                         i.placement
                     });
-                self.go_to_thread(&id, placement, window, cx);
+                self.go_to_thread(&id, placement, true, window, cx);
             }
             None => {
                 self.show_list(Nav::Threads, window);
@@ -914,7 +928,7 @@ impl super::ReaderView {
                                 let id = id.clone();
                                 let _ = row_view.update(cx, |this, cx| {
                                     if in_code {
-                                        this.go_to_thread(&id, placement, window, cx);
+                                        this.go_to_thread(&id, placement, true, window, cx);
                                     } else {
                                         this.toggle_thread(&id, window, cx);
                                     }

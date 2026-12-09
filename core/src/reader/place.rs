@@ -229,6 +229,15 @@ impl Places {
         self.places.pop_front()
     }
 
+    /// The pull requests with a place, sorted: what the board marks
+    /// (R37). It changes on a first save, an eviction, an expiry, Forget
+    /// and Clear, never on a revisit.
+    pub fn marked(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.places.iter().map(|p| p.pr_id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn get(&self, pr_id: &str) -> Option<&Place> {
         self.places.iter().find(|place| place.pr_id == pr_id)
     }
@@ -332,6 +341,26 @@ mod tests {
             },
             threads_visit_cutoff: None,
         }
+    }
+
+    #[test]
+    fn the_marked_set_changes_only_when_a_pull_request_gains_or_loses_a_place() {
+        let mut places = Places::default();
+        for n in 1..=32 {
+            places.save(place(n), at(0));
+        }
+        let before: Vec<String> = places.marked().iter().map(|s| s.to_string()).collect();
+        // A revisit is not a change of marks.
+        places.save(place(5), at(1));
+        assert_eq!(places.marked(), before);
+        // A 33rd evicts the first: one gained, one lost.
+        places.save(place(33), at(1));
+        let after = places.marked();
+        assert!(after.contains(&"PR_33") && !after.contains(&"PR_1"));
+        places.forget("PR_33");
+        assert!(!places.marked().contains(&"PR_33"));
+        places.clear();
+        assert!(places.marked().is_empty());
     }
 
     #[test]

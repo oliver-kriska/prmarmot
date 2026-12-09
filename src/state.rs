@@ -2068,6 +2068,16 @@ pub fn refresh_interval(config_secs: Option<u64>) -> Duration {
     prmarmot_local::config::refresh_interval(config_secs)
 }
 
+/// The pull requests with a place, owned, to compare after a change.
+fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> {
+    reading
+        .places
+        .marked()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Reading places (spec R35-R46). Every change is written off the UI thread;
 /// a failed write keeps this run's places in memory only.
 impl AppState {
@@ -2080,7 +2090,9 @@ impl AppState {
         let Some(reading) = self.reading.as_mut() else {
             return;
         };
+        let before = marked(reading);
         reading.places.save(place, chrono::Utc::now());
+        self.remark(before);
         self.write_places(cx);
     }
 
@@ -2101,6 +2113,8 @@ impl AppState {
     pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {
             if reading.places.forget(pr_id).is_some() {
+                // The row loses its book (R37).
+                self.generation += 1;
                 self.write_places(cx);
             }
         }
@@ -2109,8 +2123,24 @@ impl AppState {
     /// Clear reading history for this account only; attention untouched.
     pub fn clear_places(&mut self, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {
+            let had = !reading.places.is_empty();
             reading.places.clear();
+            if had {
+                self.generation += 1;
+            }
             self.write_places(cx);
+        }
+    }
+
+    /// Push the rows again when the set of marked pull requests changed:
+    /// the table's books are laid out with the rows (R37).
+    fn remark(&mut self, before: Vec<String>) {
+        let changed = self
+            .reading
+            .as_ref()
+            .is_some_and(|reading| reading.places.marked() != before);
+        if changed {
+            self.generation += 1;
         }
     }
 

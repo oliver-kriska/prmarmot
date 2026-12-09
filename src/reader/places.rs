@@ -169,6 +169,28 @@ pub fn visit_place(
     }
 }
 
+/// What counts about a visit: whether the code was deliberately moved and
+/// whether Threads were deliberately visited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Visit {
+    pub moved: bool,
+    pub threads_visited: bool,
+}
+
+impl Visit {
+    /// After opening a thread: a deliberate open is a move and a visit
+    /// (R39, R31); reopening a saved thread on resume is neither (R42).
+    pub fn after_thread_open(self, deliberate: bool, lands_in_code: bool) -> Visit {
+        if !deliberate {
+            return self;
+        }
+        Visit {
+            moved: self.moved || lands_in_code,
+            threads_visited: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +247,27 @@ mod tests {
         assert_eq!(
             visit_place(None, false, None, landed).unwrap().anchor.line,
             Some(38)
+        );
+    }
+
+    #[test]
+    fn reopening_a_saved_thread_is_neither_a_move_nor_a_visit() {
+        let fresh = Visit::default();
+        assert_eq!(fresh.after_thread_open(false, true), fresh);
+        assert_eq!(
+            fresh.after_thread_open(true, true),
+            Visit {
+                moved: true,
+                threads_visited: true
+            }
+        );
+        // Opened in Threads (no line in code): a visit, not a move.
+        assert_eq!(
+            fresh.after_thread_open(true, false),
+            Visit {
+                moved: false,
+                threads_visited: true
+            }
         );
     }
 

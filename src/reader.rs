@@ -702,15 +702,13 @@ impl ReaderView {
         let found =
             prmarmot_core::reader::resume::ThreadResume::of(held, self.review.index.complete);
         if held {
-            // Reopening is not a new Threads visit (R31): the cutoff stays.
-            let visited = self.threads_visited;
             let items = self.thread_items(cx);
             let placement = items.iter().find(|item| item.id == id).map_or(
                 review::Placement::Unplaced(review::Unplaced::NotLoaded),
                 |i| i.placement,
             );
-            self.go_to_thread(&id, placement, window, cx);
-            self.threads_visited = visited;
+            // Reopening is neither a move (R42) nor a new visit (R31).
+            self.go_to_thread(&id, placement, false, window, cx);
         }
         let text = found.text();
         self.notice = Some(Notice {
