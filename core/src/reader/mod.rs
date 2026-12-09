@@ -12,4 +12,5 @@ pub mod files;
 pub mod find;
 pub mod patch;
 pub mod place;
+pub mod resume;
 pub mod review;

@@ -433,6 +433,56 @@ pub fn newness(thread: &Thread, cutoff: Option<DateTime<Utc>>) -> Option<Newness
     (latest_at > cutoff).then_some(Newness::NewReply)
 }
 
+/// New activity since the previous complete Threads visit (spec R31).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    /// The thread itself was opened after the cutoff.
+    NewThread,
+    /// An older thread got a reply after the cutoff.
+    NewReply,
+}
+
+impl Activity {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NewThread => super::copy::NEW_SINCE_VISIT,
+            Self::NewReply => super::copy::NEW_REPLY_SINCE_VISIT,
+        }
+    }
+}
+
+/// The cutoff a complete, deliberately visited snapshot sets: the newest
+/// creation time GitHub reported in it. GitHub's own clock, so no local skew,
+/// and never later than the moment the snapshot was read. `None` without
+/// full coverage or with any time unknown: no baseline, no labels.
+pub fn snapshot_cutoff(threads: &[Thread], complete: bool) -> Option<DateTime<Utc>> {
+    if !complete || threads.is_empty() {
+        return None;
+    }
+    let mut newest: Option<DateTime<Utc>> = None;
+    for thread in threads {
+        let root = thread.root.as_ref()?.created_at?;
+        let latest = match &thread.latest {
+            Some(edge) => edge.created_at?,
+            None => root,
+        };
+        newest = Some(newest.map_or(root.max(latest), |n| n.max(root).max(latest)));
+    }
+    newest
+}
+
+/// What is new on `thread` since `cutoff`: the root first, else the latest
+/// reply; equal times are not new, unknown times never are.
+pub fn activity(thread: &Thread, cutoff: Option<DateTime<Utc>>) -> Option<Activity> {
+    let cutoff = cutoff?;
+    let root = thread.root.as_ref()?.created_at?;
+    if root > cutoff {
+        return Some(Activity::NewThread);
+    }
+    let latest = thread.latest.as_ref()?.created_at?;
+    (latest > cutoff).then_some(Activity::NewReply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +850,43 @@ mod tests {
         let (body, cut) = bounded_body("aé", 2);
         assert_eq!((body.as_str(), cut), ("a", true));
         assert_eq!(bounded_body("ok", 2), ("ok".to_owned(), false));
+    }
+
+    #[test]
+    fn new_activity_is_judged_against_the_previous_visit_only() {
+        use chrono::TimeZone;
+        let at = |h: u32| Utc.with_ymd_and_hms(2026, 12, 8, h, 0, 0).unwrap();
+        let mut a = thread("a", "x.rs", 1, Side::New);
+        a.root.as_mut().unwrap().created_at = Some(at(9));
+        a.latest = Some(Edge {
+            author: None,
+            created_at: Some(at(11)),
+        });
+        let mut b = thread("b", "x.rs", 2, Side::New);
+        b.root.as_mut().unwrap().created_at = Some(at(12));
+        b.latest = Some(Edge {
+            author: None,
+            created_at: Some(at(12)),
+        });
+        // The cutoff a complete snapshot sets: GitHub's newest time in it.
+        assert_eq!(snapshot_cutoff(&[a.clone(), b.clone()], true), Some(at(12)));
+        assert_eq!(
+            snapshot_cutoff(&[a.clone()], false),
+            None,
+            "partial: no baseline"
+        );
+        let mut unknown = a.clone();
+        unknown.root.as_mut().unwrap().created_at = None;
+        assert_eq!(
+            snapshot_cutoff(&[unknown], true),
+            None,
+            "unknown time: no baseline"
+        );
+        // Against a cutoff of 10:00: b is a new thread, a has a new reply.
+        assert_eq!(activity(&b, Some(at(10))), Some(Activity::NewThread));
+        assert_eq!(activity(&a, Some(at(10))), Some(Activity::NewReply));
+        // Equal is not new; no baseline means no label.
+        assert_eq!(activity(&a, Some(at(11))), None);
+        assert_eq!(activity(&b, None), None);
     }
 }

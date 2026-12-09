@@ -45,6 +45,43 @@ pub fn changed_reading(noun: &str, rev: &str) -> String {
     format!("This {noun} changed. You\u{2019}re reading {rev}.")
 }
 
+/// Resume (spec §5, R38-R42).
+pub fn resumed_at_line(path: &str, line: u32) -> String {
+    format!("Resumed at {path}:{line}.")
+}
+
+pub fn resumed_at_file(path: &str) -> String {
+    format!("Resumed at {path}.")
+}
+
+pub const NEW_SINCE_VISIT: &str = "New since last thread visit";
+pub const NEW_REPLY_SINCE_VISIT: &str = "New reply since last thread visit";
+
+pub const RESUMED_AT_THREAD: &str = "Resumed at your thread.";
+
+pub fn changed_since_you_stopped(noun: &str) -> String {
+    format!("This {noun} changed since you stopped.")
+}
+
+pub fn now_targets(noun: &str, branch: &str) -> String {
+    format!("This {noun} now targets {branch}.")
+}
+
+pub fn resume_nearby(path: &str) -> String {
+    format!("Your line is no longer in the diff. Showing a nearby change in {path}.")
+}
+
+pub const RESUME_FILE_CHANGED: &str = "This file changed. Showing the start of its diff.";
+pub const RESUME_FILE_GONE: &str = "Your previous file is no longer in this diff.";
+
+pub fn load_to_return_to(line: u32) -> String {
+    format!("Load this file to return to line {line}.")
+}
+
+pub const RESUME_FILE_NOT_YET: &str = "Your file isn\u{2019}t in the changes loaded so far.";
+pub const THREAD_NOT_YET: &str = "Your saved thread isn\u{2019}t in the threads loaded so far.";
+pub const THREAD_GONE: &str = "Your saved thread is no longer available here.";
+
 /// "12 files loaded so far." / "1 file loaded so far."
 pub fn files_loaded(count: usize) -> String {
     let noun = if count == 1 { "file" } else { "files" };
