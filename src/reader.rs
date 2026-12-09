@@ -495,7 +495,8 @@ impl ReaderView {
             if review_stale(&self.review.status, answered, &head) {
                 self.restart_review(window, cx);
             }
-            self.seed_for(&head, cx);
+            // Every reload is the reader's own (Q1).
+            self.seed_for(&head, true, cx);
         }
         self.apply_viewed(true, cx);
         self.apply_resume(window, cx);
@@ -503,9 +504,11 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// GitHub's marks belong to one head: read them again for another.
-    fn seed_for(&mut self, head: &str, cx: &mut Context<Self>) {
-        if self.github_viewed.as_ref().is_none_or(|(h, _)| h != head) {
+    /// GitHub's marks belong to one head: read them again for another, and
+    /// on every Reload the reader asks for (Q1).
+    fn seed_for(&mut self, head: &str, asked: bool, cx: &mut Context<Self>) {
+        let cached = self.github_viewed.as_ref().map(|(h, _)| h.as_str());
+        if reads_marks_again(cached, head, asked) {
             self.spawn_viewed_seed(cx);
         }
     }
@@ -1498,7 +1501,7 @@ impl ReaderView {
                                 this.notice = this.stopped_notice();
                                 // The rebuilt code has every file open:
                                 // Viewed is settled as on an open (Q1).
-                                this.seed_for(&head, cx);
+                                this.seed_for(&head, true, cx);
                                 this.apply_viewed(true, cx);
                                 // Threads are placed against the head being read:
                                 // a new head asks for them again.
@@ -3205,9 +3208,26 @@ mod find_status_tests {
     }
 }
 
+/// Whether to read the forge's Viewed marks again for `head`: always when
+/// the reader asked (a Reload), else only for a head not read yet.
+fn reads_marks_again(cached: Option<&str>, head: &str, asked: bool) -> bool {
+    asked || cached != Some(head)
+}
+
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    /// Q1 (review 11fc2f9): a Reload the reader asks for reads the forge's
+    /// marks again even on the same head (they may have changed on the
+    /// website); a rebuild of our own reuses what was read for that head.
+    #[test]
+    fn a_reload_reads_the_forges_marks_again_and_a_rebuild_reuses_them() {
+        assert!(reads_marks_again(Some("h"), "h", true));
+        assert!(!reads_marks_again(Some("h"), "h", false));
+        assert!(reads_marks_again(Some("old"), "h", false));
+        assert!(reads_marks_again(None, "h", false));
+    }
 
     /// N14: a reload answers the same way an open does: Empty only when
     /// GitHub also counts no files, a failure when files are counted but
