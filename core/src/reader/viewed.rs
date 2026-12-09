@@ -107,7 +107,7 @@ pub fn merge(live: &[String], saved: &[String], listed: &HashSet<String>) -> Vec
 /// with a known version, GitHub says VIEWED, and no local decision yet,
 /// meaning no mark of ours for it at any version and no local uncheck at
 /// this version. Returns the marks to add, within [`MAX_VIEWED_FILES`]
-/// together with `marks`. Nothing is ever sent back.
+/// together with `marks` and `unviewed`. Nothing is ever sent back.
 pub fn seed(
     on_github: &[String],
     files: &[(&str, Option<&str>)],
@@ -118,7 +118,8 @@ pub fn seed(
     let digest_of = |m: &String| m.split_once('.').map(|(d, _)| d.to_owned());
     let decided: HashSet<String> = marks.iter().filter_map(digest_of).collect();
     let unchecked: HashSet<&str> = unviewed.iter().map(String::as_str).collect();
-    let room = MAX_VIEWED_FILES.saturating_sub(marks.len());
+    // Within the cap on what is saved, unchecks included (Q10).
+    let room = MAX_VIEWED_FILES.saturating_sub(marks.len() + unviewed.len());
     files
         .iter()
         .filter(|(path, _)| on_github.contains(path))

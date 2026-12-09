@@ -103,7 +103,17 @@ pub fn toggle_mark(
         unviewed.extend(viewed::mark(&entry.path, entry.version.as_deref()));
         return Toggle::Unmarked;
     }
-    if viewed.len() >= viewed::MAX_VIEWED_FILES {
+    // What is saved, marks and unchecks together, stays within the cap:
+    // refused here rather than dropped at the save (Q10). This file's own
+    // mark or uncheck makes room for its new one.
+    let theirs = |m: &String| m.split_once('.').is_some_and(|(d, _)| d == digest);
+    let saved = marks
+        .iter()
+        .chain(unviewed.iter())
+        .filter(|m| !theirs(m))
+        .count();
+    let adds = usize::from(entry.version.is_some());
+    if viewed.len() >= viewed::MAX_VIEWED_FILES || saved + adds > viewed::MAX_VIEWED_FILES {
         return Toggle::Refused;
     }
     viewed.insert(entry.path.clone());
@@ -292,6 +302,23 @@ pub fn unmoved_place<'a>(
         header_anchor(thread_file.or(marked).unwrap_or(first)),
         thread,
     )
+}
+
+/// Once every file is listed, forget marks and unchecks for files no
+/// longer in the pull request (Q10); with pages missing, keep them.
+pub fn forget_unlisted(
+    marks: &mut Vec<String>,
+    unviewed: &mut Vec<String>,
+    entries: &[FileEntry],
+    complete: bool,
+) {
+    if !complete {
+        return;
+    }
+    let listed: HashSet<String> = entries.iter().map(|e| viewed::digest(&e.path)).collect();
+    let here = |m: &String| m.split_once('.').is_some_and(|(d, _)| listed.contains(d));
+    marks.retain(here);
+    unviewed.retain(here);
 }
 
 /// What a deliberate visit saves: the comparison's identity and where the
@@ -996,6 +1023,58 @@ mod tests {
         let over = listed("over.rs", Some("3333333"));
         assert_eq!(toggle(&mut viewed, &mut marks, &over), Toggle::Refused);
         assert!(!viewed.contains("over.rs"));
+    }
+
+    /// Q10: the cap is on what is saved, marks and unchecks together, so
+    /// the save never drops one silently; saved marks for files not listed
+    /// count too.
+    #[test]
+    fn marking_is_refused_when_the_saved_marks_and_unchecks_are_full() {
+        let mut viewed = HashSet::new();
+        // 60 marks for files on pages not loaded, 40 unchecks.
+        let mut marks: Vec<String> = (0..60)
+            .map(|n| viewed::mark(&format!("away{n}.rs"), Some("1111111")).unwrap())
+            .collect();
+        let mut unviewed: Vec<String> = (0..40)
+            .map(|n| viewed::mark(&format!("no{n}.rs"), Some("2222222")).unwrap())
+            .collect();
+        let one = listed("one.rs", Some("3333333"));
+        assert_eq!(
+            toggle_mark(&mut viewed, &mut marks, &mut unviewed, &one),
+            Toggle::Refused
+        );
+        assert_eq!(marks.len() + unviewed.len(), viewed::MAX_VIEWED_FILES);
+        // Checking a file unchecked before frees its uncheck: room.
+        let again = listed("no0.rs", Some("2222222"));
+        assert_eq!(
+            toggle_mark(&mut viewed, &mut marks, &mut unviewed, &again),
+            Toggle::Marked
+        );
+        // GitHub's seed fills only what is left.
+        assert!(viewed::seed(
+            &["x.rs".into()],
+            &[("x.rs", Some("4444444"))],
+            &marks,
+            &unviewed
+        )
+        .is_empty());
+    }
+
+    /// Q10: with every file listed, marks and unchecks for files that left
+    /// the pull request are forgotten; with pages missing they stay.
+    #[test]
+    fn marks_for_files_that_left_go_once_the_list_is_complete() {
+        let mut marks = vec![
+            viewed::mark("here.rs", Some("1111111")).unwrap(),
+            viewed::mark("gone.rs", Some("2222222")).unwrap(),
+        ];
+        let mut unviewed = vec![viewed::mark("left.rs", Some("3333333")).unwrap()];
+        let entries = [listed("here.rs", Some("1111111"))];
+        forget_unlisted(&mut marks, &mut unviewed, &entries, false);
+        assert_eq!((marks.len(), unviewed.len()), (2, 1));
+        forget_unlisted(&mut marks, &mut unviewed, &entries, true);
+        assert_eq!(marks, [viewed::mark("here.rs", Some("1111111")).unwrap()]);
+        assert!(unviewed.is_empty());
     }
 
     /// Hub 1166: an uncheck is remembered at its version, so GitHub's mark

@@ -520,6 +520,13 @@ impl ReaderView {
             .current
             .and_then(|at| ready.entries.get(at))
             .map(|entry| entry.path.as_str());
+        // Every file listed: marks for files that left go (Q10).
+        places::forget_unlisted(
+            &mut self.marks,
+            &mut self.unviewed,
+            &ready.entries,
+            ready.stopped.is_none(),
+        );
         let settled = places::settle_viewed(
             &mut self.marks,
             &self.unviewed,
