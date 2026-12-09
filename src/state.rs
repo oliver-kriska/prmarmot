@@ -2072,7 +2072,7 @@ pub fn refresh_interval(config_secs: Option<u64>) -> Duration {
 fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> {
     reading
         .places
-        .marked()
+        .marked(chrono::Utc::now())
         .into_iter()
         .map(str::to_owned)
         .collect()
@@ -2154,15 +2154,30 @@ impl AppState {
         let changed = self
             .reading
             .as_ref()
-            .is_some_and(|reading| reading.places.marked() != before);
+            .is_some_and(|reading| reading.places.marked(chrono::Utc::now()) != before);
         if changed {
             self.generation += 1;
         }
     }
 
+    /// The slow tick: places that expired while the app ran leave the
+    /// board's marks, Continue and the file (P16). The generation moves so
+    /// the rows, Details and the Continue entry are drawn again.
+    pub fn expire_places(&mut self, cx: &mut Context<Self>) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        if reading.places.purge(chrono::Utc::now()) == 0 {
+            return;
+        }
+        self.generation += 1;
+        self.write_places(cx);
+        cx.notify();
+    }
+
     /// The place saved for a pull request, by its stable ID.
     pub fn place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
-        self.reading.as_ref()?.places.get(pr_id)
+        self.reading.as_ref()?.places.get(pr_id, chrono::Utc::now())
     }
 
     /// Recent reads, newest deliberate visit first.

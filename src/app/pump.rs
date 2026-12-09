@@ -28,6 +28,7 @@ impl RootView {
                         board_visible && window.is_window_active(),
                     );
                     state.wake_timed_snoozes(cx);
+                    state.expire_places(cx);
                 });
                 let state = this.state.read(cx);
                 let sync_label = state.last_synced.map(|t| {

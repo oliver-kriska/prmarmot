@@ -285,7 +285,7 @@ mod tests {
         assert!(recent_label(&place, "now").starts_with("tools/demo #42 "));
         let mut places = prmarmot_core::reader::place::Places::default();
         places.save(place, now);
-        assert_eq!(places.marked(), ["PR_1"]);
+        assert_eq!(places.marked(now), ["PR_1"]);
     }
 
     #[test]

@@ -232,14 +232,23 @@ impl Places {
     /// The pull requests with a place, sorted: what the board marks
     /// (R37). It changes on a first save, an eviction, an expiry, Forget
     /// and Clear, never on a revisit.
-    pub fn marked(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self.places.iter().map(|p| p.pr_id.as_str()).collect();
+    pub fn marked(&self, now: DateTime<Utc>) -> Vec<&str> {
+        let mut ids: Vec<&str> = self
+            .places
+            .iter()
+            .filter(|p| !p.expired(now))
+            .map(|p| p.pr_id.as_str())
+            .collect();
         ids.sort_unstable();
         ids
     }
 
-    pub fn get(&self, pr_id: &str) -> Option<&Place> {
-        self.places.iter().find(|place| place.pr_id == pr_id)
+    /// The unexpired place of `pr_id` (P16: a long-running app may hold
+    /// one past its TTL until the next purge).
+    pub fn get(&self, pr_id: &str, now: DateTime<Utc>) -> Option<&Place> {
+        self.places
+            .iter()
+            .find(|place| place.pr_id == pr_id && !place.expired(now))
     }
 
     /// Forget this place, or a pull request confirmed closed or merged.
@@ -320,6 +329,21 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap() + Duration::days(day)
     }
 
+    /// P16: a place that expires while the app runs is gone from the
+    /// row marks and from a row's lookup, as from Recent reads.
+    #[test]
+    fn an_expired_place_is_neither_marked_nor_found() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(20));
+        assert_eq!(places.marked(at(25)), ["PR_1", "PR_2"]);
+        assert!(places.get("PR_1", at(25)).is_some());
+        // Thirty days after its visit PR_1 has expired, unpurged.
+        assert_eq!(places.marked(at(30)), ["PR_2"]);
+        assert!(places.get("PR_1", at(30)).is_none());
+        assert!(places.get("PR_2", at(30)).is_some());
+    }
+
     fn place(n: u64) -> Place {
         Place {
             pr_id: format!("PR_{n}"),
@@ -349,18 +373,18 @@ mod tests {
         for n in 1..=32 {
             places.save(place(n), at(0));
         }
-        let before: Vec<String> = places.marked().iter().map(|s| s.to_string()).collect();
+        let before: Vec<String> = places.marked(at(1)).iter().map(|s| s.to_string()).collect();
         // A revisit is not a change of marks.
         places.save(place(5), at(1));
-        assert_eq!(places.marked(), before);
+        assert_eq!(places.marked(at(1)), before);
         // A 33rd evicts the first: one gained, one lost.
         places.save(place(33), at(1));
-        let after = places.marked();
+        let after = places.marked(at(1));
         assert!(after.contains(&"PR_33") && !after.contains(&"PR_1"));
         places.forget("PR_33");
-        assert!(!places.marked().contains(&"PR_33"));
+        assert!(!places.marked(at(1)).contains(&"PR_33"));
         places.clear();
-        assert!(places.marked().is_empty());
+        assert!(places.marked(at(1)).is_empty());
     }
 
     #[test]
@@ -374,8 +398,8 @@ mod tests {
         assert_eq!(places.last(at(1)).unwrap().pr_id, "PR_1");
         places.save(place(33), at(2));
         assert_eq!(places.len(), MAX_READING_PLACES);
-        assert!(places.get("PR_1").is_none());
-        assert!(places.get("PR_2").is_some() && places.get("PR_33").is_some());
+        assert!(places.get("PR_1", at(2)).is_none());
+        assert!(places.get("PR_2", at(2)).is_some() && places.get("PR_33", at(2)).is_some());
     }
 
     #[test]
@@ -388,7 +412,7 @@ mod tests {
         let mut places = Places::restore(vec![late, early], at(0)).expect("restores");
         // The one whose expiry cannot be computed is dropped as expired.
         assert_eq!(places.len(), 1);
-        assert!(places.get("PR_2").is_some());
+        assert!(places.get("PR_2", at(2)).is_some());
         // Insertion after a counter near its limit keeps FIFO order.
         places.save(place(3), at(1));
         assert_eq!(places.len(), 2);
@@ -478,7 +502,7 @@ mod tests {
             vec![2, 1, 3],
             "new insertions continue the order"
         );
-        let newest = restored.get("PR_3").unwrap().inserted;
+        let newest = restored.get("PR_3", at(1)).unwrap().inserted;
         assert!(restored.iter().all(|p| p.inserted <= newest));
     }
 }

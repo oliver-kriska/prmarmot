@@ -255,7 +255,7 @@ mod tests {
         ));
         assert!(reading.places.is_empty());
         assert!(reading.save_for(&ns("ana"), place(3, 4), now()));
-        assert_eq!(reading.places.marked(), ["PR_3"]);
+        assert_eq!(reading.places.marked(now()), ["PR_3"]);
     }
 
     fn place(n: u64, path_len: usize) -> Place {
@@ -290,7 +290,10 @@ mod tests {
         state.save_to(&path).unwrap();
         let loaded = ReadingState::load_from(&path, ns("me"), now());
         assert!(loaded.storage_error().is_none());
-        assert_eq!(loaded.places.get("PR_1").unwrap().anchor.line, Some(85));
+        assert_eq!(
+            loaded.places.get("PR_1", now()).unwrap().anchor.line,
+            Some(85)
+        );
         let other = ReadingState::load_from(&path, ns("someone"), now());
         assert!(
             other.places.is_empty(),
