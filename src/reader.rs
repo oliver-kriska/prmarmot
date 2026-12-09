@@ -3535,6 +3535,20 @@ fn fill_top(ready: &Ready, cx: &App) -> Option<line_fills::Top> {
     })
 }
 
+/// Whether a frame draws the Files list (in the rail or the picker), the
+/// same choice `render` makes: a rail beside a wide multi-file view, else
+/// the open picker, and Files, not Threads, in it.
+fn files_list_drawn(
+    ready: bool,
+    narrow: bool,
+    many: bool,
+    picker_open: bool,
+    nav: threads::Nav,
+) -> bool {
+    let shown = if !narrow && many { true } else { picker_open };
+    ready && shown && nav == threads::Nav::Files
+}
+
 /// What a file header reads of the Viewed marks: the viewed files, then
 /// the ones whose saved mark was lost.
 type ViewedSets = (Rc<HashSet<String>>, Rc<HashSet<String>>);
@@ -3713,6 +3727,12 @@ impl Render for ReaderView {
         let theme = cx.theme().clone();
         let narrow = self.narrow(window);
         let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);
+        // A list not drawn hears no pointer leave it: passive follow would
+        // stay off until the next hover (review 0c5ed7a L1).
+        let ready = matches!(&self.body, Body::Ready(_));
+        if !files_list_drawn(ready, narrow, many, self.picker_open, self.nav) {
+            self.rail_hovered = false;
+        }
         let body = match &self.body {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
             Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
@@ -4602,5 +4622,29 @@ mod emphasis_tests {
                 None
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod rail_hover_tests {
+    use super::*;
+    use threads::Nav;
+
+    /// Review 0c5ed7a L1: every way the Files list stops drawing counts as
+    /// the pointer leaving it.
+    #[test]
+    fn the_files_list_draws_only_in_files_in_the_rail_or_open_picker() {
+        // Wide, many files: the rail, whatever the picker says.
+        assert!(files_list_drawn(true, false, true, false, Nav::Files));
+        // Threads over the rail: no list.
+        assert!(!files_list_drawn(true, false, true, false, Nav::Threads));
+        // Narrow: only while the picker is open.
+        assert!(files_list_drawn(true, true, true, true, Nav::Files));
+        assert!(!files_list_drawn(true, true, true, false, Nav::Files));
+        // One file: no rail; the picker when opened.
+        assert!(!files_list_drawn(true, false, false, false, Nav::Files));
+        assert!(files_list_drawn(true, false, false, true, Nav::Files));
+        // Loading or failed: nothing drawn.
+        assert!(!files_list_drawn(false, false, true, true, Nav::Files));
     }
 }
