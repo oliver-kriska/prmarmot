@@ -830,14 +830,8 @@ impl RootView {
                 ("Esc".into(), "clear".into()),
             ]
         } else {
-            vec![
-                ("↑↓".into(), "select".into()),
-                ("⏎".into(), "open".into()),
-                ("Space".into(), "details".into()),
-                ("w".into(), "watch".into()),
-                ("s".into(), "snooze".into()),
-                ("r".into(), "refresh".into()),
-            ]
+            let reads = self.state.read(cx).transport.reads_changes();
+            single_row_hints(reads)
         };
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
@@ -1064,6 +1058,7 @@ impl RootView {
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
+        let reads_changes = self.state.read(cx).transport.reads_changes();
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -1089,6 +1084,7 @@ impl RootView {
                     if cfg!(target_os = "macos") { "/ or ⌘F" } else { "/ or Ctrl F" },
                 ),
             ];
+            lines.extend(reader_entry_lines(noun, cfg!(target_os = "macos"), reads_changes));
             // The grammar's lines are core's, so the iPad teaches the same.
             lines.extend(noun.search_help());
             lines.extend([
@@ -1468,4 +1464,46 @@ pub(crate) fn recent_reads_menu(
                 },
             ),
         )
+}
+
+/// The footer's keys with one row (or none) selected. Where the provider
+/// reads changes, `d` stands beside Enter and Space: the reader is one key
+/// away, and Mod-Enter is its second key (Oliver, 2026-12-09).
+pub(crate) fn single_row_hints(reads_changes: bool) -> Vec<(String, String)> {
+    let mut hints: Vec<(String, String)> = vec![
+        ("↑↓".into(), "select".into()),
+        ("⏎".into(), "open".into()),
+        ("Space".into(), "details".into()),
+    ];
+    if reads_changes {
+        hints.push(("d".into(), "changes".into()));
+    }
+    hints.extend([
+        ("w".into(), "watch".into()),
+        ("s".into(), "snooze".into()),
+        ("r".into(), "refresh".into()),
+    ]);
+    hints
+}
+
+/// The board sheet's reader entries, where the provider reads changes:
+/// `d` and Mod-Enter read the selected row's changes, Shift+D continues.
+pub(crate) fn reader_entry_lines(
+    noun: prmarmot_core::provider::RequestNoun,
+    mac: bool,
+    reads_changes: bool,
+) -> Vec<(&'static str, &'static str)> {
+    if !reads_changes {
+        return Vec::new();
+    }
+    vec![
+        (
+            noun.choose(
+                "Read the selected PR's changes",
+                "Read the selected MR's changes",
+            ),
+            if mac { "d / ⌘⏎" } else { "d / Ctrl Enter" },
+        ),
+        ("Continue reading", "⇧D"),
+    ]
 }

@@ -80,6 +80,13 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
             app::RefreshBoard,
             None,
         ),
+        // The board's second key for Read changes (`d` stays); plain Enter
+        // still opens the row in the browser.
+        KeyBinding::new(
+            if macos { "cmd-enter" } else { "ctrl-enter" },
+            app::ReadChanges,
+            None,
+        ),
     ]);
     if macos {
         cx.bind_keys([KeyBinding::new("cmd-m", app::MinimizeWindow, None)]);
@@ -115,6 +122,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
         None,
         &[],
+        false,
     );
 }
 
@@ -130,6 +138,8 @@ pub(crate) fn set_app_menus(
     // While a reader is open: whether it lists resolved threads.
     reading: Option<bool>,
     recent: &[String],
+    // Whether this provider has a reader at all.
+    reads_changes: bool,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus(vec![
@@ -180,6 +190,8 @@ pub(crate) fn set_app_menus(
                 MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
                     .checked(reading == Some(true))
                     .disabled(reading.is_none()),
+                MenuItem::action("Read Changes", app::ReadChanges)
+                    .disabled(reading.is_some() || !reads_changes),
                 MenuItem::action("Continue reading", app::ContinueReading)
                     .disabled(recent.is_empty()),
                 MenuItem::submenu(Menu {

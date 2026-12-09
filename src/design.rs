@@ -553,7 +553,9 @@ pub(crate) const BUILT_IN: [(&str, &ColorSet); 3] = [
 /// The kit's default button border is `input`, which on Classic is 1.27:1
 /// (dark) and 1.49:1 (light) against the toolbar: too faint to read as a
 /// control. This one reaches 3:1 (WCAG 1.4.11) in every built-in palette;
-/// the reader draws it from the matching theme colour.
+/// the reader draws it from the matching theme colour (`muted_foreground`);
+/// this names the choice for the contrast test.
+#[cfg(test)]
 pub(crate) fn way_out_border(p: &Palette) -> u32 {
     p.muted_foreground
 }

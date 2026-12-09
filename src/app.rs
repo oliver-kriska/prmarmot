@@ -69,6 +69,7 @@ gpui::actions!(
         OpenReleaseNotes,
         ReportProblem,
         ContinueReading,
+        ReadChanges,
         ClearReadingHistory,
         ToggleIncludeResolved,
     ]
@@ -321,7 +322,7 @@ pub struct RootView {
     /// The view the search box's placeholder was last written for.
     placeholder_mode: Mode,
     /// The (view, all repositories) the menu bar was last built for.
-    menus_for: Option<(Mode, bool, Option<bool>, Vec<String>)>,
+    menus_for: Option<MenuKey>,
     /// The words typed in the search box.
     filter_text: String,
     /// The search box's chips, ANDed with the typed words.
@@ -2139,6 +2140,23 @@ impl RootView {
         self.open_reader_at(false, window, cx);
     }
 
+    /// Mod-Enter, from the key or View → Read Changes: the selected row's
+    /// changes, on the board only, and never for several rows.
+    fn read_changes_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_board = self.reader.is_none()
+            && self.settings.is_none()
+            && self.snooze_dialog.is_none()
+            && !window.has_active_dialog(cx);
+        let typing = self.search.focus_handle(cx).contains_focused(window, cx)
+            || self
+                .repo_select
+                .focus_handle(cx)
+                .contains_focused(window, cx);
+        if mod_enter_reads_changes(on_board, typing, self.multi_selection_active(cx)) {
+            self.open_reader(window, cx);
+        }
+    }
+
     /// Read threads (R2): the same reader, opened at the first thread.
     pub(super) fn open_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_reader_at(true, window, cx);
@@ -2431,10 +2449,17 @@ impl RootView {
             .reader
             .as_ref()
             .map(|(reader, _)| reader.read(cx).include_resolved());
-        let menus = (state.mode, state.scope.is_all(), reading, recent);
+        let reads_changes = state.transport.reads_changes();
+        let menus = (
+            state.mode,
+            state.scope.is_all(),
+            reading,
+            recent,
+            reads_changes,
+        );
         if self.menus_for.as_ref() != Some(&menus) {
             let first_view = self.first_view_title(menus.1, cx);
-            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3);
+            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4);
             self.menus_for = Some(menus);
         }
     }
@@ -3152,6 +3177,9 @@ impl RootView {
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_key(window, cx)),
+            )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
             }))
@@ -3315,6 +3343,9 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_key(window, cx)),
+            )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
             }))
@@ -3406,6 +3437,19 @@ impl Render for RootView {
     }
 }
 
+/// What the menu bar was last built from: view, all repositories, the
+/// reader's resolved choice, recent reads and whether the provider reads
+/// changes.
+type MenuKey = (Mode, bool, Option<bool>, Vec<String>, bool);
+
+/// Whether Mod-Enter (⌘⏎, Ctrl+Enter elsewhere) reads the selected row's
+/// changes: the board's second key for `d` (Oliver, 2026-12-09). Only on
+/// the board, not while typing; several selected rows keep Enter's open-all
+/// and this does nothing. Plain Enter still opens the row in the browser.
+pub(crate) fn mod_enter_reads_changes(on_board: bool, typing: bool, multi: bool) -> bool {
+    on_board && !typing && !multi
+}
+
 /// What "Read changes" (the Details button or `d`) opens: the selected row,
 /// when its provider reads changes (spec R1). Both paths go through here.
 pub(crate) fn reader_target(
@@ -3450,7 +3494,10 @@ pub(crate) fn threads_target(
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_url, reader_target, repo_count_status, threads_target};
+    use super::{
+        chrome, layer_url, mod_enter_reads_changes, reader_target, repo_count_status,
+        threads_target,
+    };
 
     #[test]
     fn a_layer_url_changes_only_the_number() {
@@ -3506,6 +3553,41 @@ mod tests {
         assert_eq!(target.author.as_deref(), Some("kai"));
         assert!(threads_target(Some(&evidence), false, None).is_none());
         assert!(!reader_target(Some(&evidence), true, None).unwrap().threads);
+    }
+
+    #[test]
+    fn mod_enter_reads_one_row_on_the_board_and_nothing_else() {
+        assert!(mod_enter_reads_changes(true, false, false));
+        assert!(!mod_enter_reads_changes(true, false, true), "several rows");
+        assert!(!mod_enter_reads_changes(true, true, false), "typing");
+        assert!(
+            !mod_enter_reads_changes(false, false, false),
+            "reading or a dialog"
+        );
+    }
+
+    #[test]
+    fn the_footer_and_the_sheet_teach_the_readers_keys() {
+        use prmarmot_core::provider::RequestNoun;
+        let hints = chrome::single_row_hints(true);
+        let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["↑↓", "⏎", "Space", "d", "w", "s", "r"]);
+        assert_eq!(hints[3].1, "changes");
+        assert!(!chrome::single_row_hints(false)
+            .iter()
+            .any(|(k, _)| k == "d"));
+
+        let mac = chrome::reader_entry_lines(RequestNoun::Pull, true, true);
+        assert_eq!(
+            mac,
+            [
+                ("Read the selected PR's changes", "d / ⌘⏎"),
+                ("Continue reading", "⇧D"),
+            ]
+        );
+        let other = chrome::reader_entry_lines(RequestNoun::Pull, false, true);
+        assert_eq!(other[0].1, "d / Ctrl Enter");
+        assert!(chrome::reader_entry_lines(RequestNoun::Pull, true, false).is_empty());
     }
 
     #[test]
