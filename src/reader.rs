@@ -101,6 +101,8 @@ pub enum ReaderEvent {
     ResolvedChanged,
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
+    /// Settings, scrolled to Reading changes (hub 1198 #5).
+    ReadingSettings,
     /// Check sign-in after a denial: the window opens Settings, which shows
     /// the account this sign-in reads with.
     CheckSignIn,

@@ -225,6 +225,9 @@ pub struct SettingsView {
     error_field: Option<&'static str>,
     path_copied: bool,
     scroll: ScrollHandle,
+    /// The first control under Reading changes: where More > Reading
+    /// settings lands (hub 1198 #5).
+    reader_first: FocusHandle,
     env: EnvOverrides,
     path: String,
     /// The GitHub host and token store this install is configured for.
@@ -356,6 +359,7 @@ impl SettingsView {
             error_field: None,
             path_copied: false,
             scroll: ScrollHandle::new(),
+            reader_first: cx.focus_handle(),
             env,
             path: config::config_path().display().to_string(),
             auth,
@@ -599,6 +603,18 @@ impl SettingsView {
         input.update(cx, |input, cx| input.focus(window, cx));
         self.scroll.scroll_to_top_of_item(index);
         self.show_error(error, cx);
+    }
+
+    /// Open at Reading changes: its heading at the top of the form, focus
+    /// on its first control (More > Reading settings, hub 1198 #5).
+    pub fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Direct children of settings-scroll, as in the field errors above:
+        // the header, Account, Look, Reviewer suggestions, the note, Refresh
+        // interval, Board, then Reading changes.
+        const READING_SECTION: usize = 7;
+        self.scroll.scroll_to_top_of_item(READING_SECTION);
+        self.reader_first.focus(window, cx);
+        cx.notify();
     }
 
     /// Account block: which GitHub host, who is signed in here, where the
@@ -1269,7 +1285,9 @@ impl SettingsView {
                         .small()
                         .compact()
                         .child(segment(
-                            Button::new("settings-reader-unified").label("Unified"),
+                            Button::new("settings-reader-unified")
+                                .label("Unified")
+                                .track_focus(&self.reader_first),
                             !reader.split,
                             cx,
                         ))

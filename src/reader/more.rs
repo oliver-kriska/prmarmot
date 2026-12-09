@@ -11,8 +11,6 @@ use super::{threads, Body, Comments, ReaderEvent, ReaderView};
 /// itself; everything else the spec lists for More is here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoreItem {
-    Files,
-    Threads,
     FindFile,
     FindInChanges,
     PreviousChange,
@@ -28,6 +26,8 @@ pub enum MoreItem {
     HideComments,
     Reload,
     OpenInBrowser,
+    /// Settings, at Reading changes (hub 1198 #5).
+    ReadingSettings,
     Shortcuts,
 }
 
@@ -35,9 +35,9 @@ pub enum MoreItem {
 pub fn more_entries(narrow: bool) -> Vec<Option<MoreItem>> {
     let mut entries = MORE.to_vec();
     if narrow {
-        // Reload and Open in browser leave the toolbar for More, before
-        // Shortcuts (Recent reads joins them as a submenu).
-        let at = entries.len() - 1;
+        // Reload and Open in browser leave the toolbar for More, in their
+        // own group before the last (Recent reads joins them as a submenu).
+        let at = entries.len() - 2;
         entries.splice(
             at..at,
             [Some(MoreItem::Reload), Some(MoreItem::OpenInBrowser), None],
@@ -99,9 +99,6 @@ fn grouped(n: usize) -> String {
 
 /// The menu in order; `None` draws a separator.
 const MORE: &[Option<MoreItem>] = &[
-    Some(MoreItem::Files),
-    Some(MoreItem::Threads),
-    None,
     Some(MoreItem::FindFile),
     Some(MoreItem::FindInChanges),
     None,
@@ -120,6 +117,7 @@ const MORE: &[Option<MoreItem>] = &[
     Some(MoreItem::CollapseLoaded),
     Some(MoreItem::ExpandLoaded),
     None,
+    Some(MoreItem::ReadingSettings),
     Some(MoreItem::Shortcuts),
 ];
 
@@ -127,8 +125,6 @@ impl MoreItem {
     /// The spec's exact wording (§5, reader chrome rows).
     pub fn label(self) -> &'static str {
         match self {
-            Self::Files => "Files",
-            Self::Threads => "Threads",
             Self::FindFile => "Find file by path",
             Self::FindInChanges => "Find in loaded changes",
             Self::PreviousChange => "Previous change",
@@ -144,6 +140,7 @@ impl MoreItem {
             Self::HideComments => "Hide all comments",
             Self::Reload => "Reload changes",
             Self::OpenInBrowser => "Open in browser",
+            Self::ReadingSettings => "Reading settings\u{2026}",
             Self::Shortcuts => "Keyboard shortcuts",
         }
     }
@@ -194,8 +191,7 @@ pub struct Bounds {
 /// the reader names the wrap when it happens.
 pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
     match item {
-        MoreItem::Files
-        | MoreItem::Threads
+        MoreItem::ReadingSettings
         | MoreItem::Reload
         | MoreItem::OpenInBrowser
         | MoreItem::Shortcuts => true,
@@ -239,16 +235,6 @@ impl ReaderView {
 
     pub(super) fn run_more(&mut self, item: MoreItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
-            MoreItem::Files | MoreItem::Threads => {
-                let nav = if item == MoreItem::Files {
-                    threads::Nav::Files
-                } else {
-                    threads::Nav::Threads
-                };
-                // Without a rail on screen the list lives in the picker.
-                self.show_list(nav, window);
-                cx.notify();
-            }
             MoreItem::FindFile => self.open_filter(window, cx),
             MoreItem::FindInChanges => self.open_find(window, cx),
             MoreItem::PreviousChange | MoreItem::NextChange => {
@@ -270,6 +256,7 @@ impl ReaderView {
             MoreItem::OpenInBrowser => {
                 crate::open::open_web_url(cx, &self.target.url);
             }
+            MoreItem::ReadingSettings => cx.emit(ReaderEvent::ReadingSettings),
             MoreItem::Shortcuts => cx.emit(ReaderEvent::ShowShortcuts),
         }
     }
@@ -340,10 +327,9 @@ mod tests {
         assert_eq!(
             offered,
             [
-                "Files",
-                "Threads",
                 "Reload changes",
                 "Open in browser",
+                "Reading settings\u{2026}",
                 "Keyboard shortcuts"
             ]
         );
@@ -359,9 +345,10 @@ mod tests {
                 .collect()
         };
         // Design 1169 #6: Find, Navigate, Comments, file folds, Shortcuts.
+        // Hub 1203 B: Files and Threads are labelled controls at every
+        // width, so More does not repeat them. Hub 1198 #5: Reading
+        // settings in the last group, just before Keyboard shortcuts.
         let wide = [
-            "Files",
-            "Threads",
             "Find file by path",
             "Find in loaded changes",
             "Previous file",
@@ -375,12 +362,19 @@ mod tests {
             "Hide all comments",
             "Collapse loaded files",
             "Expand loaded files",
+            "Reading settings\u{2026}",
             "Keyboard shortcuts",
         ];
         assert_eq!(labels(false), wide);
-        // Narrow: Reload and Open in browser move in before Shortcuts.
-        let mut narrow = wide[..wide.len() - 1].to_vec();
-        narrow.extend(["Reload changes", "Open in browser", "Keyboard shortcuts"]);
+        // Narrow: Reload and Open in browser move in, in their own group
+        // before the last one.
+        let mut narrow = wide[..wide.len() - 2].to_vec();
+        narrow.extend([
+            "Reload changes",
+            "Open in browser",
+            "Reading settings\u{2026}",
+            "Keyboard shortcuts",
+        ]);
         assert_eq!(labels(true), narrow);
         for list in [more_entries(false), more_entries(true)] {
             // No separator at either end or twice in a row.
