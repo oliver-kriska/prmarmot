@@ -363,6 +363,37 @@ pub const COMMENTS_HIDDEN: &str = "Comments hidden from the code. The Threads li
 pub const COLLAPSE_THREAD: &str = "Collapse thread";
 pub const EXPAND_THREAD: &str = "Expand thread";
 pub const HIDE_THREAD: &str = "Hide thread";
+
+/// Hide all's control, kept in the footer while comments are hidden (hub
+/// 1219 A): the state, then the action that returns to the mode before.
+pub const COMMENTS_HIDDEN_STATE: &str = "Comments hidden";
+pub const SHOW: &str = "Show";
+pub const SHOW_COMMENTS: &str = "Show comments";
+
+/// The gutter marker where hidden threads are anchored (hub 1219 A): "Show
+/// hidden thread at new line 1284", "Show 2 hidden threads at old line 12".
+pub fn hidden_marker_name(count: usize, side: crate::reader::place::Side, line: u32) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Side::Old => "old",
+        Side::New => "new",
+    };
+    if count == 1 {
+        format!("Show hidden thread at {side} line {line}")
+    } else {
+        format!("Show {count} hidden threads at {side} line {line}")
+    }
+}
+
+/// A file header's action while threads of that file are hidden: "Show 1
+/// hidden thread", "Show 3 hidden threads".
+pub fn show_hidden_threads(count: usize) -> String {
+    if count == 1 {
+        "Show 1 hidden thread".to_owned()
+    } else {
+        format!("Show {count} hidden threads")
+    }
+}
 /// The card's menu: Hide thread and the comments' links (hub 1198 #6).
 pub const THREAD_MENU: &str = "Thread actions";
 
@@ -488,6 +519,21 @@ mod tests {
         );
         assert_eq!(thread_place(None, None, Some(3)), "File");
         assert_eq!(thread_place(Some(Side::New), None, None), "File");
+    }
+
+    #[test]
+    fn hidden_threads_are_named_by_count_side_and_line() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            hidden_marker_name(1, Side::New, 1284),
+            "Show hidden thread at new line 1284"
+        );
+        assert_eq!(
+            hidden_marker_name(2, Side::Old, 12),
+            "Show 2 hidden threads at old line 12"
+        );
+        assert_eq!(show_hidden_threads(1), "Show 1 hidden thread");
+        assert_eq!(show_hidden_threads(3), "Show 3 hidden threads");
     }
 
     #[test]

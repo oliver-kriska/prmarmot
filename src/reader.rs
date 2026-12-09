@@ -30,15 +30,15 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, uniform_list, AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window,
+    div, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{
-    Diff, DiffEvent, DiffFile, DiffInlineUnit, DiffLinePosition, DiffMode, DiffSide,
-    DiffSpanHighlight, DiffState,
+    Diff, DiffEvent, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition, DiffMode,
+    DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
@@ -224,6 +224,12 @@ pub struct ReaderView {
     /// Find in loaded changes, while its bar is open (R17–R19).
     find: Option<FindBar>,
     notice: Option<Notice>,
+    /// Where focus went after Hide thread or Show (hub 1219 A), and the
+    /// handles that marker, header action and restored card take on.
+    focus_after: Option<threads::FocusAfter>,
+    marker_focus: FocusHandle,
+    header_focus: FocusHandle,
+    card_focus: FocusHandle,
     /// Review threads, loaded beside the code and never before it (R24).
     review: threads::Review,
     nav: threads::Nav,
@@ -349,6 +355,10 @@ impl ReaderView {
             picker_open: false,
             find: None,
             notice: None,
+            focus_after: None,
+            marker_focus: cx.focus_handle(),
+            header_focus: cx.focus_handle(),
+            card_focus: cx.focus_handle(),
             review: threads::Review::default(),
             nav: threads::Nav::Files,
             visit: places::Visit::default(),
@@ -914,14 +924,60 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Hide thread: the card leaves the code; focus goes to the reader so
-    /// it is not left on a control that no longer exists.
+    /// Hide thread: the card leaves the code and the view stays put. Focus
+    /// goes to the marker that now stands for it, or the header's Show for
+    /// a file-level card, never to a control that no longer exists (hub
+    /// 1219 A).
     pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_owned();
         self.hold_line(cx, |this| this.review.folds.hide(&id));
-        if let Body::Ready(ready) = &self.body {
-            ready.state.focus_handle(cx).focus(window, cx);
+        let after = self
+            .hideables(cx)
+            .into_iter()
+            .find(|thread| thread.id == id)
+            .map_or(threads::FocusAfter::Code, |thread| {
+                threads::after_hide(&thread, &self.review.folds)
+            });
+        self.focus_to(after, window, cx);
+        cx.notify();
+    }
+
+    /// Move keyboard focus to what [`threads::FocusAfter`] names; the
+    /// element takes the handle when it next draws.
+    fn focus_to(
+        &mut self,
+        after: threads::FocusAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &after {
+            threads::FocusAfter::Marker(_) => self.marker_focus.focus(window, cx),
+            threads::FocusAfter::Header(_) => self.header_focus.focus(window, cx),
+            threads::FocusAfter::Card(_) => self.card_focus.focus(window, cx),
+            threads::FocusAfter::Code => {
+                if let Body::Ready(ready) = &self.body {
+                    ready.state.focus_handle(cx).focus(window, cx);
+                }
+            }
         }
+        self.focus_after = Some(after);
+    }
+
+    /// Hide all's Show: back to the mode before, hand-hidden threads still
+    /// hidden; focus to the code, as the control leaves.
+    pub(crate) fn show_all_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hold_line(cx, |this| this.review.folds.show_all());
+        self.focus_to(threads::FocusAfter::Code, window, cx);
+        self.notice = Some(Notice {
+            text: match self.review.folds.mode {
+                Comments::Expanded => copy::COMMENTS_EXPANDED,
+                Comments::Collapsed => copy::COMMENTS_COLLAPSED,
+                Comments::Hidden => copy::COMMENTS_HIDDEN,
+            }
+            .into(),
+            action: None,
+        });
+        cx.emit(ReaderEvent::ResolvedChanged);
         cx.notify();
     }
 
@@ -2317,6 +2373,21 @@ impl ReaderView {
                 .border_t_1()
                 .border_color(theme.border)
                 .child(div().flex_1().min_w_0().truncate().child(text))
+                // Hide all leaves one control, not a gutter full of marks
+                // (hub 1219 A): it returns to the mode before.
+                .when(self.review.folds.mode == Comments::Hidden, |row| {
+                    row.child(div().flex_none().child(copy::COMMENTS_HIDDEN_STATE))
+                        .child(
+                            Button::new("reader-show-comments")
+                                .xsmall()
+                                .ghost()
+                                .label(copy::SHOW)
+                                .accessibility_label(copy::SHOW_COMMENTS)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all_comments(window, cx)
+                                })),
+                        )
+                })
                 .children(steps),
         )
     }
@@ -2518,6 +2589,58 @@ impl ReaderView {
         let viewed = Rc::new((self.viewed.clone(), self.viewed_changed.clone()));
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
+        // Hidden threads (hub 1219 A): a marker where each line's hidden
+        // threads are anchored, and the header's Show for each file.
+        let hideables = self.hideables(cx);
+        let markers = threads::hidden_markers(&hideables, &self.review.folds);
+        let focus_after = self.focus_after.clone();
+        let card_focus = match &focus_after {
+            Some(threads::FocusAfter::Card(id)) => Some((id.clone(), self.card_focus.clone())),
+            _ => None,
+        };
+        let shows = Rc::new(HeaderShows {
+            // Only files with a thread hidden by hand ask, each once.
+            by_path: hideables
+                .iter()
+                .filter(|t| self.review.folds.hidden_by_hand(&t.id))
+                .filter_map(|t| {
+                    threads::header_show(&t.path, &hideables, &self.review.folds)
+                        .map(|show| (t.path.clone(), show))
+                })
+                .collect(),
+            focus: match &focus_after {
+                Some(threads::FocusAfter::Header(path)) => Some(path.clone()),
+                _ => None,
+            },
+            handle: self.header_focus.clone(),
+        });
+        let marker_ids: Rc<HashMap<SharedString, (Vec<String>, SharedString)>> = Rc::new(
+            markers
+                .iter()
+                .map(|m| (m.key().into(), (m.ids.clone(), m.name().into())))
+                .collect(),
+        );
+        let gutter: Vec<DiffGutterMarker> = markers
+            .iter()
+            .map(|m| {
+                DiffGutterMarker::new(
+                    ElementId::Name(m.key().into()),
+                    DiffLinePosition::new(
+                        SharedString::from(m.path.clone()),
+                        threads::diff_side_of(m.side),
+                        m.line as usize,
+                    ),
+                )
+                .with_label(m.name())
+            })
+            .collect();
+        let marker_focus = match &focus_after {
+            Some(threads::FocusAfter::Marker(key)) => {
+                Some((key.clone(), self.marker_focus.clone()))
+            }
+            _ => None,
+        };
+        let marker_view = view.clone();
         Diff::new(&ready.state)
             .span_highlights(layered(
                 ready
@@ -2532,7 +2655,7 @@ impl ReaderView {
                 let narrow = is_narrow(f32::from(window.viewport_size().width));
                 header(
                     file, &entries, &index, &parents, &kept, paging, narrow, &counts, &viewed,
-                    &view, &url, cx,
+                    &shows, &view, &url, cx,
                 )
             })
             .annotations(annotations)
@@ -2541,9 +2664,49 @@ impl ReaderView {
                     gpui::ElementId::Name(id) => cards.get(id),
                     _ => None,
                 };
+                let focus = card_focus
+                    .as_ref()
+                    .filter(|(id, _)| card.is_some_and(|card| card.id == *id))
+                    .map(|(_, handle)| handle);
                 match card {
-                    Some(card) => threads::render_card(card, &card_view, cx),
+                    Some(card) => threads::render_card(card, &card_view, focus, cx),
                     None => div().into_any_element(),
+                }
+            })
+            .gutter_markers(gutter)
+            .render_gutter_marker(move |marker, _window, _cx| {
+                let ElementId::Name(key) = marker.id() else {
+                    return div().into_any_element();
+                };
+                let Some((ids, name)) = marker_ids.get(key).cloned() else {
+                    return div().into_any_element();
+                };
+                let view = marker_view.clone();
+                let button = Button::new(marker.id().clone())
+                    .xsmall()
+                    .ghost()
+                    .accessibility_label(name.clone())
+                    .tooltip(name)
+                    .when_some(
+                        marker_focus
+                            .as_ref()
+                            .filter(|(focused, _)| focused == key.as_ref()),
+                        |button, (_, handle)| button.track_focus(handle),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            view.update(cx, |this, cx| this.show_hidden(&ids, false, window, cx));
+                    });
+                // One thread: the hidden mark (the default icons have no speech
+                // bubble); several: how many.
+                if marker_ids.get(key).is_some_and(|(ids, _)| ids.len() > 1) {
+                    button
+                        .label(marker_ids[key].0.len().to_string())
+                        .into_any_element()
+                } else {
+                    button
+                        .icon(gpui_component::IconName::EyeOff)
+                        .into_any_element()
                 }
             })
             .size_full()
@@ -2728,6 +2891,14 @@ fn file_row(
         .into_any_element()
 }
 
+/// Each file's Show for its hidden threads, and the header that takes
+/// focus after a file-level card is hidden (hub 1219 A).
+struct HeaderShows {
+    by_path: HashMap<String, threads::HeaderShow>,
+    focus: Option<String>,
+    handle: FocusHandle,
+}
+
 /// A file header: full path, former path, kind and counts, and when the
 /// code is not shown, why, with Load file only where it can succeed and the
 /// browser for the rest (R11, R20, R23).
@@ -2742,6 +2913,7 @@ fn header(
     narrow: bool,
     counts: &HashMap<String, (usize, bool)>,
     viewed: &(HashSet<String>, HashSet<String>),
+    shows: &HeaderShows,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
     cx: &App,
@@ -2847,6 +3019,25 @@ fn header(
                         .get(&entry.path)
                         .map(|&(n, exact)| quiet(review::unresolved_label(n, exact)).flex_none()),
                 )
+                // Beside it, only while threads of this file are hidden by
+                // hand (hub 1219 A): the route when their line is off
+                // screen.
+                .children(shows.by_path.get(&entry.path).map(|show| {
+                    let view = view.clone();
+                    let ids = show.ids.clone();
+                    Button::new(("reader-show-hidden", at))
+                        .xsmall()
+                        .ghost()
+                        .label(show.label.clone())
+                        .when(
+                            shows.focus.as_deref() == Some(entry.path.as_str()),
+                            |button| button.track_focus(&shows.handle),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = view
+                                .update(cx, |this, cx| this.show_hidden(&ids, true, window, cx));
+                        })
+                }))
                 .child(div().flex_1())
                 // Load file and the browser link first; Viewed trails
                 // (1169 #5).

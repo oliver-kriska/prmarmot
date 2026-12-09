@@ -10,9 +10,9 @@ use super::{places, Body};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, AnyElement, App, AppContext, Context, ElementId, Focusable, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
-    Window,
+    div, px, AnyElement, App, AppContext, Context, ElementId, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, WeakEntity, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
@@ -103,6 +103,9 @@ pub struct CardFolds {
     pub mode: Comments,
     by_hand: HashMap<String, Comments>,
     revealed: Option<String>,
+    /// The mode and hand-made exceptions Hide all replaced, which its Show
+    /// returns to (hub 1219 A); bounded as `by_hand` is.
+    before_hide_all: Option<(Comments, HashMap<String, Comments>)>,
 }
 
 impl CardFolds {
@@ -145,17 +148,190 @@ impl CardFolds {
         }
     }
 
+    /// Hidden by hand with Hide thread, while the others show: the threads
+    /// a gutter marker and a header's Show bring back (hub 1219 A).
+    pub fn hidden_by_hand(&self, id: &str) -> bool {
+        self.mode != Comments::Hidden
+            && self.by_hand.get(id) == Some(&Comments::Hidden)
+            && self.revealed.as_deref() != Some(id)
+    }
+
+    /// Show one hidden thread: back as the mode draws the others.
+    pub fn show(&mut self, id: &str) {
+        self.by_hand.remove(id);
+    }
+
+    /// Hide all's Show: the mode and hand-made exceptions from before;
+    /// Expanded when comments started hidden.
+    pub fn show_all(&mut self) {
+        let (mode, by_hand) = self
+            .before_hide_all
+            .take()
+            .unwrap_or((Comments::Expanded, HashMap::new()));
+        self.mode = mode;
+        self.by_hand = by_hand;
+        self.revealed = None;
+    }
+
     /// The thread chosen in the list or stepped to shows, whatever the mode.
     pub fn reveal(&mut self, id: &str) {
         self.revealed = Some(id.to_owned());
     }
 
-    /// All at once: the hand-made exceptions go.
+    /// All at once: the hand-made exceptions go. Hide all keeps what it
+    /// replaced for its Show.
     pub fn set_mode(&mut self, mode: Comments) {
+        if mode != Comments::Hidden {
+            self.before_hide_all = None;
+        } else if self.mode != Comments::Hidden {
+            self.before_hide_all = Some((self.mode, std::mem::take(&mut self.by_hand)));
+        }
         self.mode = mode;
         self.by_hand.clear();
         self.revealed = None;
     }
+}
+
+/// Where Show takes a hidden thread (hub 1219 A): to its line or its
+/// header on the code, or to its entry in Threads when it has no place
+/// there (held, unmappable, an earlier version), never a guessed line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowAt {
+    Code,
+    Threads,
+}
+
+/// A held thread as Hide and Show see it, in stepping order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hideable {
+    pub id: String,
+    pub path: String,
+    pub placement: Placement,
+    /// A file-level thread drawn under its header.
+    pub under_header: bool,
+}
+
+impl Hideable {
+    pub fn at(&self) -> ShowAt {
+        match self.placement {
+            Placement::Line { .. } => ShowAt::Code,
+            _ if self.under_header => ShowAt::Code,
+            _ => ShowAt::Threads,
+        }
+    }
+}
+
+/// One gutter marker: the threads hidden by hand on one line, in stepping
+/// order. The kit's lane holds one marker per line, so a line's threads
+/// share one, with their count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenMarker {
+    pub path: String,
+    pub side: Side,
+    pub line: u32,
+    pub ids: Vec<String>,
+}
+
+impl HiddenMarker {
+    /// The marker's element ID, also what focus after Hide looks for.
+    pub fn key(&self) -> String {
+        marker_key(&self.path, self.side, self.line)
+    }
+
+    /// Its tooltip and accessible name.
+    pub fn name(&self) -> String {
+        copy::hidden_marker_name(self.ids.len(), self.side, self.line)
+    }
+}
+
+fn marker_key(path: &str, side: Side, line: u32) -> String {
+    format!("hidden:{side:?}:{line}:{path}")
+}
+
+/// The markers for threads hidden by hand; none under Hide all, which has
+/// its one control instead.
+pub fn hidden_markers(threads: &[Hideable], folds: &CardFolds) -> Vec<HiddenMarker> {
+    let mut markers: Vec<HiddenMarker> = Vec::new();
+    if folds.mode == Comments::Hidden {
+        return markers;
+    }
+    for thread in threads.iter().filter(|t| folds.hidden_by_hand(&t.id)) {
+        let Placement::Line { side, line } = thread.placement else {
+            continue;
+        };
+        match markers
+            .iter_mut()
+            .find(|m| m.path == thread.path && m.side == side && m.line == line)
+        {
+            Some(marker) => marker.ids.push(thread.id.clone()),
+            None => markers.push(HiddenMarker {
+                path: thread.path.clone(),
+                side,
+                line,
+                ids: vec![thread.id.clone()],
+            }),
+        }
+    }
+    markers
+}
+
+/// A file header's Show while threads of that file are hidden by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderShow {
+    pub label: String,
+    /// The threads it shows, in stepping order; focus goes to the first.
+    pub ids: Vec<String>,
+    pub first: ShowAt,
+}
+
+/// [`HeaderShow`] for `path`, when it applies.
+pub fn header_show(path: &str, threads: &[Hideable], folds: &CardFolds) -> Option<HeaderShow> {
+    if folds.mode == Comments::Hidden {
+        return None;
+    }
+    let mut hidden = threads
+        .iter()
+        .filter(|t| t.path == path && folds.hidden_by_hand(&t.id))
+        .peekable();
+    let first = hidden.peek()?.at();
+    let ids: Vec<String> = hidden.map(|t| t.id.clone()).collect();
+    Some(HeaderShow {
+        label: copy::show_hidden_threads(ids.len()),
+        ids,
+        first,
+    })
+}
+
+/// Where keyboard focus goes after Hide or Show (hub 1219 A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusAfter {
+    /// The gutter marker with this key.
+    Marker(String),
+    /// The Show action in this file's header.
+    Header(String),
+    /// The ⋯ of this thread's restored card.
+    Card(String),
+    /// The code.
+    Code,
+}
+
+/// After Hide thread: the marker that now stands for it, the header's Show
+/// for a file-level card, the code under Hide all.
+pub fn after_hide(hidden: &Hideable, folds: &CardFolds) -> FocusAfter {
+    if folds.mode == Comments::Hidden {
+        return FocusAfter::Code;
+    }
+    match hidden.placement {
+        Placement::Line { side, line } => FocusAfter::Marker(marker_key(&hidden.path, side, line)),
+        _ if hidden.under_header => FocusAfter::Header(hidden.path.clone()),
+        _ => FocusAfter::Code,
+    }
+}
+
+/// After Show: the first restored card.
+pub fn after_show(ids: &[String]) -> FocusAfter {
+    ids.first()
+        .map_or(FocusAfter::Code, |id| FocusAfter::Card(id.clone()))
 }
 
 /// A comment body as cards draw it: inert blocks, and the first line for a
@@ -341,6 +517,19 @@ impl Review {
     pub fn toggle(&mut self, id: &str) {
         if !self.expanded.remove(id) && self.thread(id).is_some() {
             self.expanded.insert(id.to_owned());
+        }
+    }
+
+    /// What a new comparison or Try again starts from: the visit's choices
+    /// (Include resolved, the current thread, the cutoff, comments and the
+    /// threads hidden by hand), nothing that was fetched.
+    pub fn restarted(&mut self) -> Review {
+        Review {
+            include_resolved: self.include_resolved,
+            current: self.current.take(),
+            prior_cutoff: self.prior_cutoff,
+            folds: std::mem::take(&mut self.folds),
+            ..Review::default()
         }
     }
 
@@ -730,16 +919,7 @@ impl super::ReaderView {
 
     /// A new comparison or Try again: the list starts over.
     pub(super) fn restart_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keep = (self.review.include_resolved, self.review.current.take());
-        // The comments choice is the visit's: a reload keeps it.
-        let folds = std::mem::take(&mut self.review.folds);
-        self.review = Review {
-            include_resolved: keep.0,
-            current: keep.1,
-            prior_cutoff: self.review.prior_cutoff,
-            folds,
-            ..Review::default()
-        };
+        self.review = self.review.restarted();
         self._replies = None;
         self.spawn_review(None, window, cx);
         cx.notify();
@@ -990,6 +1170,90 @@ impl super::ReaderView {
         }
     }
 
+    /// The threads the list shows, in stepping order, as Hide and Show see
+    /// them (hub 1219 A).
+    pub(super) fn hideables(&self, cx: &App) -> Vec<Hideable> {
+        self.thread_items(cx)
+            .into_iter()
+            .filter_map(|item| {
+                let path = self.review.thread(&item.id)?.path.clone();
+                let under_header = review::under_header(item.placement, self.listed(&path));
+                Some(Hideable {
+                    id: item.id,
+                    path,
+                    placement: item.placement,
+                    under_header,
+                })
+            })
+            .collect()
+    }
+
+    /// Show hidden threads (hub 1219 A): back on the code as the mode draws
+    /// the others, without loading replies or touching Viewed or resolved;
+    /// focus on the first restored card. From the header (`go`) the view
+    /// goes to the first: its line (its file unfolded), its header, or its
+    /// entry in Threads when it has no place on the code, never a guessed
+    /// line, and nothing is loaded.
+    pub(super) fn show_hidden(
+        &mut self,
+        ids: &[String],
+        go: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = ids.to_vec();
+        self.hold_line(cx, |this| {
+            for id in &ids {
+                this.review.folds.show(id);
+            }
+        });
+        let first = ids
+            .first()
+            .and_then(|id| self.hideables(cx).into_iter().find(|t| &t.id == id));
+        if go {
+            match first {
+                Some(thread) if thread.at() == ShowAt::Threads => {
+                    self.go_to_thread(
+                        &thread.id,
+                        thread.placement,
+                        places::ThreadOpen::Chosen,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                Some(thread) => self.scroll_to_hideable(&thread, cx),
+                None => {}
+            }
+        }
+        self.focus_to(after_show(&ids), window, cx);
+        cx.notify();
+    }
+
+    /// Our own scroll to a thread's line (its file unfolded) or header.
+    fn scroll_to_hideable(&mut self, thread: &Hideable, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let file = SharedString::from(thread.path.clone());
+        match thread.placement {
+            Placement::Line { side, line } => {
+                let position = DiffLinePosition::new(file.clone(), diff_side(side), line as usize);
+                ready.state.update(cx, |state, cx| {
+                    if state.is_file_collapsed(&file) {
+                        state.set_file_collapsed(&file, false, cx);
+                    }
+                    state.scroll_to_line(position, cx)
+                });
+            }
+            _ => ready
+                .state
+                .update(cx, |state, cx| state.scroll_to_file(&thread.path, cx)),
+        }
+        // Not a move away from the place being read (P10).
+        super::own_scroll(ready);
+    }
+
     /// Cards on the code: unresolved threads on a verified line or file,
     /// and resolved ones folded when Include resolved is on (R25, R27).
     pub(super) fn annotations(
@@ -1154,7 +1418,12 @@ impl super::ReaderView {
                     )
                     // A thread with no place in the code opens here (spec T).
                     .when(!in_code && card.expanded, |row| {
-                        row.child(div().px_2().pb_1().child(render_card(&card, &view, cx)))
+                        row.child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .child(render_card(&card, &view, None, cx)),
+                        )
                     }),
             );
         }
@@ -1304,6 +1573,7 @@ pub(super) fn thread_menu(links: &[prmarmot_core::reader::comment::LinkRef]) -> 
 pub(super) fn render_card(
     card: &Card,
     view: &WeakEntity<super::ReaderView>,
+    focus: Option<&FocusHandle>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1336,6 +1606,8 @@ pub(super) fn render_card(
         .accessibility_label(fold_label(card.folded))
         .tooltip(fold_label(card.folded))
         .aria_expanded(!card.folded)
+        // A card just shown takes focus on its first control (hub 1219 A).
+        .when_some(focus, |button, handle| button.track_focus(handle))
         .on_click(move |_, _, cx| {
             let _ = fold_view.update(cx, |this, cx| this.toggle_card(&fold_id, cx));
         });
@@ -1688,7 +1960,189 @@ mod tests {
         );
         assert!(heading_starts(&[]).is_empty());
     }
-    use prmarmot_core::reader::review::{Subject, MAX_THREADS_PER_READER};
+    use prmarmot_core::reader::review::{Subject, Unplaced, MAX_THREADS_PER_READER};
+
+    fn on_line(id: &str, path: &str, line: u32) -> Hideable {
+        Hideable {
+            id: id.into(),
+            path: path.into(),
+            placement: Placement::Line {
+                side: Side::New,
+                line,
+            },
+            under_header: false,
+        }
+    }
+
+    fn hidden(folds: &mut CardFolds, ids: &[&str]) {
+        for id in ids {
+            folds.hide(id);
+        }
+    }
+
+    /// Hub 1219 A: a thread hidden by hand leaves a marker at its line;
+    /// a shown one, and one only stepped to, leaves none.
+    #[test]
+    fn a_thread_hidden_by_hand_has_a_marker_and_others_have_none() {
+        let threads = [on_line("a", "x.rs", 10), on_line("b", "x.rs", 20)];
+        let mut folds = CardFolds::default();
+        assert!(hidden_markers(&threads, &folds).is_empty());
+        hidden(&mut folds, &["a"]);
+        let markers = hidden_markers(&threads, &folds);
+        assert_eq!(markers.len(), 1);
+        assert_eq!((markers[0].path.as_str(), markers[0].line), ("x.rs", 10));
+        assert_eq!(markers[0].ids, ["a"]);
+        assert_eq!(markers[0].name(), "Show hidden thread at new line 10");
+        // Chosen in Threads: shown again, so no marker.
+        folds.reveal("a");
+        assert!(hidden_markers(&threads, &folds).is_empty());
+        // Shown from its marker: back, no marker.
+        folds.hide("a");
+        folds.show("a");
+        assert!(!folds.hidden_by_hand("a"));
+        assert!(hidden_markers(&threads, &folds).is_empty());
+        // No line to stand on: no marker, never a guessed one.
+        let earlier = Hideable {
+            placement: Placement::Earlier,
+            ..on_line("c", "x.rs", 30)
+        };
+        folds.hide("c");
+        assert!(hidden_markers(&[earlier], &folds).is_empty());
+    }
+
+    #[test]
+    fn two_hidden_threads_on_one_line_share_one_marker_with_their_count() {
+        let threads = [
+            on_line("a", "x.rs", 10),
+            on_line("b", "x.rs", 10),
+            on_line("c", "y.rs", 10),
+        ];
+        let mut folds = CardFolds::default();
+        hidden(&mut folds, &["a", "b", "c"]);
+        let markers = hidden_markers(&threads, &folds);
+        assert_eq!(markers.len(), 2, "one per line, none dropped");
+        assert_eq!(markers[0].ids, ["a", "b"]);
+        assert_eq!(markers[0].name(), "Show 2 hidden threads at new line 10");
+        assert_eq!(markers[1].ids, ["c"]);
+        assert_ne!(markers[0].key(), markers[1].key());
+    }
+
+    #[test]
+    fn the_header_offers_to_show_its_hidden_threads_and_goes_to_the_first() {
+        let file = Hideable {
+            placement: Placement::File,
+            under_header: true,
+            ..on_line("f", "x.rs", 0)
+        };
+        let threads = [on_line("a", "x.rs", 10), file, on_line("b", "y.rs", 5)];
+        let mut folds = CardFolds::default();
+        assert_eq!(header_show("x.rs", &threads, &folds), None);
+        hidden(&mut folds, &["a"]);
+        assert_eq!(
+            header_show("x.rs", &threads, &folds),
+            Some(HeaderShow {
+                label: "Show 1 hidden thread".into(),
+                ids: vec!["a".into()],
+                first: ShowAt::Code,
+            })
+        );
+        assert_eq!(header_show("y.rs", &threads, &folds), None);
+        hidden(&mut folds, &["f"]);
+        let show = header_show("x.rs", &threads, &folds).unwrap();
+        assert_eq!(show.label, "Show 2 hidden threads");
+        assert_eq!(show.ids, ["a", "f"]);
+    }
+
+    #[test]
+    fn a_hidden_thread_with_no_place_on_the_code_goes_to_threads() {
+        let held = Hideable {
+            placement: Placement::Unplaced(Unplaced::NotLoaded),
+            ..on_line("h", "big.rs", 3)
+        };
+        let earlier = Hideable {
+            placement: Placement::Earlier,
+            ..on_line("e", "big.rs", 9)
+        };
+        let threads = [held, earlier];
+        let mut folds = CardFolds::default();
+        hidden(&mut folds, &["h", "e"]);
+        assert!(hidden_markers(&threads, &folds).is_empty());
+        let show = header_show("big.rs", &threads, &folds).unwrap();
+        assert_eq!(show.first, ShowAt::Threads);
+        assert_eq!(show.ids, ["h", "e"]);
+    }
+
+    #[test]
+    fn hide_all_shows_one_control_and_show_returns_to_the_previous_mode() {
+        let threads = [on_line("a", "x.rs", 10), on_line("b", "x.rs", 20)];
+        let mut folds = CardFolds::default();
+        folds.set_mode(Comments::Collapsed);
+        hidden(&mut folds, &["a"]);
+        folds.set_mode(Comments::Hidden);
+        // No gutter full of marks and no header Show: the footer's control.
+        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert_eq!(header_show("x.rs", &threads, &folds), None);
+        assert!(!folds.shown("b"));
+        folds.show_all();
+        assert_eq!(folds.mode, Comments::Collapsed);
+        assert!(folds.shown("b") && folds.folded("b"));
+        assert!(
+            folds.hidden_by_hand("a"),
+            "the hand-hidden one stays hidden"
+        );
+        assert_eq!(hidden_markers(&threads, &folds).len(), 1);
+        // Hide all twice still returns to the mode before the first.
+        folds.set_mode(Comments::Hidden);
+        folds.set_mode(Comments::Hidden);
+        folds.show_all();
+        assert_eq!(folds.mode, Comments::Collapsed);
+    }
+
+    #[test]
+    fn focus_goes_to_the_marker_on_hide_and_to_the_card_on_show() {
+        let line = on_line("a", "x.rs", 10);
+        let file = Hideable {
+            placement: Placement::File,
+            under_header: true,
+            ..on_line("f", "x.rs", 0)
+        };
+        let mut folds = CardFolds::default();
+        folds.hide("a");
+        let markers = hidden_markers(std::slice::from_ref(&line), &folds);
+        assert_eq!(
+            after_hide(&line, &folds),
+            FocusAfter::Marker(markers[0].key())
+        );
+        assert_eq!(after_hide(&file, &folds), FocusAfter::Header("x.rs".into()));
+        assert_eq!(
+            after_show(&["a".into(), "b".into()]),
+            FocusAfter::Card("a".into())
+        );
+        assert_eq!(after_show(&[]), FocusAfter::Code);
+        folds.set_mode(Comments::Hidden);
+        assert_eq!(after_hide(&line, &folds), FocusAfter::Code);
+    }
+
+    /// A Reload, a later page of threads and a folded file keep which
+    /// threads are hidden for the visit.
+    #[test]
+    fn hidden_threads_survive_a_reload_and_a_later_page() {
+        let mut review = Review::default();
+        review
+            .index
+            .add_page(vec![thread("a", "x.rs", 10, false)], false);
+        review.folds.hide("a");
+        review
+            .index
+            .add_page(vec![thread("b", "x.rs", 20, false)], true);
+        assert!(review.folds.hidden_by_hand("a"));
+        let restarted = review.restarted();
+        assert!(restarted.folds.hidden_by_hand("a"));
+        assert!(
+            restarted.index.threads().is_empty(),
+            "nothing fetched is kept"
+        );
+    }
 
     fn thread(id: &str, path: &str, line: u32, resolved: bool) -> Thread {
         Thread {
