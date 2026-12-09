@@ -164,7 +164,10 @@ impl Places {
         }
         let mut restored = Places::default();
         for place in places {
-            let place = place.validated().ok_or("a place with an unfit field")?;
+            let mut place = place.validated().ok_or("a place with an unfit field")?;
+            // A visit stamped ahead of the clock (set ahead, then fixed)
+            // counts as a visit now: never first forever, never past its TTL.
+            place.visited_at = place.visited_at.min(now);
             if restored.places.iter().any(|p| p.pr_id == place.pr_id) {
                 return Err("two places for one pull request".into());
             }
@@ -329,6 +332,20 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap() + Duration::days(day)
     }
 
+    /// Earlier finding #14: a visit stamped in the future (the clock was
+    /// set ahead, then fixed) is read as a visit now, so it neither stays
+    /// first in Continue nor outlives its TTL.
+    #[test]
+    fn a_future_visit_is_read_as_now() {
+        let mut ahead = place(1);
+        ahead.visited_at = at(400);
+        let mut today = place(2);
+        today.visited_at = at(0);
+        let restored = Places::restore(vec![ahead, today], at(0)).unwrap();
+        assert!(restored.iter().all(|p| p.visited_at <= at(0)));
+        assert!(restored.get("PR_1", at(30)).is_none(), "expires 30 days on");
+    }
+
     /// P16: a place that expires while the app runs is gone from the
     /// row marks and from a row's lookup, as from Recent reads.
     #[test]
@@ -410,12 +427,14 @@ mod tests {
         let mut early = place(2);
         early.inserted = u64::MAX - 1;
         let mut places = Places::restore(vec![late, early], at(0)).expect("restores");
-        // The one whose expiry cannot be computed is dropped as expired.
-        assert_eq!(places.len(), 1);
+        // The far-future visit is read as a visit now (finding #14), so
+        // its expiry is computable and it stays.
+        assert_eq!(places.len(), 2);
         assert!(places.get("PR_2", at(2)).is_some());
+        assert_eq!(places.get("PR_1", at(0)).unwrap().visited_at, at(0));
         // Insertion after a counter near its limit keeps FIFO order.
         places.save(place(3), at(1));
-        assert_eq!(places.len(), 2);
+        assert_eq!(places.len(), 3);
     }
 
     #[test]
