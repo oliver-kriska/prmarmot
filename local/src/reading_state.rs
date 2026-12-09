@@ -145,6 +145,26 @@ impl ReadingState {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// The file and the bytes to write, so the write itself can run off
+    /// the UI thread ([`write`]); a session-only state refuses with its
+    /// reason.
+    pub fn snapshot(&mut self) -> Result<(PathBuf, Vec<u8>), String> {
+        if !self.writable {
+            return Err(self
+                .storage_error
+                .clone()
+                .unwrap_or_else(|| "reading places are session-only".into()));
+        }
+        Ok((reading_path(&self.namespace), self.to_bytes()?))
+    }
+
+    /// After a failed write: this run's places stay in memory only, and the
+    /// file is no longer replaced (R46).
+    pub fn mark_session_only(&mut self, error: String) {
+        self.writable = false;
+        self.storage_error = Some(error);
+    }
+
     /// The reason places are this session's only, for the warning.
     pub fn storage_error(&self) -> Option<&str> {
         self.storage_error.as_deref()
@@ -153,6 +173,12 @@ impl ReadingState {
     pub fn namespace(&self) -> &SnapshotNamespace {
         &self.namespace
     }
+}
+
+/// Replace the file atomically, owner-only.
+pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::attention_state::atomic_write(path, bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn reading_path(namespace: &SnapshotNamespace) -> PathBuf {

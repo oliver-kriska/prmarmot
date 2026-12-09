@@ -141,6 +141,8 @@ const TAIL_MIN: f32 = 24.0;
 /// A hair of slack so the appended "…" never lands under the cell's overflow
 /// clip (our measured width can differ from the painted width by sub-pixels).
 const ELIDE_SAFETY: f32 = 4.0;
+/// The saved-place book beside a title (R37).
+const BOOK_SIZE: f32 = 13.0;
 
 /// The font size (px) cells actually render at — see `CELL_FONT_REM`.
 fn cell_font_px(window: &Window) -> Pixels {
@@ -801,6 +803,9 @@ pub struct RowAttention {
     pub watched: HashSet<String>,
     pub snoozed: HashSet<String>,
     pub collapsed: Vec<SectionKind>,
+    /// Rows with a saved reading place: a neutral book beside the title,
+    /// nothing else (R37).
+    pub reading: HashSet<String>,
 }
 
 pub struct BoardTableDelegate {
@@ -817,6 +822,8 @@ pub struct BoardTableDelegate {
     changed: HashMap<String, SharedString>,
     watched: HashSet<String>,
     snoozed: HashSet<String>,
+    /// Rows with a saved reading place (R37).
+    reading: HashSet<String>,
     /// Top-level sections whose rows are hidden (Snoozed by default).
     collapsed: Vec<SectionKind>,
     /// A wait this many days long shows as stale.
@@ -880,6 +887,7 @@ impl BoardTableDelegate {
             all_repos,
             changed: HashMap::new(),
             watched: HashSet::new(),
+            reading: HashSet::new(),
             snoozed: HashSet::new(),
             collapsed: vec![SectionKind::Snoozed],
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
@@ -997,6 +1005,7 @@ impl BoardTableDelegate {
         self.watched = attention.watched;
         self.snoozed = attention.snoozed;
         self.collapsed = attention.collapsed;
+        self.reading = attention.reading;
         self.rebuild_display();
         self.prune_multi();
     }
@@ -2088,7 +2097,9 @@ impl BoardTableDelegate {
             .map(|s| measure_width_weighted(window, s, title_weight))
             .unwrap_or(px(0.));
         let gap = if row.issue.is_some() { GAP_1 } else { 0.0 };
-        let avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + ELIDE_SAFETY);
+        let reading = self.reading.contains(&row.id);
+        let book_w = if reading { BOOK_SIZE + GAP_1 } else { 0.0 };
+        let avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + book_w + ELIDE_SAFETY);
         let title = self.fits.elide(
             window,
             (at, CellPart::Title),
@@ -2149,6 +2160,15 @@ impl BoardTableDelegate {
             .when_some(title_weight, |this, weight| this.font_weight(weight))
             .when_some(stack_prefix, |this, prefix| {
                 this.child(div().flex_shrink_0().text_color(muted).child(prefix))
+            })
+            .when(reading, |this| {
+                this.child(
+                    gpui::svg()
+                        .path("icons/book-open.svg")
+                        .flex_shrink_0()
+                        .size(px(BOOK_SIZE))
+                        .text_color(muted),
+                )
             })
             .child(inner)
             .id(("title", row_ix))
@@ -2383,6 +2403,10 @@ impl BoardTableDelegate {
                 if let Some(stack) = &row.stack {
                     text.push_str(", ");
                     text.push_str(&self.noun.stack_hover_for(stack, self.provider));
+                }
+                if self.reading.contains(&row.id) {
+                    text.push_str(", ");
+                    text.push_str(crate::reader::places::ROW_MARKER_NAME);
                 }
                 text
             }
@@ -3276,6 +3300,63 @@ mod tests {
             &d.display[3],
             DisplayRow::Header { label, .. } if label == "other/widgets · Stack #7"
         ));
+    }
+
+    #[test]
+    fn a_saved_place_names_the_row_and_changes_nothing_else() {
+        let rows = || {
+            let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+            a.id = "PR_a".into();
+            a.number = 7;
+            a.title = "Introduce workspace search".into();
+            let mut b = a.clone();
+            b.id = "PR_b".into();
+            b.number = 8;
+            vec![a, b]
+        };
+        let mut plain = BoardTableDelegate::new(Mode::Authored, false);
+        plain.set_rows_and_attention(rows(), RowAttention::default());
+        let mut marked = BoardTableDelegate::new(Mode::Authored, false);
+        marked.set_rows_and_attention(
+            rows(),
+            RowAttention {
+                reading: ["PR_b".to_owned()].into(),
+                ..RowAttention::default()
+            },
+        );
+        let title = marked
+            .kinds
+            .iter()
+            .position(|k| *k == Some(ColumnKind::Title))
+            .unwrap();
+        let ix = |d: &BoardTableDelegate, id: &str| {
+            (0..d.display.len())
+                .find(|&i| d.row(i).is_some_and(|r| r.id == id))
+                .unwrap()
+        };
+        assert_eq!(
+            marked.cell_text(ix(&marked, "PR_b"), title).as_deref(),
+            Some("Introduce workspace search, saved reading place")
+        );
+        assert_eq!(
+            marked.cell_text(ix(&marked, "PR_a"), title).as_deref(),
+            Some("Introduce workspace search")
+        );
+        // Same sections, order and every other cell (R37).
+        assert_eq!(plain.display.len(), marked.display.len());
+        for i in 0..plain.display.len() {
+            for c in 0..plain.columns.len() {
+                if c == title {
+                    continue;
+                }
+                assert_eq!(
+                    plain.cell_text(i, c),
+                    marked.cell_text(i, c),
+                    "row {i} col {c}"
+                );
+            }
+            assert_eq!(plain.is_header(i), marked.is_header(i));
+        }
     }
 
     #[test]

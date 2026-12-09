@@ -52,6 +52,9 @@ pub enum Paging {
 
 /// Everything the reader knows about its pull request's review threads.
 pub struct Review {
+    /// The saved Threads-visit cutoff, frozen for this visit: what labels
+    /// of new activity are judged against (R31). `None`: no labels.
+    pub prior_cutoff: Option<chrono::DateTime<chrono::Utc>>,
     pub index: ReviewIndex,
     pub status: Status,
     /// Where More threads starts, only while it is worth offering.
@@ -125,6 +128,7 @@ enum Recover {
 impl Default for Review {
     fn default() -> Self {
         Self {
+            prior_cutoff: None,
             index: ReviewIndex::default(),
             status: Status::Loading,
             next: None,
@@ -448,6 +452,8 @@ pub struct Card {
     pub id: String,
     pub resolved: bool,
     pub turn: Option<Turn>,
+    /// New since the previous Threads visit, on evidence only (R31).
+    pub activity: Option<&'static str>,
     pub location: String,
     /// The Threads-list row: file name and place, then the folder.
     pub row: (String, String),
@@ -511,6 +517,7 @@ impl Card {
             id: thread.id.clone(),
             resolved: thread.resolved,
             turn,
+            activity: review::activity(thread, review.prior_cutoff).map(|a| a.text()),
             location: location(thread),
             row: row_label(thread),
             reason,
@@ -567,6 +574,7 @@ impl super::ReaderView {
                 this._review = None;
                 this.review.add_page(page, first);
                 this.offer_latest_for_threads();
+                this.resume_thread(window, cx);
                 this.enter_threads(window, cx);
                 cx.notify();
             });
@@ -579,6 +587,7 @@ impl super::ReaderView {
         self.review = Review {
             include_resolved: keep.0,
             current: keep.1,
+            prior_cutoff: self.review.prior_cutoff,
             ..Review::default()
         };
         self._replies = None;
@@ -640,6 +649,9 @@ impl super::ReaderView {
         self.review.current = Some(id.to_owned());
         if self.review.expanded.contains(id) {
             self.first_replies(id, window, cx);
+            self.thread_target = Some(id.to_owned());
+            self.threads_visited = true;
+            self.schedule_checkpoint(cx);
         }
         cx.notify();
     }
@@ -708,6 +720,10 @@ impl super::ReaderView {
         if self.review.thread(id).is_some() {
             self.review.expanded.insert(id.to_owned());
             self.first_replies(id, window, cx);
+            // An explicitly opened thread is a place (R39), and a visit.
+            self.thread_target = Some(id.to_owned());
+            self.threads_visited = true;
+            self.schedule_checkpoint(cx);
         }
         let path = self.review.thread(id).map(|t| t.path.clone());
         let Body::Ready(ready) = &mut self.body else {
@@ -852,7 +868,13 @@ impl super::ReaderView {
             let label = if card.resolved {
                 Some(copy::RESOLVED.to_owned())
             } else {
-                card.turn.map(|t| t.text().to_owned())
+                let parts: Vec<&str> = card
+                    .turn
+                    .map(|t| t.text())
+                    .into_iter()
+                    .chain(card.activity)
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
             };
             let placement = item.placement;
             let id = item.id.clone();
@@ -988,6 +1010,10 @@ impl super::ReaderView {
     }
 }
 
+pub(super) fn diff_side_of(side: Side) -> DiffSide {
+    diff_side(side)
+}
+
 fn diff_side(side: Side) -> DiffSide {
     match side {
         Side::Old => DiffSide::Original,
@@ -1011,6 +1037,9 @@ pub(super) fn render_card(
     let mut heading = vec![status.to_owned()];
     if let Some(turn) = card.turn {
         heading.push(turn.text().to_owned());
+    }
+    if let Some(activity) = card.activity {
+        heading.push(activity.to_owned());
     }
     let id = card.id.clone();
     let toggle_view = view.clone();
@@ -1056,12 +1085,16 @@ pub(super) fn render_card(
     // way on (N10).
     let quiet = |text: String| div().text_xs().text_color(muted).child(text);
     let folded = card.resolved && !card.expanded;
-    let name = copy::thread_name(
+    let mut name = copy::thread_name(
         status,
         card.turn.map(|t| t.text()),
         &card.location,
         &card.author,
     );
+    if let Some(activity) = card.activity {
+        name.push_str(". ");
+        name.push_str(activity);
+    }
     v_flex()
         .id(SharedString::from(format!("thread-card-{id}")))
         .role(gpui::Role::Group)

@@ -14,6 +14,7 @@
 mod load;
 mod markdown;
 pub mod more;
+pub mod places;
 mod threads;
 
 use std::collections::HashMap;
@@ -61,6 +62,9 @@ pub struct ReaderTarget {
     pub author: Option<String>,
     /// Opened by Read threads: go to the first thread once it is known (R2).
     pub threads: bool,
+    /// Continue, Recent reads or Read on a row with a place: where to
+    /// reopen (R35-R42). Read threads overrides it.
+    pub resume: Option<prmarmot_core::reader::place::Place>,
 }
 
 pub enum ReaderEvent {
@@ -71,6 +75,9 @@ pub enum ReaderEvent {
     /// Check sign-in after a denial: the window opens Settings, which shows
     /// the account this sign-in reads with.
     CheckSignIn,
+    /// Deliberate navigation settled: the window saves [`ReaderView::place`]
+    /// (R38).
+    Checkpoint,
 }
 
 /// Below this window width the file rail becomes a picker over the code
@@ -175,6 +182,17 @@ pub struct ReaderView {
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
+    /// The thread opened last, while no move back to code replaced it (R39).
+    thread_target: Option<String>,
+    /// Threads or a card was deliberately visited: a complete snapshot then
+    /// sets the next cutoff (R31). The cutoff in force stays the saved one.
+    threads_visited: bool,
+    /// The saved place was applied once the code was in.
+    resumed: bool,
+    /// The saved thread was looked for once threads were in.
+    thread_resumed: bool,
+    /// The debounced checkpoint after deliberate navigation.
+    _checkpoint: Option<Task<()>>,
     #[cfg_attr(not(feature = "perf"), allow(dead_code))]
     opened: Instant,
     #[cfg(feature = "perf")]
@@ -223,6 +241,11 @@ impl ReaderView {
             notice: None,
             review: threads::Review::default(),
             nav: threads::Nav::Files,
+            thread_target: None,
+            threads_visited: false,
+            resumed: false,
+            thread_resumed: false,
+            _checkpoint: None,
             _review: None,
             _replies: None,
             loads: load::Generations::default(),
@@ -234,6 +257,17 @@ impl ReaderView {
             #[cfg(feature = "perf")]
             switch_started: None,
         };
+        // Labels of new activity are judged against the saved visit, which
+        // stays frozen for this whole visit (R31).
+        this.review.prior_cutoff = this
+            .target
+            .resume
+            .as_ref()
+            .and_then(|place| place.threads_visit_cutoff);
+        if this.target.threads {
+            // A named thread entry overrides resume (R39).
+            this.target.resume = None;
+        }
         this._load = Some(this.spawn_open(window, cx));
         this.spawn_review(None, window, cx);
         this
@@ -313,6 +347,7 @@ impl ReaderView {
                 self.restart_review(window, cx);
             }
         }
+        self.apply_resume(window, cx);
         self.enter_threads(window, cx);
         cx.notify();
     }
@@ -352,6 +387,7 @@ impl ReaderView {
             match event {
                 DiffEvent::Scrolled => {
                     this.mark_moved();
+                    this.moved_to_code(cx);
                     this.follow_viewport(cx);
                 }
                 // A file without code has nothing to expand into: the
@@ -455,6 +491,233 @@ impl ReaderView {
             _ => false,
         };
         in_code || self.focus.is_focused(window) || window.focused(cx).is_none()
+    }
+
+    /// A deliberate move in the code: it replaces a thread target, and the
+    /// place is saved once it settles (R38, R39).
+    fn moved_to_code(&mut self, cx: &mut Context<Self>) {
+        self.thread_target = None;
+        self.schedule_checkpoint(cx);
+    }
+
+    /// Save the place shortly after deliberate navigation stops, not on
+    /// every step.
+    pub(super) fn schedule_checkpoint(&mut self, cx: &mut Context<Self>) {
+        self._checkpoint = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1_500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._checkpoint = None;
+                cx.emit(ReaderEvent::Checkpoint);
+            });
+        }));
+    }
+
+    /// What to save for this visit (R38-R42): `None` unless the code is in.
+    /// Unmoved, a resumed place is kept as it was (only the visit time
+    /// changes) and a fresh open saves the first file; moved, the line at
+    /// the top, or the thread opened last with that line as its fallback.
+    pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let now = chrono::Utc::now();
+        let cutoff = self.next_cutoff();
+        places::visit_place(self.target.resume.as_ref(), ready.moved, cutoff, || {
+            self.place_here(ready, cutoff, now, cx)
+        })
+    }
+
+    /// The place the reader is at: the line at the top once moved, or the
+    /// thread opened last with that line as its fallback; unmoved, the
+    /// first file's header.
+    fn place_here(
+        &self,
+        ready: &Ready,
+        cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+        cx: &App,
+    ) -> Option<prmarmot_core::reader::place::Place> {
+        if !ready.moved {
+            let first = ready.entries.first()?;
+            return Some(places::checkpoint(
+                &ready.pull,
+                places::header_anchor(&first.path),
+                cutoff,
+                now,
+            ));
+        }
+        let state = ready.state.read(cx);
+        let top = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original));
+        let code = match top {
+            Some(top) => {
+                let side = places::side(top.side());
+                let blob = ready
+                    .files
+                    .iter()
+                    .find(|file| file.path() == top.path())
+                    .and_then(|file| {
+                        let (old, new) = places::header_blobs(file);
+                        match side {
+                            prmarmot_core::reader::place::Side::Old => old,
+                            prmarmot_core::reader::place::Side::New => new,
+                        }
+                    });
+                let line = u32::try_from(top.line()).ok()?;
+                places::line_anchor(top.path(), side, line, blob)
+            }
+            None => {
+                let at = ready.current.unwrap_or(0);
+                places::header_anchor(&ready.entries.get(at)?.path)
+            }
+        };
+        let anchor = match &self.thread_target {
+            Some(id) => places::thread_anchor(code, id),
+            None => code,
+        };
+        Some(places::checkpoint(&ready.pull, anchor, cutoff, now))
+    }
+
+    /// The cutoff to save: a deliberately visited complete snapshot sets a
+    /// new one; otherwise the saved one carries on (R31).
+    fn next_cutoff(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let fresh = self
+            .threads_visited
+            .then(|| {
+                prmarmot_core::reader::review::snapshot_cutoff(
+                    self.review.index.threads(),
+                    self.review.index.complete,
+                )
+            })
+            .flatten();
+        fresh.or(self.review.prior_cutoff)
+    }
+
+    /// Reopen at the saved place once the code is in (R40-R42): exact only
+    /// on evidence, otherwise the fallback the policy names, and always say
+    /// which. Never saves anything by itself.
+    fn apply_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resumed {
+            return;
+        }
+        let Some(place) = self.target.resume.clone() else {
+            return;
+        };
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        self.resumed = true;
+        use prmarmot_core::reader::resume::{self, Current, FileFacts, Landing};
+        // Runs and blobs of the files whose code is in.
+        let shown: HashMap<&str, places::Evidence> = ready
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.path().as_ref(),
+                    (places::file_runs(file), places::header_blobs(file)),
+                )
+            })
+            .collect();
+        let empty = Vec::new();
+        let facts: Vec<FileFacts> = ready
+            .entries
+            .iter()
+            .map(|entry| {
+                let parsed = shown.get(entry.path.as_str());
+                FileFacts {
+                    path: &entry.path,
+                    former_path: entry.former_path.as_deref(),
+                    shown: parsed.is_some() && entry.state == FileState::Shown,
+                    old_blob: parsed.and_then(|p| p.1 .0.as_deref()),
+                    new_blob: parsed.and_then(|p| p.1 .1.as_deref()),
+                    hunks: parsed.map_or(&empty, |p| &p.0),
+                }
+            })
+            .collect();
+        let current = Current {
+            base_ref: &ready.pull.base_ref,
+            base_oid: Some(ready.pull.base_oid.as_str()).filter(|o| !o.is_empty()),
+            head_oid: Some(ready.pull.head_oid.as_str()).filter(|o| !o.is_empty()),
+            complete: ready.stopped.is_none() && ready.entries.len() >= ready.pull.changed_files,
+            noun: self.noun,
+        };
+        let outcome = resume::resume(&place, current, &facts);
+        drop(facts);
+        drop(shown);
+        let landing = outcome.landing.clone();
+        match landing {
+            Landing::Line { path, side, line } | Landing::Nearby { path, side, line } => {
+                let position =
+                    DiffLinePosition::new(path, threads::diff_side_of(side), line as usize);
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_line(position, cx));
+            }
+            Landing::Header { path } => {
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+            }
+            Landing::FirstFile => {}
+        }
+        let _ = window;
+        let text = outcome.notices.join(" ");
+        self.notice = Some(match self.notice.take() {
+            // A paging notice keeps its action; the resume sentence follows.
+            Some(notice) => Notice {
+                text: format!("{} {text}", notice.text).into(),
+                action: notice.action,
+            },
+            None => Notice {
+                text: text.into(),
+                action: None,
+            },
+        });
+        // A saved thread reopens when threads are in (R39).
+        if place.anchor.thread_id.is_some() {
+            self.resume_thread(window, cx);
+        }
+    }
+
+    /// Reopen the saved thread once the threads say where it is (R39).
+    pub(super) fn resume_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .target
+            .resume
+            .as_ref()
+            .and_then(|place| place.anchor.thread_id.clone())
+        else {
+            return;
+        };
+        if !self.resumed || self.thread_resumed || self.review.status != threads::Status::Loaded {
+            return;
+        }
+        // Looked for once: a later page never yanks the reader to it.
+        self.thread_resumed = true;
+        let held = self.review.thread(&id).is_some();
+        let found =
+            prmarmot_core::reader::resume::ThreadResume::of(held, self.review.index.complete);
+        if held {
+            // Reopening is not a new Threads visit (R31): the cutoff stays.
+            let visited = self.threads_visited;
+            let items = self.thread_items(cx);
+            let placement = items.iter().find(|item| item.id == id).map_or(
+                review::Placement::Unplaced(review::Unplaced::NotLoaded),
+                |i| i.placement,
+            );
+            self.go_to_thread(&id, placement, window, cx);
+            self.threads_visited = visited;
+        }
+        let text = found.text();
+        self.notice = Some(Notice {
+            text: text.into(),
+            action: None,
+        });
+        cx.notify();
     }
 
     fn mark_moved(&mut self) {
@@ -591,6 +854,7 @@ impl ReaderView {
 
     fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.mark_moved();
+        self.moved_to_code(cx);
         let Body::Ready(ready) = &self.body else {
             return;
         };
@@ -1067,6 +1331,10 @@ impl ReaderView {
     /// the picker, so the list always appears (N4).
     pub(super) fn show_list(&mut self, nav: threads::Nav, window: &Window) {
         self.nav = nav;
+        if nav == threads::Nav::Threads {
+            // Deliberately showing Threads is a visit (R31).
+            self.threads_visited = true;
+        }
         let (files, ready) = match &self.body {
             Body::Ready(ready) => (ready.entries.len(), true),
             _ => (0, false),
@@ -1113,6 +1381,7 @@ impl ReaderView {
             )
         {
             self.mark_moved();
+            self.moved_to_code(cx);
         }
         // Shift+N / Shift+P: next or previous thread; modifiers must match
         // exactly (spec §4).

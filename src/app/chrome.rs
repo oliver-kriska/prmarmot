@@ -532,6 +532,7 @@ impl RootView {
                     ),
             )
             .child(view_switcher)
+            .children(self.render_continue(cx))
             .child(
                 div()
                     .id("header-counts")
@@ -581,6 +582,160 @@ impl RootView {
                     )
                     .when_some(budget, |this, b| this.child(b)),
             )
+    }
+
+    /// Continue and Recent reads (spec §2 slot D, R35-R36, R45): the last
+    /// deliberately visited place of this account, and the menu of every
+    /// saved one. Hidden while there is none.
+    fn render_continue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let recent = self.state.read(cx).recent_places();
+        let last = recent.first()?.clone();
+        let narrow = self.viewport_width < 1100.;
+        let label = if narrow {
+            "Continue".to_owned()
+        } else {
+            format!("Continue #{}", last.number)
+        };
+        let name = format!("Continue reading {} #{}", last.repo, last.number);
+        let view = cx.entity().downgrade();
+        let open_last = {
+            let view = view.clone();
+            let last = last.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                let last = last.clone();
+                let _ = view.update(cx, |this, cx| this.open_place(last, window, cx));
+            }
+        };
+        let menu_view = view.clone();
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .child(
+                    Button::new("continue-reading")
+                        .small()
+                        .label(label)
+                        .tooltip(name.clone())
+                        .on_click(open_last),
+                )
+                .child(
+                    Button::new("recent-reads")
+                        .small()
+                        .ghost()
+                        .icon(gpui_component::IconName::ChevronDown)
+                        .tooltip("Recent reads")
+                        .dropdown_menu(move |menu, window, cx| {
+                            let view = menu_view.clone();
+                            let Some(root) = view.upgrade() else {
+                                return menu;
+                            };
+                            let places = root.read(cx).state.read(cx).recent_places();
+                            let now = chrono::Utc::now();
+                            let mut menu = menu.label("Recent reads");
+                            if root.read(cx).state.read(cx).reading_session_only {
+                                // A failed write keeps places in memory only (§6).
+                                menu = menu.label(crate::reader::places::SESSION_ONLY);
+                            }
+                            for place in &places {
+                                let label = crate::reader::places::recent_label(
+                                    place,
+                                    &crate::reader::places::age(place.visited_at, now),
+                                );
+                                let view = view.clone();
+                                let place = place.clone();
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, window, cx| {
+                                        let place = place.clone();
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.open_place(place, window, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            let forget_view = view.clone();
+                            let forget = places.clone();
+                            menu.separator()
+                                .submenu("Forget this place", window, cx, move |mut sub, _, _| {
+                                    for place in &forget {
+                                        let view = forget_view.clone();
+                                        let id = place.pr_id.clone();
+                                        sub = sub.item(
+                                            PopupMenuItem::new(format!(
+                                                "{} #{}",
+                                                place.repo, place.number
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.state.update(cx, |state, cx| {
+                                                        state.forget_place(&id, cx)
+                                                    });
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    sub
+                                })
+                                .item(
+                                    PopupMenuItem::new(
+                                        "Clear reading history for this account\u{2026}",
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.confirm_clear_places(window, cx)
+                                            });
+                                        },
+                                    ),
+                                )
+                        }),
+                ),
+        )
+    }
+
+    /// Clear reading history: confirmed once; this account's places only,
+    /// never watches or snoozes (R45).
+    pub(super) fn confirm_clear_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.return_focus(cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let focus = focus.clone();
+            let view = view.clone();
+            dialog
+                .w(px(400.))
+                .close_button(false)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Clear reading history for this account?"),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .child("Saved places will be removed. Watches and snoozes will stay."),
+                )
+                .child(
+                    h_flex()
+                        .mt_3()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("clear-places-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("clear-places")
+                                .danger()
+                                .label("Clear history")
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.state.update(cx, |state, cx| state.clear_places(cx));
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+                .on_close(move |_, window, cx| focus.focus(window, cx))
+        });
     }
 
     /// GitLab's personal connection contains authored PRs only; the broader

@@ -280,6 +280,15 @@ pub struct AppState {
     /// once (`Arc::make_mut`).
     pub attention: Option<Arc<AttentionState>>,
     pub attention_preferences: AttentionPreferences,
+    /// This account's reading places (spec §6), beside, never inside, the
+    /// attention state. `None` until signed in.
+    pub reading: Option<prmarmot_local::reading_state::ReadingState>,
+    /// The last save of places failed: they are this session's only (R46).
+    pub reading_session_only: bool,
+    /// One write of places at a time; a change meanwhile writes once more
+    /// after it, so an older snapshot never lands last.
+    reading_writing: bool,
+    reading_dirty: bool,
     platform: Platform,
     process_baselines: BoundedIds<MAX_PROCESS_BASELINES>,
     status_baselines: BoundedIds<MAX_STATUS_BASELINES>,
@@ -503,6 +512,10 @@ impl AppState {
             setup_epoch: 0,
             cache: QueueCache::default(),
             attention: None,
+            reading: None,
+            reading_session_only: false,
+            reading_writing: false,
+            reading_dirty: false,
             attention_preferences,
             platform: Platform::new(),
             process_baselines: BoundedIds::new(),
@@ -697,10 +710,14 @@ impl AppState {
                             connection.login.clone(),
                         );
                         let attention = AttentionState::load(namespace.clone());
+                        let reading = prmarmot_local::reading_state::ReadingState::load(
+                            namespace.clone(),
+                            chrono::Utc::now(),
+                        );
                         // The board as the last run left it, so the first
                         // frame has rows while the refresh runs.
                         let board = board_cache::load(&namespace);
-                        (connection, attention, board)
+                        (connection, (attention, reading), board)
                     })
                 })
                 .await;
@@ -709,8 +726,10 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok((connection, attention, board)) => {
+                    Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
+                        state.reading_session_only = reading.storage_error().is_some();
+                        state.reading = Some(reading);
                         state.transport = connection.transport;
                         state.me = Some(connection.login);
                         state.signed_in_via = Some(connection.via);
@@ -857,7 +876,12 @@ impl AppState {
                             .then_some(host)
                             .flatten()
                             .map(|host| {
-                                AttentionState::load(SnapshotNamespace::new(host, login.clone()))
+                                let namespace = SnapshotNamespace::new(host, login.clone());
+                                let reading = prmarmot_local::reading_state::ReadingState::load(
+                                    namespace.clone(),
+                                    chrono::Utc::now(),
+                                );
+                                (AttentionState::load(namespace), reading)
                             });
                         (login, attention)
                     })
@@ -869,8 +893,13 @@ impl AppState {
                 }
                 match result {
                     Ok((login, attention)) if state.me.as_deref() != Some(login.as_str()) => {
-                        if let Some(attention) = attention {
+                        // Another account: never show the previous one's
+                        // places, even for a moment (R46).
+                        state.reading = None;
+                        if let Some((attention, reading)) = attention {
                             state.attention = Some(Arc::new(attention));
+                            state.reading_session_only = reading.storage_error().is_some();
+                            state.reading = Some(reading);
                         }
                         state.me = Some(login);
                         state.cache.clear();
@@ -2037,6 +2066,117 @@ fn loaded_badge_sources<'a>(
 /// "just now" / "3m ago" / "2h 15m ago" — static text, recomputed on notify.
 pub fn refresh_interval(config_secs: Option<u64>) -> Duration {
     prmarmot_local::config::refresh_interval(config_secs)
+}
+
+/// Reading places (spec R35-R46). Every change is written off the UI thread;
+/// a failed write keeps this run's places in memory only.
+impl AppState {
+    /// Save a deliberate visit and write the file.
+    pub fn save_place(
+        &mut self,
+        place: prmarmot_core::reader::place::Place,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        reading.places.save(place, chrono::Utc::now());
+        self.write_places(cx);
+    }
+
+    /// Quit: save and write now, on this thread, so the write is done
+    /// before the process ends (R38 "flush on ordinary quit").
+    pub fn save_place_now(&mut self, place: prmarmot_core::reader::place::Place) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        reading.places.save(place, chrono::Utc::now());
+        if let Err(error) = reading.save() {
+            reading.mark_session_only(error);
+            self.reading_session_only = true;
+        }
+    }
+
+    /// Forget this place: exactly one record (R45).
+    pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
+        if let Some(reading) = self.reading.as_mut() {
+            if reading.places.forget(pr_id).is_some() {
+                self.write_places(cx);
+            }
+        }
+    }
+
+    /// Clear reading history for this account only; attention untouched.
+    pub fn clear_places(&mut self, cx: &mut Context<Self>) {
+        if let Some(reading) = self.reading.as_mut() {
+            reading.places.clear();
+            self.write_places(cx);
+        }
+    }
+
+    /// The place saved for a pull request, by its stable ID.
+    pub fn place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
+        self.reading.as_ref()?.places.get(pr_id)
+    }
+
+    /// Recent reads, newest deliberate visit first.
+    pub fn recent_places(&self) -> Vec<prmarmot_core::reader::place::Place> {
+        let Some(reading) = self.reading.as_ref() else {
+            return Vec::new();
+        };
+        reading
+            .places
+            .recent(chrono::Utc::now())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn write_places(&mut self, cx: &mut Context<Self>) {
+        if self.reading_writing {
+            self.reading_dirty = true;
+            cx.notify();
+            return;
+        }
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let (path, bytes) = match reading.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                self.reading_session_only = true;
+                cx.notify();
+                return;
+            }
+        };
+        let namespace = reading.namespace().clone();
+        self.reading_writing = true;
+        self.reading_dirty = false;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { prmarmot_local::reading_state::write(&path, &bytes) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.reading_writing = false;
+                let ours = state
+                    .reading
+                    .as_ref()
+                    .is_some_and(|reading| *reading.namespace() == namespace);
+                if let (Err(error), true) = (result, ours) {
+                    if let Some(reading) = state.reading.as_mut() {
+                        reading.mark_session_only(error);
+                    }
+                    state.reading_session_only = true;
+                    cx.notify();
+                } else if state.reading_dirty {
+                    state.write_places(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
 }
 
 #[cfg(test)]

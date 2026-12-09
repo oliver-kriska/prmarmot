@@ -408,6 +408,17 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Ordinary quit flushes the open reader's place (R38).
+        cx.on_app_quit(|this: &mut Self, cx| {
+            if let Some((reader, _)) = this.reader.as_ref() {
+                if let Some(place) = reader.read(cx).place(cx) {
+                    this.state
+                        .update(cx, |state, _| state.save_place_now(place));
+                }
+            }
+            async {}
+        })
+        .detach();
         // Override the table's Escape-to-clear-selection only while details is open.
         cx.bind_keys([KeyBinding::new(
             "escape",
@@ -911,6 +922,9 @@ impl RootView {
             }
             if marks.is_snoozed(&row.id) {
                 attention.snoozed.insert(row.id.clone());
+            }
+            if state.place(&row.id).is_some() {
+                attention.reading.insert(row.id.clone());
             }
         }
         self.visible_count = rows.len();
@@ -2082,6 +2096,15 @@ impl RootView {
                 self.open_reader(window, cx);
                 cx.stop_propagation();
             }
+            // Continue: the last deliberately visited place of this account,
+            // whatever the queue, selection or filters (R35).
+            "d" if !platform && modifiers.shift && !modifiers.alt && !modifiers.control => {
+                let last = self.state.read(cx).recent_places().into_iter().next();
+                if let Some(place) = last {
+                    self.open_place(place, window, cx);
+                    cx.stop_propagation();
+                }
+            }
             _ => {}
         }
     }
@@ -2114,8 +2137,79 @@ impl RootView {
         let Some(row) = row else {
             return;
         };
-        let mode = self.reader_mode;
+        // `d` reads or resumes the selected row (spec §4); Read threads
+        // goes to its threads instead (R39).
+        let mut target = target;
+        if !threads {
+            target.resume = self.state.read(cx).place(&row.id).cloned();
+        }
         self.reader_row = Some(row.id.clone());
+        self.show_reader(target, window, cx);
+    }
+
+    /// Continue (Shift+D) or a Recent reads entry: reopen a saved place,
+    /// with or without its board row (R35, R36).
+    pub(super) fn open_place(
+        &mut self,
+        place: prmarmot_core::reader::place::Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        let provider = state.transport.clone();
+        if !provider.reads_changes() {
+            return;
+        }
+        let me = state.me.clone();
+        let host = state
+            .reading
+            .as_ref()
+            .map(|reading| reading.namespace().host.clone())
+            .unwrap_or_else(|| "github.com".into());
+        let row = self
+            .table
+            .read(cx)
+            .delegate()
+            .row_by_id(&place.pr_id)
+            .cloned();
+        let mut target = match row.as_ref() {
+            Some(row) => match reader_target(Some(row), true, me.as_deref()) {
+                Some(target) => target,
+                None => return,
+            },
+            None => crate::reader::ReaderTarget {
+                repo: place.repo.clone(),
+                number: place.number,
+                title: String::new(),
+                url: format!("https://{host}/{}/pull/{}", place.repo, place.number),
+                me,
+                author: None,
+                threads: false,
+                resume: None,
+            },
+        };
+        target.resume = Some(place);
+        if let Some((reader, _)) = self.reader.as_ref() {
+            // Leaving one reader for another saves the first (R38).
+            let leaving = reader.read(cx).place(cx);
+            if let Some(leaving) = leaving {
+                self.state
+                    .update(cx, |state, cx| state.save_place(leaving, cx));
+            }
+            self.reader = None;
+        }
+        self.reader_row = row.map(|row| row.id);
+        self.show_reader(target, window, cx);
+    }
+
+    fn show_reader(
+        &mut self,
+        target: crate::reader::ReaderTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.state.read(cx).transport.clone();
+        let mode = self.reader_mode;
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
         let subscription = cx.subscribe_in(
@@ -2133,6 +2227,7 @@ impl RootView {
                         this.show_config(window, cx);
                     }
                 }
+                crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
             },
         );
         self.reader = Some((reader, subscription));
@@ -2183,7 +2278,20 @@ impl RootView {
         }
     }
 
+    /// Save where the open reader is (R38); nothing while its code isn't in.
+    pub(super) fn save_reader_place(&mut self, cx: &mut Context<Self>) {
+        let Some((reader, _)) = self.reader.as_ref() else {
+            return;
+        };
+        if let Some(place) = reader.read(cx).place(cx) {
+            self.state
+                .update(cx, |state, cx| state.save_place(place, cx));
+        }
+    }
+
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Back flushes the place before the reader goes (R38).
+        self.save_reader_place(cx);
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
             // Measurement: say whether Back really released the reader.
@@ -3089,6 +3197,7 @@ pub(crate) fn reader_target(
         me: me.map(str::to_owned),
         author: row.author.clone(),
         threads: false,
+        resume: None,
     })
 }
 

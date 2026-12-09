@@ -261,6 +261,15 @@ pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str
     }
 }
 
+/// What a row with a saved reading place adds to its accessible title (R37).
+pub const ROW_MARKER_NAME: &str = "saved reading place";
+
+/// Details' action for a row with a saved place (R37).
+pub const CONTINUE_READING: &str = "Continue reading";
+
+/// Recent reads when the reading file can't be written (§6).
+pub const SESSION_ONLY: &str = "Places are kept until you quit: they could not be saved";
+
 #[cfg(test)]
 mod tests {
     use super::*;

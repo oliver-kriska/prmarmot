@@ -296,7 +296,16 @@ impl RootView {
                             bar.child(
                                 crate::skin::quiet(Button::new("read-detail"), cx)
                                     .small()
-                                    .label("Read changes")
+                                    // A saved place reopens where you were (R37).
+                                    .label(
+                                        if selected.is_some_and(|row| {
+                                            self.state.read(cx).place(&row.id).is_some()
+                                        }) {
+                                            crate::reader::places::CONTINUE_READING
+                                        } else {
+                                            "Read changes"
+                                        },
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_reader(window, cx)
                                     })),
