@@ -276,6 +276,20 @@ mod tests {
         assert!(first.iter().map(|(_, r)| r.len()).sum::<usize>() <= MAX_FILL_RUNS_DRAWN);
     }
 
+    /// Review 0c5ed7a M6: the densest file an admitted patch can make, a
+    /// run per counted line, still hands the kit one bounded window.
+    #[test]
+    fn the_densest_file_draws_one_bounded_window() {
+        let dense = runs(rows::MAX_CHANGED_RANGES as u32);
+        let files: Vec<&[ChangedRange]> = vec![&dense, &dense];
+        for line in [1, 25_001, 2 * rows::MAX_CHANGED_RANGES as u32 - 1] {
+            let drawn = frame(&files, Some(top(0, line)));
+            let total: usize = drawn.iter().map(|(_, r)| r.len()).sum();
+            assert!(total <= MAX_FILL_RUNS_DRAWN, "{line}: {total}");
+            assert!(total > 0, "{line}");
+        }
+    }
+
     #[test]
     fn the_window_moves_only_near_its_edge() {
         let file = runs(10_000);

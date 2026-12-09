@@ -6,10 +6,12 @@
 use crate::reader::admission::MAX_FILE_LINES;
 use crate::reader::place::Side;
 
-/// Runs one file keeps at most. A file inside the admission bound
-/// alternates at worst one changed line with one unchanged, so this never
-/// cuts a file the reader admits; past it the rest stays unfilled.
-pub const MAX_CHANGED_RANGES: usize = MAX_FILE_LINES / 2 + 1;
+/// Runs one file keeps at most. A run starts only at a changed line, and
+/// a hunk header is not a counted line, so a file of one-line hunks has a
+/// run per counted line (review 0c5ed7a M6): this never cuts a file the
+/// reader admits; past it the rest stays unfilled. Only a window of them
+/// is drawn in a frame (the app's `MAX_FILL_RUNS_DRAWN`).
+pub const MAX_CHANGED_RANGES: usize = MAX_FILE_LINES;
 
 /// One contiguous run of added (`New`) or removed (`Old`) lines, by line
 /// number on its side, from 1, both ends included.
@@ -20,9 +22,9 @@ pub struct ChangedRange {
     pub end: u32,
 }
 
-/// Unchanged runs one file keeps at most; like changed runs, enough for
-/// any admitted file.
-pub const MAX_CONTEXT_RUNS: usize = MAX_FILE_LINES / 2 + 1;
+/// Unchanged runs one file keeps at most; like changed runs, one per
+/// counted line at worst, so enough for any admitted file.
+pub const MAX_CONTEXT_RUNS: usize = MAX_FILE_LINES;
 
 /// A run of unchanged lines: Unified draws each as one row carrying both
 /// numbers, `old + i` beside `new + i` for `i < len`.
@@ -257,6 +259,31 @@ mod tests {
         assert_eq!(new_line_of(&runs, 9), None, "not shown");
         assert_eq!(new_line_of(&[], 1), None);
         assert!(context_runs("no hunk\n a\n").is_empty());
+    }
+
+    /// Review 0c5ed7a M6: the densest admitted files. A hunk header is not
+    /// a counted line, so one-line hunks give a run per counted line; the
+    /// review's `-x`, `+y`, ` z` gives two per three. Every run is kept.
+    #[test]
+    fn the_densest_admitted_file_keeps_every_run() {
+        let mut hunks = String::new();
+        for n in 0..(MAX_FILE_LINES / 2) as u32 {
+            let at = 2 * n + 1;
+            hunks.push_str(&format!("@@ -{at} +{at} @@\n-x\n+y\n"));
+        }
+        let runs = changed_ranges(&hunks);
+        assert_eq!(runs.len(), MAX_FILE_LINES, "one run per counted line");
+        assert_eq!(runs[MAX_FILE_LINES - 1], run(Side::New, 49_999, 49_999));
+        let mut triplets = String::from("@@ -1 +1 @@\n");
+        for _ in 0..MAX_FILE_LINES / 3 {
+            triplets.push_str("-x\n+y\n z\n");
+        }
+        assert_eq!(changed_ranges(&triplets).len(), 2 * (MAX_FILE_LINES / 3));
+        let mut context = String::new();
+        for n in 1..=MAX_FILE_LINES as u32 {
+            context.push_str(&format!("@@ -{n} +{n} @@\n z\n"));
+        }
+        assert_eq!(context_runs(&context).len(), MAX_FILE_LINES);
     }
 
     /// A file at the admission bound, alternating changed and unchanged
