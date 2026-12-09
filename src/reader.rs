@@ -2817,15 +2817,16 @@ impl ReaderView {
                         let _ =
                             view.update(cx, |this, cx| this.show_hidden(&ids, false, window, cx));
                     });
-                // One thread: the hidden mark (the default icons have no speech
-                // bubble); several: how many.
+                // One thread: Lucide's outline speech bubble (hub 1229 #2:
+                // eye-off read as "hide this"); several: how many, alone,
+                // as bubble and count do not fit the xsmall lane legibly.
                 if marker_ids.get(key).is_some_and(|(ids, _)| ids.len() > 1) {
                     button
                         .label(marker_ids[key].0.len().to_string())
                         .into_any_element()
                 } else {
                     button
-                        .icon(gpui_component::IconName::EyeOff)
+                        .icon(gpui_component::Icon::empty().path(HIDDEN_THREAD_ICON))
                         .into_any_element()
                 }
             })
@@ -2833,6 +2834,9 @@ impl ReaderView {
             .into_any_element()
     }
 }
+
+/// The hidden-thread marker's glyph (Lucide `message-square`, ISC).
+pub(crate) const HIDDEN_THREAD_ICON: &str = "icons/message-square.svg";
 
 /// The text Find searches (R17): every admitted file's code lines, both
 /// sides, an unchanged line once; never headers, hunk lines, cards or the

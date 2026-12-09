@@ -194,6 +194,8 @@ struct Reader {
     /// `reader_colors`, as the config file says it.
     colors: &'static str,
     split: bool,
+    /// How comments start (`reader_comments`).
+    comments: crate::reader::Comments,
     /// Done to the loaded reader before the frame is drawn.
     act: Act,
     width: f32,
@@ -209,6 +211,8 @@ enum Act {
     Find(&'static str),
     /// Select these new-side lines of the file at this path.
     Select(&'static str, usize, usize),
+    /// Hide these threads by hand, as each card's Hide does.
+    Hide(&'static [&'static str]),
 }
 
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
@@ -251,7 +255,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         },
         syntax: true,
         resolved: false,
-        comments: crate::reader::Comments::Expanded,
+        comments: scene.comments,
     };
     let theme = crate::theme::ThemePref::resolve(Some(scene.theme));
     let mut view = None;
@@ -286,6 +290,16 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
             })
             .expect("find");
+        }
+        Act::Hide(ids) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    for id in ids {
+                        reader.hide_card(id, window, cx);
+                    }
+                });
+            })
+            .expect("hide");
         }
         Act::Select(path, start, end) => {
             cx.update(|cx| {
@@ -322,6 +336,7 @@ fn reader_unified_light_and_dark() {
             theme,
             colors: "app",
             split: false,
+            comments: crate::reader::Comments::Expanded,
             act: Act::Nothing,
             width: 1440.,
             height: 1000.,
@@ -361,6 +376,7 @@ fn row_fills_blue_orange() {
                 theme,
                 colors: "blue-orange",
                 split,
+                comments: crate::reader::Comments::Expanded,
                 act: Act::Nothing,
                 width,
                 height: 1000.,
@@ -371,6 +387,7 @@ fn row_fills_blue_orange() {
             theme,
             colors: "blue-orange",
             split: false,
+            comments: crate::reader::Comments::Expanded,
             act: Act::Find("proc-macro-srv-cli"),
             width: 1440.,
             height: 1000.,
@@ -380,6 +397,7 @@ fn row_fills_blue_orange() {
             theme,
             colors: "blue-orange",
             split: false,
+            comments: crate::reader::Comments::Expanded,
             act: Act::Select(ci, 78, 79),
             width: 1440.,
             height: 1000.,
@@ -404,11 +422,70 @@ fn review_scheme() {
             theme,
             colors: "review",
             split: false,
+            comments: crate::reader::Comments::Expanded,
             act: Act::Nothing,
             width: 1440.,
             height: 1000.,
             name: format!("fills-review-unified-{theme}"),
         };
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// Hub 1240 (d): hidden threads. One hidden thread is the bubble in the
+/// marker lane and "Show 1 hidden thread" in its file's header; two on
+/// different rows are two bubbles; in a narrow Split the lane beside the
+/// code; Hide all leaves the footer's "Comments hidden · Show".
+#[test]
+fn hidden_threads() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let mut scenes = Vec::new();
+    for theme in ["light", "dark"] {
+        scenes.push(Reader {
+            theme,
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Hide(&["PRRT_a"]),
+            width: 1440.,
+            height: 1000.,
+            name: format!("hidden-one-unified-{theme}"),
+        });
+    }
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Hide(&["PRRT_a", "PRRT_b"]),
+        width: 1440.,
+        height: 1000.,
+        name: "hidden-two-unified-light".into(),
+    });
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: true,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Hide(&["PRRT_a"]),
+        width: 1000.,
+        height: 1000.,
+        name: "hidden-one-split-narrow-light".into(),
+    });
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Hidden,
+        act: Act::Nothing,
+        width: 1440.,
+        height: 1000.,
+        name: "hidden-all-unified-light".into(),
+    });
+    for scene in scenes {
         assert!(reader(scene, &fixture).exists());
     }
 }
