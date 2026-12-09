@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod comment;
 pub mod comparison;
 pub mod copy;
+pub mod entry;
 pub mod files;
 pub mod find;
 pub mod layers;

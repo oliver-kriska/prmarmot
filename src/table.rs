@@ -143,6 +143,11 @@ const TAIL_MIN: f32 = 24.0;
 const ELIDE_SAFETY: f32 = 4.0;
 /// The saved-place book beside a title (R37).
 const BOOK_SIZE: f32 = 13.0;
+/// The inline Diff/Resume action's side padding (hub 1241).
+const READ_PAD_X: f32 = 6.0;
+/// Under this much title, a narrowed Title column drops the inline action
+/// rather than squeeze the title to nothing (hub 1241 #1).
+const READ_MIN_TITLE: f32 = 28.0;
 
 /// The font size (px) cells actually render at — see `CELL_FONT_REM`.
 fn cell_font_px(window: &Window) -> Pixels {
@@ -706,6 +711,8 @@ fn detail_text_at(row: &BoardRow, mode: Mode, now: chrono::DateTime<Utc>) -> Str
 #[derive(Clone)]
 pub enum RowAction {
     Open,
+    /// Read this row's changes, or resume them (hub 1241).
+    Read,
     Copy(String),
     Details,
     Watch,
@@ -808,9 +815,36 @@ pub struct RowAttention {
     pub reading: HashSet<String>,
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The board's table, for the headless shots.
+    pub(crate) static SHOTS_TABLE: std::cell::RefCell<
+        Option<gpui::WeakEntity<gpui_component::table::TableState<BoardTableDelegate>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+impl BoardTableDelegate {
+    /// Put the pointer on display row `row_ix`, as a hover does.
+    pub(crate) fn shots_hover(&mut self, row_ix: Option<usize>) {
+        self.hovered = row_ix;
+    }
+
+    /// The display indices of the PR rows, in order.
+    pub(crate) fn shots_pr_rows(&self) -> Vec<usize> {
+        (0..self.display.len())
+            .filter(|&i| self.row(i).is_some())
+            .collect()
+    }
+}
+
 pub struct BoardTableDelegate {
     pub provider: &'static str,
     pub noun: RequestNoun,
+    /// The provider reads changes: rows get the inline Diff action.
+    pub reads_changes: bool,
+    /// The PR row under the pointer, for the inline action (hub 1241).
+    hovered: Option<usize>,
     rows: Vec<BoardRow>,
     display: Vec<DisplayRow>,
     /// Bumped with every `rebuild_display`; see `display_version`.
@@ -876,6 +910,8 @@ impl BoardTableDelegate {
             all_repos,
         );
         Self {
+            reads_changes: false,
+            hovered: None,
             provider: prmarmot_core::provider::GITHUB_NAME,
             noun: RequestNoun::Pull,
             rows: Vec::new(),
@@ -1037,6 +1073,16 @@ impl BoardTableDelegate {
 
     pub fn multi_active(&self) -> bool {
         !self.multi.is_empty()
+    }
+
+    /// Hub 1241: whether row `row_ix` shows the inline reader action: the
+    /// provider reads changes, one row at most is selected, and the row is
+    /// under the pointer or is the caret.
+    fn read_action_at(&self, row_ix: usize) -> bool {
+        self.reads_changes
+            && self.on_row_action.is_some()
+            && self.multi.is_empty()
+            && (self.hovered == Some(row_ix) || self.caret == Some(row_ix))
     }
 
     pub fn multi_len(&self) -> usize {
@@ -2099,7 +2145,53 @@ impl BoardTableDelegate {
         let gap = if row.issue.is_some() { GAP_1 } else { 0.0 };
         let reading = self.reading.contains(&row.id);
         let book_w = if reading { BOOK_SIZE + GAP_1 } else { 0.0 };
-        let avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + book_w + ELIDE_SAFETY);
+        let mut avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + book_w + ELIDE_SAFETY);
+        // Hub 1241: the hovered or single selected row ends its title with
+        // Diff (Resume with a saved place); only that row's tail elides for
+        // it, and a Title too narrow for both keeps the title instead.
+        let read = self
+            .read_action_at(row_ix)
+            .then(|| prmarmot_core::reader::entry::row_action(reading))
+            .and_then(|label| {
+                let width =
+                    measure_width_weighted(window, label, None) + px(2.0 * READ_PAD_X + GAP_1);
+                (avail - width >= px(READ_MIN_TITLE)).then(|| {
+                    avail -= width;
+                    label
+                })
+            });
+        let read = read.and_then(|label| {
+            let handler = self.on_row_action.clone()?;
+            let id = row.id.clone();
+            let name = prmarmot_core::reader::entry::accessible_name(
+                reading, &row.repo, self.noun, row.number,
+            );
+            let tip = prmarmot_core::reader::entry::tooltip(reading, self.noun);
+            Some(
+                div()
+                    .id(("read-changes", row_ix))
+                    .flex_shrink_0()
+                    .ml_auto()
+                    .px(px(READ_PAD_X))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(muted)
+                    .hover(|style| style.bg(theme.muted).text_color(theme.foreground))
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(name)
+                    .child(label)
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    // The clicked row's own identity, whatever the caret or a
+                    // refresh did since it was drawn; the row's own click
+                    // (selection, double-click) never sees it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        handler(id.clone(), RowAction::Read, window, cx);
+                    }),
+            )
+        });
         let title = self.fits.elide(
             window,
             (at, CellPart::Title),
@@ -2171,6 +2263,7 @@ impl BoardTableDelegate {
                 )
             })
             .child(inner)
+            .when_some(read, |this, read| this.child(read))
             .id(("title", row_ix))
             .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
             .into_any_element()
@@ -2913,6 +3006,20 @@ impl TableDelegate for BoardTableDelegate {
                 let caret = glacier && self.caret == Some(row_ix);
                 let number = self.rows.get(*ix).map(|row| row.number).unwrap_or(0);
                 tr.group(ROW_GROUP)
+                    // The pointer's row, for its inline reader action. It
+                    // fetches, acknowledges and marks nothing (hub 1241 #5).
+                    .on_hover(cx.listener(move |table, hovered: &bool, _, cx| {
+                        let delegate = table.delegate_mut();
+                        let was = delegate.hovered;
+                        if *hovered {
+                            delegate.hovered = Some(row_ix);
+                        } else if delegate.hovered == Some(row_ix) {
+                            delegate.hovered = None;
+                        }
+                        if delegate.hovered != was {
+                            cx.notify();
+                        }
+                    }))
                     .aria_label(format!(
                         "{} {}{number}",
                         self.noun.choose("Pull request", "Merge request"),
@@ -3300,6 +3407,42 @@ mod tests {
             &d.display[3],
             DisplayRow::Header { label, .. } if label == "other/widgets · Stack #7"
         ));
+    }
+
+    /// Hub 1241 #1: the inline reader action is on the hovered row and on
+    /// a single selected row only: never at rest, never under a
+    /// multi-selection, never without a reader or a handler.
+    #[test]
+    fn the_inline_reader_action_shows_on_the_active_row_only() {
+        let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        a.id = "PR_a".into();
+        let mut b = a.clone();
+        b.id = "PR_b".into();
+        b.number = 8;
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows_and_attention(vec![a, b], RowAttention::default());
+        let rows: Vec<usize> = (0..d.display.len())
+            .filter(|&i| d.row(i).is_some())
+            .collect();
+        let (first, second) = (rows[0], rows[1]);
+        d.reads_changes = true;
+        d.on_row_action = Some(Rc::new(|_, _, _, _| {}));
+        assert!(rows.iter().all(|&i| !d.read_action_at(i)), "at rest");
+        d.hovered = Some(first);
+        assert!(d.read_action_at(first));
+        assert!(!d.read_action_at(second));
+        d.hovered = None;
+        d.caret = Some(second);
+        assert!(d.read_action_at(second), "the single selected row");
+        d.hovered = Some(first);
+        d.multi = ["PR_a".to_owned(), "PR_b".to_owned()].into();
+        assert!(rows.iter().all(|&i| !d.read_action_at(i)), "multi-select");
+        d.multi.clear();
+        d.reads_changes = false;
+        assert!(!d.read_action_at(first), "no reader");
+        d.reads_changes = true;
+        d.on_row_action = None;
+        assert!(!d.read_action_at(first), "no handler");
     }
 
     #[test]

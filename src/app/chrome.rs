@@ -816,6 +816,17 @@ impl RootView {
         // With several rows selected, the keys act on all of them, and the
         // first "key" is the count.
         let selected = self.table.read(cx).delegate().multi_len();
+        let reads = self.state.read(cx).transport.reads_changes();
+        let noun = self.noun(cx);
+        let row = (selected <= 1).then(|| self.selected_row(cx)).flatten();
+        let caret = match (&row, self.table.read(cx).selected_row()) {
+            (Some(row), _) => Caret::Pr {
+                saved: self.state.read(cx).place(&row.id).is_some(),
+            },
+            (None, Some(_)) => Caret::Other,
+            (None, None) => Caret::Nothing,
+        };
+        let reader = reader_footer(reads, selected > 1, caret);
         let hints: Vec<(String, String)> = if selected > 1 {
             vec![
                 (
@@ -830,12 +841,7 @@ impl RootView {
                 ("Esc".into(), "clear".into()),
             ]
         } else {
-            let reads = self.state.read(cx).transport.reads_changes();
-            // A saved place reopens where you were (R37): the key says so.
-            let saved = self
-                .selected_row_id(cx)
-                .is_some_and(|id| self.state.read(cx).place(&id).is_some());
-            single_row_hints(reads, saved)
+            single_row_hints()
         };
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
@@ -862,6 +868,55 @@ impl RootView {
                         .child(label),
                 )
         };
+        // Hub 1241 #2: the reader's control in the slot the `d` hint had,
+        // after Space; one Tab stop, Enter/Space on it reads.
+        let control = match reader {
+            ReaderFooter::Hidden => None,
+            ReaderFooter::Disabled => Some(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("footer-read-changes")
+                            .small()
+                            .map(|button| crate::skin::quiet(button, cx))
+                            .label(prmarmot_core::reader::entry::footer_action(false))
+                            .disabled(true),
+                    )
+                    .child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.muted_foreground)
+                            .child(prmarmot_core::reader::entry::footer_none(noun)),
+                    ),
+            ),
+            ReaderFooter::Ready { saved } => {
+                let name = row.as_ref().map(|row| {
+                    prmarmot_core::reader::entry::accessible_name(
+                        saved, &row.repo, noun, row.number,
+                    )
+                });
+                Some(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("footer-read-changes")
+                                .small()
+                                .map(|button| crate::skin::quiet(button, cx))
+                                .label(prmarmot_core::reader::entry::footer_action(saved))
+                                .when_some(name, |button, name| button.accessibility_label(name))
+                                .tooltip(prmarmot_core::reader::entry::tooltip(saved, noun))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_reader(window, cx)),
+                                ),
+                        )
+                        .child(keycap("d", cx)),
+                )
+            }
+        };
+        let mut control = control;
+        let split = if selected > 1 { usize::MAX } else { 3 };
         if glacier {
             let mut tray = h_flex()
                 .h(px(crate::skin::CONTROL_HEIGHT))
@@ -870,12 +925,22 @@ impl RootView {
                 .items_center()
                 .rounded(px(crate::skin::CONTROL_RADIUS))
                 .bg(theme.secondary);
-            for (key, label) in hints {
+            for (ix, (key, label)) in hints.into_iter().enumerate() {
+                if ix == split {
+                    if let Some(control) = control.take() {
+                        tray = tray.child(control);
+                    }
+                }
                 tray = tray.child(hint(key, label));
             }
             bar = bar.child(tray);
         } else {
-            for (key, label) in hints {
+            for (ix, (key, label)) in hints.into_iter().enumerate() {
+                if ix == split {
+                    if let Some(control) = control.take() {
+                        bar = bar.child(control);
+                    }
+                }
                 bar = bar.child(hint(key, label));
             }
         }
@@ -1471,29 +1536,53 @@ pub(crate) fn recent_reads_menu(
 }
 
 /// The footer's keys with one row (or none) selected. Where the provider
-/// reads changes, `d` stands beside Enter and Space: the reader is one key
-/// away, and Mod-Enter is its second key (Oliver, 2026-12-09). On a row
-/// with a saved place it continues reading (Amp, hub 1169 #3).
-pub(crate) fn single_row_hints(reads_changes: bool, saved: bool) -> Vec<(String, String)> {
-    let mut hints: Vec<(String, String)> = vec![
+/// reads changes, the reader's labelled control stands after Space (hub
+/// 1241 #2, [`reader_footer`]), where the `d` hint was.
+pub(crate) fn single_row_hints() -> Vec<(String, String)> {
+    vec![
         ("↑↓".into(), "select".into()),
         ("⏎".into(), "open".into()),
         ("Space".into(), "details".into()),
-    ];
-    if reads_changes {
-        let label = if saved {
-            "continue reading"
-        } else {
-            "read changes"
-        };
-        hints.push(("d".into(), label.into()));
-    }
-    hints.extend([
         ("w".into(), "watch".into()),
         ("s".into(), "snooze".into()),
         ("r".into(), "refresh".into()),
-    ]);
-    hints
+    ]
+}
+
+/// Where the caret is, for the footer's reader control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caret {
+    Nothing,
+    Pr {
+        saved: bool,
+    },
+    /// A section row or a placeholder.
+    Other,
+}
+
+/// The footer's reader control (hub 1241 #2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderFooter {
+    Hidden,
+    /// Nothing selected: "Select one PR to read its changes."
+    Disabled,
+    Ready {
+        saved: bool,
+    },
+}
+
+/// Hidden without a reader, under a multi-selection (a click must never
+/// break it) and on a section row or placeholder; disabled with nothing
+/// selected; else Read changes, or Continue reading on a saved place. No
+/// fetch decides it: a supported pull request whose first fetch may fail
+/// still gets the control.
+pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> ReaderFooter {
+    match caret {
+        _ if !reads_changes || multi => ReaderFooter::Hidden,
+        Caret::Nothing => ReaderFooter::Disabled,
+        Caret::Pr { saved } => ReaderFooter::Ready { saved },
+        Caret::Other => ReaderFooter::Hidden,
+    }
 }
 
 /// The board sheet's reader entries, where the provider reads changes:

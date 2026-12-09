@@ -145,7 +145,32 @@ fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> Pa
 
 /// The demo board in one appearance, as the app opens it.
 fn board(theme: &str) -> PathBuf {
-    let home = isolate(&demo_config(theme));
+    board_scene(&BoardScene {
+        theme,
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        name: format!("board-classic-{theme}"),
+    })
+}
+
+/// One board frame: which row is selected and which is under the pointer,
+/// by their place among the PR rows.
+struct BoardScene<'a> {
+    theme: &'a str,
+    skin: &'a str,
+    width: f32,
+    select: Option<usize>,
+    hover: Option<usize>,
+    name: String,
+}
+
+fn board_scene(scene: &BoardScene) -> PathBuf {
+    let theme = scene.theme;
+    let home = isolate(
+        &demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin)),
+    );
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     let boot = crate::Boot::read(&file, warnings, auth, None, None);
@@ -156,7 +181,7 @@ fn board(theme: &str) -> PathBuf {
     });
     let mut state = None;
     let window = cx
-        .open_window(size(px(1440.), px(800.)), |window, cx| {
+        .open_window(size(px(scene.width), px(800.)), |window, cx| {
             let (root, board) = boot.open(window, cx);
             state = Some(board);
             root
@@ -169,7 +194,28 @@ fn board(theme: &str) -> PathBuf {
     });
     let rows = cx.update(|cx| state.read(cx).rows.len());
     assert!(rows > 0, "the demo board loaded no rows");
-    let path = shoot(&mut cx, window.into(), &format!("board-classic-{theme}"));
+    let any: gpui::AnyWindowHandle = window.into();
+    if scene.select.is_some() || scene.hover.is_some() {
+        let table = crate::table::SHOTS_TABLE
+            .with(|slot| slot.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+            .expect("the board's table");
+        cx.update_window(any, |_, _, cx| {
+            table.update(cx, |table, cx| {
+                let prs = table.delegate().shots_pr_rows();
+                if let Some(n) = scene.select {
+                    table.set_selected_row(prs[n], cx);
+                }
+                table
+                    .delegate_mut()
+                    .shots_hover(scene.hover.map(|n| prs[n]));
+                cx.notify();
+            });
+        })
+        .expect("select");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+    }
+    let path = shoot(&mut cx, any, &scene.name);
     let _ = std::fs::remove_dir_all(home);
     path
 }
@@ -619,4 +665,41 @@ fn diff_colours_picker() {
         assert!(shoot(&mut cx, any, name).exists());
         let _ = std::fs::remove_dir_all(home);
     }
+}
+
+/// Hub 1241: the board's way into the reader in both skins, wide and at
+/// 900 pt. The second PR row is selected (its title ends in Diff, the
+/// footer says Read changes), the fourth is under the pointer (Diff too);
+/// every other row is as it was. Then nothing selected (the footer's
+/// disabled control).
+#[test]
+fn board_reader_entry() {
+    for skin in ["classic", "glacier"] {
+        for (width, tag) in [(1440., "wide"), (900., "900")] {
+            board_scene(&BoardScene {
+                theme: "light",
+                skin,
+                width,
+                select: Some(1),
+                hover: Some(3),
+                name: format!("entry-{skin}-{tag}-light"),
+            });
+        }
+    }
+    board_scene(&BoardScene {
+        theme: "dark",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: Some(3),
+        name: "entry-classic-wide-dark".into(),
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        name: "entry-classic-none-light".into(),
+    });
 }

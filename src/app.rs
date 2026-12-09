@@ -1003,9 +1003,11 @@ impl RootView {
                     .and_then(|ix| table.delegate().folded_section_at(ix))
             }
         };
+        let reads_changes = self.state.read(cx).transport.reads_changes();
         self.table.update(cx, |table, cx| {
             table.delegate_mut().provider = provider;
             table.delegate_mut().noun = noun;
+            table.delegate_mut().reads_changes = reads_changes;
             table.delegate_mut().set_stale_after_days(stale.after_days);
             table.delegate_mut().set_sort(sort);
             table
@@ -2232,9 +2234,22 @@ impl RootView {
     }
 
     fn open_reader_at(&mut self, threads: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.selected_row(cx);
+        self.open_reader_for(row, threads, window, cx);
+    }
+
+    /// Read changes for `row`: the selected one, or the row whose inline
+    /// action was clicked (hub 1241 #5: that row's identity, whatever the
+    /// caret or a refresh did meanwhile; Back returns to it).
+    fn open_reader_for(
+        &mut self,
+        row: Option<BoardRow>,
+        threads: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let provider = self.state.read(cx).transport.clone();
         let me = self.state.read(cx).me.clone();
-        let row = self.selected_row(cx);
         let reads = provider.reads_changes();
         let target = if threads {
             threads_target(row.as_ref(), reads, me.as_deref())
@@ -2707,6 +2722,7 @@ impl RootView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.show_feedback("Copied to clipboard", cx);
             }
+            RowAction::Read => self.open_reader_for(Some(row), false, window, cx),
             RowAction::Watch => self.watch_row(&row, cx),
             RowAction::Snooze => self.snooze_row(row, window, cx),
             RowAction::CancelSnooze => self
@@ -2924,7 +2940,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Entity<TableState<BoardTableDelegate>> {
         let view = cx.entity().downgrade();
-        cx.new(|cx| {
+        let table = cx.new(|cx| {
             let mut delegate = BoardTableDelegate::new(mode, all_repos);
             delegate.noun = noun;
             let group_view = view.clone();
@@ -2957,7 +2973,10 @@ impl RootView {
                 .col_movable(false)
                 .col_resizable(true)
                 .row_selectable(true)
-        })
+        });
+        #[cfg(all(test, feature = "shots"))]
+        crate::table::SHOTS_TABLE.with(|slot| *slot.borrow_mut() = Some(table.downgrade()));
+        table
     }
 
     /// The repository picker: All repositories first, then the configured
@@ -3695,19 +3714,31 @@ mod tests {
     #[test]
     fn the_footer_and_the_sheet_teach_the_readers_keys() {
         use prmarmot_core::provider::RequestNoun;
-        let hints = chrome::single_row_hints(true, false);
+        let hints = chrome::single_row_hints();
         let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["↑↓", "⏎", "Space", "d", "w", "s", "r"]);
-        // Amp, hub 1169 #3: the key says what it does, and a saved place
-        // says it continues.
-        assert_eq!(hints[3].1, "read changes");
+        // Hub 1241 #2: `d` is the reader control's keycap now, not a hint.
+        assert_eq!(keys, ["↑↓", "⏎", "Space", "w", "s", "r"]);
+        use chrome::{reader_footer, Caret, ReaderFooter};
         assert_eq!(
-            chrome::single_row_hints(true, true)[3].1,
-            "continue reading"
+            reader_footer(true, false, Caret::Nothing),
+            ReaderFooter::Disabled
         );
-        assert!(!chrome::single_row_hints(false, false)
-            .iter()
-            .any(|(k, _)| k == "d"));
+        assert_eq!(
+            reader_footer(true, false, Caret::Pr { saved: false }),
+            ReaderFooter::Ready { saved: false }
+        );
+        assert_eq!(
+            reader_footer(true, false, Caret::Pr { saved: true }),
+            ReaderFooter::Ready { saved: true }
+        );
+        for hidden in [
+            reader_footer(false, false, Caret::Pr { saved: false }),
+            reader_footer(true, true, Caret::Pr { saved: false }),
+            reader_footer(true, false, Caret::Other),
+            reader_footer(false, false, Caret::Nothing),
+        ] {
+            assert_eq!(hidden, ReaderFooter::Hidden);
+        }
 
         let mac = chrome::reader_entry_lines(RequestNoun::Pull, true, true);
         assert_eq!(
