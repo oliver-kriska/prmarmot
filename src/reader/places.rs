@@ -241,6 +241,8 @@ pub fn settle_viewed(
 pub struct Motion<T> {
     rest: Option<T>,
     settling: bool,
+    /// Which files were folded at the last look (S1).
+    folds: Option<u64>,
 }
 
 impl<T> Default for Motion<T> {
@@ -248,6 +250,7 @@ impl<T> Default for Motion<T> {
         Self {
             rest: None,
             settling: true,
+            folds: None,
         }
     }
 }
@@ -257,6 +260,17 @@ impl<T: PartialEq> Motion<T> {
     pub fn own_scroll(&mut self) {
         self.rest = None;
         self.settling = true;
+    }
+
+    /// Which files are folded now, as a fingerprint. A change is a rebuild:
+    /// the top line it moves is a new rest, whoever asked for the fold (the
+    /// kit's header chevron, a late Viewed seed), so a fold is never a move
+    /// (S1, hub 1200).
+    pub fn folds(&mut self, folds: u64) {
+        if self.folds.is_some_and(|before| before != folds) {
+            self.own_scroll();
+        }
+        self.folds = Some(folds);
     }
 
     /// A code key or a wheel packet from the reader.
@@ -733,6 +747,30 @@ mod tests {
         assert!(!motion.at(("b.rs", 4)), "clamping before any input");
         motion.input();
         assert!(motion.at(("b.rs", 30)));
+    }
+
+    /// S1 (review 11fc2f9): folding a file from the kit's own header
+    /// chevron starts with the reader's mouse-down, then the kit rebuilds and
+    /// the top line changes. That change comes with the fold, so it is a new
+    /// rest, not a move; the next wheel after it is one again.
+    #[test]
+    fn a_top_line_that_changes_with_a_fold_is_not_a_move() {
+        let mut motion = Motion::default();
+        motion.folds(0);
+        motion.at(("a.rs", 40));
+        motion.input();
+        motion.folds(1);
+        assert!(
+            !motion.at(("b.rs", 3)),
+            "the fold moved the line, not the reader"
+        );
+        motion.folds(1);
+        assert!(!motion.at(("b.rs", 3)));
+        motion.input();
+        assert!(motion.at(("b.rs", 20)), "a wheel after the fold is a move");
+        // The same folds again change nothing.
+        motion.folds(1);
+        assert!(!motion.at(("b.rs", 20)));
     }
 
     #[test]

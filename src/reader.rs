@@ -544,6 +544,11 @@ impl ReaderView {
         self.viewed = settled.viewed;
         self.viewed_changed = settled.changed;
         if !settled.fold.is_empty() {
+            let Body::Ready(ready) = &mut self.body else {
+                return;
+            };
+            // Our rebuild: where it leaves the top line is not a move (S1).
+            ready.motion.own_scroll();
             let paths: Vec<SharedString> =
                 settled.fold.into_iter().map(SharedString::from).collect();
             ready
@@ -1208,6 +1213,7 @@ impl ReaderView {
         let left = match &mut self.body {
             Body::Ready(ready) => {
                 let state = ready.state.read(cx);
+                ready.motion.folds(fold_fingerprint(&ready.files, state));
                 state
                     .top_visible_line(DiffSide::Modified)
                     .or_else(|| state.top_visible_line(DiffSide::Original))
@@ -3058,6 +3064,19 @@ fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl In
         .p(px(24.))
         .text_color(theme.muted_foreground)
         .child(text)
+}
+
+/// Which loaded files are folded, as one number: it changes when any fold
+/// does (S1). O(files) bool reads per viewport look.
+fn fold_fingerprint(files: &[DiffFile], state: &DiffState) -> u64 {
+    files.iter().enumerate().fold(0u64, |hash, (ix, file)| {
+        if state.is_file_collapsed(file.path()) {
+            hash.wrapping_mul(0x100_0000_01b3)
+                .wrapping_add(ix as u64 + 1)
+        } else {
+            hash
+        }
+    })
 }
 
 /// The kit's own changed-word emphasis stays off, colouring on or off (hub
