@@ -1053,7 +1053,7 @@ impl BoardTableDelegate {
         self.watched = watched;
         self.snoozed = snoozed;
         self.collapsed = collapsed;
-        self.rebuild_display();
+        self.rebuild_display_with(self.pins());
     }
 
     /// The rows to show and their marks, laid out once.
@@ -1302,9 +1302,9 @@ impl BoardTableDelegate {
         }
     }
 
+    #[cfg(test)]
     fn rebuild_display(&mut self) {
-        let pins = self.pins();
-        self.rebuild_display_with(pins);
+        self.rebuild_display_with(self.pins());
     }
 
     fn rebuild_display_with(&mut self, pins: Pins) {
