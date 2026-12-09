@@ -548,7 +548,10 @@ impl Visit {
                 self.qualified = true;
                 self.moved |= lands_in_code;
                 self.held = None;
-                self.jumping = true;
+                // Only a thread that lands in the code moves the view; an
+                // unplaced one sends no viewport change to settle it, so it
+                // must not swallow the next fold (review 0c5ed7a M1).
+                self.jumping |= lands_in_code;
             }
         }
     }
@@ -798,6 +801,22 @@ mod tests {
         // Once settled, a fold of the reader's own holds the line again.
         visit.reflowed(Some(before.clone()));
         assert_eq!(visit.moved_place(None), Some((before, Some("t1"))));
+    }
+
+    /// Review 0c5ed7a M1: choosing a thread that has no place in the code
+    /// moves nothing, so no viewport change comes to settle it; the user's
+    /// own fold right after still holds the line read.
+    #[test]
+    fn a_fold_after_choosing_an_unplaced_thread_holds_the_line() {
+        let read = line_anchor("src/a.rs", Side::New, 40, None);
+        let after = line_anchor("src/z.rs", Side::New, 1, None);
+        let mut visit = Visit::default();
+        visit.moved_in_code();
+        visit.settled();
+        visit.open_thread("t9", ThreadOpen::Chosen, false);
+        // Collapse all: the line at the top before it is the one read.
+        bulk_fold(&mut visit, Some(read.clone()));
+        assert_eq!(visit.moved_place(Some(after)), Some((read, Some("t9"))));
     }
 
     #[test]
