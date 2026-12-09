@@ -374,6 +374,17 @@ impl ReaderView {
                 Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
                 Outcome::Ready => {
                     head = Some(opened.pull.head_oid.clone());
+                    // The saved place's route now names another pull
+                    // request: open without it, and leave its record alone.
+                    if self
+                        .target
+                        .resume
+                        .as_ref()
+                        .is_some_and(|place| !places::names_this_pull(place, &opened.pull))
+                    {
+                        self.target.resume = None;
+                        self.review.prior_cutoff = None;
+                    }
                     Body::Ready(Box::new(self.ready(opened, take_focus, window, cx)))
                 }
             },

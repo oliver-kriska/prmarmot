@@ -235,6 +235,13 @@ impl Visit {
     }
 }
 
+/// Whether `place` was saved for this pull request (§6: verify identity
+/// after the route lookup, P13). A provider without stable IDs is taken at
+/// its route.
+pub fn names_this_pull(place: &Place, pull: &PullIdentity) -> bool {
+    pull.node_id.is_empty() || place.pr_id == pull.node_id
+}
+
 /// Reload and Load latest rebuild the code at its top, an automatic
 /// landing (R42): the place this visit chose so far, `here`, becomes the
 /// saved one and the rebuilt view starts unmoved (P2). `None` when the
@@ -370,6 +377,21 @@ mod tests {
             visit_place(Some(&saved), entry.replaces_saved(), Some(cutoff), || None).unwrap();
         assert_eq!(kept.anchor, saved.anchor);
         assert_eq!(kept.threads_visit_cutoff, Some(cutoff));
+    }
+
+    /// P13: a place resumes only the pull request it was saved for; the
+    /// same route naming another (a renamed or transferred repository)
+    /// opens without it.
+    #[test]
+    fn a_place_resumes_only_its_own_pull_request() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let saved = checkpoint(&pull(), header_anchor("src/a.rs"), None, now);
+        assert!(names_this_pull(&saved, &pull()));
+        let other = PullIdentity {
+            node_id: "PR_other".into(),
+            ..pull()
+        };
+        assert!(!names_this_pull(&saved, &other));
     }
 
     /// P2: Reload and Load latest rebuild the code at its top. What the
