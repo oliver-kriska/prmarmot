@@ -263,9 +263,9 @@ impl ReaderView {
             MoreItem::CollapseLoaded | MoreItem::ExpandLoaded => {
                 self.fold_loaded(item == MoreItem::CollapseLoaded, cx)
             }
-            MoreItem::ExpandComments => self.set_comments(super::Comments::Expanded, cx),
-            MoreItem::CollapseComments => self.set_comments(super::Comments::Collapsed, cx),
-            MoreItem::HideComments => self.set_comments(super::Comments::Hidden, cx),
+            MoreItem::ExpandComments => self.set_comments(super::Comments::Expanded, window, cx),
+            MoreItem::CollapseComments => self.set_comments(super::Comments::Collapsed, window, cx),
+            MoreItem::HideComments => self.set_comments(super::Comments::Hidden, window, cx),
             MoreItem::Reload => self.reload(window, cx),
             MoreItem::OpenInBrowser => {
                 crate::open::open_web_url(cx, &self.target.url);

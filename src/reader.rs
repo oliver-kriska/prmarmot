@@ -870,8 +870,19 @@ impl ReaderView {
 
     /// All comments at once: expanded, collapsed or hidden. The line being
     /// read stays where it is while the cards change height.
-    pub fn set_comments(&mut self, mode: Comments, cx: &mut Context<Self>) {
+    pub fn set_comments(&mut self, mode: Comments, window: &mut Window, cx: &mut Context<Self>) {
         self.hold_line(cx, |this| this.review.folds.set_mode(mode));
+        // Focus on a card that Hide all took away goes to the code (Q11).
+        if let Body::Ready(ready) = &self.body {
+            let code = ready.state.focus_handle(cx);
+            if focus_left_with_cards(
+                mode,
+                code.contains_focused(window, cx),
+                code.is_focused(window),
+            ) {
+                code.focus(window, cx);
+            }
+        }
         self.notice = Some(Notice {
             text: match mode {
                 Comments::Expanded => copy::COMMENTS_EXPANDED,
@@ -2874,6 +2885,12 @@ fn code_key_action(name: &str) -> bool {
 }
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
+/// Whether hiding comments takes focus away from a control inside the code
+/// (a card's button; the header's checkbox goes back to the code too).
+fn focus_left_with_cards(mode: Comments, in_code: bool, on_code: bool) -> bool {
+    mode == Comments::Hidden && in_code && !on_code
+}
+
 /// The file `v` marks: the current file, and only with focus in the code
 /// (Q6). The rail, the Threads list and the find field leave it alone.
 fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
@@ -3282,6 +3299,14 @@ mod moved_tests {
     /// by keyboard, scrollbar or wheel alike.
     /// P3: the code's keys end our own scroll's settling; the reader's
     /// own commands (which scroll for themselves) do not.
+    #[test]
+    fn hiding_comments_moves_focus_from_a_card_to_the_code() {
+        assert!(focus_left_with_cards(Comments::Hidden, true, false));
+        assert!(!focus_left_with_cards(Comments::Hidden, true, true));
+        assert!(!focus_left_with_cards(Comments::Hidden, false, false));
+        assert!(!focus_left_with_cards(Comments::Collapsed, true, false));
+    }
+
     #[test]
     fn v_marks_the_current_file_only_from_the_code() {
         assert_eq!(viewed_key_target(true, Some(3)), Some(3));

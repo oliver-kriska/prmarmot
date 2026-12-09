@@ -2184,9 +2184,14 @@ impl RootView {
 
     /// View → Expand / Collapse All Comments, Hide Comments: the open
     /// reader's cards.
-    fn set_reader_comments(&mut self, mode: crate::reader::Comments, cx: &mut Context<Self>) {
+    fn set_reader_comments(
+        &mut self,
+        mode: crate::reader::Comments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((reader, _)) = self.reader.as_ref() {
-            reader.update(cx, |reader, cx| reader.set_comments(mode, cx));
+            reader.update(cx, |reader, cx| reader.set_comments(mode, window, cx));
         }
     }
 
@@ -3229,14 +3234,14 @@ impl RootView {
                     });
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExpandAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Expanded, cx)
+            .on_action(cx.listener(|this, _: &ExpandAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &CollapseAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Collapsed, cx)
+            .on_action(cx.listener(|this, _: &CollapseAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &HideAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Hidden, cx)
+            .on_action(cx.listener(|this, _: &HideAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
@@ -3404,14 +3409,14 @@ impl Render for RootView {
                     });
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExpandAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Expanded, cx)
+            .on_action(cx.listener(|this, _: &ExpandAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &CollapseAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Collapsed, cx)
+            .on_action(cx.listener(|this, _: &CollapseAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &HideAllComments, _, cx| {
-                this.set_reader_comments(crate::reader::Comments::Hidden, cx)
+            .on_action(cx.listener(|this, _: &HideAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
                 this.continue_reading(None, window, cx)
