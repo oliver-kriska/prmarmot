@@ -536,7 +536,7 @@ impl ReaderView {
             &mut self.marks,
             &mut self.unviewed,
             &ready.entries,
-            ready.stopped.is_none(),
+            every_file_listed(ready),
         );
         let settled = places::settle_viewed(
             &mut self.marks,
@@ -1112,7 +1112,7 @@ impl ReaderView {
             base_ref: &ready.pull.base_ref,
             base_oid: Some(ready.pull.base_oid.as_str()).filter(|o| !o.is_empty()),
             head_oid: Some(ready.pull.head_oid.as_str()).filter(|o| !o.is_empty()),
-            complete: ready.stopped.is_none() && ready.entries.len() >= ready.pull.changed_files,
+            complete: every_file_listed(ready),
             noun: self.noun,
         };
         let outcome = resume::resume(&place, current, &facts);
@@ -3210,6 +3210,23 @@ mod find_status_tests {
     }
 }
 
+/// Whether the reader lists every file the pull request counts: no page
+/// stopped short and as many files as the forge counts. Marks for files not
+/// listed are forgotten, and a resumed place judged, only then (S9: one
+/// test where there were two, and the looser one could forget the marks
+/// of files a capped listing never reached).
+fn every_file_listed(ready: &Ready) -> bool {
+    listing_complete(
+        ready.stopped.as_ref(),
+        ready.entries.len(),
+        ready.pull.changed_files,
+    )
+}
+
+fn listing_complete(stopped: Option<&Stopped>, listed: usize, counted: usize) -> bool {
+    stopped.is_none() && listed >= counted
+}
+
 /// Whether to read the forge's Viewed marks again for `head`: always when
 /// the reader asked (a Reload), else only for a head not read yet.
 fn reads_marks_again(cached: Option<&str>, head: &str, asked: bool) -> bool {
@@ -3219,6 +3236,16 @@ fn reads_marks_again(cached: Option<&str>, head: &str, asked: bool) -> bool {
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    /// S9 (review 11fc2f9): a listing is complete only with no page
+    /// stopped and every counted file listed; a listing that ends short of
+    /// the count without a stop (a forge's own file cap) is not.
+    #[test]
+    fn a_listing_short_of_the_count_is_not_complete() {
+        assert!(listing_complete(None, 3, 3));
+        assert!(!listing_complete(None, 2, 3));
+        assert!(!listing_complete(Some(&Stopped::SourceCap), 3, 3));
+    }
 
     /// Q1 (review 11fc2f9): a Reload the reader asks for reads the forge's
     /// marks again even on the same head (they may have changed on the
