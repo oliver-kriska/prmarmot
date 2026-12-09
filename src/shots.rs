@@ -170,6 +170,7 @@ fn board(theme: &str) -> PathBuf {
         select: None,
         hover: None,
         reading: None,
+        waiting: false,
         name: format!("board-classic-{theme}"),
     })
 }
@@ -184,14 +185,29 @@ struct BoardScene<'a> {
     hover: Option<usize>,
     /// The row with a saved reading place.
     reading: Option<usize>,
+    /// All open on the demo's waiting rows alone (hub 1345).
+    waiting: bool,
     name: String,
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
     let theme = scene.theme;
-    let home = isolate(
-        &demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin)),
-    );
+    let mut config =
+        demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin));
+    if scene.waiting {
+        config = config
+            .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/waiting\"")
+            .replace("scope = \"all\"", "scope = \"repo\"")
+            .replace("view = \"authored\"", "view = \"all\"");
+    }
+    let home = isolate(&config);
+    if scene.waiting {
+        std::env::set_var("PRMARMOT_DEMO_WAITING", "1");
+        // Every row in view, none snoozed or marked by the demo's seed.
+        std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    } else {
+        std::env::remove_var("PRMARMOT_DEMO_WAITING");
+    }
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     let boot = crate::Boot::read(&file, warnings, auth, None, None);
@@ -275,7 +291,31 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
         .expect("select");
         settle(&mut cx, Duration::from_secs(5), |_| true);
     }
+    if scene.waiting {
+        // Hub 1345: what the rows say and the dot each one is drawn with.
+        let notes = cx.update(|cx| {
+            state
+                .read(cx)
+                .rows
+                .iter()
+                .map(|row| {
+                    let tone = prmarmot_core::cells::note_presentation(row).tone;
+                    (row.number, row.note.clone(), tone)
+                })
+                .collect::<Vec<_>>()
+        });
+        for (number, note, tone) in &notes {
+            println!("shots: #{number} {note:?} -> {tone:?}");
+        }
+        let tone_of = |n: u64| notes.iter().find(|r| r.0 == n).map(|r| r.2);
+        use prmarmot_core::cells::Tone;
+        for n in [531, 532, 533] {
+            assert_eq!(tone_of(n), Some(Tone::Routine), "#{n}");
+        }
+        assert_eq!(tone_of(534), Some(Tone::Success), "#534");
+    }
     let path = shoot(&mut cx, any, &scene.name);
+    std::env::remove_var("PRMARMOT_DEMO_WAITING");
     let _ = std::fs::remove_dir_all(home);
     path
 }
@@ -1046,6 +1086,25 @@ fn reader_unified_light_and_dark() {
     }
 }
 
+/// Hub 1345 (Oliver, 2026-12-09): someone else's PRs that wait on their
+/// author alone (a conflict, a branch that cannot be rebased, open threads)
+/// beside an ordinary approved one, in All open, Classic light and dark.
+#[test]
+fn board_waits_on_its_author() {
+    for theme in ["light", "dark"] {
+        board_scene(&BoardScene {
+            theme,
+            skin: "classic",
+            width: 1440.,
+            select: None,
+            hover: None,
+            reading: None,
+            waiting: true,
+            name: format!("board-waits-on-author-{theme}"),
+        });
+    }
+}
+
 #[test]
 fn board_light_and_dark() {
     for theme in ["light", "dark"] {
@@ -1792,6 +1851,7 @@ fn board_reader_entry() {
                 select: Some(1),
                 hover: Some(3),
                 reading: None,
+                waiting: false,
                 name: format!("entry-{skin}-{tag}-light"),
             });
         }
@@ -1803,6 +1863,7 @@ fn board_reader_entry() {
         select: Some(1),
         hover: Some(3),
         reading: None,
+        waiting: false,
         name: "entry-classic-wide-dark".into(),
     });
     board_scene(&BoardScene {
@@ -1812,6 +1873,7 @@ fn board_reader_entry() {
         select: None,
         hover: None,
         reading: None,
+        waiting: false,
         name: "entry-classic-none-light".into(),
     });
     // Amp 1244 #6: "Resume" on a selected row with a saved place (the
@@ -1824,6 +1886,7 @@ fn board_reader_entry() {
             select: Some(1),
             hover: None,
             reading: Some(1),
+            waiting: false,
             name: format!("entry-{skin}-900-resume-light"),
         });
     }

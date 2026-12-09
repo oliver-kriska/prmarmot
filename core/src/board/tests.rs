@@ -4251,3 +4251,124 @@ fn small_pages_still_reach_three_hundred_rows() {
         "the eleventh is never asked"
     );
 }
+
+/// Oliver, 2026-12-09 ("yes for all"): someone else's PR that waits on its
+/// author alone reads grey (Routine), not green, for each reason the
+/// sentence is built from, alone or joined, in Involving me and All open.
+/// Every other waiting row stays green; a row that waits on you is not
+/// made grey.
+#[test]
+fn a_pr_that_waits_on_its_author_has_a_routine_dot() {
+    use crate::cells::{note_presentation, Tone};
+    let theirs = |v: serde_json::Value| {
+        let mut v = v;
+        v["author"] = json!({"login": "alice"});
+        v
+    };
+    let involving = |v: serde_json::Value, turns: Option<Turns>| {
+        let mut row = derive_involving_rows(&[pr(v)], "acme/widgets", "me", &cfg())
+            .pop()
+            .unwrap();
+        if let Some(turns) = turns {
+            apply_turns(&mut row, turns, Mode::Authored, "me", &cfg());
+        }
+        row
+    };
+    let grey = |row: &BoardRow, note: &str| {
+        assert_eq!(row.category, Category::Await, "{}", row.note);
+        assert_eq!(row.note, note);
+        assert!(row.waits_on_its_author(), "{}", row.note);
+        assert_eq!(note_presentation(row).tone, Tone::Routine, "{}", row.note);
+    };
+    let mut conflict = theirs(approved(3));
+    conflict["mergeable"] = json!("CONFLICTING");
+    let mut rebase = with_methods(theirs(approved(4)), false, false, true);
+    rebase["canBeRebased"] = json!(false);
+    let threads = theirs(own_pr_with_threads(5, 3));
+    let mut conflict_threads = threads.clone();
+    conflict_threads["mergeable"] = json!("CONFLICTING");
+    let mut rebase_threads = with_methods(threads.clone(), false, false, true);
+    rebase_threads["canBeRebased"] = json!(false);
+    let nobodys = Some(Turns::default());
+
+    // Each reason alone.
+    grey(
+        &involving(conflict.clone(), None),
+        "alice's PR · merge conflict — waits on its author",
+    );
+    grey(
+        &involving(rebase, None),
+        "alice's PR · can't rebase — waits on its author",
+    );
+    grey(
+        &involving(threads.clone(), nobodys.clone()),
+        "alice's PR · 3 unresolved comments — waits on its author",
+    );
+    // Joined.
+    grey(
+        &involving(conflict_threads, nobodys.clone()),
+        "alice's PR · merge conflict · 3 unresolved comments — waits on its author",
+    );
+    grey(
+        &involving(rebase_threads, nobodys.clone()),
+        "alice's PR · can't rebase · 3 unresolved comments — waits on its author",
+    );
+    // All open, which leaves the author's name out.
+    grey(
+        &derive_one(conflict.clone(), Mode::AllOpen),
+        "merge conflict — waits on its author",
+    );
+
+    // Waiting rows without that sentence stay green.
+    let green = |row: &BoardRow| {
+        assert_eq!(row.category, Category::Await, "{}", row.note);
+        assert!(!row.waits_on_its_author(), "{}", row.note);
+        assert_eq!(note_presentation(row).tone, Tone::Success, "{}", row.note);
+    };
+    green(&involving(theirs(approved(6)), None));
+    green(&derive_one(approved(7), Mode::Authored));
+    let mut own_rebase = with_methods(approved(8), true, true, true);
+    own_rebase["canBeRebased"] = json!(false);
+    let own_rebase = derive_one(own_rebase, Mode::Authored);
+    assert_eq!(own_rebase.note, "🟢 approved — mergeable · can't rebase");
+    green(&own_rebase);
+    // Your own PR whose open threads you all answered waits on the
+    // reviewers, not on you: it stays as it was.
+    let mut own_answered = derive_one(own_pr_with_threads(9, 2), Mode::Authored);
+    apply_turns(
+        &mut own_answered,
+        Turns {
+            replied: 2,
+            returned: 0,
+            returned_at: None,
+        },
+        Mode::Authored,
+        "me",
+        &cfg(),
+    );
+    assert_eq!(
+        own_answered.category,
+        Category::Await,
+        "{}",
+        own_answered.note
+    );
+    assert!(!own_answered.waits_on_its_author(), "{}", own_answered.note);
+    assert_ne!(note_presentation(&own_answered).tone, Tone::Routine);
+
+    // Where you are the one waited on, nothing turns grey: the author
+    // answered you, or the queue asks for your review of a conflicted PR.
+    let returned = involving(
+        threads,
+        Some(Turns {
+            replied: 1,
+            returned: 2,
+            returned_at: Some("2026-10-10T09:00:00Z".into()),
+        }),
+    );
+    assert_eq!(returned.category, Category::Action);
+    assert!(!returned.waits_on_its_author());
+    assert_ne!(note_presentation(&returned).tone, Tone::Routine);
+    let queued = derive_one(conflict, Mode::Review);
+    assert!(!queued.waits_on_its_author());
+    assert_eq!(note_presentation(&queued).tone, Tone::Danger);
+}
