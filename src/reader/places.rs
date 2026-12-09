@@ -227,16 +227,22 @@ pub fn recent_label(place: &Place, age: &str) -> String {
     }
 }
 
-/// What one visit saves (R38, R42). Unmoved, a resumed place is kept
+/// What one visit saves (R38, R42). A peek saves nothing (design 1169 #1:
+/// only a move, a chosen thread or a Viewed toggle makes a visit). Unmoved, a resumed place is kept
 /// exactly (only its cutoff follows the visit), so an automatic landing
 /// never replaces it; a fresh unmoved open saves what `here` names (its
 /// first file). Moved, `here` is the new place.
 pub fn visit_place(
     saved: Option<&Place>,
-    moved: bool,
+    visit: &Visit,
     cutoff: Option<DateTime<Utc>>,
     here: impl FnOnce() -> Option<Place>,
 ) -> Option<Place> {
+    // A peek (1169 #1): nothing written, a saved place left as it was.
+    if !visit.qualified {
+        return None;
+    }
+    let moved = visit.replaces_saved();
     match saved {
         Some(saved) if !moved => {
             let mut place = saved.clone();
@@ -273,12 +279,18 @@ pub struct Visit {
     pub thread: Option<String>,
     /// A thread was chosen this visit.
     pub chose_thread: bool,
+    /// Something the reader did makes this a visit, not a peek.
+    pub qualified: bool,
+    /// The file whose Viewed mark was toggled last, saved as its header
+    /// when nothing else names a place.
+    pub header: Option<String>,
 }
 
 impl Visit {
     /// A deliberate move in the code replaces the thread target (R39).
     pub fn moved_in_code(&mut self) {
         self.moved = true;
+        self.qualified = true;
         self.thread = None;
     }
 
@@ -290,9 +302,16 @@ impl Visit {
             ThreadOpen::Chosen => {
                 self.threads_visited = true;
                 self.chose_thread = true;
+                self.qualified = true;
                 self.moved |= lands_in_code;
             }
         }
+    }
+
+    /// The Viewed checkbox was toggled on `path`: a visit, not a move.
+    pub fn toggled_viewed(&mut self, path: &str) {
+        self.qualified = true;
+        self.header = Some(path.to_owned());
     }
 
     /// Whether this visit saves a new place instead of keeping the saved
@@ -337,6 +356,7 @@ pub fn after_rebuild(visit: &Visit, here: Option<Place>) -> Option<(Place, Visit
     }
     let after = Visit {
         threads_visited: visit.threads_visited,
+        qualified: visit.qualified,
         ..Visit::default()
     };
     here.map(|place| (place, after))
@@ -380,6 +400,60 @@ mod tests {
         assert_eq!(places.marked(now), ["PR_1"]);
     }
 
+    /// Design 1169 #1: opening and backing straight out saves nothing and
+    /// leaves a saved place exactly as it was.
+    #[test]
+    fn a_peek_saves_nothing_and_leaves_the_saved_place_alone() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let here = || Some(checkpoint(&pull(), header_anchor("src/a.rs"), None, now));
+        let saved = checkpoint(
+            &pull(),
+            line_anchor("src/b.rs", Side::New, 9, None),
+            None,
+            now,
+        );
+        // Untouched open, with and without a saved place.
+        let untouched = Visit::default();
+        assert_eq!(visit_place(None, &untouched, Some(now), here), None);
+        assert_eq!(visit_place(Some(&saved), &untouched, Some(now), here), None);
+        // Landing on the saved thread, or Read threads landing on its
+        // entry thread: automatic, so still a peek.
+        for how in [ThreadOpen::Resume, ThreadOpen::Entry] {
+            let mut landed = Visit::default();
+            landed.open_thread("T", how, true);
+            assert_eq!(
+                visit_place(Some(&saved), &landed, Some(now), here),
+                None,
+                "{how:?}"
+            );
+            assert_eq!(visit_place(None, &landed, Some(now), here), None, "{how:?}");
+        }
+        // Reload of an untouched visit has nothing to carry.
+        assert!(after_rebuild(&untouched, here()).is_none());
+    }
+
+    /// Design 1169 #1: a move in the code, a chosen thread or a Viewed
+    /// toggle makes it a visit; a toggle saves that file's header.
+    #[test]
+    fn a_move_a_chosen_thread_or_a_viewed_toggle_makes_a_visit() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let here = || Some(checkpoint(&pull(), header_anchor("src/a.rs"), None, now));
+        let mut moved = Visit::default();
+        moved.moved_in_code();
+        assert!(visit_place(None, &moved, None, here).is_some());
+        let mut chosen = Visit::default();
+        chosen.open_thread("T", ThreadOpen::Chosen, false);
+        assert!(visit_place(None, &chosen, None, here).is_some());
+        let mut viewed = Visit::default();
+        viewed.toggled_viewed("src/c.rs");
+        assert_eq!(viewed.header.as_deref(), Some("src/c.rs"));
+        assert!(!viewed.replaces_saved(), "a mark is not a move");
+        assert!(visit_place(None, &viewed, None, here).is_some());
+        // A rebuild after a visit keeps it a visit.
+        let (_, after) = after_rebuild(&moved, here()).unwrap();
+        assert!(after.qualified);
+    }
+
     #[test]
     fn only_a_deliberate_move_replaces_a_saved_place() {
         let then = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
@@ -401,19 +475,26 @@ mod tests {
                 now,
             ))
         };
-        // Reopened and not moved: the saved line and thread stay, even
-        // though resume landed nearby; only the visit cutoff follows.
-        let kept = visit_place(Some(&saved), false, Some(now), landed).unwrap();
+        // Reopened, a visit but not moved: the saved line and thread stay,
+        // even though resume landed nearby; only the visit cutoff follows.
+        let mut marked = Visit::default();
+        marked.toggled_viewed("src/z.rs");
+        let kept = visit_place(Some(&saved), &marked, Some(now), landed).unwrap();
         assert_eq!(kept.anchor, saved.anchor);
         assert_eq!(kept.anchor.thread_id.as_deref(), Some("PRRT_1"));
         assert_eq!(kept.threads_visit_cutoff, Some(now));
         // Moved: the new place replaces it.
-        let moved = visit_place(Some(&saved), true, None, landed).unwrap();
+        let mut moving = Visit::default();
+        moving.moved_in_code();
+        let moved = visit_place(Some(&saved), &moving, None, landed).unwrap();
         assert_eq!(moved.anchor.line, Some(38));
         assert_eq!(moved.anchor.thread_id, None);
         // Nothing saved: the visit's own place.
         assert_eq!(
-            visit_place(None, false, None, landed).unwrap().anchor.line,
+            visit_place(None, &moving, None, landed)
+                .unwrap()
+                .anchor
+                .line,
             Some(38)
         );
     }
@@ -431,8 +512,8 @@ mod tests {
             None,
             Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
         );
-        let kept = visit_place(Some(&saved), visit.replaces_saved(), None, || None).unwrap();
-        assert_eq!(kept.anchor, saved.anchor);
+        // Design 1169 #1: and, untouched, nothing is written at all.
+        assert_eq!(visit_place(Some(&saved), &visit, None, || None), None);
     }
 
     /// P4: a thread the reader chose is a place even off the code; the
@@ -458,8 +539,14 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
         );
         saved.threads_visit_cutoff = Some(cutoff);
-        let kept =
-            visit_place(Some(&saved), entry.replaces_saved(), Some(cutoff), || None).unwrap();
+        // The entry alone is a peek (1169 #1): nothing written.
+        assert_eq!(
+            visit_place(Some(&saved), &entry, Some(cutoff), || None),
+            None
+        );
+        // With a mark toggled too, the saved anchor stays.
+        entry.toggled_viewed("src/a.rs");
+        let kept = visit_place(Some(&saved), &entry, Some(cutoff), || None).unwrap();
         assert_eq!(kept.anchor, saved.anchor);
         assert_eq!(kept.threads_visit_cutoff, Some(cutoff));
     }
@@ -532,7 +619,7 @@ mod tests {
         assert!(!after.replaces_saved() && after.threads_visited);
         // Back, without touching the rebuilt code: file 7, not the top.
         let top = || Some(checkpoint(&pull(), header_anchor("src/a.rs"), None, now));
-        let saved = visit_place(Some(&kept), after.replaces_saved(), None, top).unwrap();
+        let saved = visit_place(Some(&kept), &after, None, top).unwrap();
         assert_eq!(saved.anchor, file7.anchor);
         // An unmoved visit has nothing of its own to keep.
         assert!(after_rebuild(&Visit::default(), Some(file7)).is_none());

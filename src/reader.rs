@@ -470,7 +470,9 @@ impl ReaderView {
             return;
         };
         let path: SharedString = entry.path.clone().into();
-        match places::toggle_mark(&mut self.viewed, &mut self.marks, &entry) {
+        let toggle = places::toggle_mark(&mut self.viewed, &mut self.marks, &entry);
+        let toggled = toggle != places::Toggle::Refused;
+        match toggle {
             places::Toggle::Refused => {
                 self.notice = Some(Notice {
                     text: copy::viewed_limit(prmarmot_core::reader::viewed::MAX_VIEWED_FILES)
@@ -498,6 +500,10 @@ impl ReaderView {
                         .update(cx, |state, cx| state.set_file_collapsed(&path, false, cx));
                 }
             }
+        }
+        // An actual toggle makes this a visit, saved at that file (1169 #1).
+        if toggled {
+            self.visit.toggled_viewed(&entry.path);
         }
         self.schedule_checkpoint(cx);
         cx.notify();
@@ -771,12 +777,9 @@ impl ReaderView {
         };
         let now = chrono::Utc::now();
         let cutoff = self.next_cutoff();
-        places::visit_place(
-            self.target.resume.as_ref(),
-            self.visit.replaces_saved(),
-            cutoff,
-            || self.place_here(ready, cutoff, now, cx),
-        )
+        places::visit_place(self.target.resume.as_ref(), &self.visit, cutoff, || {
+            self.place_here(ready, cutoff, now, cx)
+        })
         .map(|mut place| {
             place.viewed =
                 prmarmot_core::reader::viewed::merge(&self.marks, &[], &Default::default());
@@ -805,7 +808,13 @@ impl ReaderView {
                 .and_then(|id| self.review.thread(id))
                 .map(|thread| thread.path.clone())
                 .filter(|path| ready.entries.iter().any(|entry| &entry.path == path));
-            let path = match thread_file {
+            // Else the file whose Viewed mark was toggled (1169 #1).
+            let marked = self
+                .visit
+                .header
+                .clone()
+                .filter(|path| ready.entries.iter().any(|entry| &entry.path == path));
+            let path = match thread_file.or(marked) {
                 Some(path) => path,
                 None => ready.entries.first()?.path.clone(),
             };

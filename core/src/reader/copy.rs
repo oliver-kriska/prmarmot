@@ -287,7 +287,7 @@ pub const SESSION_ONLY: &str = "Places are kept until you quit: they could not b
 /// The file header's Viewed checkbox (local marks, never sent to GitHub).
 pub const VIEWED: &str = "Viewed";
 /// A file whose content may have changed since it was marked lost its mark.
-pub const VIEWED_CHANGED: &str = "Changed since you marked it viewed.";
+pub const VIEWED_CHANGED: &str = "Changed since viewed.";
 
 /// Marking one more file than a pull request keeps.
 pub fn viewed_limit(max: usize) -> String {
