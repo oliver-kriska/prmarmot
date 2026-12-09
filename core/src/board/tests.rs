@@ -1768,6 +1768,28 @@ fn branch_trees_reject_ambiguous_fork_cross_repo_missing_and_cyclic_links() {
     }
 }
 
+/// R48: a mention is not a branch. A PR whose title or body names another
+/// ("depends on #90", "after #90") but whose base is not that PR's head
+/// joins no tree; only head and base branches make an edge.
+#[test]
+fn branch_trees_ignore_mentions() {
+    let parent = branch_pr(90, "main", "foundation");
+    let mut mention = branch_pr(20, "main", "ui");
+    mention["title"] = json!("UI on top of #90 (depends on #90)");
+    mention["body"] = json!("Stacked after #90, see acme/widgets#90.");
+    let rows = derive_rows(
+        &[parent, mention].into_iter().map(pr).collect::<Vec<_>>(),
+        Mode::Authored,
+        "acme/widgets",
+        "me",
+        &cfg(),
+    );
+    assert!(rows.iter().all(|row| row.base_pr.is_none()));
+    assert!(rows
+        .iter()
+        .all(|row| row.stack.as_ref().is_none_or(|s| s.branch.is_none())));
+}
+
 #[test]
 fn branch_trees_rebuild_after_load_more_retarget_and_refresh() {
     let page = |cursor: &str, nodes: Vec<serde_json::Value>| {

@@ -14,6 +14,27 @@ homepage = "https://github.com/oliver-kriska/prmarmot"
 [features]
 # Frame-time measurement for performance work (src/perf.rs); never shipped.
 perf = ["gpui/profiler"]
+# Windowless screenshots for eyes (hub 1240): `make shots` draws the real
+# views through GPUI's HeadlessAppContext and an offscreen Metal renderer
+# to PNG files, with no NSApplication, window, Dock icon or focus change.
+# Test builds only; never shipped. Turns on GPUI's test support.
+shots = ["dep:gpui_apple", "gpui/test-support"]
+# Syntax colouring in the diff reader is on by default (Oliver, 2026-12-09;
+# `reader_syntax = false` or Settings turns it off at run time). The kit's
+# tree-sitter backend: it measured lighter than syntect (+15–50 MB reading
+# against +60–90 MB). Its runtime and these grammars compile C through `cc`
+# (already in the build for ring); JSON comes bundled with the widget's
+# tree-sitter feature.
+default = ["reader-syntax"]
+reader-syntax = [
+    "gpui-component/tree-sitter-rust",
+    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-markdown",
+]
+# Measurement only, never shipped: the same through syntect and two-face's
+# bundled syntaxes (pure Rust, fancy-regex). The widget uses tree-sitter when
+# both are on.
+reader-syntax-syntect = ["gpui-component/syntect"]
 
 [dependencies]
 # `http`: the update check asks GitHub directly when there is no `gh`.
@@ -22,13 +43,19 @@ prmarmot-local = { path = "local", features = ["http"] }
 # GPUI Fast (github.com/longbridge/gpui-fast): GPUI with retained views and
 # scroll layers, which cut a scrolled frame from ~6.9 to ~2.4 ms of main-thread
 # CPU. gpui-component's `gpui-fast` feature builds the components on it; the
-# four pins move together. Render code that reads state outside entities and
+# four pins below move together, and with them a fifth: the optional
+# gpui-fast-apple that only the `shots` feature builds (further down). Only
+# `make shots` compiles it, so run that after a bump too.
+# Render code that reads state outside entities and
 # globals (the clock, an Rc<RefCell>) must notify the view that draws it.
-gpui = { package = "gpui-fast", version = "=0.1.14" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.14", features = ["font-kit", "wayland", "x11"] }
-gpui-component = { version = "=0.9.1", features = ["gpui-fast"] }
+# The kit's default feature is upstream GPUI (`gpui-pre`); with the defaults
+# on it is compiled beside GPUI Fast, so they stay off. Linux's X11 and
+# Wayland backends are gpui_platform's features below.
+gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit", "wayland", "x11"] }
+gpui-component = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 # Already used by gpui-component; expose its plain selectable-text primitive.
-gpui-base = { version = "=0.9.1", features = ["gpui-fast"] }
+gpui-base = { version = "=0.13.0", default-features = false, features = ["gpui-fast"] }
 chrono = "0.4"
 # Config file (Spotlight launches have no env vars / cwd).
 toml = "1.1"
@@ -49,6 +76,9 @@ mac-usernotifications = "=0.3.1"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSPasteboard", "NSAccessibility", "NSWorkspace"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSData", "NSString"] }
+# CoreText shaping and the offscreen Metal renderer for `shots` only. The
+# same version gpui-fast-platform already builds (bump all GPUI pins together).
+gpui_apple = { package = "gpui-fast-apple", version = "=0.1.22", optional = true, features = ["font-kit", "test-support"] }
 
 # Desktop notifications elsewhere (freedesktop D-Bus).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -62,6 +92,11 @@ notify-rust = "=4.19.0"
 # vendor/block/PATCHED.md.
 [patch.crates-io]
 block = { path = "vendor/block" }
+
+[[example]]
+# Measurement only: what colouring one extreme file costs (hub 1193).
+name = "syntax_bound"
+required-features = ["reader-syntax"]
 
 [profile.release]
 opt-level = 3

@@ -192,6 +192,43 @@ pub trait Provider: Send + Sync {
     fn viewer_login(&self, cached: bool) -> Result<String, GhError>;
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError>;
 
+    /// Whether the diff reader can open this provider's requests. Only a
+    /// provider that says so is offered Read changes.
+    fn reads_changes(&self) -> bool {
+        false
+    }
+
+    /// Whether the reader may seed its Viewed checkboxes from marks the
+    /// viewer made on the provider's own site. A provider without such marks
+    /// is never asked, so a refusal is never reported for it.
+    fn reads_viewed_marks(&self) -> bool {
+        false
+    }
+
+    /// The reader's one read: GET `path` asking for `accept`, keeping at most
+    /// `max_bytes`. Never called during a board refresh.
+    fn get_text(
+        &self,
+        _path: &str,
+        _query: &[(&str, &str)],
+        _accept: &str,
+        _max_bytes: usize,
+    ) -> Result<crate::github::TextBody, GhError> {
+        Err(GhError::Parse("this provider cannot read changes".into()))
+    }
+
+    /// The reader's review request: one GraphQL call, never part of a board
+    /// refresh, keeping at most `max_bytes` of the answer (`Ok(None)` when it
+    /// was longer). Only a provider that reads changes answers it.
+    fn reader_graphql(
+        &self,
+        _query: &str,
+        _variables: &[(&str, &str)],
+        _max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        Err(GhError::Parse("this provider cannot read reviews".into()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fetch_view(
         &self,

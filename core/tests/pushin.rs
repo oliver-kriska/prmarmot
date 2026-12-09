@@ -173,6 +173,11 @@ fn stale_rule() -> StaleRule {
 }
 
 #[test]
+fn pushin_offers_no_viewed_marks_to_seed_from() {
+    assert!(!PushinProvider::new(Fake::new()).reads_viewed_marks());
+}
+
+#[test]
 fn search_matches_pushin_facts_not_missing_capabilities() {
     let fake = Fake::new();
     fake.edit(|d| {

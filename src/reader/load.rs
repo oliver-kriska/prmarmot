@@ -1,0 +1,839 @@
+//! Off the main thread: fetch a comparison, measure and admit each file,
+//! and parse only what was admitted. Every file becomes one list entry and
+//! one stream file in the same order (spec R10); a file without code in the
+//! reader is a header-only placeholder whose header says why.
+//!
+//! Syntax colouring stops at a per-file bound (`admission::MAX_SYNTAX_FILE_LINES`
+//! lines, `admission::MAX_SYNTAX_FILE_BYTES` bytes): a larger file is parsed
+//! as plain text, so its colouring is never prepared.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use gpui_component::diff::{DiffFile, DiffParseOptions};
+use prmarmot_core::github::diff::{self, Fetched, ReaderError, Stopped};
+use prmarmot_core::provider::Provider;
+use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
+use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
+use prmarmot_core::reader::files::{placeholder_diff, FileEntry, FileState};
+use prmarmot_core::reader::patch::{self, FilePatch};
+use prmarmot_core::reader::rows::{self, ChangedRange, ContextRun};
+use prmarmot_core::reader::words::{self, Span};
+
+/// Files appended to the reader in one go: the first open, or the pages a
+/// Try again fetched.
+pub struct Batch {
+    pub entries: Vec<FileEntry>,
+    /// One per entry whose header could be built, in entry order.
+    pub files: Vec<DiffFile>,
+    /// Text kept for deferred files, so Load file needs no request.
+    pub deferred: HashMap<String, String>,
+    /// Changed words of each admitted file inside the colouring bound
+    /// (hub 1203 A), worked out here, off the main thread, once per batch.
+    pub words: HashMap<String, Vec<Span>>,
+    /// Changed line runs of each admitted file (hub 1223 #5), for a diff
+    /// colour scheme that fills rows itself.
+    pub runs: HashMap<String, Vec<ChangedRange>>,
+    /// Unchanged runs of each admitted file: which old and new lines
+    /// Unified draws as one row (review b8ef629 #2).
+    pub contexts: HashMap<String, Vec<ContextRun>>,
+    pub stopped: Option<Stopped>,
+    pub evidence: Evidence,
+}
+
+pub struct Opened {
+    pub pull: PullIdentity,
+    pub batch: Batch,
+    pub used: Used,
+    /// Paged by number rather than one diff by commits.
+    pub paged: bool,
+}
+
+fn options() -> DiffParseOptions {
+    DiffParseOptions::new().truncated_hunks(true)
+}
+
+/// The first open.
+pub fn open(
+    provider: &dyn Provider,
+    repo: &str,
+    number: u64,
+    budget: &Budget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Opened, ReaderError> {
+    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+        provider.get_text(path, query, accept, max)
+    };
+    let mut used = Used::default();
+    match diff::fetch_comparison(&get, repo, number, cancelled)? {
+        Fetched::Whole { pull, text } => {
+            let mut scanned = patch::scan(&text);
+            // One order for the list and the stream: full path (spec R10).
+            scanned.sort_by(|a, b| a.path.cmp(&b.path));
+            let items = scanned
+                .iter()
+                .map(|file| (file.clone(), &text[file.range.clone()]));
+            let batch = admit(
+                items,
+                budget,
+                &mut used,
+                0,
+                Evidence::Pinned,
+                None,
+                cancelled,
+            )?;
+            Ok(Opened {
+                pull,
+                batch,
+                used,
+                paged: false,
+            })
+        }
+        Fetched::Manifest {
+            pull,
+            files,
+            evidence,
+            stopped,
+        } => {
+            let batch = admit_manifest(&files, budget, &mut used, 0, evidence, stopped, cancelled)?;
+            Ok(Opened {
+                pull,
+                batch,
+                used,
+                paged: true,
+            })
+        }
+    }
+}
+
+/// Try again after a failed page: the pages from `page` on.
+pub fn more(
+    provider: &dyn Provider,
+    pull: &PullIdentity,
+    page: usize,
+    budget: &Budget,
+    used: Used,
+    kept: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Batch, Used), ReaderError> {
+    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+        provider.get_text(path, query, accept, max)
+    };
+    let (files, stopped, evidence) = diff::fetch_more(&get, pull, page, cancelled)?;
+    admit_more(&files, budget, used, kept, evidence, stopped, cancelled)
+}
+
+/// Admit a later page's files against the reader's usage when the request
+/// started; returns what this batch itself charged.
+fn admit_more(
+    files: &[ManifestFile],
+    budget: &Budget,
+    mut used: Used,
+    kept: usize,
+    evidence: Evidence,
+    stopped: Option<Stopped>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Batch, Used), ReaderError> {
+    let start = used;
+    let batch = admit_manifest(files, budget, &mut used, kept, evidence, stopped, cancelled)?;
+    let charged = Used {
+        bytes: used.bytes - start.bytes,
+        lines: used.lines - start.lines,
+    };
+    Ok((batch, charged))
+}
+
+/// `kept`: deferred text this reader already keeps from earlier batches,
+/// so the bound on kept text is the reader's, not one request's (P11).
+fn admit_manifest(
+    list: &[ManifestFile],
+    budget: &Budget,
+    used: &mut Used,
+    kept: usize,
+    evidence: Evidence,
+    stopped: Option<Stopped>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Batch, ReaderError> {
+    // One file's git diff at a time: only admitted and retained text stays
+    // (N15; a second copy of every patch measured 2x the manifest).
+    let mut absent = Vec::new();
+    let items = list.iter().filter_map(|file| {
+        let text = file.to_git_diff();
+        let scanned = text.as_deref().map(patch::scan).unwrap_or_default();
+        match (scanned.into_iter().next(), text) {
+            (Some(mut scanned), Some(text)) => {
+                // The manifest's counts are GitHub's own; keep them.
+                scanned.additions = file.additions;
+                scanned.deletions = file.deletions;
+                // The one-file diff has no `index` line: GitHub's `sha` is.
+                scanned.version = file.blob.clone();
+                Some((scanned, text))
+            }
+            _ => {
+                absent.push(file);
+                None
+            }
+        }
+    });
+    let mut batch = admit(items, budget, used, kept, evidence, stopped, cancelled)?;
+    // GitHub listed these without a patch: a header that says so (R23).
+    for file in absent {
+        let entry = FileEntry {
+            path: file.path.clone(),
+            former_path: file.former_path.clone(),
+            kind: file.kind,
+            additions: file.additions,
+            deletions: file.deletions,
+            // Held back while paging: over what this reader holds (N15).
+            state: FileState::Withheld(file.held_back.unwrap_or(admission::Withheld::NoPatch)),
+            metadata_only: false,
+            mode_changed: false,
+            version: file.blob.clone(),
+        };
+        push_placeholder(&mut batch, entry);
+    }
+    // Keep list order: absent files were appended last; restore path order.
+    sort_together(&mut batch);
+    Ok(batch)
+}
+
+fn admit<S: AsRef<str>>(
+    items: impl Iterator<Item = (FilePatch, S)>,
+    budget: &Budget,
+    used: &mut Used,
+    kept: usize,
+    evidence: Evidence,
+    stopped: Option<Stopped>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Batch, ReaderError> {
+    let mut batch = Batch {
+        entries: Vec::new(),
+        files: Vec::new(),
+        deferred: HashMap::new(),
+        words: HashMap::new(),
+        runs: HashMap::new(),
+        contexts: HashMap::new(),
+        stopped,
+        evidence,
+    };
+    // Deferred text is kept only while it could still be admitted on
+    // request: never more than the reader's hard total.
+    let mut retained = kept;
+    for (file, text) in items {
+        let text = text.as_ref();
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        let decision = admission::admit_all(&[Measure::of(&file)], budget, used)[0];
+        let mut entry = FileEntry {
+            path: file.path.clone(),
+            former_path: file.former_path.clone(),
+            kind: file.kind,
+            additions: file.additions,
+            deletions: file.deletions,
+            state: decision.into(),
+            metadata_only: file.is_metadata_only(),
+            mode_changed: file.mode_changed,
+            version: file.version.clone(),
+        };
+        match decision {
+            Admission::Admit => match DiffFile::parse_with(text, options()) {
+                Ok(mut parsed) if parsed.len() == 1 => {
+                    let marked = words_within_bound(text, &Measure::of(&file), cancelled);
+                    if !marked.is_empty() {
+                        batch.words.insert(entry.path.clone(), marked);
+                    }
+                    let runs = rows::changed_ranges(text);
+                    if !runs.is_empty() {
+                        batch.runs.insert(entry.path.clone(), runs);
+                    }
+                    let context = rows::context_runs(text);
+                    if !context.is_empty() {
+                        batch.contexts.insert(entry.path.clone(), context);
+                    }
+                    batch.entries.push(entry);
+                    batch
+                        .files
+                        .push(plain_if_large(parsed.remove(0), &Measure::of(&file)));
+                    continue;
+                }
+                _ => entry.state = FileState::Unsupported,
+            },
+            Admission::Defer(_) => {
+                if retained + text.len() <= budget.max_total_bytes {
+                    retained += text.len();
+                    batch.deferred.insert(entry.path.clone(), text.to_owned());
+                } else {
+                    // Without its text Load file could not load anything.
+                    entry.state = FileState::Withheld(admission::Withheld::OverReaderLimit);
+                }
+            }
+            Admission::Withhold(_) => {}
+        }
+        push_placeholder(&mut batch, entry);
+    }
+    Ok(batch)
+}
+
+/// The entry with a header-only stream file. Should the placeholder not
+/// parse, the entry stays in the list without a stream header.
+fn push_placeholder(batch: &mut Batch, entry: FileEntry) {
+    if let Ok(mut parsed) = DiffFile::parse_with(&placeholder_diff(&entry), options()) {
+        if parsed.len() == 1 {
+            batch.files.push(parsed.remove(0));
+        }
+    }
+    batch.entries.push(entry);
+}
+
+/// Path order for entries and for stream files, each independently: both
+/// are keyed by path, so they line up again.
+fn sort_together(batch: &mut Batch) {
+    batch.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    batch.files.sort_by(|a, b| a.path().cmp(b.path()));
+}
+
+/// Past the colouring bound a file is plain text: the kit skips "text"
+/// when it prepares syntax (see the module header).
+fn plain_if_large(file: DiffFile, measure: &Measure) -> DiffFile {
+    if admission::coloured(measure) {
+        file
+    } else {
+        file.with_language("text")
+    }
+}
+
+/// Changed words of one file's patch, or none past the colouring bound:
+/// there the file stays row-only, the same bound that keeps it plain.
+fn words_within_bound(text: &str, measure: &Measure, cancelled: &dyn Fn() -> bool) -> Vec<Span> {
+    if admission::coloured(measure) {
+        words::changed_words_within(text, words::MAX_WORD_CELLS, cancelled)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The changed words of a file loaded on request, for a background task:
+/// Load file parses on the main thread, the words come after.
+pub fn words_of_loaded(text: &str) -> Vec<Span> {
+    patch::scan(text)
+        .first()
+        .map(|file| words_within_bound(text, &Measure::of(file), &|| false))
+        .unwrap_or_default()
+}
+
+/// Load file: admit the kept text on request (hard ceilings still apply)
+/// and parse it. `Err` carries the refusal for the header.
+pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFile, FileState> {
+    let scanned = patch::scan(text);
+    let Some(file) = scanned.first() else {
+        return Err(FileState::Unsupported);
+    };
+    match admission::admit_on_request(&Measure::of(file), budget, used) {
+        Admission::Admit => match DiffFile::parse_with(text, options()) {
+            Ok(mut parsed) if parsed.len() == 1 => {
+                Ok(plain_if_large(parsed.remove(0), &Measure::of(file)))
+            }
+            _ => Err(FileState::Unsupported),
+        },
+        other => Err(other.into()),
+    }
+}
+
+/// The admission constants this build applies, for the morning list.
+#[allow(dead_code)]
+pub fn describe(budget: &Budget) -> String {
+    format!(
+        "auto file {} B / {} lines, line {} B, auto total {} B / {} lines; hard file {} B / {} lines, line {} B, total {} B / {} lines",
+        budget.auto_file_bytes,
+        budget.auto_file_lines,
+        budget.auto_line_bytes,
+        budget.auto_total_bytes,
+        budget.auto_total_lines,
+        budget.max_file_bytes,
+        budget.max_file_lines,
+        budget.max_line_bytes,
+        budget.max_total_bytes,
+        budget.max_total_lines,
+    )
+}
+
+/// The code stream's load generations (spec §7: "never accumulate old
+/// workers"). Each open, reload or Try again gets its own cancel flag, and
+/// starting one sets the flag of the one it replaces, so that worker stops at
+/// its next request or file instead of paging on for nobody.
+#[derive(Debug, Default)]
+pub struct Generations {
+    current: Option<Arc<AtomicBool>>,
+}
+
+impl Generations {
+    pub fn start(&mut self) -> Arc<AtomicBool> {
+        self.stop();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.current = Some(flag.clone());
+        flag
+    }
+
+    /// Stop the generation in flight, if any.
+    pub fn stop(&self) {
+        if let Some(flag) = &self.current {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use prmarmot_core::reader::admission::Withheld;
+    use prmarmot_core::reader::patch::ChangeKind;
+
+    #[test]
+    fn a_file_past_the_colouring_bound_is_parsed_as_plain_text() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let measure = |lines| Measure {
+            path: "src/a.rs",
+            bytes: text.len(),
+            lines,
+            longest_line: 1,
+            binary: false,
+            patch_present: true,
+        };
+        let parse = || DiffFile::parse_with(text, options()).unwrap().remove(0);
+        let small = plain_if_large(parse(), &measure(2));
+        assert_ne!(small.language().as_ref(), "text");
+        let large = plain_if_large(parse(), &measure(admission::MAX_SYNTAX_FILE_LINES + 1));
+        assert_eq!(large.language().as_ref(), "text");
+    }
+
+    /// Hub 1203 A: changed words are worked out inside the colouring bound
+    /// only; past it the file stays row-only.
+    #[test]
+    fn changed_words_stop_at_the_colouring_bound() {
+        let text = "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-version = \"0.28.5\"\n+version = \"0.28.6\"\n";
+        let measure = |lines| Measure {
+            path: "Cargo.lock",
+            bytes: text.len(),
+            lines,
+            longest_line: 20,
+            binary: false,
+            patch_present: true,
+        };
+        assert_eq!(words_within_bound(text, &measure(2), &|| false).len(), 2);
+        assert!(words_within_bound(
+            text,
+            &measure(admission::MAX_SYNTAX_FILE_LINES + 1),
+            &|| false
+        )
+        .is_empty());
+        assert_eq!(words_of_loaded(text).len(), 2);
+    }
+
+    fn entry(path: &str, kind: ChangeKind, former: Option<&str>) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: former.map(str::to_owned),
+            kind,
+            additions: 0,
+            deletions: 0,
+            state: FileState::Withheld(admission::Withheld::Binary),
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        }
+    }
+
+    /// N1: each load generation has its own flag; starting the next one
+    /// stops the one it replaces, and stopping the stream stops the last.
+    #[test]
+    fn a_new_generation_stops_the_one_it_replaces() {
+        let mut stream = Generations::default();
+        let first = stream.start();
+        let second = stream.start();
+        assert!(
+            first.load(Ordering::Relaxed),
+            "the replaced load keeps running"
+        );
+        assert!(!second.load(Ordering::Relaxed));
+        stream.stop();
+        assert!(second.load(Ordering::Relaxed));
+    }
+
+    /// R4's counter: every start stops the generation before it and gets a
+    /// fresh flag, so A, B, A again leaves the first A stopped. That late
+    /// work checks this flag before installing is the loaders' part and is
+    /// not modelled here (review b8ef629).
+    #[test]
+    fn each_start_stops_the_generation_before_it() {
+        let mut stream = Generations::default();
+        let a = stream.start();
+        let b = stream.start();
+        let a_again = stream.start();
+        assert!(a.load(Ordering::Relaxed) && b.load(Ordering::Relaxed));
+        assert!(!a_again.load(Ordering::Relaxed));
+        assert!(!Arc::ptr_eq(&a, &a_again));
+    }
+
+    /// Viewed marks need each file's blob: from the whole diff's `index`
+    /// line, or GitHub's `sha` in the paged list, patch or not.
+    #[test]
+    fn every_entry_carries_its_blob_from_either_source() {
+        let diff = "diff --git a/a.rs b/a.rs\nindex 1111111..2222222 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
+        let scanned = patch::scan(diff);
+        let items = scanned.iter().map(|f| (f.clone(), &diff[f.range.clone()]));
+        let mut used = Used::default();
+        let batch = admit(
+            items,
+            &Budget::DEFAULT,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(batch.entries[0].version.as_deref(), Some("2222222"));
+
+        let listed = |path: &str, patch: Option<&str>| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: Some(format!("{path}0000000abc").replace('.', "")),
+            patch: patch.map(str::to_owned),
+            held_back: None,
+        };
+        let files = [
+            listed("b", Some("@@ -1 +1 @@\n-x\n+y\n")),
+            listed("c", None),
+        ];
+        let (batch, _) = admit_more(
+            &files,
+            &Budget::DEFAULT,
+            Used::default(),
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let versions: Vec<_> = batch.entries.iter().map(|e| e.version.as_deref()).collect();
+        assert_eq!(versions, [Some("b0000000abc"), Some("c0000000abc")]);
+    }
+
+    /// N2: a Try again result reports only its own charge, so the reader
+    /// adds it to whatever a Load file charged meanwhile.
+    #[test]
+    fn a_later_page_reports_only_what_it_charged() {
+        let file = ManifestFile {
+            path: "a.rs".into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
+            held_back: None,
+        };
+        let before = Used {
+            bytes: 5_000,
+            lines: 50,
+        };
+        let (batch, charged) = admit_more(
+            &[file],
+            &Budget::DEFAULT,
+            before,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(batch.files.len(), 1);
+        assert!(charged.lines > 0 && charged.lines < 10, "{charged:?}");
+        assert!(charged.bytes < 1_000, "{charged:?}");
+    }
+
+    /// N15: a file whose patch paging held back, and a deferred file whose
+    /// text could not be kept, are over what this reader has left; neither
+    /// offers a Load file that could not load anything.
+    #[test]
+    fn a_file_without_kept_text_offers_no_load() {
+        let file = |path: &str, patch: Option<String>, held_back: Option<Withheld>| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch,
+            held_back,
+        };
+        let mut big = String::from("@@ -1,200 +1,200 @@\n");
+        while big.len() < 4_000 {
+            big.push_str("-old line of text\n+new line of text\n");
+        }
+        let list = vec![
+            file("a.rs", Some(big.clone()), None),
+            file("b.rs", Some(big.clone()), None),
+            file("c.rs", None, Some(Withheld::OverReaderLimit)),
+        ];
+        // Room to admit nothing and to keep one deferred file's text.
+        let budget = Budget {
+            auto_total_bytes: 100,
+            max_total_bytes: 6_000,
+            ..Budget::DEFAULT
+        };
+        let mut used = Used::default();
+        let batch = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let state = |path: &str| {
+            let entry = batch.entries.iter().find(|e| e.path == path).unwrap();
+            (entry.state, entry.loadable())
+        };
+        assert!(state("a.rs").1, "kept: loadable");
+        assert!(batch.deferred.contains_key("a.rs"));
+        let over = FileState::Withheld(admission::Withheld::OverReaderLimit);
+        assert_eq!(state("b.rs"), (over, false), "not kept");
+        assert_eq!(state("c.rs"), (over, false), "held back while paging");
+    }
+
+    /// P11: text kept for Load file is bounded per reader: a Try again
+    /// starts from what earlier batches already keep.
+    #[test]
+    fn kept_text_is_bounded_per_reader_not_per_request() {
+        let mut big = String::from("@@ -1,200 +1,200 @@\n");
+        while big.len() < 4_000 {
+            big.push_str("-old line of text\n+new line of text\n");
+        }
+        let list = vec![ManifestFile {
+            path: "a.rs".into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: Some(big),
+            held_back: None,
+        }];
+        let budget = Budget {
+            auto_total_bytes: 100,
+            max_total_bytes: 6_000,
+            ..Budget::DEFAULT
+        };
+        // Alone it would be kept; after 5,000 bytes kept already, not.
+        let mut used = Used::default();
+        let fresh = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(fresh.deferred.contains_key("a.rs"));
+        let mut used = Used::default();
+        let later = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            5_000,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(later.deferred.is_empty());
+        assert_eq!(
+            later.entries[0].state,
+            FileState::Withheld(admission::Withheld::OverReaderLimit)
+        );
+    }
+
+    /// N15: a paged open converts and admits one file at a time, so the
+    /// peak holds the admitted and retained text, never a second copy of the
+    /// whole manifest. Measured with this thread's own allocations.
+    #[test]
+    fn a_paged_open_never_holds_a_second_copy_of_every_patch() {
+        let mut hunk = String::from("@@ -1,400 +1,400 @@\n");
+        while hunk.len() < 32 * 1024 {
+            hunk.push_str("-old line of text here\n+new line of text here\n");
+        }
+        let list: Vec<ManifestFile> = (0..300)
+            .map(|i| ManifestFile {
+                path: format!("src/f{i:03}.rs"),
+                former_path: None,
+                kind: ChangeKind::Modified,
+                additions: 1,
+                deletions: 1,
+                blob: None,
+                patch: Some(hunk.clone()),
+                held_back: None,
+            })
+            .collect();
+        let budget = Budget {
+            auto_total_bytes: 100 * 1024,
+            max_total_bytes: 100 * 1024,
+            ..Budget::DEFAULT
+        };
+        let start = alloc_probe::reset();
+        let mut used = Used::default();
+        let batch = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let peak = alloc_probe::peak() - start;
+        assert_eq!(batch.entries.len(), 300);
+        // The patches alone are 9.4 MiB; one copy of them all is the bug.
+        assert!(peak < 3 * 1024 * 1024, "peak {} KiB", peak / 1024);
+    }
+
+    #[test]
+    fn the_widget_reads_each_placeholder_under_its_own_path() {
+        for case in [
+            entry("src/a b.rs", ChangeKind::Modified, None),
+            entry("new.rs", ChangeKind::Renamed, Some("old.rs")),
+            entry("added.png", ChangeKind::Added, None),
+            entry("gone.rs", ChangeKind::Removed, None),
+            entry("caf\u{e9}.png", ChangeKind::Modified, None),
+        ] {
+            let text = placeholder_diff(&case);
+            let parsed = DiffFile::parse_with(&text, options()).expect(&text);
+            assert_eq!(parsed.len(), 1, "{text}");
+            assert_eq!(parsed[0].path().as_str(), case.path, "{text}");
+            assert_eq!(parsed[0].additions() + parsed[0].deletions(), 0);
+        }
+    }
+
+    #[test]
+    fn every_file_is_listed_once_in_path_order_and_only_admitted_code_is_parsed() {
+        let diff = "\
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-x
++y
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1 +1 @@
+-x
++y
+diff --git a/pic.png b/pic.png
+Binary files a/pic.png and b/pic.png differ
+";
+        let mut scanned = patch::scan(diff);
+        scanned.sort_by(|a, b| a.path.cmp(&b.path));
+        let items = scanned.iter().map(|f| (f.clone(), &diff[f.range.clone()]));
+        let mut used = Used::default();
+        let batch = admit(
+            items,
+            &Budget::DEFAULT,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let paths: Vec<&str> = batch.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["Cargo.lock", "b.rs", "pic.png"]);
+        let stream: Vec<&str> = batch.files.iter().map(|f| f.path().as_str()).collect();
+        assert_eq!(stream, paths);
+        assert!(matches!(batch.entries[0].state, FileState::Deferred(_)));
+        assert_eq!(batch.entries[1].state, FileState::Shown);
+        assert!(matches!(batch.entries[2].state, FileState::Withheld(_)));
+        // Only the lockfile's text is kept, for Load file.
+        assert_eq!(batch.deferred.len(), 1);
+        let text = &batch.deferred["Cargo.lock"];
+        let loaded = load_file(text, &Budget::DEFAULT, &mut used).unwrap();
+        assert_eq!(loaded.additions(), 1);
+    }
+
+    #[test]
+    fn closing_stops_admission_between_files() {
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+        let scanned = patch::scan(diff);
+        let items = scanned.iter().map(|f| (f.clone(), &diff[f.range.clone()]));
+        let result = admit(
+            items,
+            &Budget::DEFAULT,
+            &mut Used::default(),
+            0,
+            Evidence::Pinned,
+            None,
+            &|| true,
+        );
+        assert!(matches!(result, Err(ReaderError::Cancelled)));
+    }
+}
+
+/// Counts this thread's live heap bytes, for tests that bound a peak.
+#[cfg(test)]
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: forwarded unchanged to the system allocator.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            // SAFETY: `ptr` came from `alloc` above with this layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn add(delta: isize) {
+        let _ = NOW.try_with(|now| {
+            now.set(now.get() + delta);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now.get())));
+        });
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// Starts a new peak at the current level and returns that level.
+    pub fn reset() -> usize {
+        let now = NOW.with(Cell::get);
+        PEAK.with(|peak| peak.set(now));
+        now.max(0) as usize
+    }
+
+    pub fn peak() -> usize {
+        PEAK.with(Cell::get).max(0) as usize
+    }
+}

@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod device_flow;
+pub mod diff;
 pub mod gh_cli;
 #[cfg(feature = "http")]
 pub mod http;
@@ -11,7 +12,9 @@ pub mod provider;
 pub mod query;
 pub mod rate_limit;
 pub mod response;
+pub mod review_threads;
 pub mod states;
+pub mod viewed_files;
 
 use std::fmt;
 
@@ -286,6 +289,19 @@ pub trait GithubTransport: Send + Sync {
             ))
         }
     }
+
+    /// The diff reader's review read: one GraphQL call whose answer is kept
+    /// only up to `max_bytes`. `Ok(None)` when the answer was longer; none
+    /// of it is kept. Transports that never serve a reader keep the default
+    /// refusal.
+    fn graphql_bounded(
+        &self,
+        _query: &str,
+        _variables: &[(&str, &str)],
+        _max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        Err(GhError::Parse("this sign-in cannot read reviews".into()))
+    }
 }
 
 /// Where the API token comes from. `GhCliTransport` never touches a token
@@ -327,6 +343,21 @@ pub trait RestTransport: Send + Sync {
 
     /// Additive header-aware read. Existing GraphQL-era implementations keep
     /// working; providers requiring pagination/budget headers must supply it.
+    /// Additive text read for the diff reader: GET `path` asking for
+    /// `accept`, keeping at most `max_bytes` of the body. Transports that
+    /// never serve a reader keep the default refusal.
+    fn get_text(
+        &self,
+        _path: &str,
+        _query: &[(&str, &str)],
+        _accept: &str,
+        _max_bytes: usize,
+    ) -> Result<TextBody, GhError> {
+        Err(GhError::Parse(
+            "this sign-in cannot read changes as text".into(),
+        ))
+    }
+
     fn rest_get_response(
         &self,
         path: &str,
@@ -336,6 +367,37 @@ pub trait RestTransport: Send + Sync {
             body,
             headers: Vec::new(),
         })
+    }
+}
+
+/// A text response read under a byte ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextBody {
+    Complete(String),
+    /// The body was longer than the ceiling; nothing of it is kept.
+    TooLarge,
+}
+
+impl TextBody {
+    /// Bytes already read under `cap`, as text that also fits `cap`: valid
+    /// UTF-8 is kept as is, and invalid bytes are replaced, which can grow
+    /// the text up to threefold, so the decoded length is checked again
+    /// (spec §7: the ceiling includes the decoded response).
+    pub fn decode(bytes: Vec<u8>, cap: usize) -> TextBody {
+        if bytes.len() > cap {
+            return TextBody::TooLarge;
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => TextBody::Complete(text),
+            Err(error) => {
+                let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
+                if text.len() > cap {
+                    TextBody::TooLarge
+                } else {
+                    TextBody::Complete(text)
+                }
+            }
+        }
     }
 }
 
@@ -434,6 +496,22 @@ pub fn viewer_login(transport: &dyn GithubTransport) -> Result<String, GhError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_text_stays_under_the_ceiling_even_when_invalid_bytes_grow() {
+        assert_eq!(
+            TextBody::decode(b"abc".to_vec(), 3),
+            TextBody::Complete("abc".into())
+        );
+        assert_eq!(TextBody::decode(b"abcd".to_vec(), 3), TextBody::TooLarge);
+        // Each invalid byte becomes a three-byte replacement character.
+        let invalid = vec![0xff; 4];
+        assert_eq!(TextBody::decode(invalid.clone(), 8), TextBody::TooLarge);
+        assert_eq!(
+            TextBody::decode(invalid, 12),
+            TextBody::Complete("\u{fffd}".repeat(4))
+        );
+    }
 
     #[test]
     fn query_timeout_copy_only_claims_githubs_cutoff_for_github() {

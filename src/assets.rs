@@ -27,12 +27,24 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/binoculars.svg"),
     ),
     (
+        "icons/book-open.svg",
+        include_bytes!("../assets/icons/book-open.svg"),
+    ),
+    (
+        "icons/circle-check.svg",
+        include_bytes!("../assets/icons/circle-check.svg"),
+    ),
+    (
         "icons/close.svg",
         include_bytes!("../assets/icons/close.svg"),
     ),
     (
         "icons/chevron-down.svg",
         include_bytes!("../assets/icons/chevron-down.svg"),
+    ),
+    (
+        "icons/chevron-left.svg",
+        include_bytes!("../assets/icons/chevron-left.svg"),
     ),
     (
         "icons/chevron-right.svg",
@@ -43,12 +55,24 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/check.svg"),
     ),
     (
+        "icons/ellipsis.svg",
+        include_bytes!("../assets/icons/ellipsis.svg"),
+    ),
+    (
         "icons/inbox.svg",
         include_bytes!("../assets/icons/inbox.svg"),
     ),
     (
+        "icons/message-square.svg",
+        include_bytes!("../assets/icons/message-square.svg"),
+    ),
+    (
         "icons/search.svg",
         include_bytes!("../assets/icons/search.svg"),
+    ),
+    (
+        "icons/undo-2.svg",
+        include_bytes!("../assets/icons/undo-2.svg"),
     ),
 ];
 
@@ -82,6 +106,19 @@ mod tests {
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 192);
         assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 212);
+    }
+
+    /// Hub 1229 #2: the hidden-thread marker is Lucide's outline speech
+    /// bubble, embedded; the eye-off it replaced is gone.
+    #[test]
+    fn the_hidden_thread_marker_is_the_speech_bubble() {
+        let bytes = Assets
+            .load(crate::reader::HIDDEN_THREAD_ICON)
+            .unwrap()
+            .expect("the marker glyph is embedded");
+        let svg = std::str::from_utf8(&bytes).unwrap();
+        assert!(svg.contains("M22 17a2 2 0 0 1-2 2H6.828"), "{svg}");
+        assert!(Assets.load("icons/eye-off.svg").unwrap().is_none());
     }
 
     /// Every icon the app names must be embedded: a missing asset draws

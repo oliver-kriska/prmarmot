@@ -549,14 +549,31 @@ pub(crate) const BUILT_IN: [(&str, &ColorSet); 3] = [
     ("mineral", &MINERAL),
 ];
 
+/// The border of the reader's way out (Back to board), as a palette token.
+/// The kit's default button border is `input`, which on Classic is 1.27:1
+/// (dark) and 1.49:1 (light) against the toolbar: too faint to read as a
+/// control. This one reaches 3:1 (WCAG 1.4.11) in every built-in palette;
+/// the toolbar is the reader's own background, which Glacier leaves opaque;
+/// the reader draws it from here, so the contrast test reads the same
+/// colour (N8).
+pub(crate) fn way_out_border(t: &gpui_component::theme::ThemeColor) -> Hsla {
+    t.muted_foreground
+}
+
 /// Overwrite the active colours with one palette's tokens. Status hues are
 /// tuned as *text* colors (they render as dots + short text, never filled
-/// slabs); every text token meets WCAG AA (4.5:1) on every surface it is
-/// drawn on — asserted by the `contrast` test below.
+/// slabs); every text token meets WCAG AA (4.5:1) on the surfaces the test
+/// below pairs it with. Two exceptions are kept and stated, not hidden:
+/// Classic's selection tint (the test lists its ratios), and the reader's
+/// selected diff lines, where the kit draws the sign and the code over the
+/// global selection fill with no local ink (hub 1246 #7).
 pub(crate) fn apply_palette(cx: &mut App, p: &Palette) {
-    let theme = Theme::global_mut(cx);
-    let t = &mut theme.colors;
+    paint(&mut Theme::global_mut(cx).colors, p);
+}
 
+/// One palette's tokens into theme colours: what [`apply_palette`] does,
+/// without the global, so tests read the colours the app draws.
+pub(crate) fn paint(t: &mut gpui_component::theme::ThemeColor, p: &Palette) {
     // Surfaces & text.
     t.background = c(p.background);
     t.foreground = c(p.foreground);
@@ -670,23 +687,15 @@ pub(crate) fn apply_geometry(cx: &mut App, skin: Skin) {
 /// rows are parted by a quiet rule of the text colour rather than the
 /// palette's hairline.
 pub(crate) fn apply_skin(cx: &mut App, skin: Skin) {
+    skin_colors(&mut Theme::global_mut(cx).colors, skin);
+}
+
+/// A skin's colour changes, without the global, so tests read the colours
+/// the app draws.
+pub(crate) fn skin_colors(t: &mut gpui_component::theme::ThemeColor, skin: Skin) {
     if skin == Skin::Glacier {
-        let theme = Theme::global_mut(cx);
-        let (fg, bg, primary, link) = (
-            theme.foreground,
-            theme.background,
-            theme.primary,
-            theme.link,
-        );
-        let texts = [
-            fg,
-            theme.muted_foreground,
-            link,
-            theme.danger,
-            theme.warning,
-            theme.success,
-        ];
-        let t = &mut theme.colors;
+        let (fg, bg, primary, link) = (t.foreground, t.background, t.primary, t.link);
+        let texts = [fg, t.muted_foreground, link, t.danger, t.warning, t.success];
         t.table_row_border = tint(fg, bg, RULE_TINT);
         // The caret row's fill, painted by the table itself, and the edge
         // the rail and outline take. The hover is a breath of the text's
@@ -766,8 +775,377 @@ pub(crate) fn tint(ink: Hsla, surface: Hsla, alpha: f32) -> Hsla {
     ))
 }
 
+/// The reader's Find fills and the ink drawn on them (hub 1165 B1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FindInks {
+    pub match_fill: Hsla,
+    pub match_ink: Hsla,
+    pub current_fill: Hsla,
+    pub current_ink: Hsla,
+}
+
+/// Every match: warning at the first of these alphas that keeps its ink at
+/// 4.5:1. The current one is stronger.
+const FIND_MATCH_ALPHAS: [f32; 4] = [0.28, 0.24, 0.2, 0.16];
+const FIND_CURRENT_ALPHAS: [f32; 6] = [0.7, 0.6, 0.5, 0.45, 0.4, 0.35];
+/// The diff's changed-row wash (gpui-component 0.13.0 `diff/mod.rs`).
+pub(crate) const DIFF_ROW_WASH: f64 = 0.12;
+
+/// Annotations and attributes in light code (hub 1198 #2): a subdued
+/// ochre, upright, in place of the kit's #957931.
+pub(crate) const ATTRIBUTE_OCHRE: u32 = 0x765A24;
+
+/// The kit's dark comment ink (gpui-component 0.13.0 `default-theme.json`).
+pub(crate) const KIT_DARK_COMMENT: u32 = 0x9D9D9D;
+
+/// The rows code is drawn on: the page, an added row, a removed row.
+pub(crate) fn code_rows(background: u32, success: u32, danger: u32) -> [u32; 3] {
+    use prmarmot_local::themes::blend;
+    [
+        background,
+        blend(success, background, DIFF_ROW_WASH),
+        blend(danger, background, DIFF_ROW_WASH),
+    ]
+}
+
+/// `ink`, moved toward `toward` in steps until it keeps 4.5:1 on every
+/// row; `toward` itself if nothing short of it does.
+pub(crate) fn readable_ink(ink: u32, toward: u32, rows: &[u32]) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    (0..=20)
+        .map(|step| blend(toward, ink, f64::from(step) / 20.0))
+        .find(|candidate| {
+            rows.iter()
+                .all(|row| contrast_ratio(*candidate, *row) >= 4.5)
+        })
+        .unwrap_or(toward)
+}
+
+/// Code's comment ink, and the attribute ink where the app sets one, from
+/// the look's colours (`[background, foreground, muted, success, danger]`).
+pub(crate) fn code_inks(dark: bool, look: [u32; 5]) -> (u32, Option<u32>) {
+    let [background, foreground, muted, success, danger] = look;
+    let rows = code_rows(background, success, danger);
+    if dark {
+        (readable_ink(KIT_DARK_COMMENT, foreground, &rows), None)
+    } else {
+        (
+            readable_ink(muted, foreground, &rows),
+            Some(readable_ink(ATTRIBUTE_OCHRE, foreground, &rows)),
+        )
+    }
+}
+
+#[cfg(test)]
+fn light_syntax_inks(p: &Palette) -> (u32, u32) {
+    let look = [
+        p.background,
+        p.foreground,
+        p.muted_foreground,
+        p.success,
+        p.danger,
+    ];
+    let (comment, attribute) = code_inks(false, look);
+    (comment, attribute.unwrap_or_default())
+}
+
+/// An upright syntax style in one ink. The kit's style keeps its fields to
+/// itself; its serialised form is public. `None` if a kit no longer reads
+/// that form: the kit's own ink stays, and the app still starts (S6);
+/// `a_syntax_style_is_upright_in_the_ink_given` fails at the bump instead.
+pub(crate) fn syntax_style(ink: u32) -> Option<gpui_component::highlighter::ThemeStyle> {
+    style_from(serde_json::json!({
+        "color": format!("#{ink:06x}"),
+        "font_style": "normal",
+    }))
+}
+
+fn style_from(value: serde_json::Value) -> Option<gpui_component::highlighter::ThemeStyle> {
+    serde_json::from_value(value).ok()
+}
+
+/// Whether `ink` at `alpha` reads 4.5:1 on every row, judged as drawn.
+pub(crate) fn reads_on_rows(ink: u32, alpha: f64, rows: &[u32; 3]) -> bool {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    rows.iter()
+        .all(|row| contrast_ratio(blend(ink, *row, alpha), *row) >= 4.5)
+}
+
+/// The nearest opaque ink to `ink` on the way to `toward` that reads on
+/// every row, in 1 % steps. When even `toward` does not, black or white,
+/// whichever reads best (hub 1209 #1: the fallback is checked too).
+pub(crate) fn passing_ink(ink: u32, toward: u32, rows: &[u32; 3]) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    (0..=100)
+        .map(|step| blend(toward, ink, f64::from(step) / 100.0))
+        .find(|candidate| reads_on_rows(*candidate, 1.0, rows))
+        .unwrap_or_else(|| {
+            let worst = |ink: u32| {
+                rows.iter()
+                    .map(|row| contrast_ratio(ink, *row))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            if worst(0x000000) >= worst(0xFFFFFF) {
+                0x000000
+            } else {
+                0xFFFFFF
+            }
+        })
+}
+
+/// `style` (or none) in a new ink: its font style and weight kept, upright
+/// where it names no font style.
+fn restyled(
+    style: Option<gpui_component::highlighter::ThemeStyle>,
+    ink: u32,
+) -> Option<gpui_component::highlighter::ThemeStyle> {
+    let mut value = style
+        .and_then(|style| serde_json::to_value(style).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    value["color"] = serde_json::json!(format!("#{ink:06x}"));
+    if value
+        .get("font_style")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        value["font_style"] = serde_json::json!("normal");
+    }
+    style_from(value)
+}
+
+/// The comment, doc-comment and attribute styles for a user colour set
+/// (hub 1209 #1, Amp 1207); `None` leaves the theme's style for that role
+/// as it is.
+pub(crate) fn user_syntax(
+    file: Option<&gpui_component::highlighter::SyntaxColors>,
+    dark: bool,
+    look: [u32; 5],
+) -> [Option<gpui_component::highlighter::ThemeStyle>; 3] {
+    let (comment, attribute) = code_inks(dark, look);
+    let [background, foreground, _, success, danger] = look;
+    let rows = code_rows(background, success, danger);
+    // Each role alone: the file's ink kept when it reads on every row,
+    // moved toward the text ink just far enough when it does not, the
+    // reader's default where the file names none. Style and weight stay.
+    let role = |given: Option<gpui_component::highlighter::ThemeStyle>, default: Option<u32>| {
+        let explicit = given
+            .map(gpui::HighlightStyle::from)
+            .and_then(|style| style.color)
+            .map(|ink| (hex(ink), f64::from(ink.a)));
+        match explicit {
+            Some((ink, alpha)) if reads_on_rows(ink, alpha, &rows) => given,
+            Some((ink, _)) => restyled(given, passing_ink(ink, foreground, &rows)),
+            None => default.and_then(|ink| restyled(given, passing_ink(ink, foreground, &rows))),
+        }
+    };
+    match file {
+        Some(file) => [
+            role(file.comment, Some(comment)),
+            role(file.comment_doc, Some(comment)),
+            role(file.attribute, attribute),
+        ],
+        None => [
+            syntax_style(comment),
+            syntax_style(comment),
+            attribute.and_then(syntax_style),
+        ],
+    }
+}
+
+/// Code's comment and attribute inks for the look (hub 1198 #2). Light:
+/// comments in the look's muted ink and attributes in ochre, both upright.
+/// Dark: the kit's comment ink, attributes untouched. Each moves toward
+/// the text ink where a colour set needs it to keep 4.5:1 on every row.
+/// A user colour set's own inks follow [`user_syntax`]; the file is never
+/// rewritten.
+pub(crate) fn apply_syntax_inks(
+    cx: &mut App,
+    file: Option<&gpui_component::highlighter::SyntaxColors>,
+) {
+    let theme = Theme::global_mut(cx);
+    let t = &theme.colors;
+    let look = [
+        t.background,
+        t.foreground,
+        t.muted_foreground,
+        t.success,
+        t.danger,
+    ]
+    .map(hex);
+    let [comment, comment_doc, attribute] = user_syntax(file, theme.mode.is_dark(), look);
+    let mut highlight = (*theme.highlight_theme).clone();
+    let syntax = &mut highlight.style.syntax;
+    for (role, style) in [
+        (&mut syntax.comment, comment),
+        (&mut syntax.comment_doc, comment_doc),
+        (&mut syntax.attribute, attribute),
+    ] {
+        if style.is_some() {
+            *role = style;
+        }
+    }
+    theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
+/// The reader's code colours over the look (hub 1219 B). App colours
+/// change nothing; Review replaces every syntax role with its palette,
+/// each ink checked on this colour set's rows. Only the reader draws
+/// highlighted code, so the board is untouched.
+pub(crate) fn apply_code_colors(cx: &mut App) {
+    let dark = Theme::global(cx).mode.is_dark();
+    let scheme = crate::skin::look(cx).diff_scheme(dark);
+    let theme = Theme::global_mut(cx);
+    let look = code_look(theme);
+    let Some(syntax) = crate::code_colors::code_syntax(scheme.as_ref(), look) else {
+        return;
+    };
+    let mut highlight = (*theme.highlight_theme).clone();
+    highlight.style.syntax = syntax;
+    theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
+/// The colour set as the reader's code sees it: `[background, foreground,
+/// muted, success, danger]`.
+pub(crate) fn code_look(theme: &Theme) -> crate::code_colors::Look {
+    let t = &theme.colors;
+    [
+        t.background,
+        t.foreground,
+        t.muted_foreground,
+        t.success,
+        t.danger,
+    ]
+    .map(hex)
+}
+
+/// An opaque `0xRRGGBB` as a colour.
+pub(crate) fn opaque(hex: u32) -> Hsla {
+    c(hex)
+}
+
+/// An outline that reads 3:1 against `surface` (WCAG non-text contrast):
+/// `ink` at the lowest alpha, in 5 % steps, that gets there; `ink` itself
+/// when none does (hub 1209 #3: a control's hit area visible at rest).
+pub(crate) fn control_edge(surface: Hsla, ink: Hsla) -> Hsla {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    let (surface_hex, ink_hex) = (hex(surface), hex(ink));
+    (1..=20)
+        .map(|step| step as f32 / 20.0)
+        .find(|alpha| {
+            contrast_ratio(blend(ink_hex, surface_hex, f64::from(*alpha)), surface_hex) >= 3.0
+        })
+        .map_or(ink, |alpha| ink.opacity(alpha))
+}
+
+/// Fills a changed word may take over its row, strongest first (hub 1203
+/// A): the familiar 0.30, backing off no further than 0.18 so the cue
+/// never fades away.
+pub(crate) const WORD_ALPHAS: [f32; 5] = [0.30, 0.27, 0.24, 0.21, 0.18];
+
+/// A changed word's fill strength and its one text ink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WordInk {
+    pub alpha: f32,
+    pub ink: u32,
+}
+
+/// The strongest fill whose surface keeps the text ink at 4.5:1; failing
+/// all, black or white (whichever reads better) on the full 0.30 fill.
+pub(crate) fn word_ink(background: u32, foreground: u32, status: u32) -> WordInk {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    let row = blend(status, background, DIFF_ROW_WASH);
+    let surface = |alpha: f32| blend(status, row, f64::from(alpha));
+    if let Some(&alpha) = WORD_ALPHAS
+        .iter()
+        .find(|&&alpha| contrast_ratio(foreground, surface(alpha)) >= 4.5)
+    {
+        return WordInk {
+            alpha,
+            ink: foreground,
+        };
+    }
+    let alpha = WORD_ALPHAS[0];
+    let ink = [0x000000, 0xFFFFFF]
+        .into_iter()
+        .max_by(|a, b| {
+            contrast_ratio(*a, surface(alpha)).total_cmp(&contrast_ratio(*b, surface(alpha)))
+        })
+        .unwrap_or(foreground);
+    WordInk { alpha, ink }
+}
+
+/// A changed word's fill (status colour at `word_ink`'s strength, laid over
+/// the row) and its ink, as the reader draws them.
+pub(crate) fn word_fill(background: Hsla, foreground: Hsla, status: Hsla) -> (Hsla, Hsla) {
+    let word = word_ink(hex(background), hex(foreground), hex(status));
+    (status.opacity(word.alpha), c(word.ink))
+}
+
+/// Find's fills with an ink that keeps 4.5:1 on a plain, added or removed
+/// row. Any fill strong enough to see takes some syntax colour below AA, so
+/// a match is drawn in the text or page colour, whichever reads better; the
+/// current match is the strongest fill that still keeps that ink at 4.5:1.
+pub(crate) fn find_inks(
+    background: Hsla,
+    foreground: Hsla,
+    success: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+) -> FindInks {
+    let rows = code_rows(hex(background), hex(success), hex(danger));
+    find_inks_on(background, foreground, &rows, warning)
+}
+
+/// [`find_inks`] on the rows a diff colour scheme draws (hub 1223 #6),
+/// its word fills included: Find is drawn above a changed word.
+pub(crate) fn find_inks_on(
+    background: Hsla,
+    foreground: Hsla,
+    rows: &[u32],
+    warning: Hsla,
+) -> FindInks {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    // The ink that reads best on this fill over every row, and its worst.
+    let best = |alpha: f32| {
+        [foreground, background]
+            .into_iter()
+            .map(|ink| {
+                let worst = rows
+                    .iter()
+                    .map(|row| {
+                        contrast_ratio(hex(ink), blend(hex(warning), *row, f64::from(alpha)))
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                (ink, worst)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((foreground, 0.0))
+    };
+    let strongest = |alphas: &[f32]| {
+        alphas
+            .iter()
+            .copied()
+            .find(|alpha| best(*alpha).1 >= 4.5)
+            .unwrap_or(alphas[alphas.len() - 1])
+    };
+    let match_alpha = strongest(&FIND_MATCH_ALPHAS);
+    let current_alpha = strongest(&FIND_CURRENT_ALPHAS);
+    FindInks {
+        match_fill: warning.opacity(match_alpha),
+        match_ink: best(match_alpha).0,
+        current_fill: warning.opacity(current_alpha),
+        current_ink: best(current_alpha).0,
+    }
+}
+
 /// A colour as `0xRRGGBB`, its own alpha dropped.
-fn hex(color: Hsla) -> u32 {
+/// `fill` as it shows over the opaque `surface`, its alpha honoured: a
+/// translucent hover is checked as drawn, never as if opaque.
+pub(crate) fn over_surface(fill: Hsla, surface: Hsla) -> u32 {
+    prmarmot_local::themes::blend(hex(fill), hex(surface), f64::from(fill.a))
+}
+
+pub(crate) fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
     let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     channel(rgb.r) << 16 | channel(rgb.g) << 8 | channel(rgb.b)
@@ -977,7 +1355,7 @@ mod contrast {
     }
 
     #[test]
-    fn every_text_token_meets_wcag_aa_on_every_surface_it_is_drawn_on() {
+    fn text_tokens_meet_wcag_aa_on_the_surfaces_checked() {
         let mut failures = Vec::new();
         for (name, set) in BUILT_IN {
             // Classic's selection tint predates this check and is kept as it
@@ -1096,6 +1474,174 @@ mod contrast {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// Hub 1203 A: a changed word's fill starts at the familiar 0.30 over
+    /// the 0.12 row and backs off no further than 0.18 while the text ink
+    /// keeps 4.5:1; else black or white at full strength. Every look, both
+    /// modes, added and removed, colouring on or off (one ink either way).
+    #[test]
+    fn a_changed_word_reads_at_four_and_a_half_to_one_in_every_look() {
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                for (side, status) in [("added", p.success), ("removed", p.danger)] {
+                    let word = word_ink(p.background, p.foreground, status);
+                    let row = blend(status, p.background, DIFF_ROW_WASH);
+                    let surface = blend(status, row, f64::from(word.alpha));
+                    let r = ratio(word.ink, surface);
+                    assert!(r >= 4.5, "{name} {mode} {side}: {r:.2}:1 at {}", word.alpha);
+                    assert!(word.alpha >= WORD_ALPHAS[WORD_ALPHAS.len() - 1]);
+                }
+            }
+        }
+        // Where the text ink passes at 0.30, that is the fill.
+        let classic = BUILT_IN[0].1.light;
+        let w = word_ink(classic.background, classic.foreground, classic.success);
+        assert_eq!((w.alpha, w.ink), (0.30, classic.foreground));
+    }
+
+    /// Hub 1198 #2: in every light look comments take the look's muted ink
+    /// and attributes a subdued ochre, both upright and both at 4.5:1 on a
+    /// plain, an added and a removed row; Classic light's comment is
+    /// #626A72 as designed. A dark look's own comment ink still passes.
+    #[test]
+    fn light_comments_and_attributes_read_on_every_row() {
+        for (name, set) in BUILT_IN {
+            let p = set.light;
+            let rows = code_rows(p.background, p.success, p.danger);
+            let (comment, attribute) = light_syntax_inks(p);
+            for (what, ink) in [("comment", comment), ("attribute", attribute)] {
+                let worst = rows
+                    .iter()
+                    .map(|row| ratio(ink, *row))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(worst >= 4.5, "{name} light {what} #{ink:06X}: {worst:.2}:1");
+            }
+            assert_eq!(attribute, ATTRIBUTE_OCHRE, "{name}");
+            if name == "classic" {
+                assert_eq!(comment, 0x626A72);
+            }
+            // Dark: the kit's comment ink stays where it passes (Classic,
+            // Studio) and moves toward the text where it does not (Mineral
+            // dark, 4.41:1).
+            let d = set.dark;
+            let dark_rows = code_rows(d.background, d.success, d.danger);
+            let look = [
+                d.background,
+                d.foreground,
+                d.muted_foreground,
+                d.success,
+                d.danger,
+            ];
+            let (ink, none) = code_inks(true, look);
+            assert_eq!(none, None, "dark attributes stay the kit's");
+            let worst = dark_rows
+                .iter()
+                .map(|row| ratio(ink, *row))
+                .fold(f64::INFINITY, f64::min);
+            assert!(worst >= 4.5, "{name} dark comment: {worst:.2}:1");
+            if name != "mineral" {
+                assert_eq!(ink, KIT_DARK_COMMENT, "{name}");
+            }
+        }
+        // A colour set whose muted ink misses moves toward its text ink.
+        let faint = readable_ink(0xBBBBBB, 0x000000, &[0xFFFFFF]);
+        assert!(ratio(faint, 0xFFFFFF) >= 4.5 && faint != 0x000000);
+    }
+
+    /// Hub 1209 #1: a user colour set's own comment and doc-comment inks.
+    /// An ink that reads 4.5:1 on every row stays exactly, italic and all;
+    /// one that fails on the removed rows only moves toward the text ink,
+    /// just far enough, and keeps its weight; an attribute the file leaves
+    /// out takes the reader's default.
+    #[test]
+    fn a_user_sets_own_syntax_inks_stay_unless_a_row_cannot_read_them() {
+        use gpui_component::highlighter::SyntaxColors;
+        use prmarmot_local::themes::{blend, contrast_ratio};
+        let style = |json| style_from(json).expect("a style");
+        let mut file = SyntaxColors::default();
+        file.comment = Some(style(
+            serde_json::json!({"color": "#57606a", "font_style": "italic"}),
+        ));
+        file.comment_doc = Some(style(
+            serde_json::json!({"color": "#8c4cc0", "font_weight": 700}),
+        ));
+        let look = [0xFFFFFF, 0x1F2328, 0x57606A, 0x2DA44E, 0x6E0000];
+        let rows = code_rows(look[0], look[3], look[4]);
+        let [comment, doc, attribute] = user_syntax(Some(&file), false, look);
+        assert_eq!(comment, file.comment, "a passing ink is kept exactly");
+        let doc: gpui::HighlightStyle = doc.expect("the doc comment is corrected").into();
+        let ink = hex(doc.color.expect("an ink"));
+        assert_ne!(ink, 0x8C4CC0);
+        assert!(rows.iter().all(|row| contrast_ratio(ink, *row) >= 4.5));
+        // Just far enough: one step less toward the text ink fails a row.
+        let closer = (0..=100)
+            .map(|step| blend(look[1], 0x8C4CC0, f64::from(step) / 100.0))
+            .position(|c| c == ink)
+            .expect("on the way to the text ink");
+        let before = blend(look[1], 0x8C4CC0, (closer as f64 - 1.0) / 100.0);
+        assert!(rows.iter().any(|row| contrast_ratio(before, *row) < 4.5));
+        assert_eq!(doc.font_weight, Some(gpui::FontWeight::BOLD), "bold kept");
+        let attribute: gpui::HighlightStyle = attribute.expect("the default").into();
+        assert_eq!(
+            hex(attribute.color.unwrap()),
+            code_inks(false, look).1.unwrap()
+        );
+        // A translucent ink is judged as it is drawn.
+        let mut faint = SyntaxColors::default();
+        faint.comment = Some(style(serde_json::json!({"color": "#57606a40"})));
+        assert_ne!(user_syntax(Some(&faint), false, look)[0], faint.comment);
+    }
+
+    /// Hub 1209 #1: the fallback is checked too; where the text ink itself
+    /// cannot read on every row, a neutral that does is used.
+    #[test]
+    fn a_fallback_that_cannot_read_gives_way_to_a_neutral_that_can() {
+        let rows = [0x777777, 0x777777, 0x777777];
+        let ink = passing_ink(0x808080, 0x7A7A7A, &rows);
+        assert!(rows
+            .iter()
+            .all(|row| prmarmot_local::themes::contrast_ratio(ink, *row) >= 4.5));
+    }
+
+    /// Hub 1209 #3: the thread menu's outline reads 3:1 on the card in
+    /// every look, and is no stronger than it needs to be.
+    #[test]
+    fn a_control_edge_reads_three_to_one_and_no_more_than_needed() {
+        use prmarmot_local::themes::{blend, contrast_ratio};
+        for (surface, ink) in [
+            (0x1E2126, 0x9AA3AD),
+            (0xF6F8FA, 0x59636E),
+            (0x23272E, 0x8B949E),
+        ] {
+            let edge = control_edge(c(surface), c(ink));
+            let drawn = blend(ink, surface, f64::from(edge.a));
+            assert!(contrast_ratio(drawn, surface) >= 3.0, "{surface:06x}");
+            let less = blend(ink, surface, f64::from(edge.a) - 0.05);
+            assert!(
+                edge.a >= 1.0 || contrast_ratio(less, surface) < 3.0,
+                "{surface:06x}"
+            );
+        }
+    }
+
+    /// S6 (review 11fc2f9): a kit whose style no longer reads this shape
+    /// must not stop the app at launch; the kit's own ink stays.
+    #[test]
+    fn a_style_the_kit_cannot_read_is_skipped_not_a_crash() {
+        assert!(
+            std::panic::catch_unwind(|| style_from(serde_json::json!({"color": 5})))
+                .is_ok_and(|style| style.is_none())
+        );
+    }
+
+    #[test]
+    fn a_syntax_style_is_upright_in_the_ink_given() {
+        let style: gpui::HighlightStyle = syntax_style(0x765A24)
+            .expect("this kit reads a colour and a font style")
+            .into();
+        assert_eq!(style.font_style, Some(gpui::FontStyle::Normal));
+        assert_eq!(style.color.map(hex), Some(0x765A24));
+    }
+
     /// Every built-in keeps the full selection tint but Classic light, whose
     /// link ink caps it at 0.08; none falls to the floor.
     #[test]
@@ -1111,6 +1657,269 @@ mod contrast {
                         "{name} {mode}: {tint_at}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The kit's default syntax inks (gpui-component 0.13.0
+    /// `default-theme.json`). The app sets comments (and light attributes)
+    /// itself: `code_inks`, which the measurement below substitutes.
+    pub(crate) const SYNTAX_LIGHT: [(&str, u32); 14] = [
+        ("attribute", 0x957931),
+        ("boolean/constant", 0xC5060B),
+        ("comment", 0x007FFF),
+        ("constructor/keyword/number/tag", 0x0433FF),
+        ("embedded/property/variable", 0x333333),
+        ("function/link", 0x0000A2),
+        ("link_uri", 0x6A7293),
+        ("string", 0x036A07),
+        ("string.special", 0xD21F07),
+        ("type/literal", 0x6F42C1),
+        ("plain", 0x000000),
+        ("variable.special", 0xC5060B),
+        ("title", 0x0433FF),
+        ("string.escape", 0x036A07),
+    ];
+    pub(crate) const SYNTAX_DARK: [(&str, u32); 14] = [
+        ("attribute/link_uri", 0x7FAEF9),
+        ("boolean/constant/number/title", 0xCC9E00),
+        ("comment", 0x9D9D9D),
+        ("constructor/type", 0xCBA6F7),
+        ("embedded/plain", 0xCACCCA),
+        ("function", 0xB3C5F3),
+        ("keyword", 0x87B1F6),
+        ("link_text/tag/variable.special", 0x419CFF),
+        ("string", 0xA3E09F),
+        ("string.escape", 0x68DC7C),
+        ("property", 0xBCC4E0),
+        ("text.literal", 0xA3E09F),
+        ("constructor", 0xCBA6F7),
+        ("string.special", 0xA3E09F),
+    ];
+
+    /// The surfaces the diff draws code on, by the kit's rules (0.13.0
+    /// `diff/mod.rs`): a changed row is its status at 0.12 over the page,
+    /// a changed word that at 0.3 over the row, Find's matches warning at
+    /// 0.28 (current 0.7, ours), selection the palette's tint; Find and
+    /// selection replace the word's fill.
+    pub(crate) fn diff_surfaces(p: &Palette, wash: f64) -> Vec<(String, u32)> {
+        let added = blend(p.success, p.background, wash);
+        let removed = blend(p.danger, p.background, wash);
+        let base = [
+            ("neutral".to_owned(), p.background),
+            ("added row".to_owned(), added),
+            ("removed row".to_owned(), removed),
+            ("added word".to_owned(), blend(p.success, added, 0.3)),
+            ("removed word".to_owned(), blend(p.danger, removed, 0.3)),
+        ];
+        let mut out = base.to_vec();
+        // A text run's later fill replaces an earlier one (gpui
+        // `HighlightStyle::highlight`), so selection and Find replace the
+        // word's fill and lie on the row.
+        for (name, surface) in base.into_iter().take(3) {
+            out.push((format!("{name} + find"), blend(p.warning, surface, 0.28)));
+            out.push((
+                format!("{name} + current find"),
+                blend(p.warning, surface, 0.7),
+            ));
+            out.push((format!("{name} + selection"), p.selection.over(surface)));
+        }
+        out
+    }
+
+    /// The measurement behind hub 1165 B1, printed rather than asserted:
+    /// `cargo test --bin prmarmot diff_contrast_table -- --ignored
+    /// --nocapture` (WASH=, ACTIVE=, SWEEP=1 vary it).
+    #[test]
+    #[ignore = "a measurement: prints the diff contrast table"]
+    fn diff_contrast_table() {
+        let wash: f64 = std::env::var("WASH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0.12);
+        let active: f64 = std::env::var("ACTIVE")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0.7);
+        for (name, set) in BUILT_IN {
+            for (mode, p, syntax) in [
+                ("dark", set.dark, SYNTAX_DARK),
+                ("light", set.light, SYNTAX_LIGHT),
+            ] {
+                println!("== {name} {mode}");
+                let look = [
+                    p.background,
+                    p.foreground,
+                    p.muted_foreground,
+                    p.success,
+                    p.danger,
+                ];
+                let (comment, attribute) = code_inks(mode == "dark", look);
+                let inks: Vec<(&str, u32)> = syntax
+                    .iter()
+                    .map(|&(ink, colour)| match ink {
+                        "comment" => (ink, comment),
+                        "attribute" => (ink, attribute.unwrap_or(colour)),
+                        _ => (ink, colour),
+                    })
+                    .chain([("foreground", p.foreground)])
+                    .collect();
+                let mut surfaces = diff_surfaces(p, wash);
+                for row in ["neutral", "added row", "removed row"] {
+                    let s = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                    let base = if row == "neutral" { p.background } else { s };
+                    surfaces.retain(|(n, _)| *n != format!("{row} + current find"));
+                    surfaces.push((
+                        format!("{row} + current find"),
+                        blend(p.warning, base, active),
+                    ));
+                }
+                for (surface_name, surface) in &surfaces {
+                    let (mut worst, mut worst_ink, mut fails) = (99.0, "", 0);
+                    for (ink, colour) in &inks {
+                        let r = ratio(*colour, *surface);
+                        if r < worst {
+                            worst = r;
+                            worst_ink = ink;
+                        }
+                        if r < 4.5 && ratio(*colour, p.background) >= 4.5 {
+                            fails += 1;
+                        }
+                    }
+                    println!("  {surface_name:28} worst {worst:5.2}:1 {worst_ink:32} newly failing {fails}/{}", inks.len());
+                }
+                if std::env::var("SWEEP").is_ok() {
+                    for s in [
+                        "added word",
+                        "removed word",
+                        "added row + selection",
+                        "neutral + selection",
+                    ] {
+                        let surface = surfaces.iter().find(|(n, _)| n == s).unwrap().1;
+                        println!(
+                            "  foreground on {s}: {:5.2}:1",
+                            ratio(p.foreground, surface)
+                        );
+                    }
+                    for alpha in [0.08, 0.12, 0.16, 0.2] {
+                        let fails: usize = ["neutral", "added row", "removed row"]
+                            .iter()
+                            .map(|row| {
+                                let base = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                                let fill = blend(p.warning, base, alpha);
+                                inks.iter()
+                                    .filter(|(_, c)| {
+                                        ratio(*c, fill) < 4.5 && ratio(*c, p.background) >= 4.5
+                                    })
+                                    .count()
+                            })
+                            .sum();
+                        println!("  find match at {alpha}: newly failing {fails}");
+                    }
+                    let inks = find_inks(
+                        c(p.background),
+                        c(p.foreground),
+                        c(p.success),
+                        c(p.danger),
+                        c(p.warning),
+                    );
+                    println!(
+                        "  chosen: match {:.2} in {}, current {:.2} in {}",
+                        inks.match_fill.a,
+                        if hex(inks.match_ink) == p.foreground {
+                            "text"
+                        } else {
+                            "page"
+                        },
+                        inks.current_fill.a,
+                        if hex(inks.current_ink) == p.foreground {
+                            "text"
+                        } else {
+                            "page"
+                        }
+                    );
+                    let fill = blend(p.warning, p.background, active);
+                    println!(
+                        "  current find fill: foreground {:5.2}:1, background ink {:5.2}:1",
+                        ratio(p.foreground, fill),
+                        ratio(p.background, fill)
+                    );
+                    for row in ["added row", "removed row"] {
+                        let base = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                        let fill = blend(p.warning, base, active);
+                        println!(
+                            "  current find on {row}: foreground {:5.2}:1, background ink {:5.2}:1",
+                            ratio(p.foreground, fill),
+                            ratio(p.background, fill)
+                        );
+                    }
+                }
+                for (row, sign, base) in [
+                    ("added", p.success, blend(p.success, p.background, wash)),
+                    ("removed", p.danger, blend(p.danger, p.background, wash)),
+                ] {
+                    println!(
+                        "  sign on {row} row {:5.2}:1 (3:1 floor for a non-text cue)",
+                        ratio(sign, base)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hub 1165 B1: a Find match keeps its text at 4.5:1 on a plain, added
+    /// or removed row in every built-in look, and the current match is
+    /// drawn stronger than the rest.
+    #[test]
+    fn find_matches_keep_their_text_readable_on_every_row() {
+        let mut failures = Vec::new();
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                let inks = find_inks(
+                    c(p.background),
+                    c(p.foreground),
+                    c(p.success),
+                    c(p.danger),
+                    c(p.warning),
+                );
+                assert!(inks.current_fill.a > inks.match_fill.a, "{name} {mode}");
+                let rows = [
+                    ("plain", p.background),
+                    ("added", blend(p.success, p.background, DIFF_ROW_WASH)),
+                    ("removed", blend(p.danger, p.background, DIFF_ROW_WASH)),
+                ];
+                for (which, fill, ink) in [
+                    ("match", inks.match_fill, inks.match_ink),
+                    ("current", inks.current_fill, inks.current_ink),
+                ] {
+                    for (row, surface) in rows {
+                        let drawn = blend(hex(fill), surface, f64::from(fill.a));
+                        let r = ratio(hex(ink), drawn);
+                        if r < 4.5 {
+                            failures.push(format!("{name} {mode} {which} on {row}: {r:.2}:1"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn the_way_out_border_reaches_three_to_one_on_the_toolbar() {
+        let hex = |c: Hsla| {
+            let rgb = c.to_rgb();
+            let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+            (byte(rgb.r) << 16) | (byte(rgb.g) << 8) | byte(rgb.b)
+        };
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                // The colours the app draws, and the reader's toolbar is its
+                // background (it paints none of its own).
+                let mut t = gpui_component::theme::ThemeColor::default();
+                paint(&mut t, p);
+                let r = ratio(hex(way_out_border(&t)), hex(t.background));
+                assert!(r >= 3.0, "{name} {mode}: {r:.2}:1");
             }
         }
     }

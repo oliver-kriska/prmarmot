@@ -15,7 +15,7 @@ use gpui::{
 };
 use gpui_component::theme::{ThemeConfig, ThemeSet};
 use gpui_component::ActiveTheme;
-use prmarmot_local::config::{Colors, FileConfig, Skin};
+use prmarmot_local::config::{Colors, FileConfig, ReaderColors, Skin};
 use prmarmot_local::themes::{ThemeListing, UserTheme};
 
 /// The look the window draws with. A gpui global, read by every view.
@@ -23,6 +23,10 @@ use prmarmot_local::themes::{ThemeListing, UserTheme};
 pub struct Look {
     pub colors: Colors,
     pub skin: Skin,
+    /// The diff reader's code colours (`reader_colors`, hub 1219 B).
+    pub code: prmarmot_local::config::ReaderColors,
+    /// The diff colour files (`themes/diffs`), read with [`Self::with_code`].
+    pub diff_schemes: Rc<prmarmot_local::diff_schemes::SchemeListing>,
     /// The theme files in the themes folder, read when the look was loaded.
     pub listing: ThemeListing,
     /// The parsed theme configs, one per listed theme, in listing order.
@@ -42,6 +46,36 @@ impl Look {
             prmarmot_local::config::colors(file),
             prmarmot_local::config::skin(file),
         )
+        .with_code(prmarmot_local::config::reader_colors(file))
+    }
+
+    /// The same look with the reader's code colours, the diff colours
+    /// folder read again. A user scheme that is not there is app colours
+    /// (the config warning says so).
+    pub fn with_code(mut self, code: prmarmot_local::config::ReaderColors) -> Self {
+        let mut schemes = prmarmot_local::diff_schemes::list_schemes();
+        // Local refuses the built-in schemes' names; the app's own choice
+        // is passed down (review 0c5ed7a nit).
+        schemes.reserve(&[crate::settings::APP_COLOURS]);
+        self.code = match code {
+            ReaderColors::User(stem) if schemes.find(&stem).is_none() => ReaderColors::App,
+            code => code,
+        };
+        self.diff_schemes = Rc::new(schemes);
+        self
+    }
+
+    /// The diff scheme the reader draws in this appearance, `None` for app
+    /// colours. A one-sided user scheme uses its parent on the other side.
+    pub fn diff_scheme(&self, dark: bool) -> Option<prmarmot_local::diff_schemes::Resolved> {
+        use prmarmot_local::diff_schemes::resolve_built_in;
+        match &self.code {
+            ReaderColors::App => None,
+            ReaderColors::User(stem) => self.diff_schemes.find(stem).map(|s| s.resolve(dark)),
+            built_in => built_in
+                .built_in()
+                .map(|scheme| resolve_built_in(scheme, dark)),
+        }
     }
 
     /// [`Self::from_file`] for a choice already read.
@@ -50,6 +84,8 @@ impl Look {
         let mut look = Look {
             colors: Colors::Classic,
             skin,
+            code: Default::default(),
+            diff_schemes: Default::default(),
             listing,
             configs: Vec::new(),
             warning: None,

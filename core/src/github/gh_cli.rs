@@ -130,6 +130,41 @@ impl GithubTransport for GhCliTransport {
         variables: &[(&str, &str)],
         ids: &[String],
     ) -> Result<Value, GhError> {
+        let mut cmd = self.graphql_command(query, variables, ids);
+        let out = output_with_timeout(&mut cmd, GRAPHQL_TIMEOUT)?;
+        graphql_outcome(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+    }
+
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        variables: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<Value>, GhError> {
+        let mut cmd = self.graphql_command(query, variables, &[]);
+        let cap = max_bytes.min(MAX_GH_OUTPUT_BYTES);
+        // One byte past the ceiling tells "exactly at" from "over" without
+        // keeping more than that.
+        let out = match crate::process::run_bounded(&mut cmd, GRAPHQL_TIMEOUT, cap + 1, true) {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                return Err(GhError::Timeout(format!(
+                    "gh timed out after {}s — killed",
+                    GRAPHQL_TIMEOUT.as_secs()
+                )));
+            }
+            Err(error) => return Err(classify_spawn_error(&error)),
+        };
+        bounded_graphql_outcome(out.status.success(), &out.stdout, &out.stderr, cap)
+    }
+}
+
+impl GhCliTransport {
+    fn graphql_command(&self, query: &str, variables: &[(&str, &str)], ids: &[String]) -> Command {
         let mut cmd = match &self.host {
             Some(host) => gh_for(&self.gh_path, host),
             None => Command::new(&self.gh_path),
@@ -142,13 +177,27 @@ impl GithubTransport for GhCliTransport {
         for id in ids {
             cmd.arg("-F").arg(format!("tracked[]={id}"));
         }
-        let out = output_with_timeout(&mut cmd, GRAPHQL_TIMEOUT)?;
-        graphql_outcome(
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        )
+        cmd
     }
+}
+
+/// [`graphql_outcome`] for a read kept under `cap` bytes: an answer longer
+/// than that is `Ok(None)` before any of it is parsed.
+fn bounded_graphql_outcome(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    cap: usize,
+) -> Result<Option<Value>, GhError> {
+    if stdout.len() > cap {
+        return Ok(None);
+    }
+    graphql_outcome(
+        success,
+        &String::from_utf8_lossy(stdout),
+        &String::from_utf8_lossy(stderr),
+    )
+    .map(Some)
 }
 
 /// What one `gh api graphql` run answered. gh prints the response body to
@@ -184,6 +233,41 @@ fn classify_spawn_error(e: &io::Error) -> GhError {
     } else {
         GhError::Network(e.to_string())
     }
+}
+
+/// GET `path` through `gh api` asking for `accept`, for the diff reader:
+/// a diff as text, or a JSON page read as text. At most `max_bytes` of the
+/// body is kept; one byte more and the answer is [`TextBody::TooLarge`].
+pub fn api_text(
+    host: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    max_bytes: usize,
+) -> Result<super::TextBody, GhError> {
+    let gh_path = resolve_gh_path();
+    let mut cmd = gh_for(&gh_path, host);
+    cmd.args(["api", "--method", "GET", "-H"])
+        .arg(format!("Accept: {accept}"))
+        .arg(path);
+    for (key, value) in query {
+        cmd.arg("-f").arg(format!("{key}={value}"));
+    }
+    let cap = max_bytes.min(MAX_GH_OUTPUT_BYTES);
+    let out = match crate::process::run_bounded(&mut cmd, GRAPHQL_TIMEOUT, cap + 1, true) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return Err(GhError::Timeout(format!(
+                "gh timed out after {}s — killed",
+                GRAPHQL_TIMEOUT.as_secs()
+            )));
+        }
+        Err(error) => return Err(classify_spawn_error(&error)),
+    };
+    if !out.status.success() {
+        return Err(classify_failure(&String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(super::TextBody::decode(out.stdout, cap))
 }
 
 fn classify_failure(stderr: &str) -> GhError {
@@ -341,6 +425,26 @@ fn run_gh_line(cmd: &mut Command) -> Result<String, GhError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_bounded_answer_past_its_ceiling_is_refused_before_parsing() {
+        let body = br#"{"data":{"x":1}}"#;
+        let fits = bounded_graphql_outcome(true, body, b"", body.len()).unwrap();
+        assert_eq!(fits, Some(json!({"data": {"x": 1}})));
+        assert_eq!(
+            bounded_graphql_outcome(true, body, b"", body.len() - 1).unwrap(),
+            None
+        );
+        // Over the ceiling is refused even when what was kept is not JSON.
+        assert_eq!(
+            bounded_graphql_outcome(true, b"{\"da", b"", 3).unwrap(),
+            None
+        );
+        assert!(matches!(
+            bounded_graphql_outcome(false, b"", b"HTTP 401: Bad credentials (HTTP 401)", 64),
+            Err(GhError::NotAuthenticated)
+        ));
+    }
 
     #[test]
     fn an_http_failure_body_is_classified_from_stderr_not_returned_as_an_answer() {

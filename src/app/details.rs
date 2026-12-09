@@ -284,6 +284,54 @@ impl RootView {
                             None => title,
                         }
                     }))
+                    // Read changes: the reader for this one row (spec R1).
+                    .when(
+                        super::reader_target(
+                            selected,
+                            self.state.read(cx).transport.reads_changes(),
+                            None,
+                        )
+                        .is_some(),
+                        |bar| {
+                            bar.child(
+                                crate::skin::quiet(Button::new("read-detail"), cx)
+                                    .small()
+                                    // A saved place reopens where you were (R37).
+                                    .label(
+                                        if selected.is_some_and(|row| {
+                                            self.state.read(cx).place(&row.id).is_some()
+                                        }) {
+                                            crate::reader::places::CONTINUE_READING
+                                        } else {
+                                            "Read changes"
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_reader(window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                    // Read threads: the same reader at its first thread, on
+                    // unresolved-thread evidence only (spec R2).
+                    .when(
+                        super::threads_target(
+                            selected,
+                            self.state.read(cx).transport.reads_changes(),
+                            None,
+                        )
+                        .is_some(),
+                        |bar| {
+                            bar.child(
+                                crate::skin::quiet(Button::new("read-threads-detail"), cx)
+                                    .small()
+                                    .label("Read threads")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_threads(window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when_some(selected, |bar, row| {
                         // The menu reads the row when it opens, so a frame
                         // copies nothing for it.

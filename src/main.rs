@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod attention_state;
+mod code_colors;
 mod config;
 mod design;
 mod notification_help;
@@ -11,7 +12,10 @@ mod open;
 #[cfg(feature = "perf")]
 mod perf;
 mod platform;
+mod reader;
 mod settings;
+#[cfg(all(test, feature = "shots"))]
+mod shots;
 mod skin;
 mod state;
 mod table;
@@ -40,9 +44,10 @@ const APPLICATION_NAME: &str = "prmarmot";
 
 gpui::actions!(prmarmot, [Quit]);
 
-fn install_app_menu(cx: &mut App, noun: RequestNoun) {
-    let macos = cfg!(target_os = "macos");
-    cx.bind_keys([
+/// The app's own key bindings (the board's, the window's), apart from the
+/// menu so a test can read them.
+fn app_key_bindings(macos: bool) -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new(if macos { "cmd-q" } else { "ctrl-q" }, Quit, None),
         // Same as `/`. Global, and bound after gpui-component's own
         // find-in-input key, so it also wins inside the search field. Inputs
@@ -79,7 +84,19 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
             app::RefreshBoard,
             None,
         ),
-    ]);
+        // The board's second key for Read changes (`d` stays), only with a
+        // row focused; plain Enter still opens the row in the browser.
+        KeyBinding::new(
+            if macos { "cmd-enter" } else { "ctrl-enter" },
+            app::ReadChangesKey,
+            Some(app::READ_CHANGES_KEY_CONTEXT),
+        ),
+    ]
+}
+
+fn install_app_menu(cx: &mut App, noun: RequestNoun) {
+    let macos = cfg!(target_os = "macos");
+    cx.bind_keys(app_key_bindings(macos));
     if macos {
         cx.bind_keys([KeyBinding::new("cmd-m", app::MinimizeWindow, None)]);
     }
@@ -112,6 +129,9 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         Mode::Authored,
         true,
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
+        None,
+        &[],
+        false,
     );
 }
 
@@ -119,7 +139,18 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
-pub(crate) fn set_app_menus(cx: &mut App, mode: Mode, all_repos: bool, first_view: &'static str) {
+pub(crate) fn set_app_menus(
+    cx: &mut App,
+    mode: Mode,
+    all_repos: bool,
+    first_view: &'static str,
+    // While a reader is open: whether it lists resolved threads, and how
+    // its comments are drawn.
+    reading: Option<(bool, reader::Comments)>,
+    recent: &[String],
+    // Whether this provider has a reader at all.
+    reads_changes: bool,
+) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus(vec![
         Menu {
@@ -161,7 +192,32 @@ pub(crate) fn set_app_menus(cx: &mut App, mode: Mode, all_repos: bool, first_vie
                     .checked(mode == Mode::AllOpen)
                     .disabled(all_repos),
                 MenuItem::separator(),
-                MenuItem::action("Refresh", app::RefreshBoard),
+                MenuItem::action(
+                    app::RootView::refresh_menu_label(reading.is_some()),
+                    app::RefreshBoard,
+                ),
+                MenuItem::separator(),
+                MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
+                    .checked(reading.is_some_and(|r| r.0))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Expand All Comments", app::ExpandAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Expanded))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Collapse All Comments", app::CollapseAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Collapsed))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Hide All Comments", app::HideAllComments)
+                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Hidden))
+                    .disabled(reading.is_none()),
+                MenuItem::action("Read Changes", app::ReadChanges)
+                    .disabled(reading.is_some() || !reads_changes),
+                MenuItem::action("Continue reading", app::ContinueReading)
+                    .disabled(recent.is_empty()),
+                MenuItem::submenu(Menu {
+                    name: "Recent reads".into(),
+                    items: recent_reads_items(recent),
+                    disabled: recent.is_empty(),
+                }),
             ],
             disabled: false,
         },
@@ -271,53 +327,11 @@ fn main() {
         );
         std::process::exit(1);
     }
-    // --review/--all-open > persisted `view` in config > authored.
-    let mode = mode_arg.unwrap_or(match file.view.as_deref() {
-        Some("review") => Mode::Review,
-        Some("all") => Mode::AllOpen,
-        _ => Mode::Authored,
-    });
-
-    let env = prmarmot_local::config::EnvOverrides::current();
-    let scope = config::resolve_scope(scope_arg, env.repo, env.scope.as_deref(), &file);
-    let config = board_config(&file);
     for warning in auth_warnings {
         eprintln!("prmarmot: {warning}");
     }
-
-    // Repo-picker entries: config list with the active repo always present.
-    let mut repos = file.repos.clone();
-    let pinned_repos = config::normalized_pins(&file.pinned_repos);
-    for pin in &pinned_repos {
-        if !repos.contains(pin) {
-            repos.push(pin.clone());
-        }
-    }
-    if let BoardScope::Repository(repo) = &scope {
-        if !repos.contains(repo) {
-            repos.insert(0, repo.clone());
-        }
-    }
-    let update_paths = config::update_paths();
-    let look_colors = prmarmot_local::config::colors(&file);
-    let look_skin = prmarmot_local::config::skin(&file);
-    let launch = app::Launch {
-        theme: crate::theme::ThemePref::resolve(file.theme.as_deref()),
-        refresh: crate::state::refresh_interval(file.refresh_secs),
-        repos,
-        pinned_repos,
-        automatic_update_checks: file.automatic_update_checks,
-        update_failure: consume_update_failure(&update_paths),
-        config_warnings,
-        update_paths,
-        section_order: prmarmot_local::config::section_order(&file),
-        collapsed: app::collapsed_from(&file),
-        sorts: app::sorts_from(&file),
-        details_position: prmarmot_local::config::details_position(&file),
-    };
-    let attention_preferences = AttentionPreferences::from_file(&file);
+    let boot = Boot::read(&file, config_warnings, auth, scope_arg, mode_arg);
     let window_pref = file.window;
-    let onboarding_auth = auth.clone();
 
     gpui_platform::application()
         .with_assets(assets::Assets)
@@ -325,7 +339,7 @@ fn main() {
             gpui_component::init(cx);
             // The look (colours and skin) is read before the first window
             // applies its theme.
-            cx.set_global(crate::skin::Look::load(look_colors, look_skin));
+            cx.set_global(boot.look());
             cx.activate(true);
             install_app_menu(cx, noun);
 
@@ -337,7 +351,7 @@ fn main() {
                 None => size(px(1440.), px(860.)),
             };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(win_size, cx)),
+                window_bounds: Some(WindowBounds::centered(None, win_size, cx)),
                 // Transparent native chrome: the app's own header row IS the
                 // titlebar (traffic lights overlay it), like Zed/modern Mac apps.
                 titlebar: Some(gpui_component::TitleBar::title_bar_options()),
@@ -347,29 +361,147 @@ fn main() {
                 ..Default::default()
             };
 
-            cx.open_window(options, |window, cx| {
-                let state = cx.new(|_| {
-                    AppState::new(
-                        scope,
-                        mode,
-                        config,
-                        // Replaced by the connector's transport as soon as the
-                        // first setup check resolves; until then `gh`, for the
-                        // configured host.
-                        Arc::new(GithubProvider::for_cli(&auth.host)),
-                        Arc::new(ConfiguredConnector::new(auth)),
-                        attention_preferences,
-                    )
-                });
-                let view = cx.new(|cx| RootView::new(state, launch, onboarding_auth, window, cx));
-                // The app owns the material tint; the component root must not
-                // paint another opaque layer over macOS's native backdrop.
-                cx.new(|cx| {
-                    gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black())
-                })
+            // Opening is asynchronous: the task is kept until the window
+            // exists, and a window that cannot open still ends the app.
+            let opening = cx.open_window(options, move |window, cx| boot.root(window, cx));
+            cx.spawn(async move |_| {
+                opening.await.expect("failed to open window");
             })
-            .expect("failed to open window");
+            .detach();
         });
+}
+
+/// What the board window is built from: the config file, read once.
+/// `main` opens it in a window; the windowless screenshots (`shots`) open
+/// the same board through the same two calls.
+struct Boot {
+    scope: BoardScope,
+    mode: Mode,
+    config: BoardConfig,
+    auth: prmarmot_local::config::AuthSettings,
+    launch: app::Launch,
+    attention: AttentionPreferences,
+    look: (
+        prmarmot_local::config::Colors,
+        prmarmot_local::config::Skin,
+        prmarmot_local::config::ReaderColors,
+    ),
+}
+
+impl Boot {
+    fn read(
+        file: &config::FileConfig,
+        config_warnings: config::ConfigWarnings,
+        auth: prmarmot_local::config::AuthSettings,
+        scope_arg: Option<BoardScope>,
+        mode_arg: Option<Mode>,
+    ) -> Self {
+        // --review/--all-open > persisted `view` in config > authored.
+        let mode = mode_arg.unwrap_or(match file.view.as_deref() {
+            Some("review") => Mode::Review,
+            Some("all") => Mode::AllOpen,
+            _ => Mode::Authored,
+        });
+
+        let env = prmarmot_local::config::EnvOverrides::current();
+        let scope = config::resolve_scope(scope_arg, env.repo, env.scope.as_deref(), file);
+        let config = board_config(file);
+
+        // Repo-picker entries: config list with the active repo always present.
+        let mut repos = file.repos.clone();
+        let pinned_repos = config::normalized_pins(&file.pinned_repos);
+        for pin in &pinned_repos {
+            if !repos.contains(pin) {
+                repos.push(pin.clone());
+            }
+        }
+        if let BoardScope::Repository(repo) = &scope {
+            if !repos.contains(repo) {
+                repos.insert(0, repo.clone());
+            }
+        }
+        let update_paths = config::update_paths();
+        let look_colors = prmarmot_local::config::colors(file);
+        let look_skin = prmarmot_local::config::skin(file);
+        let look_code = prmarmot_local::config::reader_colors(file);
+        let launch = app::Launch {
+            theme: crate::theme::ThemePref::resolve(file.theme.as_deref()),
+            refresh: crate::state::refresh_interval(file.refresh_secs),
+            repos,
+            pinned_repos,
+            automatic_update_checks: file.automatic_update_checks,
+            update_failure: consume_update_failure(&update_paths),
+            config_warnings,
+            update_paths,
+            section_order: prmarmot_local::config::section_order(file),
+            collapsed: app::collapsed_from(file),
+            sorts: app::sorts_from(file),
+            details_position: prmarmot_local::config::details_position(file),
+            reader_split: prmarmot_local::config::reader_split(file),
+            reader_syntax: prmarmot_local::config::reader_syntax(file),
+            reader_resolved: prmarmot_local::config::reader_resolved(file),
+            reader_comments: prmarmot_local::config::reader_comments(file),
+        };
+        let attention_preferences = AttentionPreferences::from_file(file);
+
+        Boot {
+            scope,
+            mode,
+            config,
+            auth,
+            launch,
+            attention: attention_preferences,
+            look: (look_colors, look_skin, look_code),
+        }
+    }
+
+    /// The look global, set before the first window applies its theme.
+    fn look(&self) -> crate::skin::Look {
+        let (colors, skin, code) = &self.look;
+        crate::skin::Look::load(colors.clone(), *skin).with_code(code.clone())
+    }
+
+    /// The board's root view, for a window being opened.
+    fn root(self, window: &mut gpui::Window, cx: &mut App) -> gpui::Entity<gpui_component::Root> {
+        self.open(window, cx).0
+    }
+
+    /// The root view and the board state it draws.
+    fn open(
+        self,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> (gpui::Entity<gpui_component::Root>, gpui::Entity<AppState>) {
+        let Boot {
+            scope,
+            mode,
+            config,
+            auth,
+            launch,
+            attention,
+            ..
+        } = self;
+        let onboarding_auth = auth.clone();
+        let state = cx.new(|_| {
+            AppState::new(
+                scope,
+                mode,
+                config,
+                // Replaced by the connector's transport as soon as the
+                // first setup check resolves; until then `gh`, for the
+                // configured host.
+                Arc::new(GithubProvider::for_cli(&auth.host)),
+                Arc::new(ConfiguredConnector::new(auth)),
+                attention,
+            )
+        });
+        let view = cx.new(|cx| RootView::new(state.clone(), launch, onboarding_auth, window, cx));
+        // The app owns the material tint; the component root must not
+        // paint another opaque layer over macOS's native backdrop.
+        let root =
+            cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black()));
+        (root, state)
+    }
 }
 
 /// What an update helper reported. The app no longer starts one (a Homebrew
@@ -393,9 +525,67 @@ fn consume_update_failure(paths: &config::UpdatePaths) -> Option<String> {
         .map(|receipt| receipt.message)
 }
 
+/// View → Recent reads: every saved place, then Forget this place and Clear
+/// reading history for this account (R36, R45).
+fn recent_reads_items(recent: &[String]) -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = recent
+        .iter()
+        .enumerate()
+        .map(|(index, label)| MenuItem::action(label.clone(), app::OpenRecentRead { index }))
+        .collect();
+    items.push(MenuItem::separator());
+    items.push(MenuItem::submenu(Menu {
+        name: "Forget this place".into(),
+        items: recent
+            .iter()
+            .enumerate()
+            .map(|(index, label)| MenuItem::action(label.clone(), app::ForgetRecentRead { index }))
+            .collect(),
+        disabled: recent.is_empty(),
+    }));
+    items.push(MenuItem::action(
+        "Clear reading history for this account\u{2026}",
+        app::ClearReadingHistory,
+    ));
+    items
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn recent_reads_in_the_menu_bar_open_forget_and_clear_by_position() {
+        let recent = vec![
+            "tools/demo #42 \u{b7} src/a.rs".to_owned(),
+            "tools/demo #41".to_owned(),
+        ];
+        let items = recent_reads_items(&recent);
+        let is = |item: &MenuItem, label: &str, expected: &dyn gpui::Action| match item {
+            MenuItem::Action { name, action, .. } => {
+                name.as_ref() == label && action.partial_eq(expected)
+            }
+            _ => false,
+        };
+        assert_eq!(items.len(), 5);
+        assert!(is(&items[0], &recent[0], &app::OpenRecentRead { index: 0 }));
+        assert!(is(&items[1], &recent[1], &app::OpenRecentRead { index: 1 }));
+        assert!(matches!(items[2], MenuItem::Separator));
+        let MenuItem::Submenu(forget) = &items[3] else {
+            panic!("no Forget submenu");
+        };
+        assert_eq!(forget.name.as_ref(), "Forget this place");
+        assert!(is(
+            &forget.items[1],
+            &recent[1],
+            &app::ForgetRecentRead { index: 1 }
+        ));
+        assert!(is(
+            &items[4],
+            "Clear reading history for this account\u{2026}",
+            &app::ClearReadingHistory
+        ));
+    }
 
     #[test]
     fn cli_scope_is_explicit_and_last_flag_wins() {
@@ -445,5 +635,39 @@ mod cli_tests {
         );
         assert!(!paths.upgrade_receipt.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// S2 (review 11fc2f9): macOS gives a menu item the key of any binding
+    /// for its action, and fires the item wherever focus is. So View > Read
+    /// Changes has no binding, and Mod-Enter is its own action, bound in the
+    /// board's table only.
+    #[test]
+    fn mod_enter_is_its_own_action_bound_in_the_table_and_the_menu_has_none() {
+        for macos in [true, false] {
+            let bindings = app_key_bindings(macos);
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|b| b.action().partial_eq(&app::ReadChanges)),
+                "View > Read Changes would show and fire this key from anywhere"
+            );
+            let keys: Vec<_> = bindings
+                .iter()
+                .filter(|b| b.action().partial_eq(&app::ReadChangesKey))
+                .collect();
+            assert_eq!(keys.len(), 1);
+            let key = &keys[0];
+            let stroke = &key.keystrokes()[0];
+            assert_eq!(stroke.key(), "enter");
+            assert_eq!(stroke.modifiers().platform, macos);
+            assert_eq!(stroke.modifiers().control, !macos);
+            let context = key.predicate().map(|p| p.to_string()).unwrap_or_default();
+            assert_eq!(context, app::READ_CHANGES_KEY_CONTEXT);
+        }
     }
 }

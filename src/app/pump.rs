@@ -21,8 +21,14 @@ impl RootView {
             let _ = view.update_in(cx, |this, window, cx| {
                 let selected = this.selected_row_id(cx);
                 this.state.update(cx, |state, cx| {
-                    state.set_focused_selection(selected, window.is_window_active());
+                    // A board hidden behind a reader has no focused PR (spec R52).
+                    let board_visible = this.reader.is_none();
+                    state.set_focused_selection(
+                        selected,
+                        board_visible && window.is_window_active(),
+                    );
                     state.wake_timed_snoozes(cx);
+                    state.expire_places(cx);
                 });
                 let state = this.state.read(cx);
                 let sync_label = state.last_synced.map(|t| {

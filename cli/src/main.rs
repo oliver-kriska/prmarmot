@@ -118,9 +118,9 @@ fn run_skill_install(
                     }
                 };
                 if readers.is_empty() {
-                    print(&line);
+                    write_line(&line);
                 } else {
-                    print(&format!("{line} (for {readers})"));
+                    write_line(&format!("{line} (for {readers})"));
                 }
             }
             Err(message) => {
@@ -138,10 +138,14 @@ fn run_skill_install(
 
 /// Write to stdout; a reader that went away (`| head`) is not an error.
 fn print(text: &str) -> ExitCode {
+    write_line(text);
+    ExitCode::SUCCESS
+}
+
+fn write_line(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let text = text.strip_suffix('\n').unwrap_or(text);
     let _ = writeln!(stdout, "{text}").and_then(|_| stdout.flush());
-    ExitCode::SUCCESS
 }
 
 fn exit_code_for(error: &GhError) -> u8 {

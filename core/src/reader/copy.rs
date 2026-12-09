@@ -1,0 +1,663 @@
+//! Reader sentences both front ends would share (spec §5, owner C). Each is
+//! data the front end places; none names a product or provider.
+
+pub const LOADING: &str = "Loading changes…";
+pub const COULD_NOT_LOAD: &str = "Couldn’t load changes.";
+pub const TIMED_OUT: &str = "The request timed out. Try again in a moment.";
+pub const NO_ACCESS: &str = "This sign-in can’t read changes for this repository.";
+pub const NO_FILE_CHANGES: &str = "No file changes in this comparison.";
+pub const TOO_LARGE_ALL: &str = "These changes are too large to load here.";
+pub const TOO_LARGE_REST: &str = "The remaining changes are too large to load here.";
+pub const NEXT_PAGE_FAILED: &str =
+    "Couldn’t load the next files. The files already loaded are still here.";
+pub const PARTIAL_PATCH: &str = "Only part of this file’s changes is available.";
+pub const UNSUPPORTED_PATCH: &str = "This file’s changes can’t be displayed here.";
+pub const CHANGED_WHILE_LOADING: &str = "The comparison changed while loading.";
+/// Not in the spec (§5): files paged by number whose head couldn’t be re-read.
+pub const UNVERIFIED_REVISION: &str = "Couldn’t confirm these files are from one revision.";
+pub const FIRST_CHANGE: &str = "First change";
+pub const LAST_CHANGE: &str = "Last change";
+pub const NO_MATCHES: &str = "No matches in loaded changes.";
+/// Not in the spec (§5): a query past `MAX_FIND_QUERY_BYTES`.
+pub const QUERY_TOO_LONG: &str = "This search is too long.";
+
+/// "Match 3 of 41"
+pub fn match_of(at: usize, count: usize) -> String {
+    format!("Match {at} of {count}")
+}
+
+/// "41 matches", before the first step chooses one.
+pub fn match_count(count: usize) -> String {
+    if count == 1 {
+        "1 match".into()
+    } else {
+        format!("{count} matches")
+    }
+}
+
+/// "First 1000 matches in loaded changes shown" — the search stopped at its
+/// cap; like every Find result it names its scope (R19).
+pub fn first_matches_shown(count: usize) -> String {
+    format!("First {count} matches in loaded changes shown")
+}
+
+/// "This pull request changed. You’re reading 1a2b3c4."
+pub fn changed_reading(noun: &str, rev: &str) -> String {
+    format!("This {noun} changed. You\u{2019}re reading {rev}.")
+}
+
+/// Resume (spec §5, R38-R42).
+pub fn resumed_at_line(path: &str, line: u32) -> String {
+    format!("Resumed at {path}:{line}.")
+}
+
+pub fn resumed_at_file(path: &str) -> String {
+    format!("Resumed at {path}.")
+}
+
+pub const NEW_SINCE_VISIT: &str = "New since last thread visit";
+pub const NEW_REPLY_SINCE_VISIT: &str = "New reply since last thread visit";
+
+pub const RESUMED_AT_THREAD: &str = "Resumed at your thread.";
+
+pub fn changed_since_you_stopped(noun: &str) -> String {
+    format!("This {noun} changed since you stopped.")
+}
+
+pub fn now_targets(noun: &str, branch: &str) -> String {
+    format!("This {noun} now targets {branch}.")
+}
+
+pub fn resume_nearby(path: &str) -> String {
+    format!("Your line is no longer in the diff. Showing a nearby change in {path}.")
+}
+
+pub const RESUME_FILE_CHANGED: &str = "This file changed. Showing the start of its diff.";
+pub const RESUME_FILE_GONE: &str = "Your previous file is no longer in this diff.";
+
+pub fn load_to_return_to(line: u32) -> String {
+    format!("Load this file to return to line {line}.")
+}
+
+pub const RESUME_FILE_NOT_YET: &str = "Your file isn\u{2019}t in the changes loaded so far.";
+pub const THREAD_NOT_YET: &str = "Your saved thread isn\u{2019}t in the threads loaded so far.";
+pub const THREAD_GONE: &str = "Your saved thread is no longer available here.";
+
+/// "12 files loaded so far." / "1 file loaded so far."
+pub fn files_loaded(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{count} {noun} loaded so far.")
+}
+
+/// "Only the first 3000 files are available here." `limit` is the count
+/// that actually stopped the list.
+pub fn source_cap(limit: usize) -> String {
+    format!("Only the first {limit} files are available here.")
+}
+
+/// "Loading files in batches. 200 of 571 files loaded."
+pub fn batches_loaded(loaded: usize, total: usize) -> String {
+    format!("Loading files in batches. {loaded} of {total} files loaded.")
+}
+
+/// "This pull request couldn’t be found with this sign-in." `noun` is the
+/// provider's word for the request.
+pub fn not_found(noun: &str) -> String {
+    format!("This {noun} couldn’t be found with this sign-in.")
+}
+
+/// The sentence for a failed open, from the transport's error.
+pub fn failure(error: &crate::github::diff::ReaderError, noun: &str) -> String {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    match error {
+        ReaderError::TooLarge => TOO_LARGE_ALL.to_owned(),
+        ReaderError::Changed => CHANGED_WHILE_LOADING.to_owned(),
+        ReaderError::Gh(GhError::Timeout(_)) => TIMED_OUT.to_owned(),
+        ReaderError::Gh(GhError::Http { status: 404, .. })
+        | ReaderError::Gh(GhError::PullRequestNotFound(_)) => not_found(noun),
+        ReaderError::Gh(GhError::Http { status: 403, .. }) => NO_ACCESS.to_owned(),
+        _ => COULD_NOT_LOAD.to_owned(),
+    }
+}
+
+/// Whether a failed open is about what this sign-in may read (spec §5 row
+/// C: denied or not found), so the page offers Check sign-in rather than
+/// Try again. Never read as "deleted".
+pub fn about_sign_in(error: &crate::github::diff::ReaderError) -> bool {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    matches!(
+        error,
+        ReaderError::Gh(
+            GhError::NotAuthenticated
+                | GhError::PullRequestNotFound(_)
+                | GhError::Http {
+                    status: 401 | 403 | 404,
+                    ..
+                }
+        )
+    )
+}
+
+/// Whether asking again could succeed (R34: retry only when actionable). A
+/// refusal for size would be refused again; the browser is the way on
+/// (§7, N10).
+pub fn retry_helps(error: &crate::github::diff::ReaderError) -> bool {
+    !matches!(error, crate::github::diff::ReaderError::TooLarge)
+}
+
+/// The Check sign-in action's label (spec §5).
+pub const CHECK_SIGN_IN: &str = "Check sign-in";
+
+// Review threads (spec §5, T rows).
+pub const LOADING_THREADS: &str = "Loading review threads…";
+pub const LOADING_REPLIES: &str = "Loading replies…";
+pub const THREADS_FAILED: &str = "Couldn’t load review threads.";
+pub const REPLIES_FAILED: &str = "Couldn’t load replies.";
+pub const THREADS_DENIED: &str = "This sign-in can’t read review threads.";
+pub const NO_UNRESOLVED: &str = "No unresolved review threads.";
+pub const NO_THREADS: &str = "No review threads.";
+pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
+pub const MORE_THREADS: &str = "More threads are available.";
+/// GitHub answered the last page only in part: the list is not all of them.
+pub const PARTIAL_THREADS: &str = "Some review threads couldn\u{2019}t be loaded.";
+pub const MORE_REPLIES: &str = "More replies are available.";
+pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
+/// A suggested-change block's label, and its words when it removes lines
+/// (spec §5: an empty replacement needs words).
+pub const SUGGESTED_CHANGE: &str = "Suggested change";
+pub const REMOVE_THESE_LINES: &str = "Remove these lines";
+
+/// A thread card's accessible name: what it is, its state, whose turn,
+/// where, and who started it.
+pub fn thread_name(status: &str, turn: Option<&str>, location: &str, author: &str) -> String {
+    let mut parts = vec!["Review thread", status];
+    parts.extend(turn);
+    parts.push(location);
+    parts.push(author);
+    parts.join(". ")
+}
+
+/// A comment's accessible name.
+pub fn comment_name(author: &str, time: &str) -> String {
+    format!("Comment from {author}, {time}")
+}
+
+/// Said after a paragraph that holds links, so a listener knows where a
+/// click would go before making it.
+pub fn links_description(urls: &[&str]) -> String {
+    format!("Links open in the browser: {}", urls.join(", "))
+}
+
+/// An image in a comment is never fetched; its alt text stands in.
+pub fn image_not_loaded(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "Image not loaded".to_owned()
+    } else {
+        format!("Image not loaded: {alt}")
+    }
+}
+pub const EARLIER_VERSIONS: &str = "Earlier versions";
+pub const ON_EARLIER_VERSION: &str = "This thread is on an earlier version.";
+pub const UNRESOLVED: &str = "Unresolved";
+pub const RESOLVED: &str = "Resolved";
+pub const AUTHOR_UNAVAILABLE: &str = "Author unavailable";
+pub const TIME_UNAVAILABLE: &str = "Time unavailable";
+
+/// "Showing the first 100 threads. Open the review in your browser for the rest."
+pub fn first_threads_shown(count: usize) -> String {
+    format!("Showing the first {count} threads. Open the review in your browser for the rest.")
+}
+
+/// "Showing 40 comments. Open the thread in your browser for the rest."
+pub fn comments_shown(count: usize) -> String {
+    format!("Showing {count} comments. Open the thread in your browser for the rest.")
+}
+
+/// "src/retry.rs · New 86", "src/retry.rs · Old 12–14" or "src/retry.rs · File".
+pub fn thread_location(
+    path: &str,
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
+    format!("{path} \u{b7} {}", thread_place(side, start, end))
+}
+
+/// The place alone, for a Threads row under its file's heading: "New 86",
+/// "Old 12–14", "File".
+pub fn thread_place(
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Some(Side::Old) => "Old",
+        Some(Side::New) => "New",
+        None => return "File".to_owned(),
+    };
+    match (start, end) {
+        (Some(start), Some(end)) if start < end => format!("{side} {start}\u{2013}{end}"),
+        (_, Some(end)) => format!("{side} {end}"),
+        _ => "File".to_owned(),
+    }
+}
+
+/// Where an outdated thread was written (design 1169 #7f): "Earlier
+/// version · line 120 (new side)", "lines 12–14 (old side)"; unknown parts
+/// are left out.
+pub fn earlier_place(
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Some(Side::Old) => Some("old side"),
+        Some(Side::New) => Some("new side"),
+        None => None,
+    };
+    let line = match (start, end) {
+        (Some(start), Some(end)) if start < end => Some(format!("lines {start}\u{2013}{end}")),
+        (_, Some(end)) => Some(format!("line {end}")),
+        _ => None,
+    };
+    match (line, side) {
+        (Some(line), Some(side)) => format!("Earlier version \u{b7} {line} ({side})"),
+        (Some(line), None) => format!("Earlier version \u{b7} {line}"),
+        (None, _) => "Earlier version".to_owned(),
+    }
+}
+
+/// Above a thread's excerpt: GitHub's quoted lines, not the file now.
+pub const QUOTED_CONTEXT: &str = "Quoted context";
+
+/// The Threads state sentence for a refused review request: a denial
+/// offers Check sign-in, anything else Try again (spec §5).
+pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str, bool) {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    let denied = match error {
+        ReaderError::Gh(GhError::NotAuthenticated)
+        | ReaderError::Gh(GhError::Http {
+            status: 401 | 403, ..
+        }) => true,
+        ReaderError::Gh(GhError::GraphqlErrors(messages)) => messages.iter().any(|m| {
+            let m = m.to_lowercase();
+            m.contains("forbidden")
+                || m.contains("not accessible")
+                || m.contains("permission")
+                || m.contains("saml")
+        }),
+        _ => false,
+    };
+    if denied {
+        (THREADS_DENIED, true)
+    } else {
+        (THREADS_FAILED, false)
+    }
+}
+
+/// What a row with a saved reading place adds to its accessible title (R37).
+pub const ROW_MARKER_NAME: &str = "saved reading place";
+
+/// Details' action for a row with a saved place (R37).
+pub const CONTINUE_READING: &str = "Continue reading";
+
+/// Recent reads when the reading file can't be written (§6).
+pub const SESSION_ONLY: &str = "Places are kept until you quit: they could not be saved";
+
+/// The file header's Viewed checkbox (local marks, never sent anywhere).
+pub const VIEWED: &str = "Viewed";
+/// A file whose content may have changed since it was marked lost its mark.
+pub const VIEWED_CHANGED: &str = "Changed since viewed.";
+
+/// The reader's way out, as its tooltip names it with its key.
+pub const BACK_TOOLTIP: &str = "Back to board (Esc)";
+
+/// The footer, quietly, when the provider's own Viewed marks could not be
+/// read. `provider` is its display name, as the provider gives it.
+pub fn viewed_seed_refused(provider: &str) -> String {
+    format!("Viewed marks from {provider} unavailable")
+}
+
+/// Marking one more file than a pull request keeps.
+pub fn viewed_limit(max: usize) -> String {
+    format!("Viewed marks are kept for up to {max} files.")
+}
+
+/// Settings, under syntax colouring: the bound, from its own limits (N7).
+pub fn syntax_bound() -> String {
+    use super::admission::{MAX_SYNTAX_FILE_BYTES, MAX_SYNTAX_FILE_LINES};
+    let lines = MAX_SYNTAX_FILE_LINES.to_string();
+    let (head, tail) = lines.split_at(lines.len().saturating_sub(3));
+    let lines = if head.is_empty() {
+        tail.to_owned()
+    } else {
+        format!("{head},{tail}")
+    };
+    format!(
+        "Files over {lines} lines or {} KB of changes are drawn without colouring.",
+        MAX_SYNTAX_FILE_BYTES / 1024
+    )
+}
+
+/// The footer's progress: "3 of 93 viewed".
+pub fn viewed_count(viewed: usize, total: usize) -> String {
+    format!("{viewed} of {total} viewed")
+}
+
+/// The same while the file list is still coming: "2 viewed among 40 loaded".
+pub fn viewed_among(viewed: usize, loaded: usize) -> String {
+    format!("{viewed} viewed among {loaded} loaded")
+}
+
+/// More → Comments (this visit), View → the same: what the code now shows.
+pub const COMMENTS_EXPANDED: &str = "Comments expanded.";
+pub const COMMENTS_COLLAPSED: &str = "Comments collapsed to one line each.";
+pub const COMMENTS_HIDDEN: &str = "Comments hidden from the code. The Threads list still has them.";
+/// A card's own controls (design 1169 #4).
+pub const COLLAPSE_THREAD: &str = "Collapse thread";
+pub const EXPAND_THREAD: &str = "Expand thread";
+pub const HIDE_THREAD: &str = "Hide thread";
+/// A card's own control refused (review b8ef629 #7): this many threads
+/// already hold a state of their own, the most one visit keeps.
+pub fn card_states_full(held: usize) -> String {
+    format!(
+        "{held} threads already have their own setting. Choose Comments in More to reset them, then try again."
+    )
+}
+
+/// Hide all's control, kept in the footer while comments are hidden (hub
+/// 1219 A): the state, then the action that returns to the mode before.
+pub const COMMENTS_HIDDEN_STATE: &str = "Comments hidden";
+pub const SHOW: &str = "Show";
+pub const SHOW_COMMENTS: &str = "Show comments";
+
+/// The gutter marker where hidden threads are anchored (hub 1219 A): "Show
+/// hidden thread at new line 1284", "Show 2 hidden threads at old line 12".
+pub fn hidden_marker_name(count: usize, side: crate::reader::place::Side, line: u32) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Side::Old => "old",
+        Side::New => "new",
+    };
+    if count == 1 {
+        format!("Show hidden thread at {side} line {line}")
+    } else {
+        format!("Show {count} hidden threads at {side} line {line}")
+    }
+}
+
+/// The marker's accessible name: [`hidden_marker_name`] and its file,
+/// since a screen reader announces it without the file around it (as
+/// [`thread_menu_name`] does). The tooltip stays the short name.
+pub fn hidden_marker_accessible_name(
+    count: usize,
+    side: crate::reader::place::Side,
+    line: u32,
+    path: &str,
+) -> String {
+    format!("{}, {path}", hidden_marker_name(count, side, line))
+}
+
+/// A file header's action while threads of that file are hidden: "Show 1
+/// hidden thread", "Show 3 hidden threads".
+pub fn show_hidden_threads(count: usize) -> String {
+    if count == 1 {
+        "Show 1 hidden thread".to_owned()
+    } else {
+        format!("Show {count} hidden threads")
+    }
+}
+/// The card's menu: Hide thread and the comments' links (hub 1198 #6).
+pub const THREAD_MENU: &str = "Thread actions";
+
+/// The menu button's accessible name: its card's place too, since a
+/// screen reader announces the button without the card around it
+/// (hub 1209 #3). The tooltip stays [`THREAD_MENU`].
+pub fn thread_menu_name(location: &str) -> String {
+    format!("{THREAD_MENU}, {location}")
+}
+
+/// A card's open/close control: its replies, or its whole conversation.
+pub const SHOW_REPLIES: &str = "Show replies";
+pub const HIDE_REPLIES: &str = "Hide replies";
+pub const SHOW_CONVERSATION: &str = "Show conversation";
+pub const HIDE_CONVERSATION: &str = "Hide conversation";
+
+/// The replies toggle with how many there are: "Show replies (3)".
+pub fn show_replies(count: usize) -> String {
+    format!("{SHOW_REPLIES} ({count})")
+}
+/// A collapsed card's state, for its accessible name.
+pub const COLLAPSED: &str = "Collapsed";
+
+/// A collapsed card's reply count: "1 reply", "3 replies".
+pub fn reply_count(count: usize) -> String {
+    if count == 1 {
+        "1 reply".to_owned()
+    } else {
+        format!("{count} replies")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_colouring_bound_is_worded_from_its_limits() {
+        assert_eq!(
+            super::syntax_bound(),
+            "Files over 2,000 lines or 256 KB of changes are drawn without colouring."
+        );
+    }
+
+    #[test]
+    fn the_refused_seed_names_the_provider_it_asked() {
+        assert_eq!(
+            super::viewed_seed_refused("Forge"),
+            "Viewed marks from Forge unavailable"
+        );
+    }
+
+    use super::*;
+
+    /// N10: a refusal for size is not retried: the same request would be
+    /// refused again, so the way on is the browser.
+    #[test]
+    fn a_size_refusal_is_not_offered_again() {
+        assert!(!retry_helps(&ReaderError::TooLarge));
+        assert!(retry_helps(&ReaderError::Gh(GhError::Timeout("x".into()))));
+        assert!(retry_helps(&ReaderError::Gh(GhError::Http {
+            status: 502,
+            message: String::new()
+        })));
+    }
+
+    #[test]
+    fn cards_and_comments_have_spoken_names() {
+        assert_eq!(
+            thread_name(
+                "Unresolved",
+                Some("Your turn"),
+                "src/a.rs, line 12",
+                "alice"
+            ),
+            "Review thread. Unresolved. Your turn. src/a.rs, line 12. alice"
+        );
+        assert_eq!(
+            thread_name("Resolved", None, "File", "Author unavailable"),
+            "Review thread. Resolved. File. Author unavailable"
+        );
+        assert_eq!(comment_name("bob", "2 h ago"), "Comment from bob, 2 h ago");
+        assert_eq!(
+            links_description(&["https://a.org", "https://b.org/x"]),
+            "Links open in the browser: https://a.org, https://b.org/x"
+        );
+        assert_eq!(image_not_loaded("  "), "Image not loaded");
+        assert_eq!(image_not_loaded("chart"), "Image not loaded: chart");
+    }
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+
+    #[test]
+    fn an_earlier_place_says_line_and_side_and_leaves_out_what_is_unknown() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            earlier_place(Some(Side::New), None, Some(120)),
+            "Earlier version \u{b7} line 120 (new side)"
+        );
+        assert_eq!(
+            earlier_place(Some(Side::Old), Some(12), Some(14)),
+            "Earlier version \u{b7} lines 12\u{2013}14 (old side)"
+        );
+        assert_eq!(
+            earlier_place(None, None, Some(7)),
+            "Earlier version \u{b7} line 7"
+        );
+        assert_eq!(
+            earlier_place(Some(Side::New), None, None),
+            "Earlier version"
+        );
+        assert_eq!(
+            PARTIAL_THREADS,
+            "Some review threads couldn\u{2019}t be loaded."
+        );
+    }
+
+    #[test]
+    fn a_thread_place_leaves_the_path_to_its_heading() {
+        use crate::reader::place::Side;
+        assert_eq!(thread_place(Some(Side::New), None, Some(86)), "New 86");
+        assert_eq!(
+            thread_place(Some(Side::Old), Some(12), Some(14)),
+            "Old 12\u{2013}14"
+        );
+        assert_eq!(thread_place(None, None, Some(3)), "File");
+        assert_eq!(thread_place(Some(Side::New), None, None), "File");
+    }
+
+    /// Review b8ef629 nit: a screen reader hears the marker without the
+    /// file around it, so its accessible name carries the path, as the
+    /// thread menu's does; the tooltip stays short.
+    #[test]
+    fn a_hidden_markers_accessible_name_carries_its_file() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            hidden_marker_accessible_name(1, Side::New, 10, "src/a.rs"),
+            "Show hidden thread at new line 10, src/a.rs"
+        );
+    }
+
+    #[test]
+    fn hidden_threads_are_named_by_count_side_and_line() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            hidden_marker_name(1, Side::New, 1284),
+            "Show hidden thread at new line 1284"
+        );
+        assert_eq!(
+            hidden_marker_name(2, Side::Old, 12),
+            "Show 2 hidden threads at old line 12"
+        );
+        assert_eq!(show_hidden_threads(1), "Show 1 hidden thread");
+        assert_eq!(show_hidden_threads(3), "Show 3 hidden threads");
+    }
+
+    #[test]
+    fn a_thread_location_names_side_and_range() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            thread_location("src/retry.rs", Some(Side::New), None, Some(86)),
+            "src/retry.rs \u{b7} New 86"
+        );
+        assert_eq!(
+            thread_location("a.rs", Some(Side::Old), Some(12), Some(14)),
+            "a.rs \u{b7} Old 12\u{2013}14"
+        );
+        assert_eq!(
+            thread_location("a.rs", Some(Side::Old), Some(14), Some(14)),
+            "a.rs \u{b7} Old 14"
+        );
+        assert_eq!(
+            thread_location("a.rs", None, None, None),
+            "a.rs \u{b7} File"
+        );
+    }
+
+    #[test]
+    fn a_review_denial_is_told_apart_from_a_failure() {
+        let denied = ReaderError::Gh(GhError::GraphqlErrors(vec![
+            "Resource not accessible by integration".into(),
+        ]));
+        assert_eq!(review_failure(&denied), (THREADS_DENIED, true));
+        let forbidden = ReaderError::Gh(GhError::Http {
+            status: 403,
+            message: String::new(),
+        });
+        assert_eq!(review_failure(&forbidden), (THREADS_DENIED, true));
+        assert_eq!(
+            review_failure(&ReaderError::TooLarge),
+            (THREADS_FAILED, false)
+        );
+        let timeout = ReaderError::Gh(GhError::Timeout("x".into()));
+        assert_eq!(review_failure(&timeout), (THREADS_FAILED, false));
+    }
+
+    #[test]
+    fn a_match_count_is_singular_for_one() {
+        assert_eq!(match_count(1), "1 match");
+        assert_eq!(match_count(41), "41 matches");
+    }
+
+    #[test]
+    fn each_refusal_gets_its_own_sentence() {
+        let http = |status| {
+            ReaderError::Gh(GhError::Http {
+                status,
+                message: String::new(),
+            })
+        };
+        assert_eq!(
+            failure(&http(404), "pull request"),
+            "This pull request couldn’t be found with this sign-in."
+        );
+        assert_eq!(failure(&http(403), "pull request"), NO_ACCESS);
+        // The sign-in failures offer Check sign-in; the rest Try again.
+        for status in [401, 403, 404] {
+            assert!(about_sign_in(&http(status)), "{status}");
+        }
+        assert!(about_sign_in(&ReaderError::Gh(GhError::NotAuthenticated)));
+        assert!(!about_sign_in(&http(502)));
+        assert!(!about_sign_in(&ReaderError::TooLarge));
+        assert!(!about_sign_in(&ReaderError::Gh(GhError::Timeout(
+            "x".into()
+        ))));
+        assert_eq!(failure(&http(500), "pull request"), COULD_NOT_LOAD);
+        assert_eq!(
+            failure(&ReaderError::TooLarge, "pull request"),
+            TOO_LARGE_ALL
+        );
+        assert_eq!(
+            failure(&ReaderError::Changed, "pull request"),
+            "The comparison changed while loading."
+        );
+        assert_eq!(
+            changed_reading("pull request", "1a2b3c4"),
+            "This pull request changed. You’re reading 1a2b3c4."
+        );
+        assert_eq!(files_loaded(1), "1 file loaded so far.");
+        assert_eq!(files_loaded(300), "300 files loaded so far.");
+        assert_eq!(
+            source_cap(3000),
+            "Only the first 3000 files are available here."
+        );
+        assert_eq!(
+            batches_loaded(200, 571),
+            "Loading files in batches. 200 of 571 files loaded."
+        );
+    }
+}

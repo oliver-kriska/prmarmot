@@ -8,8 +8,11 @@ pub mod app_files;
 pub mod attention_state;
 pub mod auth;
 pub mod board_cache;
+mod bounded_read;
 pub mod config;
+pub mod diff_schemes;
 pub mod panic_log;
+pub mod reading_state;
 #[cfg(feature = "http")]
 pub mod session;
 pub mod small_pages;

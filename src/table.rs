@@ -141,6 +141,28 @@ const TAIL_MIN: f32 = 24.0;
 /// A hair of slack so the appended "…" never lands under the cell's overflow
 /// clip (our measured width can differ from the painted width by sub-pixels).
 const ELIDE_SAFETY: f32 = 4.0;
+/// The saved-place book beside a title (R37).
+const BOOK_SIZE: f32 = 13.0;
+/// The inline Diff/Resume action's side padding (hub 1241).
+const READ_PAD_X: f32 = 6.0;
+
+/// The PRs the caret and the pointer were on, by URL, across a rebuild.
+struct Pins {
+    caret: Option<String>,
+    hovered: Option<(usize, String)>,
+}
+
+/// The title's room left once the row's Diff/Resume button (`label_w`
+/// wide, plus its padding, edge and gap) takes its place, or `None` when
+/// the title would keep less than [`READ_MIN_TITLE`]: then the title stays
+/// and the button is not drawn (hub 1241).
+fn read_fits(avail: Pixels, label_w: Pixels) -> Option<Pixels> {
+    let left = avail - label_w - px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
+    (left >= px(READ_MIN_TITLE)).then_some(left)
+}
+/// Under this much title, a narrowed Title column drops the inline action
+/// rather than squeeze the title to nothing (hub 1241 #1).
+const READ_MIN_TITLE: f32 = 28.0;
 
 /// The font size (px) cells actually render at — see `CELL_FONT_REM`.
 fn cell_font_px(window: &Window) -> Pixels {
@@ -704,6 +726,8 @@ fn detail_text_at(row: &BoardRow, mode: Mode, now: chrono::DateTime<Utc>) -> Str
 #[derive(Clone)]
 pub enum RowAction {
     Open,
+    /// Read this row's changes, or resume them (hub 1241).
+    Read,
     Copy(String),
     Details,
     Watch,
@@ -801,11 +825,47 @@ pub struct RowAttention {
     pub watched: HashSet<String>,
     pub snoozed: HashSet<String>,
     pub collapsed: Vec<SectionKind>,
+    /// Rows with a saved reading place: a neutral book beside the title,
+    /// nothing else (R37).
+    pub reading: HashSet<String>,
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The board's table, for the headless shots.
+    pub(crate) static SHOTS_TABLE: std::cell::RefCell<
+        Option<gpui::WeakEntity<gpui_component::table::TableState<BoardTableDelegate>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+impl BoardTableDelegate {
+    /// Put the pointer on display row `row_ix`, as a hover does.
+    pub(crate) fn shots_hover(&mut self, row_ix: Option<usize>) {
+        self.hovered = row_ix;
+    }
+
+    /// The stable id of the `n`th PR row on display.
+    pub(crate) fn shots_pr_id(&self, n: usize) -> String {
+        let ix = self.shots_pr_rows()[n];
+        self.row(ix).expect("a PR row").id.clone()
+    }
+
+    /// The display indices of the PR rows, in order.
+    pub(crate) fn shots_pr_rows(&self) -> Vec<usize> {
+        (0..self.display.len())
+            .filter(|&i| self.row(i).is_some())
+            .collect()
+    }
 }
 
 pub struct BoardTableDelegate {
     pub provider: &'static str,
     pub noun: RequestNoun,
+    /// The provider reads changes: rows get the inline Diff action.
+    pub reads_changes: bool,
+    /// The PR row under the pointer, for the inline action (hub 1241).
+    hovered: Option<usize>,
     rows: Vec<BoardRow>,
     display: Vec<DisplayRow>,
     /// Bumped with every `rebuild_display`; see `display_version`.
@@ -817,6 +877,8 @@ pub struct BoardTableDelegate {
     changed: HashMap<String, SharedString>,
     watched: HashSet<String>,
     snoozed: HashSet<String>,
+    /// Rows with a saved reading place (R37).
+    reading: HashSet<String>,
     /// Top-level sections whose rows are hidden (Snoozed by default).
     collapsed: Vec<SectionKind>,
     /// A wait this many days long shows as stale.
@@ -869,6 +931,8 @@ impl BoardTableDelegate {
             all_repos,
         );
         Self {
+            reads_changes: false,
+            hovered: None,
             provider: prmarmot_core::provider::GITHUB_NAME,
             noun: RequestNoun::Pull,
             rows: Vec::new(),
@@ -880,6 +944,7 @@ impl BoardTableDelegate {
             all_repos,
             changed: HashMap::new(),
             watched: HashSet::new(),
+            reading: HashSet::new(),
             snoozed: HashSet::new(),
             collapsed: vec![SectionKind::Snoozed],
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
@@ -970,8 +1035,9 @@ impl BoardTableDelegate {
 
     #[cfg(test)]
     fn set_rows(&mut self, rows: Vec<BoardRow>) {
+        let pins = self.pins();
         self.rows = rows;
-        self.rebuild_display();
+        self.rebuild_display_with(pins);
         self.prune_multi();
     }
 
@@ -987,17 +1053,19 @@ impl BoardTableDelegate {
         self.watched = watched;
         self.snoozed = snoozed;
         self.collapsed = collapsed;
-        self.rebuild_display();
+        self.rebuild_display_with(self.pins());
     }
 
     /// The rows to show and their marks, laid out once.
     pub fn set_rows_and_attention(&mut self, rows: Vec<BoardRow>, attention: RowAttention) {
+        let pins = self.pins();
         self.rows = rows;
         self.changed = attention.changed;
         self.watched = attention.watched;
         self.snoozed = attention.snoozed;
         self.collapsed = attention.collapsed;
-        self.rebuild_display();
+        self.reading = attention.reading;
+        self.rebuild_display_with(pins);
         self.prune_multi();
     }
 
@@ -1028,6 +1096,16 @@ impl BoardTableDelegate {
 
     pub fn multi_active(&self) -> bool {
         !self.multi.is_empty()
+    }
+
+    /// Hub 1241: whether row `row_ix` shows the inline reader action: the
+    /// provider reads changes, one row at most is selected, and the row is
+    /// under the pointer or is the caret.
+    fn read_action_at(&self, row_ix: usize) -> bool {
+        self.reads_changes
+            && self.on_row_action.is_some()
+            && self.multi.is_empty()
+            && (self.hovered == Some(row_ix) || self.caret == Some(row_ix))
     }
 
     pub fn multi_len(&self) -> usize {
@@ -1210,15 +1288,34 @@ impl BoardTableDelegate {
 
     /// Rebuild display rows from the shared core layout (sections, the Approved
     /// split, stacks, Snoozed), adding the window's own Snoozed wording.
+    /// The PRs under the caret and the pointer, read while the display and
+    /// the rows still agree: before new rows replace the old ones.
+    fn pins(&self) -> Pins {
+        Pins {
+            caret: self
+                .caret
+                .and_then(|ix| self.row(ix))
+                .map(|row| row.url.clone()),
+            hovered: self
+                .hovered
+                .and_then(|ix| Some((ix, self.row(ix)?.url.clone()))),
+        }
+    }
+
+    #[cfg(test)]
     fn rebuild_display(&mut self) {
+        self.rebuild_display_with(self.pins());
+    }
+
+    fn rebuild_display_with(&mut self, pins: Pins) {
         self.display_version = self.display_version.wrapping_add(1);
         // Fits are keyed by the index into `rows`, which may now be another PR.
         self.fits.clear();
         // The caret is a display index too: it follows its PR, or goes.
-        let caret_url = self
-            .caret
-            .and_then(|ix| self.row(ix))
-            .map(|row| row.url.clone());
+        let caret_url = pins.caret;
+        // So is the hovered row, but the pointer has not moved: it stays
+        // only while the same PR is still at that index (review 0c5ed7a L8).
+        let hovered = pins.hovered;
         let now = Utc::now();
         let noun = self.noun;
         self.common_labels = if self.mode == Mode::AllOpen {
@@ -1281,6 +1378,9 @@ impl BoardTableDelegate {
             })
             .collect();
         self.caret = caret_url.and_then(|url| self.display_index_of_url(&url));
+        self.hovered = hovered
+            .filter(|(ix, url)| self.row(*ix).is_some_and(|row| &row.url == url))
+            .map(|(ix, _)| ix);
     }
 
     /// End the tree at the visible section boundary, even if other layers
@@ -2088,7 +2188,62 @@ impl BoardTableDelegate {
             .map(|s| measure_width_weighted(window, s, title_weight))
             .unwrap_or(px(0.));
         let gap = if row.issue.is_some() { GAP_1 } else { 0.0 };
-        let avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + ELIDE_SAFETY);
+        let reading = self.reading.contains(&row.id);
+        let book_w = if reading { BOOK_SIZE + GAP_1 } else { 0.0 };
+        let mut avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + book_w + ELIDE_SAFETY);
+        // Hub 1241: the hovered or single selected row ends its title with
+        // Diff (Resume with a saved place); only that row's tail elides for
+        // it, and a Title too narrow for both keeps the title instead.
+        let read = self
+            .read_action_at(row_ix)
+            .then(|| prmarmot_core::reader::entry::row_action(reading))
+            .and_then(|label| {
+                let left = read_fits(avail, measure_width_weighted(window, label, None))?;
+                avail = left;
+                Some(label)
+            });
+        let read_edge = if crate::skin::colour_set(cx) {
+            theme.border
+        } else {
+            theme.input
+        };
+        let read = read.and_then(|label| {
+            let handler = self.on_row_action.clone()?;
+            let id = row.id.clone();
+            let name = prmarmot_core::reader::entry::accessible_name(
+                reading, &row.repo, self.noun, row.number,
+            );
+            let tip = prmarmot_core::reader::entry::tooltip(reading, self.noun);
+            Some(
+                div()
+                    .id(("read-changes", row_ix))
+                    .flex_shrink_0()
+                    .ml_auto()
+                    .px(px(READ_PAD_X))
+                    .rounded(px(4.))
+                    // A small secondary button's quiet edge and normal ink,
+                    // transparent at rest and softly filled on its own hover
+                    // (Amp 1244 #2): not a table value, not an urgency.
+                    .border_1()
+                    .border_color(read_edge)
+                    .cursor_pointer()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme.foreground)
+                    .hover(|style| style.bg(theme.secondary_hover))
+                    .role(gpui::accesskit::Role::Button)
+                    .aria_label(name)
+                    .child(label)
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    // The clicked row's own identity, whatever the caret or a
+                    // refresh did since it was drawn; the row's own click
+                    // (selection, double-click) never sees it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        handler(id.clone(), RowAction::Read, window, cx);
+                    }),
+            )
+        });
         let title = self.fits.elide(
             window,
             (at, CellPart::Title),
@@ -2150,7 +2305,17 @@ impl BoardTableDelegate {
             .when_some(stack_prefix, |this, prefix| {
                 this.child(div().flex_shrink_0().text_color(muted).child(prefix))
             })
+            .when(reading, |this| {
+                this.child(
+                    gpui::svg()
+                        .path("icons/book-open.svg")
+                        .flex_shrink_0()
+                        .size(px(BOOK_SIZE))
+                        .text_color(muted),
+                )
+            })
             .child(inner)
+            .when_some(read, |this, read| this.child(read))
             .id(("title", row_ix))
             .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
             .into_any_element()
@@ -2383,6 +2548,10 @@ impl BoardTableDelegate {
                 if let Some(stack) = &row.stack {
                     text.push_str(", ");
                     text.push_str(&self.noun.stack_hover_for(stack, self.provider));
+                }
+                if self.reading.contains(&row.id) {
+                    text.push_str(", ");
+                    text.push_str(crate::reader::places::ROW_MARKER_NAME);
                 }
                 text
             }
@@ -2889,6 +3058,20 @@ impl TableDelegate for BoardTableDelegate {
                 let caret = glacier && self.caret == Some(row_ix);
                 let number = self.rows.get(*ix).map(|row| row.number).unwrap_or(0);
                 tr.group(ROW_GROUP)
+                    // The pointer's row, for its inline reader action. It
+                    // fetches, acknowledges and marks nothing (hub 1241 #5).
+                    .on_hover(cx.listener(move |table, hovered: &bool, _, cx| {
+                        let delegate = table.delegate_mut();
+                        let was = delegate.hovered;
+                        if *hovered {
+                            delegate.hovered = Some(row_ix);
+                        } else if delegate.hovered == Some(row_ix) {
+                            delegate.hovered = None;
+                        }
+                        if delegate.hovered != was {
+                            cx.notify();
+                        }
+                    }))
                     .aria_label(format!(
                         "{} {}{number}",
                         self.noun.choose("Pull request", "Merge request"),
@@ -3276,6 +3459,174 @@ mod tests {
             &d.display[3],
             DisplayRow::Header { label, .. } if label == "other/widgets · Stack #7"
         ));
+    }
+
+    /// Review 0c5ed7a, weak tests: the button never squeezes the title
+    /// below its minimum; at the edge it fits, a point less it does not.
+    #[test]
+    fn the_row_button_gives_way_to_a_title_too_narrow_for_both() {
+        let label = px(24.);
+        let button = label + px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
+        let edge = px(READ_MIN_TITLE) + button;
+        assert_eq!(read_fits(edge, label), Some(px(READ_MIN_TITLE)));
+        assert_eq!(read_fits(edge - px(1.), label), None);
+        assert_eq!(read_fits(px(400.), label), Some(px(400.) - button));
+    }
+
+    /// Hub 1241 #1: the inline reader action is on the hovered row and on
+    /// a single selected row only: never at rest, never under a
+    /// multi-selection, never without a reader or a handler.
+    #[test]
+    fn the_inline_reader_action_shows_on_the_active_row_only() {
+        let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        a.id = "PR_a".into();
+        let mut b = a.clone();
+        b.id = "PR_b".into();
+        b.number = 8;
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows_and_attention(vec![a, b], RowAttention::default());
+        let rows: Vec<usize> = (0..d.display.len())
+            .filter(|&i| d.row(i).is_some())
+            .collect();
+        let (first, second) = (rows[0], rows[1]);
+        d.reads_changes = true;
+        d.on_row_action = Some(Rc::new(|_, _, _, _| {}));
+        assert!(rows.iter().all(|&i| !d.read_action_at(i)), "at rest");
+        d.hovered = Some(first);
+        assert!(d.read_action_at(first));
+        assert!(!d.read_action_at(second));
+        d.hovered = None;
+        d.caret = Some(second);
+        assert!(d.read_action_at(second), "the single selected row");
+        d.hovered = Some(first);
+        d.multi = ["PR_a".to_owned(), "PR_b".to_owned()].into();
+        assert!(rows.iter().all(|&i| !d.read_action_at(i)), "multi-select");
+        d.multi.clear();
+        d.reads_changes = false;
+        assert!(!d.read_action_at(first), "no reader");
+        d.reads_changes = true;
+        d.on_row_action = None;
+        assert!(!d.read_action_at(first), "no handler");
+    }
+
+    /// Review 0c5ed7a L8: a refresh that puts another PR under a resting
+    /// pointer does not hand it the hovered row's action; the same PR at
+    /// the same place keeps it.
+    #[test]
+    fn a_refresh_keeps_the_hover_only_on_the_same_pr() {
+        let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        a.id = "PR_a".into();
+        a.url = "https://example.test/pr/1".into();
+        let mut b = a.clone();
+        b.id = "PR_b".into();
+        b.number = 8;
+        b.url = "https://example.test/pr/8".into();
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows_and_attention(vec![a.clone(), b.clone()], RowAttention::default());
+        let first = (0..d.display.len()).find(|&i| d.row(i).is_some()).unwrap();
+        d.hovered = Some(first);
+        d.set_rows_and_attention(vec![a.clone(), b.clone()], RowAttention::default());
+        assert_eq!(d.hovered, Some(first), "same PR, same place");
+        // The hovered PR merged: the other one takes its place.
+        let hovered_id = d.row(first).unwrap().id.clone();
+        let rest: Vec<_> = [a, b].into_iter().filter(|r| r.id != hovered_id).collect();
+        d.set_rows_and_attention(rest, RowAttention::default());
+        assert!(d.row(first).is_some(), "a PR now sits there");
+        assert_eq!(d.hovered, None, "another PR under the pointer");
+    }
+
+    /// Found with review 0c5ed7a L8: the caret's PR was read from the new
+    /// rows through the old display, so a refresh that moved it lost it.
+    #[test]
+    fn the_caret_follows_its_pr_when_a_row_above_leaves() {
+        let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        a.id = "PR_a".into();
+        a.url = "https://example.test/pr/1".into();
+        let mut b = a.clone();
+        b.id = "PR_b".into();
+        b.number = 8;
+        b.url = "https://example.test/pr/8".into();
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows_and_attention(vec![a.clone(), b.clone()], RowAttention::default());
+        let rows: Vec<usize> = (0..d.display.len())
+            .filter(|&i| d.row(i).is_some())
+            .collect();
+        let top_id = d.row(rows[0]).unwrap().id.clone();
+        let below_id = d.row(rows[1]).unwrap().id.clone();
+        d.caret = Some(rows[1]);
+        let rest: Vec<_> = [a, b].into_iter().filter(|r| r.id != top_id).collect();
+        d.set_rows_and_attention(rest, RowAttention::default());
+        let at = d.caret.and_then(|ix| d.row(ix)).map(|row| row.id.clone());
+        assert_eq!(at, Some(below_id));
+    }
+
+    #[test]
+    fn a_saved_place_names_the_row_and_changes_nothing_else() {
+        let rows = || {
+            let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
+            a.id = "PR_a".into();
+            a.number = 7;
+            a.title = "Introduce workspace search".into();
+            let mut b = a.clone();
+            b.id = "PR_b".into();
+            b.number = 8;
+            vec![a, b]
+        };
+        let mut plain = BoardTableDelegate::new(Mode::Authored, false);
+        plain.set_rows_and_attention(rows(), RowAttention::default());
+        let mut marked = BoardTableDelegate::new(Mode::Authored, false);
+        marked.set_rows_and_attention(
+            rows(),
+            RowAttention {
+                reading: ["PR_b".to_owned()].into(),
+                ..RowAttention::default()
+            },
+        );
+        let title = marked
+            .kinds
+            .iter()
+            .position(|k| *k == Some(ColumnKind::Title))
+            .unwrap();
+        let ix = |d: &BoardTableDelegate, id: &str| {
+            (0..d.display.len())
+                .find(|&i| d.row(i).is_some_and(|r| r.id == id))
+                .unwrap()
+        };
+        assert_eq!(
+            marked.cell_text(ix(&marked, "PR_b"), title).as_deref(),
+            Some("Introduce workspace search, saved reading place")
+        );
+        assert_eq!(
+            marked.cell_text(ix(&marked, "PR_a"), title).as_deref(),
+            Some("Introduce workspace search")
+        );
+        // Same sections, order and every other cell (R37).
+        assert_eq!(plain.display.len(), marked.display.len());
+        for i in 0..plain.display.len() {
+            for c in 0..plain.columns.len() {
+                if c == title {
+                    continue;
+                }
+                assert_eq!(
+                    plain.cell_text(i, c),
+                    marked.cell_text(i, c),
+                    "row {i} col {c}"
+                );
+            }
+            assert_eq!(plain.is_header(i), marked.is_header(i));
+        }
+    }
+
+    /// R1: a section heading is no pull request, so Read changes and `d`
+    /// on one open nothing; the row under it does.
+    #[test]
+    fn a_heading_row_names_no_pull_request_to_read() {
+        let pr = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows(vec![pr]);
+        assert!(d.is_header(0));
+        assert!(crate::app::reader_target(d.row(0), true, None).is_none());
+        assert!(crate::app::reader_target(d.row(1), true, None).is_some());
     }
 
     #[test]

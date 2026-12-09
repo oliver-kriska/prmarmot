@@ -532,6 +532,7 @@ impl RootView {
                     ),
             )
             .child(view_switcher)
+            .children(self.render_continue(cx))
             .child(
                 div()
                     .id("header-counts")
@@ -581,6 +582,99 @@ impl RootView {
                     )
                     .when_some(budget, |this, b| this.child(b)),
             )
+    }
+
+    /// Continue and Recent reads (spec §2 slot D, R35-R36, R45): the last
+    /// deliberately visited place of this account, and the menu of every
+    /// saved one. Hidden while there is none.
+    fn render_continue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let recent = self.state.read(cx).recent_places();
+        let last = recent.first()?.clone();
+        let narrow = self.viewport_width < 1100.;
+        let label = if narrow {
+            "Continue".to_owned()
+        } else {
+            format!("Continue #{}", last.number)
+        };
+        let name = format!("Continue reading {} #{}", last.repo, last.number);
+        let view = cx.entity().downgrade();
+        let open_last = {
+            let view = view.clone();
+            let last = last.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                let last = last.clone();
+                let _ = view.update(cx, |this, cx| this.open_place(last, window, cx));
+            }
+        };
+        let menu_view = view.clone();
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .child(
+                    Button::new("continue-reading")
+                        .small()
+                        .label(label)
+                        .tooltip(name.clone())
+                        .on_click(open_last),
+                )
+                .child(
+                    Button::new("recent-reads")
+                        .small()
+                        .ghost()
+                        .icon(gpui_component::IconName::ChevronDown)
+                        .tooltip("Recent reads")
+                        .dropdown_menu(move |menu, window, cx| {
+                            recent_reads_menu(menu_view.clone(), menu, window, cx)
+                        }),
+                ),
+        )
+    }
+
+    /// Clear reading history: confirmed once; this account's places only,
+    /// never watches or snoozes (R45).
+    pub(super) fn confirm_clear_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.return_focus(cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let focus = focus.clone();
+            let view = view.clone();
+            dialog
+                .w(px(400.))
+                .close_button(false)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Clear reading history for this account?"),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .child("Saved places will be removed. Watches and snoozes will stay."),
+                )
+                .child(
+                    h_flex()
+                        .mt_3()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("clear-places-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("clear-places")
+                                .danger()
+                                .label("Clear history")
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.state.update(cx, |state, cx| state.clear_places(cx));
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+                .on_close(move |_, window, cx| focus.focus(window, cx))
+        });
     }
 
     /// GitLab's personal connection contains authored PRs only; the broader
@@ -722,6 +816,17 @@ impl RootView {
         // With several rows selected, the keys act on all of them, and the
         // first "key" is the count.
         let selected = self.table.read(cx).delegate().multi_len();
+        let reads = self.state.read(cx).transport.reads_changes();
+        let noun = self.noun(cx);
+        let row = (selected <= 1).then(|| self.selected_row(cx)).flatten();
+        let caret = match (&row, self.table.read(cx).selected_row()) {
+            (Some(row), _) => Caret::Pr {
+                saved: self.state.read(cx).place(&row.id).is_some(),
+            },
+            (None, Some(_)) => Caret::Other,
+            (None, None) => Caret::Nothing,
+        };
+        let reader = reader_footer(reads, selected > 1, caret);
         let hints: Vec<(String, String)> = if selected > 1 {
             vec![
                 (
@@ -736,14 +841,7 @@ impl RootView {
                 ("Esc".into(), "clear".into()),
             ]
         } else {
-            vec![
-                ("↑↓".into(), "select".into()),
-                ("⏎".into(), "open".into()),
-                ("Space".into(), "details".into()),
-                ("w".into(), "watch".into()),
-                ("s".into(), "snooze".into()),
-                ("r".into(), "refresh".into()),
-            ]
+            single_row_hints()
         };
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
@@ -770,6 +868,55 @@ impl RootView {
                         .child(label),
                 )
         };
+        // Hub 1241 #2: the reader's control in the slot the `d` hint had,
+        // after Space; one Tab stop, Enter/Space on it reads.
+        let control = match reader {
+            ReaderFooter::Hidden => None,
+            ReaderFooter::Disabled => Some(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("footer-read-changes")
+                            .small()
+                            .map(|button| crate::skin::quiet(button, cx))
+                            .label(prmarmot_core::reader::entry::footer_action(false))
+                            .disabled(true),
+                    )
+                    .child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.muted_foreground)
+                            .child(prmarmot_core::reader::entry::footer_none(noun)),
+                    ),
+            ),
+            ReaderFooter::Ready { saved } => {
+                let name = row.as_ref().map(|row| {
+                    prmarmot_core::reader::entry::accessible_name(
+                        saved, &row.repo, noun, row.number,
+                    )
+                });
+                Some(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("footer-read-changes")
+                                .small()
+                                .map(|button| crate::skin::quiet(button, cx))
+                                .label(prmarmot_core::reader::entry::footer_action(saved))
+                                .when_some(name, |button, name| button.accessibility_label(name))
+                                .tooltip(prmarmot_core::reader::entry::tooltip(saved, noun))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_reader(window, cx)),
+                                ),
+                        )
+                        .child(keycap("d", cx)),
+                )
+            }
+        };
+        let mut control = control;
+        let split = if selected > 1 { usize::MAX } else { 3 };
         if glacier {
             let mut tray = h_flex()
                 .h(px(crate::skin::CONTROL_HEIGHT))
@@ -778,12 +925,22 @@ impl RootView {
                 .items_center()
                 .rounded(px(crate::skin::CONTROL_RADIUS))
                 .bg(theme.secondary);
-            for (key, label) in hints {
+            for (ix, (key, label)) in hints.into_iter().enumerate() {
+                if ix == split {
+                    if let Some(control) = control.take() {
+                        tray = tray.child(control);
+                    }
+                }
                 tray = tray.child(hint(key, label));
             }
             bar = bar.child(tray);
         } else {
-            for (key, label) in hints {
+            for (ix, (key, label)) in hints.into_iter().enumerate() {
+                if ix == split {
+                    if let Some(control) = control.take() {
+                        bar = bar.child(control);
+                    }
+                }
                 bar = bar.child(hint(key, label));
             }
         }
@@ -966,9 +1123,11 @@ impl RootView {
     }
 
     pub(super) fn show_shortcuts(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         let noun = self.noun(cx);
+        let reading = self.reader.is_some();
+        let reads_changes = self.state.read(cx).transport.reads_changes();
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -994,6 +1153,7 @@ impl RootView {
                     if cfg!(target_os = "macos") { "/ or ⌘F" } else { "/ or Ctrl F" },
                 ),
             ];
+            lines.extend(reader_entry_lines(noun, cfg!(target_os = "macos"), reads_changes));
             // The grammar's lines are core's, so the iPad teaches the same.
             lines.extend(noun.search_help());
             lines.extend([
@@ -1004,6 +1164,22 @@ impl RootView {
                 ("Close dialog or details", "Esc"),
                 ("Quit", if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl Q" }),
             ]);
+            // The reader's keys have their own section, first while reading
+            // (spec §4: the sheet takes focus ahead of the reader).
+            let reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
+            type Lines<'a> = Vec<(&'a str, &'a str)>;
+            let sections: Vec<(Option<&str>, Lines)> = if reading {
+                vec![(Some("Reader"), reader_lines), (Some("Board"), lines)]
+            } else {
+                vec![(None, lines), (Some("Reader"), reader_lines)]
+            };
+            for (heading, lines) in sections {
+            if let Some(heading) = heading {
+                rows = rows.child(
+                    div().pt_1().text_size(type_size::SMALL).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground).child(heading),
+                );
+            }
             for (label, keys) in lines {
                 // A key is drawn as the footer's keycap; search grammar is
                 // typed, not pressed, so it is drawn as text (Amp,
@@ -1021,6 +1197,7 @@ impl RootView {
                         }),
                 );
             }
+            }
             let focus = focus.clone();
             dialog.title("Keyboard shortcuts").w(px(460.)).close_button(false).child(rows)
                 .child(div().mt_3().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
@@ -1035,7 +1212,7 @@ impl RootView {
 
     /// PR Marmot → About PR Marmot: the version, and where the project lives.
     pub(super) fn show_about(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         let provider = self.onboarding.read(cx).provider();
         window.open_dialog(cx, move |dialog, _, cx| {
             let link = |id: &'static str, label: &'static str, url: &'static str, cx: &App| {
@@ -1296,4 +1473,136 @@ pub(super) fn view_toggle(
                     )
                 }),
         )
+}
+
+/// The Recent reads menu (R36, R45): every saved place newest first, then
+/// Forget this place and Clear. The board's chevron and the reader's
+/// Recent reads both draw this one.
+pub(crate) fn recent_reads_menu(
+    view: gpui::WeakEntity<RootView>,
+    menu: gpui_component::menu::PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu {
+    let Some(root) = view.upgrade() else {
+        return menu;
+    };
+    let places = root.read(cx).state.read(cx).recent_places();
+    let now = chrono::Utc::now();
+    let mut menu = menu.label("Recent reads");
+    if root.read(cx).state.read(cx).reading_session_only {
+        // A failed write keeps places in memory only (§6).
+        menu = menu.label(crate::reader::places::SESSION_ONLY);
+    }
+    for place in &places {
+        let label = crate::reader::places::recent_label(
+            place,
+            &crate::reader::places::age(place.visited_at, now),
+        );
+        let view = view.clone();
+        let place = place.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let place = place.clone();
+            let _ = view.update(cx, |this, cx| this.open_place(place, window, cx));
+        }));
+    }
+    let forget_view = view.clone();
+    let forget = places.clone();
+    menu.separator()
+        .submenu("Forget this place", window, cx, move |mut sub, _, _| {
+            for place in &forget {
+                let view = forget_view.clone();
+                let id = place.pr_id.clone();
+                sub = sub.item(
+                    PopupMenuItem::new(format!("{} #{}", place.repo, place.number)).on_click(
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.state
+                                    .update(cx, |state, cx| state.forget_place(&id, cx))
+                            });
+                        },
+                    ),
+                );
+            }
+            sub
+        })
+        .item(
+            PopupMenuItem::new("Clear reading history for this account\u{2026}").on_click(
+                move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.confirm_clear_places(window, cx));
+                },
+            ),
+        )
+}
+
+/// The footer's keys with one row (or none) selected. Where the provider
+/// reads changes, the reader's labelled control stands after Space (hub
+/// 1241 #2, [`reader_footer`]), where the `d` hint was.
+pub(crate) fn single_row_hints() -> Vec<(String, String)> {
+    vec![
+        ("↑↓".into(), "select".into()),
+        ("⏎".into(), "open".into()),
+        ("Space".into(), "details".into()),
+        ("w".into(), "watch".into()),
+        ("s".into(), "snooze".into()),
+        ("r".into(), "refresh".into()),
+    ]
+}
+
+/// Where the caret is, for the footer's reader control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caret {
+    Nothing,
+    Pr {
+        saved: bool,
+    },
+    /// A section row or a placeholder.
+    Other,
+}
+
+/// The footer's reader control (hub 1241 #2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderFooter {
+    Hidden,
+    /// Nothing selected: "Select one PR to read its changes."
+    Disabled,
+    Ready {
+        saved: bool,
+    },
+}
+
+/// Hidden without a reader, under a multi-selection (a click must never
+/// break it) and on a section row or placeholder; disabled with nothing
+/// selected; else Read changes, or Continue reading on a saved place. No
+/// fetch decides it: a supported pull request whose first fetch may fail
+/// still gets the control.
+pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> ReaderFooter {
+    match caret {
+        _ if !reads_changes || multi => ReaderFooter::Hidden,
+        Caret::Nothing => ReaderFooter::Disabled,
+        Caret::Pr { saved } => ReaderFooter::Ready { saved },
+        Caret::Other => ReaderFooter::Hidden,
+    }
+}
+
+/// The board sheet's reader entries, where the provider reads changes:
+/// `d` and Mod-Enter read the selected row's changes, Shift+D continues.
+pub(crate) fn reader_entry_lines(
+    noun: prmarmot_core::provider::RequestNoun,
+    mac: bool,
+    reads_changes: bool,
+) -> Vec<(&'static str, &'static str)> {
+    if !reads_changes {
+        return Vec::new();
+    }
+    vec![
+        (
+            noun.choose(
+                "Read the selected PR's changes",
+                "Read the selected MR's changes",
+            ),
+            if mac { "d / ⌘⏎" } else { "d / Ctrl Enter" },
+        ),
+        ("Continue reading", "⇧D"),
+    ]
 }

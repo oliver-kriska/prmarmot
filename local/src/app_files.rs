@@ -66,6 +66,16 @@ pub struct SettingsUpdate {
     pub colors: Option<crate::config::Colors>,
     /// `Some` writes `skin`, and Classic (the default) removes it.
     pub skin: Option<crate::config::Skin>,
+    /// The diff reader's section. Each default removes its key, so an
+    /// untouched file stays as it was: `reader_layout` (Split or not),
+    /// `reader_syntax` (on), `reader_resolved` (off), `reader_comments`
+    /// (expanded).
+    pub reader_split: Option<bool>,
+    pub reader_syntax: Option<bool>,
+    pub reader_resolved: Option<bool>,
+    pub reader_comments: Option<crate::config::ReaderComments>,
+    /// `reader_colors`: removed for App, the default.
+    pub reader_colors: Option<crate::config::ReaderColors>,
 }
 
 /// Save editable settings while preserving comments and unrelated keys.
@@ -130,6 +140,42 @@ fn apply_settings(doc: &mut toml_edit::DocumentMut, update: &SettingsUpdate) -> 
             doc.remove("colors");
         } else {
             doc["colors"] = toml_edit::value(colors.key());
+        }
+    }
+    // The reader's section: each default removes its key.
+    if let Some(split) = update.reader_split {
+        if split {
+            doc["reader_layout"] = toml_edit::value("split");
+        } else {
+            doc.remove("reader_layout");
+        }
+    }
+    if let Some(syntax) = update.reader_syntax {
+        if syntax {
+            doc.remove("reader_syntax");
+        } else {
+            doc["reader_syntax"] = toml_edit::value(false);
+        }
+    }
+    if let Some(resolved) = update.reader_resolved {
+        if resolved {
+            doc["reader_resolved"] = toml_edit::value(true);
+        } else {
+            doc.remove("reader_resolved");
+        }
+    }
+    if let Some(comments) = update.reader_comments {
+        if comments == crate::config::ReaderComments::default() {
+            doc.remove("reader_comments");
+        } else {
+            doc["reader_comments"] = toml_edit::value(comments.key());
+        }
+    }
+    if let Some(colors) = &update.reader_colors {
+        if *colors == crate::config::ReaderColors::default() {
+            doc.remove("reader_colors");
+        } else {
+            doc["reader_colors"] = toml_edit::value(colors.key());
         }
     }
     if let Some(skin) = update.skin {
@@ -354,6 +400,9 @@ pub fn config_warning_line(warning: &str) -> String {
 /// rest and its tooltip lists them, so a long `[repo_reviewers]` table can't
 /// push the board down the window.
 pub const MAX_WARNING_LINES: usize = 4;
+/// Lines the banner's "…and N more" tooltip lists at most; the count says
+/// the rest (review 0c5ed7a M4).
+pub const MAX_TOOLTIP_LINES: usize = 20;
 
 /// What the settings ignored, for the banner: the whole file, or single
 /// values from it or from the environment.
@@ -399,11 +448,15 @@ impl ConfigWarnings {
             .collect();
         if lines.len() > MAX_WARNING_LINES {
             let rest = lines.split_off(MAX_WARNING_LINES - 1);
-            let tooltip = rest
+            let mut tooltip = rest
                 .iter()
+                .take(MAX_TOOLTIP_LINES)
                 .map(|(_, whole)| first_line(whole))
                 .collect::<Vec<_>>()
                 .join("\n");
+            if rest.len() > MAX_TOOLTIP_LINES {
+                tooltip.push_str(&format!("\n…and {} more", rest.len() - MAX_TOOLTIP_LINES));
+            }
             lines.push((format!("…and {} more", rest.len()), tooltip));
         }
         lines
@@ -540,6 +593,25 @@ fn set_collapsed(
             ),
         );
     Ok(())
+}
+
+/// Persist the reader's layout as `reader_layout`; Unified, the default,
+/// removes the key so an untouched file stays as it was.
+pub fn persist_reader_layout(split: bool) {
+    persist("reader_layout", move |doc| {
+        set_reader_layout(doc, split);
+        Ok(())
+    });
+}
+
+/// Split is written as `reader_layout = "split"`; Unified, the default,
+/// removes the key (R6).
+fn set_reader_layout(doc: &mut toml_edit::DocumentMut, split: bool) {
+    if split {
+        doc.insert("reader_layout", toml_edit::value("split"));
+    } else {
+        doc.remove("reader_layout");
+    }
 }
 
 /// Persist the window size under `[window]`. It is written when the app
@@ -781,6 +853,20 @@ fn write_batch(path: &Path, batch: Vec<(String, ConfigEdit)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R6: the layout persists as the reader left it, and the rest of the
+    /// file stays as it was.
+    #[test]
+    fn the_reader_layout_is_written_and_unified_removes_it() {
+        let mut doc: toml_edit::DocumentMut =
+            "refresh_secs = 300 # five minutes\n".parse().unwrap();
+        set_reader_layout(&mut doc, true);
+        assert_eq!(doc["reader_layout"].as_str(), Some("split"));
+        let file: crate::config::FileConfig = toml::from_str(&doc.to_string()).unwrap();
+        assert!(crate::config::reader_split(&file));
+        set_reader_layout(&mut doc, false);
+        assert_eq!(doc.to_string(), "refresh_secs = 300 # five minutes\n");
+    }
     use crate::config::{normalized_pins, MAX_PINNED_REPOS};
 
     #[test]
@@ -823,6 +909,20 @@ mod tests {
             lines[3].1,
             "ignoring key 4\nignoring key 5\nignoring key 6\nignoring key 7"
         );
+    }
+
+    #[test]
+    fn the_overflow_tooltip_is_capped_too() {
+        let warnings = ConfigWarnings {
+            file: None,
+            values: (1..=500).map(|n| format!("ignoring key {n}")).collect(),
+        };
+        let lines = warnings.banner_lines();
+        assert_eq!(lines[3].0, "…and 497 more");
+        let tooltip: Vec<&str> = lines[3].1.lines().collect();
+        assert_eq!(tooltip.len(), MAX_TOOLTIP_LINES + 1);
+        assert_eq!(tooltip[0], "ignoring key 4");
+        assert_eq!(tooltip[MAX_TOOLTIP_LINES], "…and 477 more");
     }
 
     #[test]
@@ -1096,6 +1196,41 @@ mod tests {
             DetailsPosition::Right
         );
         assert!(!save(DetailsPosition::Auto).contains("details_position"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_reader_section_is_written_and_each_default_removes_its_key() {
+        use crate::config::{self, ReaderColors, ReaderComments};
+        let path = temp_config("reader-section");
+        std::fs::write(&path, "# mine\nrefresh_secs = 120\n").unwrap();
+        let save = |update: SettingsUpdate| {
+            save_settings_at(&path, &update).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let saved = save(SettingsUpdate {
+            reader_split: Some(true),
+            reader_syntax: Some(false),
+            reader_resolved: Some(true),
+            reader_comments: Some(ReaderComments::Hidden),
+            reader_colors: Some(ReaderColors::Review),
+            ..Default::default()
+        });
+        let parsed: FileConfig = toml::from_str(&saved).unwrap();
+        assert!(config::reader_split(&parsed));
+        assert!(!config::reader_syntax(&parsed));
+        assert!(config::reader_resolved(&parsed));
+        assert_eq!(config::reader_comments(&parsed), ReaderComments::Hidden);
+        assert_eq!(config::reader_colors(&parsed), ReaderColors::Review);
+        let back = save(SettingsUpdate {
+            reader_split: Some(false),
+            reader_syntax: Some(true),
+            reader_resolved: Some(false),
+            reader_comments: Some(ReaderComments::Expanded),
+            reader_colors: Some(ReaderColors::App),
+            ..Default::default()
+        });
+        assert_eq!(back, "# mine\nrefresh_secs = 120\n");
         let _ = std::fs::remove_file(path);
     }
 

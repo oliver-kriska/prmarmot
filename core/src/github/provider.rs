@@ -46,6 +46,42 @@ impl Provider for GithubProvider {
         crate::provider::GITHUB_NAME
     }
 
+    fn reads_changes(&self) -> bool {
+        self.cli_host.is_some() || self.rest.is_some()
+    }
+
+    fn reads_viewed_marks(&self) -> bool {
+        self.reads_changes()
+    }
+
+    fn reader_graphql(
+        &self,
+        query: &str,
+        variables: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        let cap = max_bytes.min(crate::reader::admission::MAX_REVIEW_RESPONSE_BYTES);
+        self.transport.graphql_bounded(query, variables, cap)
+    }
+
+    fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<super::TextBody, GhError> {
+        if let Some(host) = &self.cli_host {
+            return gh_cli::api_text(host, path, query, accept, max_bytes);
+        }
+        match &self.rest {
+            Some(rest) => rest.get_text(path, query, accept, max_bytes),
+            None => Err(GhError::Parse(
+                "reading changes needs a REST transport".into(),
+            )),
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::GITHUB
     }
@@ -160,5 +196,19 @@ impl Provider for GithubProvider {
         since: DateTime<Utc>,
     ) -> Result<ReportFetch, GhError> {
         report::fetch_report(self.transport.as_ref(), scope, me, since)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader seeds Viewed from GitHub's own marks only where it can
+    /// read changes at all (1166).
+    #[test]
+    fn github_offers_its_viewed_marks_wherever_it_reads_changes() {
+        let provider = GithubProvider::for_cli("github.com");
+        assert!(provider.reads_changes());
+        assert!(provider.reads_viewed_marks());
     }
 }

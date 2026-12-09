@@ -280,6 +280,17 @@ pub struct AppState {
     /// once (`Arc::make_mut`).
     pub attention: Option<Arc<AttentionState>>,
     pub attention_preferences: AttentionPreferences,
+    /// This account's reading places (spec §6), beside, never inside, the
+    /// attention state. `None` until signed in.
+    pub reading: Option<prmarmot_local::reading_state::ReadingState>,
+    /// The last save of places failed: they are this session's only (R46).
+    pub reading_session_only: bool,
+    /// One write of places at a time; a change meanwhile writes once more
+    /// after it, so an older snapshot never lands last.
+    reading_writing: bool,
+    /// Orders this account's places writes, the quit's included (P15).
+    reading_gate: prmarmot_local::reading_state::WriteGate,
+    reading_dirty: bool,
     platform: Platform,
     process_baselines: BoundedIds<MAX_PROCESS_BASELINES>,
     status_baselines: BoundedIds<MAX_STATUS_BASELINES>,
@@ -503,6 +514,11 @@ impl AppState {
             setup_epoch: 0,
             cache: QueueCache::default(),
             attention: None,
+            reading: None,
+            reading_session_only: false,
+            reading_writing: false,
+            reading_gate: prmarmot_local::reading_state::WriteGate::default(),
+            reading_dirty: false,
             attention_preferences,
             platform: Platform::new(),
             process_baselines: BoundedIds::new(),
@@ -697,10 +713,14 @@ impl AppState {
                             connection.login.clone(),
                         );
                         let attention = AttentionState::load(namespace.clone());
+                        let reading = prmarmot_local::reading_state::ReadingState::load(
+                            namespace.clone(),
+                            chrono::Utc::now(),
+                        );
                         // The board as the last run left it, so the first
                         // frame has rows while the refresh runs.
                         let board = board_cache::load(&namespace);
-                        (connection, attention, board)
+                        (connection, (attention, reading), board)
                     })
                 })
                 .await;
@@ -709,8 +729,9 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok((connection, attention, board)) => {
+                    Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
+                        state.install_reading(Some(reading));
                         state.transport = connection.transport;
                         state.me = Some(connection.login);
                         state.signed_in_via = Some(connection.via);
@@ -857,7 +878,12 @@ impl AppState {
                             .then_some(host)
                             .flatten()
                             .map(|host| {
-                                AttentionState::load(SnapshotNamespace::new(host, login.clone()))
+                                let namespace = SnapshotNamespace::new(host, login.clone());
+                                let reading = prmarmot_local::reading_state::ReadingState::load(
+                                    namespace.clone(),
+                                    chrono::Utc::now(),
+                                );
+                                (AttentionState::load(namespace), reading)
                             });
                         (login, attention)
                     })
@@ -869,8 +895,12 @@ impl AppState {
                 }
                 match result {
                     Ok((login, attention)) if state.me.as_deref() != Some(login.as_str()) => {
-                        if let Some(attention) = attention {
+                        // Another account: never show the previous one's
+                        // places, even for a moment (R46).
+                        state.install_reading(None);
+                        if let Some((attention, reading)) = attention {
                             state.attention = Some(Arc::new(attention));
+                            state.install_reading(Some(reading));
                         }
                         state.me = Some(login);
                         state.cache.clear();
@@ -2039,6 +2069,199 @@ pub fn refresh_interval(config_secs: Option<u64>) -> Duration {
     prmarmot_local::config::refresh_interval(config_secs)
 }
 
+/// Whether these places are this session's only: never for no places.
+fn session_only(reading: Option<&prmarmot_local::reading_state::ReadingState>) -> bool {
+    reading.is_some_and(|reading| reading.storage_error().is_some())
+}
+
+/// The pull requests with a place, owned, to compare after a change.
+fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> {
+    reading
+        .places
+        .marked(chrono::Utc::now())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Reading places (spec R35-R46). Every change is written off the UI thread;
+/// a failed write keeps this run's places in memory only.
+impl AppState {
+    /// Save a deliberate visit and write the file.
+    pub fn save_place(
+        &mut self,
+        account: &SnapshotNamespace,
+        place: prmarmot_core::reader::place::Place,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let before = marked(reading);
+        if !reading.save_for(account, place, chrono::Utc::now()) {
+            return;
+        }
+        self.remark(before);
+        self.write_places(cx);
+    }
+
+    /// The account the open places belong to, for a reader to remember.
+    pub fn reading_account(&self) -> Option<SnapshotNamespace> {
+        self.reading
+            .as_ref()
+            .map(|reading| reading.namespace().clone())
+    }
+
+    /// Quit: save and write now, on this thread, so the write is done
+    /// before the process ends (R38 "flush on ordinary quit").
+    pub fn save_place_now(
+        &mut self,
+        account: &SnapshotNamespace,
+        place: prmarmot_core::reader::place::Place,
+    ) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        if !reading.save_for(account, place, chrono::Utc::now()) {
+            return;
+        }
+        // After any write still in flight, never before it (P15).
+        let gate = &self.reading_gate;
+        let written = reading
+            .snapshot()
+            .and_then(|(path, bytes)| gate.write(gate.next(), &path, &bytes).map(|_| ()));
+        if let Err(error) = written {
+            reading.mark_session_only(error);
+            self.reading_session_only = true;
+        }
+    }
+
+    /// Forget this place: exactly one record (R45).
+    pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
+        if let Some(reading) = self.reading.as_mut() {
+            if reading.places.forget(pr_id).is_some() {
+                // The row loses its book (R37).
+                self.generation += 1;
+                self.write_places(cx);
+            }
+        }
+    }
+
+    /// Clear reading history for this account only; attention untouched.
+    pub fn clear_places(&mut self, cx: &mut Context<Self>) {
+        if let Some(reading) = self.reading.as_mut() {
+            let had = !reading.places.is_empty();
+            reading.places.clear();
+            if had {
+                self.generation += 1;
+            }
+            self.write_places(cx);
+        }
+    }
+
+    /// Push the rows again when the set of marked pull requests changed:
+    /// the table's books are laid out with the rows (R37).
+    fn remark(&mut self, before: Vec<String>) {
+        let changed = self
+            .reading
+            .as_ref()
+            .is_some_and(|reading| reading.places.marked(chrono::Utc::now()) != before);
+        if changed {
+            self.generation += 1;
+        }
+    }
+
+    /// This account's places, or none: the session-only warning and the
+    /// write order go with them, so an account without places never
+    /// shows the previous one's warning (review nit).
+    fn install_reading(&mut self, reading: Option<prmarmot_local::reading_state::ReadingState>) {
+        self.reading_session_only = session_only(reading.as_ref());
+        self.reading = reading;
+        self.reading_gate = Default::default();
+    }
+
+    /// The slow tick: places that expired while the app ran leave the
+    /// board's marks, Continue and the file (P16). The generation moves so
+    /// the rows, Details and the Continue entry are drawn again.
+    pub fn expire_places(&mut self, cx: &mut Context<Self>) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        if reading.places.purge(chrono::Utc::now()) == 0 {
+            return;
+        }
+        self.generation += 1;
+        self.write_places(cx);
+        cx.notify();
+    }
+
+    /// The place saved for a pull request, by its stable ID.
+    pub fn place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
+        self.reading.as_ref()?.places.get(pr_id, chrono::Utc::now())
+    }
+
+    /// Recent reads, newest deliberate visit first.
+    pub fn recent_places(&self) -> Vec<prmarmot_core::reader::place::Place> {
+        let Some(reading) = self.reading.as_ref() else {
+            return Vec::new();
+        };
+        reading
+            .places
+            .recent(chrono::Utc::now())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn write_places(&mut self, cx: &mut Context<Self>) {
+        if self.reading_writing {
+            self.reading_dirty = true;
+            cx.notify();
+            return;
+        }
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let (path, bytes) = match reading.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                self.reading_session_only = true;
+                cx.notify();
+                return;
+            }
+        };
+        let namespace = reading.namespace().clone();
+        let gate = self.reading_gate.clone();
+        let seq = gate.next();
+        self.reading_writing = true;
+        self.reading_dirty = false;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gate.write(seq, &path, &bytes).map(|_| ()) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.reading_writing = false;
+                let ours = state
+                    .reading
+                    .as_ref()
+                    .is_some_and(|reading| *reading.namespace() == namespace);
+                if let (Err(error), true) = (result, ours) {
+                    if let Some(reading) = state.reading.as_mut() {
+                        reading.mark_session_only(error);
+                    }
+                    state.reading_session_only = true;
+                    cx.notify();
+                } else if state.reading_dirty {
+                    state.write_places(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,6 +2307,13 @@ mod tests {
         );
         assert!(connector.use_host("github.com"));
         assert!(!connector.settings().client_id_is_placeholder());
+    }
+
+    /// Review nit: an account switch that leaves no places clears the
+    /// previous account's session-only warning.
+    #[test]
+    fn no_places_are_never_session_only() {
+        assert!(!session_only(None));
     }
 
     #[test]

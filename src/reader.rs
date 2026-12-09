@@ -1,0 +1,4650 @@
+//! The diff reader: one pull request's changes inside the board window,
+//! read-only. Slice 2 of the build spec: the comparison by its two commits
+//! with a stable revision, file headers that say what is and isn't shown, a
+//! file rail (picker when narrow) with a path filter, Previous/Next change
+//! and file, Load file for deferred files, Try again for a failed page, and
+//! Reload changes that keeps the code in view until a newer one is ready.
+//!
+//! What it holds is released with the entity: the prepared diff, the file
+//! list, the kept deferred text and the load tasks. A late result cannot
+//! install, because the task that would install it is dropped with the
+//! view, and the cancel flag stops the work itself at its next request or
+//! parse (spec §7).
+
+mod layer_bar;
+mod line_fills;
+mod load;
+mod markdown;
+pub mod more;
+pub mod places;
+mod threads;
+mod tree_rail;
+mod word_marks;
+
+pub use threads::Comments;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    div, point, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::diff::{
+    Diff, DiffEvent, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition, DiffMode,
+    DiffSide, DiffSpanHighlight, DiffState,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
+use prmarmot_core::github::diff::{ReaderError, Stopped};
+use prmarmot_core::provider::Provider;
+use prmarmot_core::reader::admission::MAX_FIND_HITS;
+use prmarmot_core::reader::admission::{Budget, Used};
+use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
+use prmarmot_core::reader::files::{self, FileEntry, FileState};
+use prmarmot_core::reader::find;
+use prmarmot_core::reader::review;
+use prmarmot_core::reader::{anchor, copy, tree};
+
+/// What the reader was opened for: enough to fetch it and to name it while
+/// it loads.
+#[derive(Debug, Clone)]
+pub struct ReaderTarget {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// The signed-in login and the PR's author, for whose turn a thread is
+    /// on (R30); unknown means no turn label.
+    pub me: Option<String>,
+    pub author: Option<String>,
+    /// Opened by Read threads: go to the first thread once it is known (R2).
+    pub threads: bool,
+    /// Continue, Recent reads or Read on a row with a place: where to
+    /// reopen (R35-R42). Read threads overrides it.
+    pub resume: Option<prmarmot_core::reader::place::Place>,
+    /// The stack or branch tree around this PR among the loaded rows
+    /// (R47, R48); `None` outside one.
+    pub layers: Option<prmarmot_core::reader::layers::Layers>,
+    /// Opened by a layer switch from this PR: its failure page offers
+    /// Return to it (R49).
+    pub came_from: Option<u64>,
+}
+
+/// The window's Recent reads: whether there is any, and its menu.
+#[derive(Clone)]
+pub struct RecentReads {
+    pub any: std::rc::Rc<dyn Fn(&App) -> bool>,
+    pub menu: std::rc::Rc<MenuBuilder>,
+}
+
+/// Fills a dropdown menu.
+pub type MenuBuilder = dyn Fn(
+    gpui_component::menu::PopupMenu,
+    &mut Window,
+    &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu;
+
+pub enum ReaderEvent {
+    /// Leave for the board.
+    Back,
+    /// Switch to another layer of the stack or tree (R49): the window
+    /// saves this reader's place, releases it and opens that PR.
+    OpenLayer(u64),
+    /// Include resolved changed: the menu bar's tick follows it.
+    ResolvedChanged,
+    /// More → Keyboard shortcuts: the window's sheet, reader rows first.
+    ShowShortcuts,
+    /// Settings, scrolled to Reading changes (hub 1198 #5), with the More
+    /// button that asked, where focus returns when Settings closes (1203 C).
+    ReadingSettings(FocusHandle),
+    /// Check sign-in after a denial: the window opens Settings, which shows
+    /// the account this sign-in reads with.
+    CheckSignIn,
+    /// GitHub said this pull request (its node ID) is closed or merged:
+    /// the window forgets its place (R44).
+    Closed(String),
+    /// Deliberate navigation settled: the window saves [`ReaderView::place`]
+    /// (R38).
+    Checkpoint,
+}
+
+/// Below this window width the file rail becomes a picker over the code
+/// (spec R14).
+/// Below this width the file list becomes a picker. The window's own
+/// minimum is 900 pt, so the switch has to sit above it (proposal: 1100).
+const NARROW: f32 = 1100.;
+
+/// Below [`NARROW`] points wide, the toolbar folds Reload and Open in
+/// browser into More (Amp, hub 1169 #7a: 1099 is narrow, 1100 is not).
+fn is_narrow(width: f32) -> bool {
+    width < NARROW
+}
+const RAIL_WIDTH: f32 = 280.;
+
+enum Body {
+    Loading,
+    /// The sentence, and whether it is about the sign-in.
+    Failed(String, bool),
+    Empty(PullIdentity),
+    Ready(Box<Ready>),
+}
+
+struct Ready {
+    pull: PullIdentity,
+    state: Entity<DiffState>,
+    entries: Rc<Vec<FileEntry>>,
+    /// Stream files, in entry order; replaced as a whole on Load file.
+    files: Vec<DiffFile>,
+    /// Widget path → entry index, for headers and the rail.
+    index: Rc<HashMap<SharedString, usize>>,
+    /// Each listed file's distinguishing parent, in list order: built when
+    /// the listing changes, never per header.
+    parents: Rc<Vec<String>>,
+    deferred: HashMap<String, String>,
+    /// Changed words by path (hub 1203 A), from the batch that admitted
+    /// the file or the background task after Load file.
+    words: word_marks::WordMarks,
+    /// Changed line runs, drawn when a diff colour scheme fills rows.
+    fills: line_fills::LineFills,
+    used: Used,
+    stopped: Option<Stopped>,
+    /// How the loaded files are known to be one revision (manifest only).
+    evidence: Evidence,
+    paged: bool,
+    /// The file the rail marks: the last explicit destination, or the file
+    /// whose line is verified at the top of the viewport (R13).
+    current: Option<usize>,
+    /// Where the code rests and whether the reader moved it (N6, P10, Q3).
+    motion: places::Motion<(SharedString, usize)>,
+    /// The line last seen at the top and its anchor: what a fold's reflow
+    /// leaves behind is held from here (hub 1209 #2).
+    last_top: Option<((SharedString, usize), prmarmot_core::reader::place::Anchor)>,
+    _events: Subscription,
+    _observe: Subscription,
+}
+
+/// The content find bar and what its query found in the loaded code.
+struct FindBar {
+    input: Entity<InputState>,
+    /// Each match's line and byte span, in stream order.
+    hits: Vec<(DiffLinePosition, Range<usize>)>,
+    truncated: bool,
+    /// Why the query was not searched; `Empty` shows no status.
+    refused: Option<find::Refused>,
+    /// The match last revealed.
+    current: Option<usize>,
+    _events: Subscription,
+}
+
+/// A one-line message under the toolbar, with at most one action.
+#[derive(Clone)]
+struct Notice {
+    text: SharedString,
+    action: Option<NoticeAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeAction {
+    TryAgainPage,
+    LoadLatest,
+    OpenInBrowser,
+}
+
+/// What each visit starts with, from Settings → Reading changes (hub 1160).
+#[derive(Debug, Clone, Copy)]
+pub struct Defaults {
+    pub mode: DiffMode,
+    pub syntax: bool,
+    pub resolved: bool,
+    pub comments: Comments,
+}
+
+pub struct ReaderView {
+    /// Syntax colouring (Settings, on by default); turning it off swaps in
+    /// an empty highlighter, so nothing is parsed for it.
+    syntax: bool,
+    target: ReaderTarget,
+    provider: Arc<dyn Provider>,
+    body: Body,
+    mode: DiffMode,
+    focus: FocusHandle,
+    /// The More button: Reading settings returns focus here on close.
+    more_focus: FocusHandle,
+    noun: &'static str,
+    filter: Entity<InputState>,
+    filter_text: String,
+    rail_scroll: UniformListScrollHandle,
+    /// The Files tree's folds for this visit (hub 1238): its shape is
+    /// chosen when the first files arrive.
+    tree_folds: Option<tree::Folds>,
+    /// Files only: viewed files leave the tree.
+    unviewed_only: bool,
+    /// The tree's keyboard cursor, by real path.
+    tree_cursor: Option<String>,
+    /// The tree's one tab stop.
+    tree_focus: FocusHandle,
+    /// A pointer over the list: passive follow leaves its scroll alone.
+    rail_hovered: bool,
+    /// The tree's one cached projection (hub 1245 #4): rebuilt when what it
+    /// shows changes, never for a scroll.
+    tree_cache: RefCell<tree_rail::TreeCache>,
+    /// Counts changes to the Viewed marks, for the cache.
+    viewed_gen: u64,
+    /// The rows the list's top and the cursor were last settled on.
+    rail_seen: Option<Rc<Vec<tree::Row>>>,
+    picker_open: bool,
+    /// Find in loaded changes, while its bar is open (R17–R19).
+    find: Option<FindBar>,
+    notice: Option<Notice>,
+    /// Where focus went after Hide thread or Show (hub 1219 A), and the
+    /// handles that marker, header action and restored card take on.
+    focus_after: Option<threads::FocusAfter>,
+    marker_focus: FocusHandle,
+    header_focus: FocusHandle,
+    card_focus: FocusHandle,
+    /// The current entry in Threads: where a header's Show sends focus for
+    /// a thread with no place on the code (review 0c5ed7a L4).
+    thread_entry_focus: FocusHandle,
+    /// Review threads, loaded beside the code and never before it (R24).
+    review: threads::Review,
+    nav: threads::Nav,
+    _review: Option<Task<()>>,
+    _replies: Option<Task<()>>,
+    /// One cancel flag per load: a reload or Try again stops the load it
+    /// replaces, and the view going away stops the last, each at its next
+    /// request or parse instead of finishing for nobody (spec §7, N1).
+    loads: load::Generations,
+    /// The GitHub-marks read in flight: stopped when it is replaced or the
+    /// reader goes (Q2).
+    seeds: load::Generations,
+    _load: Option<Task<()>>,
+    /// The load in `_load` is a reload from a failed or empty page, so the
+    /// threads it finds stale are asked for again (N14); never on first open.
+    reloading: bool,
+    /// GitHub said this pull request is closed or merged: its place is
+    /// forgotten and none is saved on exit; the code stays (R44).
+    closed: bool,
+    /// The file a resumed place points into, held on reopen: its Load file
+    /// returns to the saved line (R41).
+    held_return: Option<String>,
+    /// Files marked viewed in this visit, by path: folded, ticked in the
+    /// rail, counted in the footer (local marks, never sent anywhere).
+    /// Shared with the headers a render draws, copied only when a mark
+    /// changes while a drawn frame still holds it (hub 1260).
+    viewed: Rc<HashSet<String>>,
+    /// Files whose saved mark was lost: their content may have changed.
+    viewed_changed: Rc<HashSet<String>>,
+    /// The viewed files only the forge's marks tick: never saved, so they
+    /// never take the room the reader's own marks need (S5).
+    seeded: HashSet<String>,
+    /// The marks to save with the place (`digest.version`), including
+    /// those for files on pages not fetched yet.
+    marks: Vec<String>,
+    /// Files unchecked here (`digest.version`): GitHub's mark never
+    /// re-checks them at that version (hub 1166).
+    unviewed: Vec<String>,
+    /// GitHub's own Viewed marks for the viewer and the head they belong
+    /// to, once read; bounded by the manifest's file cap.
+    github_viewed: Option<(String, Vec<String>)>,
+    /// GitHub would not give its marks: the footer says so, quietly.
+    seed_refused: bool,
+    /// The read of GitHub's marks; dropped with the reader or on Reload.
+    _viewed_seed: Option<Task<()>>,
+    /// A reload or Try again in flight; the code in view stays meanwhile.
+    _refresh: Option<Task<()>>,
+    _filter_events: Subscription,
+    /// The code's own key actions (arrows, pages, Home, End): the reader's
+    /// input, so the move they make is seen (P3).
+    _keys: Subscription,
+    /// A control inside the code that stopped drawing (Hide all, Collapse
+    /// all, Hide thread) hands focus to the code; one that still draws,
+    /// such as a collapsed card's chevron, keeps it (review b8ef629 #8).
+    _focus_lost: Subscription,
+    /// What this visit has done: moved, visited Threads (a complete
+    /// snapshot then sets the next cutoff, R31), the thread opened last.
+    /// It outlives a rebuild of the code (P2).
+    visit: places::Visit,
+    /// The saved place was applied once the code was in.
+    resumed: bool,
+    /// The saved thread was looked for once threads were in.
+    thread_resumed: bool,
+    /// The debounced checkpoint after deliberate navigation.
+    _checkpoint: Option<Task<()>>,
+    /// The word passes over files loaded one by one: dropped with the
+    /// reader, and a file's newer load replaces its older pass (nit).
+    _word_tasks: VecDeque<(String, Task<()>)>,
+    /// Recent reads, drawn by the window that owns the places (R36).
+    recent: Option<RecentReads>,
+    #[cfg_attr(not(feature = "perf"), allow(dead_code))]
+    opened: Instant,
+    #[cfg(feature = "perf")]
+    switch_started: Option<Instant>,
+}
+
+impl EventEmitter<ReaderEvent> for ReaderView {}
+
+/// For the windowless screenshots: the changes are on screen.
+#[cfg(all(test, feature = "shots"))]
+impl ReaderView {
+    pub(crate) fn shown(&self) -> bool {
+        matches!(self.body, Body::Ready(_))
+    }
+
+    /// One step on the Files tree, as the hand or the keys would take it.
+    pub(crate) fn shots_tree(
+        &mut self,
+        op: crate::shots::TreeOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::shots::TreeOp;
+        match op {
+            TreeOp::Filter(query) => {
+                self.filter
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                self.filter_text = query.to_owned();
+                if !self.searching() {
+                    if let Some(folds) = &mut self.tree_folds {
+                        folds.end_search();
+                    }
+                }
+            }
+            TreeOp::UnviewedOnly => self.unviewed_only = true,
+            TreeOp::View(path) => {
+                let at = match &self.body {
+                    Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    self.toggle_viewed(at, cx);
+                }
+            }
+            TreeOp::Fold(key, open) => self.fold_folder(key, open, cx),
+            TreeOp::Focus => self.tree_focus.focus(window, cx),
+            TreeOp::Picker => self.picker_open = true,
+            TreeOp::Key(key) => self.tree_key(key, window, cx),
+            TreeOp::ScrollRail(y) => {
+                let handle = self.rail_scroll.0.borrow().base_handle.clone();
+                handle.set_offset(point(px(0.), px(-y)));
+            }
+            TreeOp::ScrollCode(line) => {
+                if let Body::Ready(ready) = &self.body {
+                    if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
+                        let position = gpui_component::diff::DiffLinePosition::new(
+                            entry.path.clone(),
+                            gpui_component::diff::DiffSide::Modified,
+                            line,
+                        );
+                        ready
+                            .state
+                            .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                    }
+                }
+            }
+            TreeOp::Rerender => {}
+            TreeOp::Changed(path) => {
+                Rc::make_mut(&mut self.viewed).remove(path);
+                Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
+                self.viewed_gen += 1;
+            }
+            TreeOp::Jump(path) => {
+                let at = match &self.body {
+                    Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+                    _ => None,
+                };
+                if let Some(at) = at {
+                    self.go_to_file(at, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// How many tree projections were built, and the real path of the row at
+    /// the list's top.
+    pub(crate) fn shots_tree_state(&self) -> (u64, Option<String>) {
+        let offset = self.rail_scroll.0.borrow().base_handle.offset();
+        let top = (-offset.y / px(tree_rail::TREE_ROW_HEIGHT)).floor().max(0.) as usize;
+        let rows = self.tree_rows();
+        (
+            self.tree_cache.borrow().builds,
+            rows.get(top).map(|row| row.path().to_owned()),
+        )
+    }
+
+    /// Put focus on this thread's chevron, as Show on its marker does.
+    pub(crate) fn shots_focus_card(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_to(threads::FocusAfter::Card(id.to_owned()), window, cx);
+        cx.notify();
+    }
+
+    /// Where focus is: a card's chevron, the code, or elsewhere.
+    pub(crate) fn shots_focus(&self, window: &Window, cx: &App) -> &'static str {
+        if self.card_focus.is_focused(window) {
+            return "chevron";
+        }
+        if self.thread_entry_focus.is_focused(window) {
+            return "thread entry";
+        }
+        match &self.body {
+            Body::Ready(ready) if ready.state.focus_handle(cx).is_focused(window) => "code",
+            _ => "elsewhere",
+        }
+    }
+
+    /// A header's Show for these hidden threads, as clicking it does.
+    pub(crate) fn shots_show_hidden(
+        &mut self,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_hidden(ids, true, window, cx);
+    }
+
+    /// Find `query`, as typing it in the find bar does.
+    pub(crate) fn shots_find(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+        if let Some(bar) = &self.find {
+            let query = query.to_owned();
+            bar.input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+        self.run_find(true, cx);
+    }
+
+    /// Select lines `start..=end` of `path` on one side, as a drag does.
+    pub(crate) fn shots_select(
+        &mut self,
+        path: &str,
+        side: DiffSide,
+        start: usize,
+        end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Body::Ready(ready) = &self.body {
+            let range = gpui_component::diff::DiffLineRange::new(path.to_owned(), side, start, end);
+            ready
+                .state
+                .update(cx, |state, cx| state.set_selected_lines(Some(range), cx));
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for ReaderView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Drop for ReaderView {
+    fn drop(&mut self) {
+        self.loads.stop();
+        self.seeds.stop();
+    }
+}
+
+impl ReaderView {
+    pub fn new(
+        target: ReaderTarget,
+        provider: Arc<dyn Provider>,
+        defaults: Defaults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mode = defaults.mode;
+        let noun = provider.noun().choose("pull request", "merge request");
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by path"));
+        let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
+        // A bound key's action stops it before any key listener of ours;
+        // observers still hear it, before the scroll it made is looked at.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            if let Body::Ready(ready) = &this.body {
+                let code = ready.state.focus_handle(cx);
+                if window.focus_lost_restore_target(cx).as_ref() == Some(&code) {
+                    code.focus(window, cx);
+                }
+            }
+        });
+        let keys = cx.observe_keystrokes(|this, event, _, _| {
+            if event
+                .action
+                .as_ref()
+                .is_some_and(|action| code_key_action(action.name()))
+            {
+                this.reader_input();
+            }
+        });
+        let mut this = Self {
+            syntax: defaults.syntax,
+            target,
+            provider,
+            body: Body::Loading,
+            mode,
+            focus,
+            more_focus: cx.focus_handle(),
+            noun,
+            filter,
+            filter_text: String::new(),
+            rail_scroll: UniformListScrollHandle::new(),
+            tree_folds: None,
+            unviewed_only: false,
+            tree_cursor: None,
+            tree_focus: cx.focus_handle().tab_stop(true),
+            rail_hovered: false,
+            tree_cache: RefCell::default(),
+            viewed_gen: 0,
+            rail_seen: None,
+            picker_open: false,
+            find: None,
+            notice: None,
+            focus_after: None,
+            marker_focus: cx.focus_handle(),
+            header_focus: cx.focus_handle(),
+            card_focus: cx.focus_handle(),
+            thread_entry_focus: cx.focus_handle(),
+            review: threads::Review::default(),
+            nav: threads::Nav::Files,
+            visit: places::Visit::default(),
+            resumed: false,
+            thread_resumed: false,
+            _checkpoint: None,
+            _word_tasks: VecDeque::new(),
+            recent: None,
+            _review: None,
+            _replies: None,
+            loads: load::Generations::default(),
+            seeds: load::Generations::default(),
+            _load: None,
+            reloading: false,
+            closed: false,
+            held_return: None,
+            viewed: Rc::default(),
+            seeded: HashSet::new(),
+            viewed_changed: Rc::default(),
+            marks: Vec::new(),
+            unviewed: Vec::new(),
+            github_viewed: None,
+            seed_refused: false,
+            _viewed_seed: None,
+            _refresh: None,
+            _filter_events: filter_events,
+            _keys: keys,
+            _focus_lost: focus_lost,
+            opened: Instant::now(),
+            #[cfg(feature = "perf")]
+            switch_started: None,
+        };
+        // Each visit starts from Settings (1169 #4): resolved threads and
+        // how comments are drawn.
+        this.review.include_resolved = defaults.resolved;
+        this.review.folds.set_mode(defaults.comments);
+        // Labels of new activity are judged against the saved visit, which
+        // stays frozen for this whole visit (R31).
+        this.review.prior_cutoff = this
+            .target
+            .resume
+            .as_ref()
+            .and_then(|place| place.threads_visit_cutoff);
+        this.marks = this
+            .target
+            .resume
+            .as_ref()
+            .map(|place| place.viewed.clone())
+            .unwrap_or_default();
+        this.unviewed = this
+            .target
+            .resume
+            .as_ref()
+            .map(|place| place.unviewed.clone())
+            .unwrap_or_default();
+        if this.target.threads {
+            // A named thread entry overrides the landing, not the record
+            // (R39): the saved place is kept, never landed on (P4).
+            this.resumed = true;
+            this.thread_resumed = true;
+        }
+        this._load = Some(this.spawn_open(window, cx));
+        this.spawn_review(None, window, cx);
+        this.spawn_viewed_seed(cx);
+        this
+    }
+
+    pub fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    /// The code when it is shown, otherwise the reader itself: where focus
+    /// returns after a dialog.
+    pub fn code_focus(&self, cx: &App) -> FocusHandle {
+        match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx),
+            _ => self.focus.clone(),
+        }
+    }
+
+    /// The prepared diff, for a measurement build to check it is released.
+    #[cfg(feature = "perf")]
+    pub fn diff_state(&self) -> Option<gpui::WeakEntity<DiffState>> {
+        match &self.body {
+            Body::Ready(ready) => Some(ready.state.downgrade()),
+            _ => None,
+        }
+    }
+
+    fn spawn_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        let provider = self.provider.clone();
+        let cancel = self.loads.start();
+        let budget = budget();
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.install(opened, window, cx));
+        })
+    }
+
+    fn install(
+        &mut self,
+        opened: Result<load::Opened, ReaderError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._load = None;
+        let take_focus = self.focus_is_ours(window, cx);
+        let mut head = None;
+        self.body = match opened {
+            Err(error) => Body::Failed(
+                copy::failure(&error, self.noun),
+                copy::about_sign_in(&error),
+            ),
+            Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
+                Outcome::Empty => {
+                    self.note_state(&opened.pull, cx);
+                    Body::Empty(opened.pull)
+                }
+                Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
+                Outcome::Ready => {
+                    head = Some(opened.pull.head_oid.clone());
+                    self.note_state(&opened.pull, cx);
+                    // The saved place's route now names another pull
+                    // request: open without it, and leave its record alone.
+                    if self
+                        .target
+                        .resume
+                        .as_ref()
+                        .is_some_and(|place| !places::names_this_pull(place, &opened.pull))
+                    {
+                        self.target.resume = None;
+                        self.review.prior_cutoff = None;
+                        self.marks.clear();
+                        self.unviewed.clear();
+                    }
+                    Body::Ready(Box::new(self.ready(opened, take_focus, window, cx)))
+                }
+            },
+        };
+        self.notice = self.stopped_notice();
+        // Threads that arrived first may name another head (N18).
+        self.offer_latest_for_threads();
+        // A reload from a failed or empty page: threads answered for another
+        // head, or refused, are asked for again (N14).
+        let reloading = std::mem::take(&mut self.reloading);
+        if let Some(head) = head.filter(|_| reloading) {
+            let answered = self.review.answered_head.as_deref();
+            if review_stale(&self.review.status, answered, &head) {
+                self.restart_review(window, cx);
+            }
+            // Every reload is the reader's own (Q1).
+            self.reseed_viewed(cx);
+        }
+        self.apply_viewed(true, cx);
+        self.apply_resume(window, cx);
+        self.init_tree();
+        self.enter_threads(window, cx);
+        cx.notify();
+    }
+
+    /// The tree's shape, once per visit, from the first files that arrive:
+    /// a large listing opens only the way to the file being read.
+    fn init_tree(&mut self) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        if self.tree_folds.is_some() {
+            return;
+        }
+        let more = ready.paged
+            && !listing_complete(
+                ready.stopped.as_ref(),
+                ready.entries.len(),
+                ready.pull.changed_files,
+            );
+        let total = (ready.pull.changed_files > 0).then_some(ready.pull.changed_files);
+        let shape = tree::Shape::for_visit(total, ready.entries.len(), more);
+        let entry = ready
+            .current
+            .or(Some(0))
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.as_str());
+        self.tree_folds = Some(tree::Folds::new(shape, entry));
+    }
+
+    fn searching(&self) -> bool {
+        !self.filter_text.trim().is_empty()
+    }
+
+    /// Which entries the Files filter keeps: the path query, and Unviewed
+    /// only.
+    fn tree_shown(&self, ready: &Ready) -> Vec<bool> {
+        let mut shown = vec![false; ready.entries.len()];
+        for at in files::filter(&ready.entries, &self.filter_text) {
+            shown[at] = !(self.unviewed_only && self.viewed.contains(&ready.entries[at].path));
+        }
+        shown
+    }
+
+    /// The tree as it is drawn now: built once per change of what it shows.
+    fn tree_projection(&self) -> tree_rail::Projection {
+        let Body::Ready(ready) = &self.body else {
+            return tree_rail::Projection::default();
+        };
+        let key = tree_rail::TreeKey {
+            listing: Rc::as_ptr(&ready.entries) as usize,
+            query: self.filter_text.clone(),
+            unviewed_only: self.unviewed_only,
+            viewed: self.viewed_gen,
+            folds: self.tree_folds.as_ref().map_or(0, |f| f.generation() + 1),
+            current: ready.current,
+        };
+        self.tree_cache.borrow_mut().get(key, &ready.entries, || {
+            let shown = self.tree_shown(ready);
+            let items: Vec<tree::Item> = ready
+                .entries
+                .iter()
+                .zip(&shown)
+                .map(|(entry, &shown)| tree::Item {
+                    path: &entry.path,
+                    shown,
+                })
+                .collect();
+            let open = tree::Folds::new(tree::Shape::Open, None);
+            let folds = self.tree_folds.as_ref().unwrap_or(&open);
+            tree_rail::Projection {
+                rows: Rc::new(tree::rows(&items, folds, self.searching(), ready.current)),
+                marks: Rc::new(
+                    ready
+                        .entries
+                        .iter()
+                        .map(|entry| self.mark_of(&entry.path))
+                        .collect(),
+                ),
+                matching: shown.iter().filter(|&&s| s).count(),
+            }
+        })
+    }
+
+    /// The tree's displayed rows.
+    fn tree_rows(&self) -> Rc<Vec<tree::Row>> {
+        self.tree_projection().rows
+    }
+
+    /// Once the rows change (a page, a filter, a fold): the list's top stays
+    /// on the same real path at the same pixel offset, unless a deliberate
+    /// scroll is on its way, and a cursor whose row went moves to the next
+    /// one that stayed (hub 1245 #1, #2). Reads the list's offset only then.
+    fn settle_tree(&mut self) {
+        let rows = self.tree_rows();
+        let Some(before) = self.rail_seen.replace(rows.clone()) else {
+            return;
+        };
+        if Rc::ptr_eq(&before, &rows) {
+            return;
+        }
+        if let Some(cursor) = self.tree_cursor.take() {
+            self.tree_cursor = tree::follow_cursor(&before, &rows, &cursor);
+        }
+        let handle = {
+            let state = self.rail_scroll.0.borrow();
+            if state.deferred_scroll_to_item.is_some() {
+                return;
+            }
+            state.base_handle.clone()
+        };
+        let offset = handle.offset();
+        let height = px(tree_rail::TREE_ROW_HEIGHT);
+        let scrolled = -offset.y;
+        if scrolled <= px(0.) {
+            return;
+        }
+        let top = (scrolled / height).floor() as usize;
+        let within = scrolled - height * top as f32;
+        if let Some(now) = tree::keep_top(&before, top, &rows) {
+            // On the top row's own path, the same pixel offset; on an
+            // ancestor that closed around it, that row whole (Amp 1244 #1).
+            let same = before.get(top).map(tree::Row::path) == rows.get(now).map(tree::Row::path);
+            let within = if same { within } else { px(0.) };
+            if now != top || !same {
+                handle.set_offset(point(offset.x, -(height * now as f32 + within)));
+            }
+        }
+    }
+
+    /// The tree's change letters for the chosen diff colours, each held to
+    /// 4.5:1 on the list's idle, hover and current rows as they are drawn.
+    fn kind_inks(&self, cx: &App) -> crate::code_colors::KindInks {
+        use prmarmot_local::config::ReaderColors;
+        let theme = cx.theme();
+        let look = crate::skin::look(cx);
+        let base = match &look.code {
+            ReaderColors::App => None,
+            ReaderColors::Review => Some("review"),
+            ReaderColors::BlueOrange => Some("blue-orange"),
+            ReaderColors::User(stem) => look.diff_schemes.find(stem).map(|s| s.parent.key),
+        };
+        let hex = crate::design::hex;
+        crate::code_colors::kind_inks(
+            base,
+            theme.mode.is_dark(),
+            [
+                hex(theme.success),
+                hex(theme.danger),
+                hex(theme.warning),
+                hex(theme.link),
+            ],
+            hex(theme.foreground),
+            &crate::code_colors::rail_rows(&theme.colors),
+        )
+    }
+
+    /// The Viewed slot of a file.
+    fn mark_of(&self, path: &str) -> tree::Mark {
+        if self.viewed.contains(path) {
+            tree::Mark::Viewed
+        } else if self.viewed_changed.contains(path) {
+            tree::Mark::Changed
+        } else {
+            tree::Mark::Unviewed
+        }
+    }
+
+    /// Open or close a folder of the tree; the code is not touched.
+    pub(crate) fn fold_folder(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        let searching = self.searching();
+        let before = self.tree_rows();
+        let folder = before.iter().find_map(|row| match row {
+            tree::Row::Folder(folder) if folder.key == key => Some(folder.clone()),
+            _ => None,
+        });
+        if let (Some(folds), Some(folder)) = (&mut self.tree_folds, &folder) {
+            folds.open_row(folder, open, searching);
+        }
+        // A deliberate fold: the folded row, if it straddles the list's
+        // edge, comes fully into view, as little as needed (Amp 1244 #1). A
+        // row wholly out of view is left there; the list's top holds.
+        let rows = self.tree_rows();
+        if let Some(ix) = rows
+            .iter()
+            .position(|row| matches!(row, tree::Row::Folder(f) if f.key == key))
+        {
+            let handle = self.rail_scroll.0.borrow().base_handle.clone();
+            let top = -handle.offset().y;
+            let bottom = top + handle.bounds().size.height;
+            let height = px(tree_rail::TREE_ROW_HEIGHT);
+            let (start, end) = (height * ix as f32, height * (ix + 1) as f32);
+            let straddles = (start < top && end > top) || (start < bottom && end > bottom);
+            if straddles {
+                self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
+    }
+
+    /// An explicit jump shows its file: the folders on the way open (not
+    /// under a search, which opens them anyway).
+    fn reveal_path(&mut self, path: &str) {
+        if self.searching() {
+            return;
+        }
+        let Some(folds) = &mut self.tree_folds else {
+            return;
+        };
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            for (at, _) in dir.match_indices('/') {
+                folds.set(&dir[..at], true, false);
+            }
+            folds.set(dir, true, false);
+        }
+    }
+
+    /// A key in the tree (one tab stop): the cursor moves by real path.
+    fn tree_key(&mut self, key: tree::Key, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let cursor = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path));
+        match tree::key(&rows, cursor, key) {
+            tree::Act::Cursor(ix) => {
+                self.tree_cursor = Some(rows[ix].path().to_owned());
+                self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
+            tree::Act::Fold { key, open } => {
+                if let Some(ix) = cursor {
+                    self.tree_cursor = Some(rows[ix].path().to_owned());
+                }
+                self.fold_folder(&key, open, cx);
+            }
+            tree::Act::Jump(at) => {
+                self.go_to_file(at, window, cx);
+                return;
+            }
+            tree::Act::Nothing => {}
+        }
+        cx.notify();
+    }
+
+    /// The forge's Viewed marks are read again on every Reload, same head
+    /// or not: they may have changed on the website (Q1). A rebuild of our
+    /// own (layout, colours) never comes here, so it reuses what was read
+    /// (review b8ef629: the old "not asked" branch had no caller).
+    fn reseed_viewed(&mut self, cx: &mut Context<Self>) {
+        self.spawn_viewed_seed(cx);
+    }
+
+    /// Settle the Viewed ticks against the files and GitHub's marks for
+    /// this head (places::settle_viewed): a saved mark folds its file
+    /// while its blob matches; a mark whose file may have changed is lost
+    /// and its header says so. `fresh`: the diff was just built, every file
+    /// open (open, Reload changes, Load latest).
+    fn apply_viewed(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let on_github = self
+            .github_viewed
+            .as_ref()
+            .filter(|(head, _)| *head == ready.pull.head_oid)
+            .map(|(_, paths)| paths.as_slice());
+        let current = ready
+            .current
+            .and_then(|at| ready.entries.get(at))
+            .map(|entry| entry.path.as_str());
+        // Every file listed: marks for files that left go (Q10).
+        places::forget_unlisted(
+            &mut self.marks,
+            &mut self.unviewed,
+            &ready.entries,
+            every_file_listed(ready),
+        );
+        let settled = places::settle_viewed(
+            &mut self.marks,
+            &self.unviewed,
+            &ready.entries,
+            &self.viewed,
+            &self.viewed_changed,
+            on_github,
+            current,
+            fresh,
+        );
+        self.viewed = Rc::new(settled.viewed);
+        self.viewed_changed = Rc::new(settled.changed);
+        self.viewed_gen += 1;
+        self.seeded = settled.seeded;
+        if !settled.fold.is_empty() {
+            let Body::Ready(ready) = &mut self.body else {
+                return;
+            };
+            // Our rebuild: where it leaves the top line is not a move (S1).
+            ready.motion.own_scroll();
+            let paths: Vec<SharedString> =
+                settled.fold.into_iter().map(SharedString::from).collect();
+            ready
+                .state
+                .update(cx, |state, cx| state.set_files_collapsed(paths, true, cx));
+        }
+    }
+
+    /// Read the viewer's Viewed marks from GitHub beside the diff, every
+    /// page up to the manifest's cap, each under its byte ceiling. Never a
+    /// reason the code waits; a refusal leaves local marks only (1166).
+    fn spawn_viewed_seed(&mut self, cx: &mut Context<Self>) {
+        use prmarmot_core::github::viewed_files::{fetch_all_viewed, MAX_VIEWED_RESPONSE_BYTES};
+        self.seed_refused = false;
+        // A provider without marks of its own is never asked (1193 #7).
+        if !self.provider.reads_viewed_marks() {
+            self.seeds.stop();
+            self._viewed_seed = None;
+            return;
+        }
+        let provider = self.provider.clone();
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        // A newer read, a reload or leaving stops this one before its next
+        // request (Q2).
+        let cancel = self.seeds.start();
+        self._viewed_seed = Some(cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let graphql = |query: &str, vars: &[(&str, &str)]| {
+                        provider.reader_graphql(query, vars, MAX_VIEWED_RESPONSE_BYTES)
+                    };
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    fetch_all_viewed(&graphql, &repo, number, &cancelled)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._viewed_seed = None;
+                match read {
+                    Ok(seed) => {
+                        this.github_viewed = Some(seed);
+                        this.apply_viewed(false, cx);
+                    }
+                    // Stopped on purpose, or the head moved mid-read (the
+                    // reader offers the new head): not "unavailable" (N10).
+                    Err(ReaderError::Cancelled | ReaderError::Changed) => {}
+                    Err(_) => this.seed_refused = true,
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The header's Viewed checkbox or `v` on the current file: mark it and
+    /// fold it, or unmark it and unfold it. Saved with the place.
+    fn toggle_viewed(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at).cloned() else {
+            return;
+        };
+        let path: SharedString = entry.path.clone().into();
+        let toggle = places::toggle_mark(
+            Rc::make_mut(&mut self.viewed),
+            &mut self.marks,
+            &mut self.unviewed,
+            &self.seeded,
+            &entry,
+        );
+        let toggled = toggle != places::Toggle::Refused;
+        if toggled {
+            self.viewed_gen += 1;
+        }
+        match toggle {
+            places::Toggle::Refused => {
+                self.notice = Some(Notice {
+                    text: copy::viewed_limit(prmarmot_core::reader::viewed::MAX_VIEWED_FILES)
+                        .into(),
+                    action: None,
+                });
+            }
+            places::Toggle::Marked => {
+                Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
+                let current = ready.current == Some(at);
+                ready.state.update(cx, |state, cx| {
+                    state.set_file_collapsed(&path, true, cx);
+                    // Folding the file being read keeps its header in view,
+                    // with the next file under it.
+                    if current {
+                        state.scroll_to_file(&path, cx);
+                    }
+                });
+                own_scroll(ready);
+            }
+            places::Toggle::Unmarked => {
+                if entry.note().is_none() {
+                    ready
+                        .state
+                        .update(cx, |state, cx| state.set_file_collapsed(&path, false, cx));
+                }
+                // Unfolding is ours too: never a move (1200).
+                own_scroll(ready);
+            }
+        }
+        // An actual toggle makes this a visit, saved at that file (1169 #1).
+        if toggled {
+            self.visit.toggled_viewed(&entry.path);
+        }
+        self.schedule_checkpoint(cx);
+        cx.notify();
+    }
+
+    fn ready(
+        &mut self,
+        opened: load::Opened,
+        take_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Ready {
+        let load::Opened {
+            pull,
+            batch,
+            used,
+            paged,
+        } = opened;
+        let mode = self.mode;
+        let syntax = self.syntax;
+        // A new comparison (open or reload) clears Find (R19).
+        self.find = None;
+        let files = batch.files;
+        let headers = header_only_paths(&batch.entries);
+        let state = cx.new(|cx| {
+            let mut state = DiffState::new(files.clone(), cx)
+                .with_mode(mode)
+                .with_inline_unit(KIT_INLINE_UNIT);
+            if !syntax {
+                state = state.with_syntax_highlighter(no_syntax);
+            }
+            // A held or metadata-only file has no code: show its header and
+            // reason only, not the widget's own empty-file text.
+            state.set_files_collapsed(headers, true, cx);
+            keep_top(&mut state, cx);
+            state
+        });
+        // New code takes focus only from the old code, the reader itself or
+        // nowhere: never from the file filter, Find or a dialog (R52, N7).
+        if take_focus {
+            state.focus_handle(cx).focus(window, cx);
+        }
+        let events = cx.subscribe_in(&state, window, |this, state, event: &DiffEvent, _, cx| {
+            match event {
+                // A wheel packet is input, not a move: only a new settled
+                // top line is (Q3).
+                DiffEvent::Scrolled => {
+                    this.reader_input();
+                    this.follow_viewport(cx);
+                }
+                // A file without code has nothing to expand into: the
+                // widget's empty-file text would wrongly say "No changes"
+                // for changes that exist but are held. Fold it back before
+                // the next frame; its header keeps the reason and actions.
+                DiffEvent::FileExpanded(path) if this.header_only(path) => {
+                    let path = path.clone();
+                    state.update(cx, |state, cx| state.set_file_collapsed(&path, true, cx));
+                }
+                _ => {}
+            }
+        });
+        // Keyboard and scrollbar moves notify the state rather than emit.
+        let observe = cx.observe(&state, |this, _, cx| this.follow_viewport(cx));
+        #[cfg(feature = "perf")]
+        {
+            let opened = self.opened;
+            // The frame after the one that draws the first hunk.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    crate::perf::mark("first_hunk", opened.elapsed());
+                });
+            });
+        }
+        #[cfg(feature = "perf")]
+        eprintln!(
+            "prmarmot perf: admitted files={} of {} lines={} bytes={}",
+            files.len() - header_only_paths(&batch.entries).len(),
+            batch.entries.len(),
+            used.lines,
+            used.bytes
+        );
+        let entries = batch.entries;
+        Ready {
+            index: Rc::new(index_of(&entries)),
+            parents: Rc::new(parents_of(&entries)),
+            entries: Rc::new(entries),
+            pull,
+            state,
+            files,
+            deferred: batch.deferred,
+            words: word_marks::WordMarks::of(batch.words),
+            fills: line_fills::LineFills::of(batch.runs, batch.contexts),
+            used,
+            stopped: batch.stopped,
+            evidence: batch.evidence,
+            paged,
+            current: None,
+            motion: places::Motion::default(),
+            last_top: None,
+            _events: events,
+            _observe: observe,
+        }
+    }
+
+    fn stopped_notice(&self) -> Option<Notice> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        paging_notice(ready.stopped.as_ref(), ready.evidence, ready.entries.len())
+    }
+
+    /// Threads answered for another head: say the code is not the latest
+    /// and offer it, unless a notice already does (N18).
+    pub(super) fn offer_latest_for_threads(&mut self) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let answered = self.review.answered_head.as_deref();
+        if !threads_name_another_head(&self.review.status, answered, &ready.pull.head_oid) {
+            return;
+        }
+        let offered = self
+            .notice
+            .as_ref()
+            .is_some_and(|n| matches!(n.action, Some(NoticeAction::LoadLatest)));
+        if !offered {
+            self.notice = Some(Notice {
+                text: copy::changed_reading(self.noun, &short_rev(&ready.pull)).into(),
+                action: Some(NoticeAction::LoadLatest),
+            });
+        }
+    }
+
+    /// Whether focus is where new code may take it from: the code shown
+    /// now, the reader itself, or nowhere (N7).
+    fn focus_is_ours(&self, window: &Window, cx: &App) -> bool {
+        let in_code = match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx).contains_focused(window, cx),
+            _ => false,
+        };
+        in_code || self.focus.is_focused(window) || window.focused(cx).is_none()
+    }
+
+    /// A deliberate move in the code: it replaces a thread target, and the
+    /// place is saved once it settles (R38, R39).
+    fn moved_to_code(&mut self, cx: &mut Context<Self>) {
+        self.visit.moved_in_code();
+        self.schedule_checkpoint(cx);
+    }
+
+    /// Save the place shortly after deliberate navigation stops, not on
+    /// every step.
+    pub(super) fn schedule_checkpoint(&mut self, cx: &mut Context<Self>) {
+        self._checkpoint = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1_500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._checkpoint = None;
+                cx.emit(ReaderEvent::Checkpoint);
+            });
+        }));
+    }
+
+    /// GitHub's own answer about this pull request: closed or merged
+    /// removes its place, once, with no request of its own (R44).
+    fn note_state(&mut self, pull: &PullIdentity, cx: &mut Context<Self>) {
+        if !self.closed && places::confirmed_closed(pull) {
+            self.closed = true;
+            cx.emit(ReaderEvent::Closed(pull.node_id.clone()));
+        }
+    }
+
+    /// Recent reads in the toolbar (wide) or More (narrow).
+    pub fn set_recent(&mut self, recent: RecentReads) {
+        self.recent = Some(recent);
+    }
+
+    /// Whether resolved threads are listed (the Threads list's checkbox and
+    /// View → Include Resolved Threads).
+    pub fn include_resolved(&self) -> bool {
+        self.review.include_resolved
+    }
+
+    pub fn set_include_resolved(&mut self, include: bool, cx: &mut Context<Self>) {
+        self.review.include_resolved = include;
+        cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// Settings → Syntax colouring, applied to the open reader in place:
+    /// the code is not rebuilt and the reading line stays.
+    pub fn set_syntax(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.syntax == on {
+            return;
+        }
+        self.syntax = on;
+        if let Body::Ready(ready) = &self.body {
+            ready.state.update(cx, |state, cx| {
+                if on {
+                    state.clear_syntax_highlighter(cx);
+                } else {
+                    state.set_syntax_highlighter(no_syntax, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// How comments on the code are drawn (View menu's tick).
+    pub fn comments(&self) -> Comments {
+        self.review.folds.mode
+    }
+
+    /// All comments at once: expanded, collapsed or hidden. The line being
+    /// read stays where it is while the cards change height.
+    pub fn set_comments(&mut self, mode: Comments, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hold_line(cx, |this| this.review.folds.set_mode(mode));
+        // Focus on a card control that this took away goes to the code when
+        // the frame without it is drawn (`_focus_lost`); a control that
+        // still draws keeps it (Q11, S8; review b8ef629 #8).
+        self.notice = Some(Notice {
+            text: match mode {
+                Comments::Expanded => copy::COMMENTS_EXPANDED,
+                Comments::Collapsed => copy::COMMENTS_COLLAPSED,
+                Comments::Hidden => copy::COMMENTS_HIDDEN,
+            }
+            .into(),
+            action: None,
+        });
+        cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// Hide thread: the card leaves the code and the view stays put. Focus
+    /// goes to the marker that now stands for it, or the header's Show for
+    /// a file-level card, never to a control that no longer exists (hub
+    /// 1219 A).
+    pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        let mut took = true;
+        self.hold_line(cx, |this| took = this.review.folds.hide(&id));
+        if !took {
+            // Refused at the cap: the card stays, so focus stays on it.
+            self.say_card_states_full(cx);
+            return;
+        }
+        let row = |path: &str, side, line| self.drawn_row(path, side, line);
+        let after = self
+            .hideables(cx)
+            .into_iter()
+            .find(|thread| thread.id == id)
+            .map_or(threads::FocusAfter::Code, |thread| {
+                threads::after_hide(&thread, &self.review.folds, &row)
+            });
+        self.focus_to(after, window, cx);
+        cx.notify();
+    }
+
+    /// The row the diff draws a line on in the current layout: Unified
+    /// draws an unchanged old line on its new line's row, Split gives each
+    /// side its own cell (review b8ef629 #2).
+    fn drawn_row(
+        &self,
+        path: &str,
+        side: prmarmot_core::reader::place::Side,
+        line: u32,
+    ) -> (prmarmot_core::reader::place::Side, u32) {
+        match &self.body {
+            Body::Ready(ready) if self.mode == DiffMode::Unified => {
+                ready.fills.unified_row(path, side, line)
+            }
+            _ => (side, line),
+        }
+    }
+
+    /// Move keyboard focus to what [`threads::FocusAfter`] names; the
+    /// element takes the handle when it next draws.
+    fn focus_to(
+        &mut self,
+        after: threads::FocusAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &after {
+            threads::FocusAfter::Marker(_) => self.marker_focus.focus(window, cx),
+            threads::FocusAfter::Header(_) => self.header_focus.focus(window, cx),
+            threads::FocusAfter::Card(_) => self.card_focus.focus(window, cx),
+            threads::FocusAfter::Code => {
+                if let Body::Ready(ready) = &self.body {
+                    ready.state.focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+        self.focus_after = Some(after);
+    }
+
+    /// Hide all's Show: back to the mode before, hand-hidden threads still
+    /// hidden; focus to the code, as the control leaves.
+    pub(crate) fn show_all_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hold_line(cx, |this| this.review.folds.show_all());
+        self.focus_to(threads::FocusAfter::Code, window, cx);
+        self.notice = Some(Notice {
+            text: match self.review.folds.mode {
+                Comments::Expanded => copy::COMMENTS_EXPANDED,
+                Comments::Collapsed => copy::COMMENTS_COLLAPSED,
+                Comments::Hidden => copy::COMMENTS_HIDDEN,
+            }
+            .into(),
+            action: None,
+        });
+        cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// One card collapsed or expanded, from its disclosure.
+    pub(crate) fn toggle_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        let mut took = true;
+        self.hold_line(cx, |this| took = this.review.folds.toggle(&id));
+        if !took {
+            self.say_card_states_full(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Why a card's own control did nothing (review b8ef629 #7).
+    fn say_card_states_full(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            text: copy::card_states_full(prmarmot_core::reader::review::MAX_THREADS_PER_READER)
+                .into(),
+            action: None,
+        });
+        cx.notify();
+    }
+
+    /// Change what the cards look like without moving the line at the top:
+    /// cards sit inside their line's row, so putting the same line back at
+    /// the top keeps it through the re-measure.
+    fn hold_line(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Self)) {
+        let top = match &self.body {
+            Body::Ready(ready) => {
+                let state = ready.state.read(cx);
+                state
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| state.top_visible_line(DiffSide::Original))
+            }
+            _ => None,
+        };
+        change(self);
+        if let (Some(top), Body::Ready(ready)) = (top, &mut self.body) {
+            ready
+                .state
+                .update(cx, |state, cx| state.scroll_to_line(top, cx));
+            own_scroll(ready);
+        }
+    }
+
+    /// What this reader was opened on.
+    pub fn target(&self) -> &ReaderTarget {
+        &self.target
+    }
+
+    /// What to save for this visit (R38-R42): `None` unless the code is in.
+    /// Unmoved, a resumed place is kept as it was (only the visit time
+    /// changes) and a fresh open saves the first file; moved, the line at
+    /// the top, or the thread opened last with that line as its fallback.
+    pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
+        if self.closed {
+            return None;
+        }
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let now = chrono::Utc::now();
+        let cutoff = self.next_cutoff();
+        places::visit_place(self.target.resume.as_ref(), &self.visit, cutoff, || {
+            self.place_here(ready, cutoff, now, cx)
+        })
+        .map(|mut place| {
+            place.viewed =
+                prmarmot_core::reader::viewed::merge(&self.marks, &[], &Default::default());
+            place.unviewed =
+                prmarmot_core::reader::viewed::merge(&self.unviewed, &[], &Default::default());
+            place
+        })
+    }
+
+    /// The place the reader is at: the line at the top once moved, or the
+    /// thread opened last with that line as its fallback; unmoved, the
+    /// first file's header.
+    fn place_here(
+        &self,
+        ready: &Ready,
+        cutoff: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+        cx: &App,
+    ) -> Option<prmarmot_core::reader::place::Place> {
+        let (code, thread) = if self.visit.moved {
+            self.visit.moved_place(self.top_anchor(ready, cx))?
+        } else {
+            let thread_file = self
+                .visit
+                .thread
+                .as_deref()
+                .and_then(|id| self.review.thread(id))
+                .map(|thread| thread.path.as_str());
+            let listed = |path: &str| ready.entries.iter().any(|entry| entry.path == path);
+            places::unmoved_place(
+                &self.visit,
+                thread_file,
+                listed,
+                &ready.entries.first()?.path,
+            )
+        };
+        let anchor = match thread {
+            Some(id) => places::thread_anchor(code, id),
+            None => code,
+        };
+        Some(places::checkpoint(&ready.pull, anchor, cutoff, now))
+    }
+
+    /// The line at the top of the code, or the current file's header.
+    fn top_anchor(&self, ready: &Ready, cx: &App) -> Option<prmarmot_core::reader::place::Anchor> {
+        let state = ready.state.read(cx);
+        let top = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original));
+        let code = match top {
+            Some(top) => {
+                let side = places::side(top.side());
+                let blob = ready
+                    .files
+                    .iter()
+                    .find(|file| file.path() == top.path())
+                    .and_then(|file| {
+                        let (old, new) = places::header_blobs(file);
+                        match side {
+                            prmarmot_core::reader::place::Side::Old => old,
+                            prmarmot_core::reader::place::Side::New => new,
+                        }
+                    });
+                let line = u32::try_from(top.line()).ok()?;
+                places::line_anchor(top.path(), side, line, blob)
+            }
+            None => {
+                let at = ready.current.unwrap_or(0);
+                places::header_anchor(&ready.entries.get(at)?.path)
+            }
+        };
+        Some(code)
+    }
+
+    /// The cutoff to save: a deliberately visited complete snapshot sets a
+    /// new one; otherwise the saved one carries on (R31).
+    fn next_cutoff(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let fresh = self
+            .visit
+            .threads_visited
+            .then(|| {
+                prmarmot_core::reader::review::snapshot_cutoff(
+                    self.review.index.threads(),
+                    self.review.index.complete,
+                )
+            })
+            .flatten();
+        fresh.or(self.review.prior_cutoff)
+    }
+
+    /// Reopen at the saved place once the code is in (R40-R42): exact only
+    /// on evidence, otherwise the fallback the policy names, and always say
+    /// which. Never saves anything by itself.
+    fn apply_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resumed {
+            return;
+        }
+        let Some(place) = self.target.resume.clone() else {
+            return;
+        };
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        self.resumed = true;
+        use prmarmot_core::reader::resume::{self, Current, FileFacts, Landing};
+        // Runs and blobs of the files whose code is in.
+        let shown: HashMap<&str, places::Evidence> = ready
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.path().as_ref(),
+                    (places::file_runs(file), places::header_blobs(file)),
+                )
+            })
+            .collect();
+        let empty = Vec::new();
+        let facts: Vec<FileFacts> = ready
+            .entries
+            .iter()
+            .map(|entry| {
+                let parsed = shown.get(entry.path.as_str());
+                FileFacts {
+                    path: &entry.path,
+                    former_path: entry.former_path.as_deref(),
+                    shown: parsed.is_some() && entry.state == FileState::Shown,
+                    old_blob: parsed.and_then(|p| p.1 .0.as_deref()),
+                    new_blob: parsed.and_then(|p| p.1 .1.as_deref()),
+                    hunks: parsed.map_or(&empty, |p| &p.0),
+                }
+            })
+            .collect();
+        let current = Current {
+            base_ref: &ready.pull.base_ref,
+            base_oid: Some(ready.pull.base_oid.as_str()).filter(|o| !o.is_empty()),
+            head_oid: Some(ready.pull.head_oid.as_str()).filter(|o| !o.is_empty()),
+            complete: every_file_listed(ready),
+            noun: self.noun,
+        };
+        let outcome = resume::resume(&place, current, &facts);
+        self.held_return = match &outcome.pending {
+            resume::Pending::File { path } => Some(path.clone()),
+            _ => None,
+        };
+        drop(facts);
+        drop(shown);
+        let landing = outcome.landing.clone();
+        match landing {
+            Landing::Line { path, side, line } | Landing::Nearby { path, side, line } => {
+                let position =
+                    DiffLinePosition::new(path, threads::diff_side_of(side), line as usize);
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_line(position, cx));
+            }
+            Landing::Header { path } => {
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+            }
+            Landing::FirstFile => {}
+        }
+        // Our own scroll: where it lands is the new rest, not a move (P10).
+        own_scroll(ready);
+        let _ = window;
+        let text = outcome.notices.join(" ");
+        self.notice = Some(match self.notice.take() {
+            // A paging notice keeps its action; the resume sentence follows.
+            Some(notice) => Notice {
+                text: format!("{} {text}", notice.text).into(),
+                action: notice.action,
+            },
+            None => Notice {
+                text: text.into(),
+                action: None,
+            },
+        });
+        // A saved thread reopens when threads are in (R39).
+        if place.anchor.thread_id.is_some() {
+            self.resume_thread(window, cx);
+        }
+    }
+
+    /// Reopen the saved thread once the threads say where it is (R39).
+    pub(super) fn resume_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .target
+            .resume
+            .as_ref()
+            .and_then(|place| place.anchor.thread_id.clone())
+        else {
+            return;
+        };
+        if !self.resumed || self.thread_resumed || self.review.status != threads::Status::Loaded {
+            return;
+        }
+        // Looked for once: a later page never yanks the reader to it.
+        self.thread_resumed = true;
+        let held = self.review.thread(&id).is_some();
+        let found =
+            prmarmot_core::reader::resume::ThreadResume::of(held, self.review.index.complete);
+        if held {
+            let items = self.thread_items(cx);
+            let placement = items.iter().find(|item| item.id == id).map_or(
+                review::Placement::Unplaced(review::Unplaced::NotLoaded),
+                |i| i.placement,
+            );
+            // Reopening is neither a move (R42) nor a new visit (R31).
+            self.go_to_thread(&id, placement, places::ThreadOpen::Resume, window, cx);
+        }
+        let text = found.text();
+        self.notice = Some(Notice {
+            text: text.into(),
+            action: None,
+        });
+        cx.notify();
+    }
+
+    /// Whether the file at widget path `path` shows only its header.
+    fn header_only(&self, path: &str) -> bool {
+        let Body::Ready(ready) = &self.body else {
+            return false;
+        };
+        ready
+            .index
+            .get(path)
+            .and_then(|&at| ready.entries.get(at))
+            .is_some_and(|entry| entry.note().is_some())
+    }
+
+    /// A key, the wheel or a press from the reader: from here a new top
+    /// line is the reader moving.
+    fn reader_input(&mut self) {
+        if let Body::Ready(ready) = &mut self.body {
+            ready.motion.input();
+        }
+    }
+
+    /// The rail follows the file whose line is verified at the top of the
+    /// viewport; a header-only stretch leaves the last mark (R13).
+    fn follow_viewport(&mut self, cx: &mut Context<Self>) {
+        // A top line other than where our own last scroll or rebuild left
+        // it is the reader moving, by any input: wheel, keys, scrollbar
+        // (P3). It replaces a thread target and is saved once it settles.
+        let (left, reflowed) = match &mut self.body {
+            Body::Ready(ready) => {
+                let state = ready.state.read(cx);
+                let reflowed = ready.motion.folds(fold_fingerprint(&ready.files, state));
+                let left = state
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| state.top_visible_line(DiffSide::Original))
+                    .is_some_and(|top| ready.motion.at((top.path().clone(), top.line())));
+                (left, reflowed)
+            }
+            _ => (false, false),
+        };
+        // A fold by any path (the kit's chevron, Viewed, a late seed,
+        // Collapse all) keeps the line reached before it (hub 1209 #2).
+        if reflowed {
+            if let Body::Ready(ready) = &self.body {
+                let before = ready.last_top.as_ref().map(|(_, anchor)| anchor.clone());
+                self.visit.reflowed(before);
+            }
+        }
+        if left {
+            self.moved_to_code(cx);
+        }
+        self.visit.settled();
+        self.note_top(cx);
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        // The line fills' window moves when the view nears its edge.
+        if fill_top(ready, cx).is_some_and(|top| ready.fills.stale(&ready.entries, top)) {
+            cx.notify();
+        }
+        let state = ready.state.read(cx);
+        let top = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original));
+        let Some(top) = top else {
+            return;
+        };
+        let Some(at) = rail_follows(&ready.index, Some(top.path().as_ref()), ready.current) else {
+            return;
+        };
+        #[cfg(feature = "perf")]
+        crate::perf::set_context(format!(
+            "file {at}{} {top:?}",
+            if ready.current != Some(at) {
+                " (new file)"
+            } else {
+                ""
+            }
+        ));
+        ready.current = Some(at);
+        self.reveal_in_rail(at);
+        cx.notify();
+    }
+
+    /// Remember the line at the top, and its anchor when it changed.
+    fn note_top(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.read(cx);
+        let Some(top) = state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original))
+        else {
+            return;
+        };
+        let key = (top.path().clone(), top.line());
+        if ready
+            .last_top
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == key)
+        {
+            return;
+        }
+        let anchor = self.top_anchor(ready, cx);
+        if let (Body::Ready(ready), Some(anchor)) = (&mut self.body, anchor) {
+            ready.last_top = Some((key, anchor));
+        }
+    }
+
+    /// Bring the file's row (or the closed folder holding it) into the
+    /// list's view; never under a pointer browsing the list (ruling 1234).
+    fn reveal_in_rail(&self, at: usize) {
+        if self.rail_hovered {
+            return;
+        }
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at) else {
+            return;
+        };
+        if let Some(row) = tree::locate(&self.tree_rows(), &entry.path) {
+            self.rail_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    /// The files the list shows, in its order.
+    fn visible_rows(&self) -> Vec<usize> {
+        self.tree_rows()
+            .iter()
+            .filter_map(|row| match row {
+                tree::Row::Leaf(leaf) => Some(leaf.entry),
+                tree::Row::Folder(_) => None,
+            })
+            .collect()
+    }
+
+    fn set_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if let Body::Ready(ready) = &self.body {
+            #[cfg(feature = "perf")]
+            {
+                self.switch_started = Some(Instant::now());
+                let view = cx.entity().downgrade();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, cx| {
+                        if let Some(view) = view.upgrade() {
+                            if let Some(started) =
+                                view.update(cx, |this, _| this.switch_started.take())
+                            {
+                                crate::perf::mark("layout_switch", started.elapsed());
+                            }
+                        }
+                    });
+                });
+            }
+            ready.state.update(cx, |state, cx| state.set_mode(mode, cx));
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    /// An explicit layout choice: kept for later readers and relaunch on
+    /// this device (R6). The measurement key does not write it.
+    fn choose_mode(&mut self, mode: DiffMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            crate::config::persist_reader_layout(mode == DiffMode::Split);
+        }
+        self.set_mode(mode, window, cx);
+    }
+
+    /// Reveal a file's header from the rail, picker or Previous/Next file.
+    fn go_to_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at) else {
+            return;
+        };
+        let path = entry.path.clone();
+        ready.current = Some(at);
+        self.visit.moved_in_code();
+        self.tree_cursor = Some(path.clone());
+        ready
+            .state
+            .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+        own_scroll(ready);
+        ready.state.focus_handle(cx).focus(window, cx);
+        self.picker_open = false;
+        self.reveal_path(&path);
+        self.reveal_in_rail(at);
+        // A deliberate move: saved once it settles (P3).
+        self.schedule_checkpoint(cx);
+        cx.notify();
+    }
+
+    fn step_file(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        if let Some(at) = files::step(ready.entries.len(), ready.current, forward) {
+            self.go_to_file(at, window, cx);
+        }
+    }
+
+    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.moved_to_code(cx);
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.clone();
+        let index = ready.index.clone();
+        let place = |cx: &App| {
+            let state = state.read(cx);
+            state
+                .top_visible_line(DiffSide::Modified)
+                .or_else(|| state.top_visible_line(DiffSide::Original))
+                .map(|p| (index.get(p.path()).copied(), p.line()))
+        };
+        let before = place(cx);
+        state.update(cx, |state, cx| {
+            if forward {
+                state.next_change(cx)
+            } else {
+                state.previous_change(cx)
+            }
+        });
+        let after = place(cx);
+        // The widget wraps forward silently and stops going back: say so.
+        self.notice = match (before, after) {
+            (Some(b), Some(a)) if forward && a < b => Some(Notice {
+                text: copy::FIRST_CHANGE.into(),
+                action: None,
+            }),
+            (Some(b), Some(a)) if !forward && a == b => Some(Notice {
+                text: copy::FIRST_CHANGE.into(),
+                action: None,
+            }),
+            _ => self.stopped_notice(),
+        };
+        cx.notify();
+    }
+
+    fn load_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self._refresh.is_some() {
+            return;
+        }
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at).cloned() else {
+            return;
+        };
+        let Some(text) = ready.deferred.remove(&entry.path) else {
+            return;
+        };
+        let budget = budget();
+        let mut entries = (*ready.entries).clone();
+        match load::load_file(&text, &budget, &mut ready.used) {
+            Ok(file) => {
+                entries[at].state = FileState::Shown;
+                if let Some(slot) = ready
+                    .files
+                    .iter_mut()
+                    .find(|f| f.path().as_str() == entry.path)
+                {
+                    *slot = file;
+                }
+                ready.fills.insert(entry.path.clone(), &text);
+                let files = ready.files.clone();
+                let path = entry.path.clone();
+                ready.state.update(cx, |state, cx| {
+                    state.set_files(files, cx);
+                    state.set_file_collapsed(&path, false, cx);
+                    state.scroll_to_file(&path, cx);
+                });
+            }
+            Err(state) => entries[at].state = state,
+        }
+        let shown = entries[at].state == FileState::Shown;
+        ready.entries = Rc::new(entries);
+        ready.current = Some(at);
+        if shown && places::returns_to_place(self.held_return.as_deref(), &entry.path, &self.visit)
+        {
+            // The saved line is in now: go on to it, as resume said; still
+            // not a move, so the saved place stands (R41, R42).
+            self.held_return = None;
+            self.resumed = false;
+            // The "load to return" sentence gives way to where it landed; a
+            // paging notice keeps its action.
+            if self.notice.as_ref().is_some_and(|n| n.action.is_none()) {
+                self.notice = None;
+            }
+            self.apply_resume(window, cx);
+        } else {
+            self.visit.moved_in_code();
+            self.schedule_checkpoint(cx);
+        }
+        if shown {
+            self.mark_loaded_words(entry.path.clone(), text, cx);
+        }
+        // The file's lines are searchable now.
+        self.run_find(false, cx);
+        cx.notify();
+    }
+
+    /// Reload changes: fetch again in the background; the code in view
+    /// stays until the new comparison is ready, and stays if it fails (R8).
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Loading) {
+            return;
+        }
+        if !matches!(self.body, Body::Ready(_)) {
+            self.body = Body::Loading;
+            self.notice = None;
+            self.reloading = true;
+            self._load = Some(self.spawn_open(window, cx));
+            cx.notify();
+            return;
+        }
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        let provider = self.provider.clone();
+        let cancel = self.loads.start();
+        let budget = budget();
+        self.notice = Some(Notice {
+            text: copy::LOADING.into(),
+            action: None,
+        });
+        self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this._refresh = None;
+                match opened {
+                    Ok(opened) => {
+                        match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
+                            Outcome::Ready => {
+                                this.note_state(&opened.pull, cx);
+                                let moved = this.review.answered_head.as_deref()
+                                    != Some(opened.pull.head_oid.as_str());
+                                // The rebuilt code lands at its top: keep
+                                // the place chosen so far (P2).
+                                let here = this.place(cx);
+                                if let Some((kept, visit)) =
+                                    places::after_rebuild(&this.visit, here)
+                                {
+                                    this.target.resume = Some(kept);
+                                    this.visit = visit;
+                                    this.resumed = true;
+                                    this.thread_resumed = true;
+                                }
+                                let take_focus = this.focus_is_ours(window, cx);
+                                let ready = this.ready(opened, take_focus, window, cx);
+                                this.body = Body::Ready(Box::new(ready));
+                                this.notice = this.stopped_notice();
+                                // The rebuilt code has every file open:
+                                // Viewed is settled as on an open (Q1).
+                                this.reseed_viewed(cx);
+                                this.apply_viewed(true, cx);
+                                // Threads are placed against the head being read:
+                                // a new head asks for them again.
+                                if moved {
+                                    this.restart_review(window, cx);
+                                }
+                            }
+                            // GitHub now counts no files: say so, as an open would.
+                            Outcome::Empty => {
+                                this.note_state(&opened.pull, cx);
+                                this.body = Body::Empty(opened.pull);
+                                this.notice = None;
+                            }
+                            Outcome::NotLoaded => {
+                                this.notice = Some(Notice {
+                                    text: copy::COULD_NOT_LOAD.into(),
+                                    action: None,
+                                })
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.notice = Some(Notice {
+                            text: copy::failure(&error, this.noun).into(),
+                            action: None,
+                        })
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Try again after a failed page: only the pages from the failed one,
+    /// keeping every file already loaded (R22).
+    fn try_again_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(page) = page_to_retry(self._refresh.is_some(), ready.stopped.as_ref()) else {
+            return;
+        };
+        let pull = ready.pull.clone();
+        let used = ready.used;
+        // The text Load file already keeps counts against this page (P11).
+        let kept: usize = ready.deferred.values().map(String::len).sum();
+        let provider = self.provider.clone();
+        let cancel = self.loads.start();
+        let budget = budget();
+        self.notice = Some(Notice {
+            text: copy::batches_loaded(ready.entries.len(), ready.pull.changed_files).into(),
+            action: None,
+        });
+        self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
+            let more = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::more(
+                        provider.as_ref(),
+                        &pull,
+                        page,
+                        &budget,
+                        used,
+                        kept,
+                        &cancelled,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this._refresh = None;
+                this.append(more, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn append(&mut self, more: Result<(load::Batch, Used), ReaderError>, cx: &mut Context<Self>) {
+        let noun = self.noun;
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let notice = match more {
+            // The batch's own charge, added to what a Load file charged
+            // while it was on its way (N2).
+            Ok((batch, charged)) => {
+                let headers = header_only_paths(&batch.entries);
+                let mut entries = (*ready.entries).clone();
+                entries.extend(batch.entries);
+                ready.files.extend(batch.files);
+                ready.deferred.extend(batch.deferred);
+                ready.words.extend(batch.words);
+                ready.fills.extend(batch.runs, batch.contexts);
+                ready.used.bytes += charged.bytes;
+                ready.used.lines += charged.lines;
+                ready.stopped = batch.stopped;
+                ready.evidence = batch.evidence;
+                ready.index = Rc::new(index_of(&entries));
+                ready.parents = Rc::new(parents_of(&entries));
+                ready.entries = Rc::new(entries);
+                let files = ready.files.clone();
+                let moved = self.visit.moved;
+                ready.state.update(cx, |state, cx| {
+                    state.set_files(files, cx);
+                    state.set_files_collapsed(headers, true, cx);
+                    if !moved {
+                        keep_top(state, cx);
+                    }
+                });
+                // Our own rebuild: the next layout sets a new rest.
+                own_scroll(ready);
+                self.apply_viewed(false, cx);
+                None
+            }
+            // A newer head: keep the verified code and offer the new one.
+            Err(ReaderError::Changed) => Some(Notice {
+                text: copy::changed_reading(noun, &short_rev(&ready.pull)).into(),
+                action: Some(NoticeAction::LoadLatest),
+            }),
+            Err(error) => Some(page_failed_notice(&error)),
+        };
+        self.notice = notice.or_else(|| self.stopped_notice());
+        // New code arrived: the matches are counted again over all of it.
+        self.run_find(false, cx);
+        cx.notify();
+    }
+
+    /// Mod-F: opens the find bar, or returns to it, with its text selected.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.body, Body::Ready(_)) {
+            return;
+        }
+        if self.find.is_none() {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Find in loaded changes"));
+            let events = cx.subscribe_in(&input, window, Self::on_find_event);
+            self.find = Some(FindBar {
+                input,
+                hits: Vec::new(),
+                truncated: false,
+                refused: Some(find::Refused::Empty),
+                current: None,
+                _events: events,
+            });
+        }
+        if let Some(bar) = &self.find {
+            bar.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Esc in the find bar: close it and go back to the code (R51).
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.focus_code(window, cx);
+        cx.notify();
+    }
+
+    fn on_find_event(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // Typing finds again and shows the first match.
+            InputEvent::Change => self.run_find(true, cx),
+            // Enter / Shift-Enter: next / previous, wrapping (spec §4).
+            InputEvent::PressEnter { shift, .. } => self.step_match(!shift, cx),
+            _ => {}
+        }
+    }
+
+    /// A file loaded on request gets its changed words from a background
+    /// task (hub 1203 A); they apply only if the same comparison and file
+    /// are still shown.
+    fn mark_loaded_words(&mut self, path: String, text: String, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.downgrade();
+        let key = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let marked = cx
+                .background_spawn(async move { load::words_of_loaded(&text) })
+                .await;
+            if marked.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let Body::Ready(ready) = &mut this.body else {
+                    return;
+                };
+                if ready.state.downgrade() != state {
+                    return;
+                }
+                ready.words.insert(path, marked);
+                cx.notify();
+            });
+        });
+        keep_task(&mut self._word_tasks, key, task);
+    }
+
+    /// Searches the code the widget holds for the bar's query. Synchronous
+    /// and bounded: the lines are what admission let in, the hits at most
+    /// `MAX_FIND_HITS`, so a newer query never races an older one (R19).
+    fn run_find(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let started = Instant::now();
+        let query = bar.input.read(cx).value().to_string();
+        let state = ready.state.read(cx);
+        let lines = find_lines(state.files());
+        let previous = bar.current.and_then(|at| bar.hits.get(at).cloned());
+        bar.hits.clear();
+        bar.truncated = false;
+        bar.current = None;
+        match find::find(lines, &query, MAX_FIND_HITS) {
+            Ok(found) => {
+                bar.refused = None;
+                bar.truncated = found.truncated;
+                // Hits come in line order: one more walk gives their places.
+                let mut want = found.hits.into_iter().peekable();
+                let all = state.files().iter().flat_map(|file| file.source_lines());
+                for (ix, (position, _)) in all.enumerate() {
+                    while want.peek().is_some_and(|hit| hit.line == ix) {
+                        if let Some(hit) = want.next() {
+                            bar.hits.push((position.clone(), hit.span));
+                        }
+                    }
+                    if want.peek().is_none() {
+                        break;
+                    }
+                }
+                // New code keeps the same match current when it still exists.
+                bar.current = if reveal {
+                    None
+                } else {
+                    same_match(previous.as_ref(), &bar.hits)
+                };
+            }
+            Err(refused) => bar.refused = Some(refused),
+        }
+        #[cfg(feature = "perf")]
+        crate::perf::mark("find", started.elapsed());
+        let _ = started;
+        if reveal {
+            self.step_match(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reveals the next or previous match, unfolding its file and context.
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let Some(at) = find::step(bar.hits.len(), bar.current, forward) else {
+            return;
+        };
+        bar.current = Some(at);
+        let position = bar.hits[at].0.clone();
+        self.visit.moved_in_code();
+        ready
+            .state
+            .update(cx, |state, cx| state.scroll_to_line(position, cx));
+        own_scroll(ready);
+        self.schedule_checkpoint(cx);
+        cx.notify();
+    }
+
+    /// The find bar's status: count, cap, no matches, or nothing.
+    fn find_status(bar: &FindBar) -> Option<String> {
+        find_status_text(bar.hits.len(), bar.truncated, bar.refused, bar.current)
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let bar = self.find.as_ref()?;
+        let theme = cx.theme();
+        let status = Self::find_status(bar);
+        let none = bar.hits.is_empty();
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().w(px(320.)).child(Input::new(&bar.input).small()))
+                .children(status.map(|text| {
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                }))
+                .child(div().flex_1())
+                .child(
+                    Button::new("reader-find-prev")
+                        .small()
+                        .ghost()
+                        .label("Previous match")
+                        .disabled(none)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(false, cx))),
+                )
+                .child(
+                    Button::new("reader-find-next")
+                        .small()
+                        .ghost()
+                        .label("Next match")
+                        .disabled(none)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(true, cx))),
+                )
+                .child(
+                    Button::new("reader-find-close")
+                        .small()
+                        .ghost()
+                        .label("Close")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+                ),
+        )
+    }
+
+    /// Collapse or expand every loaded file at once (R21). Files that show
+    /// only their header stay folded; nothing is fetched.
+    /// Collapse or Expand all loaded files: a fold, not a move. Where
+    /// reading stopped stays as it was (hub 1209 #2).
+    fn fold_loaded(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        let before = match &self.body {
+            Body::Ready(ready) => self.top_anchor(ready, cx),
+            _ => return,
+        };
+        places::bulk_fold(&mut self.visit, before);
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        ready.motion.own_scroll();
+        let paths = loaded_paths(&ready.files, &ready.entries, &ready.index);
+        ready.state.update(cx, |state, cx| {
+            state.set_files_collapsed(paths, collapse, cx)
+        });
+        cx.notify();
+    }
+
+    fn on_filter_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.filter_text = input.read(cx).value().to_string();
+                // Clearing the query brings the browsing folds back.
+                if !self.searching() {
+                    if let Some(folds) = &mut self.tree_folds {
+                        folds.end_search();
+                    }
+                }
+                self.rail_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+            // Enter reveals the first match and returns to the code (R12).
+            InputEvent::PressEnter { .. } => {
+                if let Some(&first) = self.visible_rows().first() {
+                    self.go_to_file(first, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_code(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Ready(ready) => ready.state.focus_handle(cx).focus(window, cx),
+            _ => self.focus.focus(window, cx),
+        }
+    }
+
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The filter is drawn only over Files (N5).
+        self.show_list(threads::Nav::Files, window);
+        self.filter.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Show Files or Threads: in the rail when it is on screen, otherwise in
+    /// the picker, so the list always appears (N4).
+    pub(super) fn show_list(&mut self, nav: threads::Nav, window: &Window) {
+        self.nav = nav;
+        if nav == threads::Nav::Threads {
+            // Deliberately showing Threads is a visit (R31).
+            self.visit.threads_visited = true;
+        }
+        let (files, ready) = match &self.body {
+            Body::Ready(ready) => (ready.entries.len(), true),
+            _ => (0, false),
+        };
+        if needs_picker(self.narrow(window), files, ready) {
+            self.picker_open = true;
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let in_filter = self.filter.read(cx).focus_handle(cx).is_focused(window);
+        let in_find = self
+            .find
+            .as_ref()
+            .is_some_and(|bar| bar.input.read(cx).focus_handle(cx).is_focused(window));
+        // Mod-F: Find in loaded changes, from anywhere in the reader.
+        if keystroke.key == "f" && modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key == "escape" && !modifiers.modified() {
+            // Dismiss the topmost first, one layer per press: the find bar
+            // being typed in, the list, the find bar, then the reader (N9).
+            match escape_layer(in_find, self.find.is_some(), in_filter, self.picker_open) {
+                Layer::Find => self.close_find(window, cx),
+                Layer::List => {
+                    self.picker_open = false;
+                    self.focus_code(window, cx);
+                    cx.notify();
+                }
+                Layer::Reader => cx.emit(ReaderEvent::Back),
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Keys move the code only through the code's own bindings, which
+        // follow_viewport sees as a new top line; arrows in the rail, Space
+        // on the Viewed checkbox or a card button are not moves (Q3, 1200).
+        // Shift+N / Shift+P: next or previous thread; modifiers must match
+        // exactly (spec §4).
+        let only_shift = modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.function;
+        if !in_filter && !in_find && only_shift {
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "n" || key == "p" {
+                self.step_thread(key == "n", window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // In a text field every other key types (spec §4).
+        if in_filter || in_find || modifiers.modified() {
+            return;
+        }
+        // The Files tree's own keys while it has focus (hub 1238).
+        if self.tree_focus.is_focused(window) {
+            let key = match keystroke.key.as_str() {
+                "up" => Some(tree::Key::Up),
+                "down" => Some(tree::Key::Down),
+                "home" => Some(tree::Key::Home),
+                "end" => Some(tree::Key::End),
+                "left" => Some(tree::Key::Left),
+                "right" => Some(tree::Key::Right),
+                "enter" => Some(tree::Key::Enter),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.tree_key(key, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let handled = match keystroke.key.as_str() {
+            "[" => {
+                self.step_change(false, cx);
+                true
+            }
+            "]" => {
+                self.step_change(true, cx);
+                true
+            }
+            "," => {
+                self.step_file(false, window, cx);
+                true
+            }
+            "." => {
+                self.step_file(true, window, cx);
+                true
+            }
+            "/" => {
+                self.open_filter(window, cx);
+                true
+            }
+            // Mark the current file viewed, or unmark it.
+            "v" => {
+                if let Body::Ready(ready) = &self.body {
+                    let in_code = ready.state.focus_handle(cx).contains_focused(window, cx);
+                    if let Some(at) = viewed_key_target(in_code, ready.current) {
+                        self.toggle_viewed(at, cx);
+                    }
+                }
+                true
+            }
+            // Previous / next layer, or parent / child (spec §4, R47-R48).
+            "p" | "n" if self.target.layers.is_some() => {
+                self.step_layer(keystroke.key == "n", window, cx);
+                true
+            }
+            // Measurement only: trackpad-like scrolling over the code.
+            #[cfg(feature = "perf")]
+            "=" => {
+                crate::perf::wheel(window, 240, 12., 0.7);
+                true
+            }
+            // Measurement only: the shortcut sheet by key, since a posted
+            // click cannot open More.
+            #[cfg(feature = "perf")]
+            "`" => {
+                cx.emit(ReaderEvent::ShowShortcuts);
+                true
+            }
+            // Measurement only: a key for the layout switch, since a posted
+            // click is not a GPUI click.
+            #[cfg(feature = "perf")]
+            "\\" => {
+                let next = match self.mode {
+                    DiffMode::Unified => DiffMode::Split,
+                    _ => DiffMode::Unified,
+                };
+                self.set_mode(next, window, cx);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Mod-F or Edit → Find inside the reader: Find in loaded changes.
+    pub fn find_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    /// Mod-R inside the reader: Reload changes, never a board refresh.
+    pub fn reload_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
+    }
+
+    fn narrow(&self, window: &Window) -> bool {
+        is_narrow(f32::from(window.viewport_size().width))
+    }
+
+    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (reference, title, branches) = match &self.body {
+            Body::Ready(ready) => identity(&ready.pull),
+            Body::Empty(pull) => identity(pull),
+            _ => (
+                format!("{}#{}", self.target.repo, self.target.number),
+                self.target.title.clone(),
+                None,
+            ),
+        };
+        let mode = self.mode;
+        h_flex()
+            .w_full()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                // The way out reads as a button in every look: the kit's
+                // bordered default style with a leading chevron, never ghost
+                // text that sinks into the toolbar.
+                Button::new("reader-back")
+                    .small()
+                    .icon(gpui_component::IconName::ChevronLeft)
+                    // 3:1 against the toolbar in every look.
+                    .border_color(crate::design::way_out_border(&cx.theme().colors))
+                    .label("Back to board")
+                    // Esc gets there too, after closing a menu, Find or a
+                    // dialog first (Amp, hub 1169 #2).
+                    .tooltip(copy::BACK_TOOLTIP)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
+            )
+            .child(div().text_color(theme.muted_foreground).child(reference))
+            // Title and branches sit together and give way in that order:
+            // the title shrinks first, the branches keep a readable width,
+            // and the spacer, not the title, takes what is left over.
+            .child(div().min_w_0().truncate().child(title))
+            .children(branches.map(|text| {
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(280.))
+                    .text_color(theme.muted_foreground)
+                    .font_family(theme.mono_font_family.clone())
+                    .truncate()
+                    .child(text)
+            }))
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("reader-unified")
+                            .small()
+                            .label("Unified")
+                            .when(mode == DiffMode::Unified, |b| b.primary())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_mode(DiffMode::Unified, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("reader-split")
+                            .small()
+                            .label("Split")
+                            .when(mode == DiffMode::Split, |b| b.primary())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_mode(DiffMode::Split, window, cx)
+                            })),
+                    ),
+            )
+            // Narrow: these two move into More (design 1169 #6).
+            .when(!narrow, |bar| {
+                bar.child(
+                    Button::new("reader-reload")
+                        .small()
+                        .ghost()
+                        .label("Reload changes")
+                        .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                )
+                .child(
+                    Button::new("reader-browser")
+                        .small()
+                        .ghost()
+                        .label("Open in browser")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::open::open_web_url(cx, &this.target.url);
+                        })),
+                )
+            })
+            .children(
+                self.recent
+                    .clone()
+                    .filter(|recent| !narrow && (recent.any)(cx))
+                    .map(|recent| {
+                        Button::new("reader-recent")
+                            .small()
+                            .ghost()
+                            .label("Recent reads")
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, window, cx| (recent.menu)(menu, window, cx))
+                    }),
+            )
+            .child({
+                let view = cx.entity().downgrade();
+                let recent = self
+                    .recent
+                    .clone()
+                    .filter(|recent| narrow && (recent.any)(cx));
+                Button::new("reader-more")
+                    .track_focus(&self.more_focus)
+                    .small()
+                    .ghost()
+                    .label("More")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, window, cx| {
+                        let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
+                        let entries = more::more_entries(narrow);
+                        let shortcuts = entries.len() - 1;
+                        for (ix, entry) in entries.into_iter().enumerate() {
+                            // Narrow: Recent reads goes in before Shortcuts.
+                            if ix == shortcuts {
+                                if let Some(recent) = recent.clone() {
+                                    menu = menu.submenu(
+                                        "Recent reads",
+                                        window,
+                                        cx,
+                                        move |menu, window, cx| (recent.menu)(menu, window, cx),
+                                    );
+                                }
+                            }
+                            let Some(item) = entry else {
+                                menu = menu.separator();
+                                continue;
+                            };
+                            let view = view.clone();
+                            let enabled = bounds.is_some_and(|b| more::enabled(item, b));
+                            let checked = bounds.is_some_and(|b| more::checked(item, b));
+                            menu = menu.item(
+                                PopupMenuItem::new(item.label())
+                                    .checked(checked)
+                                    .disabled(!enabled)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view
+                                            .update(cx, |this, cx| this.run_more(item, window, cx));
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            })
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let notice = self.notice.clone()?;
+        let theme = cx.theme();
+        let action = notice.action.map(|action| {
+            let label = match action {
+                NoticeAction::TryAgainPage => "Try again",
+                NoticeAction::LoadLatest => "Load latest changes",
+                NoticeAction::OpenInBrowser => "Open in browser",
+            };
+            Button::new("reader-notice-action")
+                .small()
+                .ghost()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| match action {
+                    NoticeAction::TryAgainPage => this.try_again_page(window, cx),
+                    NoticeAction::LoadLatest => this.reload(window, cx),
+                    NoticeAction::OpenInBrowser => {
+                        let url = format!("{}/files", this.target.url);
+                        crate::open::open_web_url(cx, &url);
+                    }
+                }))
+        });
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().flex_1().min_w_0().truncate().child(notice.text))
+                .children(action),
+        )
+    }
+
+    fn render_status(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let theme = cx.theme();
+        let shown = ready
+            .entries
+            .iter()
+            .filter(|e| e.state == FileState::Shown)
+            .count();
+        // Against GitHub's own count, not what the pages delivered.
+        let of = ready.pull.changed_files.max(ready.entries.len());
+        let footer = more::Footer {
+            shown,
+            of,
+            lines: ready.used.lines,
+            listed: if ready.paged { ready.entries.len() } else { of },
+            viewed: self.viewed.len(),
+        };
+        let mut text = more::footer_text(footer, narrow);
+        // The provider's marks could not be read: local marks only (1166).
+        if self.seed_refused {
+            text.push_str(" \u{b7} ");
+            text.push_str(&copy::viewed_seed_refused(self.provider.display_name()));
+        }
+        // The steps for the list beside the code (1169 #6): files and
+        // changes with Files, files and threads with Threads; narrow keeps
+        // the second pair only. Disabled at a bound.
+        let bounds = self.more_bounds(cx);
+        let threads = self.nav == threads::Nav::Threads;
+        let steps = more::footer_items(threads, narrow).iter().map(|&item| {
+            Button::new(SharedString::from(format!(
+                "reader-footer-{}",
+                item.label()
+            )))
+            .xsmall()
+            .ghost()
+            .label(item.label())
+            .disabled(!more::enabled(item, bounds))
+            .on_click(cx.listener(move |this, _, window, cx| this.run_more(item, window, cx)))
+        });
+        Some(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .border_t_1()
+                .border_color(theme.border)
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                // Hide all leaves one control, not a gutter full of marks
+                // (hub 1219 A): it returns to the mode before.
+                .when(self.review.folds.mode == Comments::Hidden, |row| {
+                    row.child(div().flex_none().child(copy::COMMENTS_HIDDEN_STATE))
+                        .child(
+                            Button::new("reader-show-comments")
+                                .xsmall()
+                                .ghost()
+                                .label(copy::SHOW)
+                                .accessibility_label(copy::SHOW_COMMENTS)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all_comments(window, cx)
+                                })),
+                        )
+                })
+                .children(steps),
+        )
+    }
+
+    /// The file rail (wide) or the picker's list (narrow): filter field and
+    /// the filtered entries, the current one marked.
+    fn render_files(
+        &self,
+        picker: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let theme = cx.theme().clone();
+        let projection = self.tree_projection();
+        let rows = projection.rows.clone();
+        let entries = ready.entries.clone();
+        let view = cx.entity().downgrade();
+        let count = rows.len();
+        let counts = Rc::new(self.review.counts());
+        let marks = projection.marks.clone();
+        let filtered = self.searching() || self.unviewed_only;
+        let tree_focused = self.tree_focus.contains_focused(window, cx);
+        let cursor = self
+            .tree_cursor
+            .as_deref()
+            .filter(|_| tree_focused)
+            .and_then(|path| tree::locate(&rows, path));
+        let inks = self.kind_inks(cx);
+        // While pages remain the counts are of what is loaded (review
+        // 0c5ed7a M3), as the batches notice says.
+        let partial = entries.len() < ready.pull.changed_files;
+        let count_text = tree::header_count(projection.matching, entries.len(), partial);
+        let list = if count == 0 {
+            let empty = tree::empty(&self.filter_text, self.unviewed_only);
+            v_flex()
+                .p_3()
+                .gap_2()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .children(empty.map(|empty| {
+                    let action = empty.action;
+                    v_flex().gap_2().child(empty.text).child(
+                        Button::new("reader-tree-empty")
+                            .xsmall()
+                            .ghost()
+                            .label(action)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if action != "Clear search" {
+                                    this.unviewed_only = false;
+                                }
+                                if action != "Show viewed files" {
+                                    this.filter
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    this.filter_text.clear();
+                                    if let Some(folds) = &mut this.tree_folds {
+                                        folds.end_search();
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                }))
+                .into_any_element()
+        } else {
+            let look_view = view.clone();
+            uniform_list(
+                "reader-files",
+                count,
+                move |range: Range<usize>, _window, cx| {
+                    let look = tree_rail::Context {
+                        view: &look_view,
+                        inks,
+                        cursor,
+                        filtered,
+                        partial,
+                    };
+                    range
+                        .filter_map(|ix| {
+                            Some(match rows.get(ix)? {
+                                tree::Row::Folder(folder) => {
+                                    tree_rail::folder_row(ix, folder, &look, cx)
+                                }
+                                tree::Row::Leaf(leaf) => {
+                                    let entry = entries.get(leaf.entry)?;
+                                    let unresolved = counts.get(&entry.path).map(|c| c.0);
+                                    tree_rail::leaf_row(
+                                        ix,
+                                        leaf,
+                                        entry,
+                                        marks[leaf.entry],
+                                        unresolved,
+                                        &look,
+                                        cx,
+                                    )
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .track_scroll(&self.rail_scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+        // One tab stop for the whole tree; its keys are the reader's
+        // (`on_key_down`), so they reach it wherever the row is.
+        let list = div()
+            .id("reader-tree")
+            .role(gpui::Role::Tree)
+            .aria_label("Files")
+            .track_focus(&self.tree_focus)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.rail_hovered = *hovered;
+            }))
+            .child(list);
+        let unviewed_only = self.unviewed_only;
+        let filters = h_flex()
+            .px_3()
+            .pb_1()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                gpui_component::checkbox::Checkbox::new("reader-unviewed-only")
+                    .small()
+                    .label(tree::UNVIEWED_ONLY)
+                    .checked(unviewed_only)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.unviewed_only = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(count_text);
+        let threads_nav = self.nav == threads::Nav::Threads;
+        let tab =
+            |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
+                // Selected draws the state; toggled is its accessible value.
+                // The unselected tab is muted: the kit's selected pill keeps
+                // the same ink on a grey fill, which read weaker than the
+                // unselected tab on white (6.97 vs 9.44 : 1).
+                let on = self.nav == nav;
+                let theme = cx.theme();
+                let quiet = gpui_component::button::ButtonCustomVariant::new(cx)
+                    .color(gpui::transparent_black())
+                    .foreground(theme.muted_foreground)
+                    .hover_foreground(theme.foreground)
+                    .hover(theme.secondary_hover)
+                    .active(theme.secondary_active);
+                Button::new(id)
+                    .xsmall()
+                    .map(|button| {
+                        if on {
+                            button.ghost()
+                        } else {
+                            button.custom(quiet)
+                        }
+                    })
+                    .selected(on)
+                    .toggled(on)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.nav = nav;
+                        if nav == threads::Nav::Files {
+                            this.filter.update(cx, |input, cx| input.focus(window, cx));
+                        } else if this.filter.read(cx).focus_handle(cx).is_focused(window) {
+                            // The filter is not drawn over Threads: focus
+                            // must not stay in it (N5).
+                            this.focus_code(window, cx);
+                        }
+                        cx.notify();
+                    }))
+            };
+        let tabs = h_flex()
+            .px_2()
+            .pt_1()
+            .gap_1()
+            .child(tab("reader-nav-files", "Files", threads::Nav::Files, cx))
+            .child(tab(
+                "reader-nav-threads",
+                "Threads",
+                threads::Nav::Threads,
+                cx,
+            ));
+        let close = picker.then(|| {
+            h_flex().px_3().py_1().child(div().flex_1()).child(
+                Button::new("reader-picker-close")
+                    .small()
+                    .ghost()
+                    .label("Close")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.picker_open = false;
+                        this.focus_code(window, cx);
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            v_flex()
+                .id(if picker {
+                    "reader-picker"
+                } else {
+                    "reader-rail"
+                })
+                .h_full()
+                .min_h_0()
+                .bg(theme.background)
+                .when(!picker, |rail| {
+                    rail.w(px(RAIL_WIDTH))
+                        .flex_none()
+                        .border_r_1()
+                        .border_color(theme.border)
+                })
+                .when(picker, |picker| picker.size_full())
+                .children(close)
+                .child(tabs)
+                .when(!threads_nav, |nav| {
+                    nav.child(
+                        div()
+                            .px_2()
+                            .py_1p5()
+                            .child(Input::new(&self.filter).small().cleanable(true)),
+                    )
+                    .child(filters)
+                    .child(list)
+                })
+                .when(threads_nav, |nav| nav.child(self.render_threads(cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// The Viewed and changed-since-viewed sets every file header reads:
+    /// the reader's own, shared, never copied per render (hub 1260).
+    fn viewed_for_headers(&self) -> Rc<ViewedSets> {
+        Rc::new((self.viewed.clone(), self.viewed_changed.clone()))
+    }
+
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_viewed_shared(&self) -> bool {
+        let drawn = self.viewed_for_headers();
+        Rc::ptr_eq(&drawn.0, &self.viewed) && Rc::ptr_eq(&drawn.1, &self.viewed_changed)
+    }
+
+    fn render_diff(&self, ready: &Ready, cx: &mut Context<Self>) -> AnyElement {
+        let split = self.mode == DiffMode::Split;
+        let entries = ready.entries.clone();
+        let index = ready.index.clone();
+        let parents = ready.parents.clone();
+        let view = cx.entity().downgrade();
+        let url: SharedString = self.target.url.clone().into();
+        // While a reload or a later page is on its way, Load file waits: that
+        // batch was admitted against the usage when it started (N2).
+        let paging = self._refresh.is_some();
+        let kept: Rc<Vec<bool>> = Rc::new(
+            entries
+                .iter()
+                .map(|e| ready.deferred.contains_key(&e.path))
+                .collect(),
+        );
+        // A diff colour scheme's own fills (hub 1223), or none: the kit's
+        // wash and the adaptive word fill, exactly as before.
+        let theme = cx.theme();
+        let code_look = crate::design::code_look(theme);
+        let resolved = crate::skin::look(cx).diff_scheme(theme.mode.is_dark());
+        let scheme = crate::code_colors::line_fills(resolved.as_ref(), code_look);
+        let chosen_ink = resolved.as_ref().and_then(|scheme| scheme.word_ink);
+        let word_look = match scheme {
+            Some(drawn) => {
+                let ink = |word| {
+                    crate::design::opaque(crate::code_colors::word_ink(
+                        code_look[1],
+                        chosen_ink,
+                        word,
+                    ))
+                };
+                [
+                    crate::design::opaque(drawn.added_word),
+                    ink(drawn.added_word),
+                    crate::design::opaque(drawn.removed_word),
+                    ink(drawn.removed_word),
+                ]
+            }
+            None => {
+                let added =
+                    crate::design::word_fill(theme.background, theme.foreground, theme.success);
+                let removed =
+                    crate::design::word_fill(theme.background, theme.foreground, theme.danger);
+                [added.0, added.1, removed.0, removed.1]
+            }
+        };
+        let decorations = scheme.map(|drawn| {
+            ready.fills.decorations(
+                &ready.entries,
+                fill_top(ready, cx),
+                crate::design::opaque(drawn.added),
+                crate::design::opaque(drawn.removed),
+            )
+        });
+        // Every match in the loaded code, the one last revealed stronger
+        // and underlined (R18).
+        let highlights = self.find.as_ref().map(|bar| {
+            let theme = cx.theme();
+            // Fills and an ink that keep the matched text at 4.5:1 on every
+            // row (hub 1165 B1): syntax colour gives way inside a match.
+            let inks = match scheme {
+                Some(drawn) => crate::design::find_inks_on(
+                    theme.background,
+                    theme.foreground,
+                    &[
+                        code_look[0],
+                        drawn.added,
+                        drawn.removed,
+                        drawn.added_word,
+                        drawn.removed_word,
+                    ],
+                    theme.warning,
+                ),
+                None => crate::design::find_inks(
+                    theme.background,
+                    theme.foreground,
+                    theme.success,
+                    theme.danger,
+                    theme.warning,
+                ),
+            };
+            bar.hits
+                .iter()
+                .enumerate()
+                .map(|(ix, (position, span))| {
+                    let highlight = DiffSpanHighlight::new(position.clone(), span.clone());
+                    if bar.current == Some(ix) {
+                        highlight
+                            .with_background(inks.current_fill)
+                            .with_foreground(inks.current_ink)
+                            .with_underline()
+                    } else {
+                        highlight
+                            .with_background(inks.match_fill)
+                            .with_foreground(inks.match_ink)
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let counts = Rc::new(self.review.counts());
+        let viewed = self.viewed_for_headers();
+        let (annotations, cards) = self.annotations(cx);
+        let card_view = view.clone();
+        // Hidden threads (hub 1219 A): a marker where each line's hidden
+        // threads are anchored, and the header's Show for each file.
+        let hideables = self.hideables(cx);
+        let row = |path: &str, side, line| self.drawn_row(path, side, line);
+        let markers = threads::hidden_markers(&hideables, &self.review.folds, &row);
+        let focus_after = self.focus_after.clone();
+        let card_focus = match &focus_after {
+            Some(threads::FocusAfter::Card(id)) => Some((id.clone(), self.card_focus.clone())),
+            _ => None,
+        };
+        let shows = Rc::new(HeaderShows {
+            // Only files with a thread hidden by hand ask, each once.
+            by_path: hideables
+                .iter()
+                .filter(|t| self.review.folds.hidden_by_hand(&t.id))
+                .filter_map(|t| {
+                    threads::header_show(&t.path, &hideables, &self.review.folds)
+                        .map(|show| (t.path.clone(), show))
+                })
+                .collect(),
+            focus: match &focus_after {
+                Some(threads::FocusAfter::Header(path)) => Some(path.clone()),
+                _ => None,
+            },
+            handle: self.header_focus.clone(),
+        });
+        type MarkerNames = (Vec<String>, SharedString, SharedString);
+        let marker_ids: Rc<HashMap<SharedString, MarkerNames>> = Rc::new(
+            markers
+                .iter()
+                .map(|m| {
+                    let names = (m.ids.clone(), m.name().into(), m.accessible_name().into());
+                    (m.key().into(), names)
+                })
+                .collect(),
+        );
+        // Hub 1229 #1: an inert marker keeps the lane while no thread is
+        // hidden, so Hide and Show never move the code. Its key is not in
+        // `marker_ids`, so it draws an empty cell: no control, no name.
+        let keep_lane =
+            threads::lane_anchor(&hideables, &markers, &row).map(|(path, side, line)| {
+                DiffGutterMarker::new(
+                    ElementId::Name("marker-lane-kept".into()),
+                    DiffLinePosition::new(
+                        SharedString::from(path),
+                        threads::diff_side_of(side),
+                        line as usize,
+                    ),
+                )
+            });
+        let gutter: Vec<DiffGutterMarker> = markers
+            .iter()
+            .map(|m| {
+                DiffGutterMarker::new(
+                    ElementId::Name(m.key().into()),
+                    DiffLinePosition::new(
+                        SharedString::from(m.path.clone()),
+                        threads::diff_side_of(m.side),
+                        m.line as usize,
+                    ),
+                )
+                .with_label(m.name())
+            })
+            .chain(keep_lane)
+            .collect();
+        let marker_focus = match &focus_after {
+            Some(threads::FocusAfter::Marker(key)) => {
+                Some((key.clone(), self.marker_focus.clone()))
+            }
+            _ => None,
+        };
+        let marker_view = view.clone();
+        Diff::new(&ready.state)
+            .span_highlights(layered(
+                ready
+                    .words
+                    .highlights(&ready.entries, ready.current, word_look),
+                highlights.unwrap_or_default(),
+            ))
+            .when_some(decorations, |diff, decorations| {
+                diff.change_background(false).decorations(decorations)
+            })
+            .syntax_highlight(self.syntax)
+            .soft_wrap(split)
+            .sticky_header(true)
+            .render_header(move |file, window, cx| {
+                let narrow = is_narrow(f32::from(window.viewport_size().width));
+                header(
+                    file, &entries, &index, &parents, &kept, paging, narrow, &counts, &viewed,
+                    &shows, &view, &url, cx,
+                )
+            })
+            .annotations(annotations)
+            .render_annotation(move |annotation, _window, cx| {
+                let card = match annotation.id() {
+                    gpui::ElementId::Name(id) => cards.get(id),
+                    _ => None,
+                };
+                let focus = card_focus
+                    .as_ref()
+                    .filter(|(id, _)| card.is_some_and(|card| card.id == *id))
+                    .map(|(_, handle)| handle);
+                match card {
+                    Some(card) => threads::render_card(card, &card_view, focus, cx),
+                    None => div().into_any_element(),
+                }
+            })
+            .gutter_markers(gutter)
+            .render_gutter_marker(move |marker, _window, _cx| {
+                let ElementId::Name(key) = marker.id() else {
+                    return div().into_any_element();
+                };
+                let Some((ids, name, spoken)) = marker_ids.get(key).cloned() else {
+                    return div().into_any_element();
+                };
+                let view = marker_view.clone();
+                let button = Button::new(marker.id().clone())
+                    .xsmall()
+                    .ghost()
+                    .accessibility_label(spoken)
+                    .tooltip(name)
+                    .when_some(
+                        marker_focus
+                            .as_ref()
+                            .filter(|(focused, _)| focused == key.as_ref()),
+                        |button, (_, handle)| button.track_focus(handle),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            view.update(cx, |this, cx| this.show_hidden(&ids, false, window, cx));
+                    });
+                // One thread: Lucide's outline speech bubble (hub 1229 #2:
+                // eye-off read as "hide this"); several: how many, alone,
+                // as bubble and count do not fit the xsmall lane legibly.
+                if marker_ids.get(key).is_some_and(|(ids, _, _)| ids.len() > 1) {
+                    button
+                        .label(marker_ids[key].0.len().to_string())
+                        .into_any_element()
+                } else {
+                    button
+                        .icon(gpui_component::Icon::empty().path(HIDDEN_THREAD_ICON))
+                        .into_any_element()
+                }
+            })
+            .size_full()
+            .into_any_element()
+    }
+}
+
+/// The hidden-thread marker's glyph (Lucide `message-square`, ISC).
+pub(crate) const HIDDEN_THREAD_ICON: &str = "icons/message-square.svg";
+
+/// The text Find searches (R17): every admitted file's code lines, both
+/// sides, an unchanged line once; never headers, hunk lines, cards or the
+/// placeholder of a file whose code is not loaded.
+fn find_lines<'a>(files: impl IntoIterator<Item = &'a DiffFile>) -> impl Iterator<Item = &'a str> {
+    files
+        .into_iter()
+        .flat_map(|file| file.source_lines().map(|(_, text)| text.as_ref()))
+}
+
+/// The files Collapse/Expand loaded acts on (R21): those whose code is in
+/// the reader. A header that stands in for code it does not hold (deferred,
+/// withheld, unsupported) is left as it is, and nothing is fetched.
+fn loaded_paths(
+    files: &[DiffFile],
+    entries: &[FileEntry],
+    index: &HashMap<SharedString, usize>,
+) -> Vec<SharedString> {
+    files
+        .iter()
+        .map(|file| file.path().clone())
+        .filter(|path| {
+            !index
+                .get(path.as_str())
+                .and_then(|&at| entries.get(at))
+                .is_some_and(|entry| entry.note().is_some())
+        })
+        .collect()
+}
+
+/// The file the rail marks once the view settles on `top`'s file (R13):
+/// `None` while a header-only stretch is at the top, for a path the list
+/// does not hold, or when the mark is already there.
+fn rail_follows(
+    index: &HashMap<SharedString, usize>,
+    top: Option<&str>,
+    current: Option<usize>,
+) -> Option<usize> {
+    let at = *index.get(top?)?;
+    (current != Some(at)).then_some(at)
+}
+
+/// `owner/name#12`, the title, and `head → target`.
+fn identity(pull: &PullIdentity) -> (String, String, Option<String>) {
+    (
+        pull.reference(),
+        pull.title.clone(),
+        Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
+    )
+}
+
+/// The head commit's first seven characters, for "You're reading {rev}".
+fn short_rev(pull: &PullIdentity) -> String {
+    pull.head_oid.chars().take(7).collect()
+}
+
+/// Puts the first file's header back at the viewport top.
+fn keep_top(state: &mut DiffState, cx: &mut Context<DiffState>) {
+    let first = state.files().first().map(|file| file.path().clone());
+    if let Some(first) = first {
+        state.scroll_to_file(&first, cx);
+    }
+}
+
+/// Widget paths of files that show only a header: held, withheld,
+/// unsupported or metadata-only.
+fn header_only_paths(entries: &[FileEntry]) -> Vec<SharedString> {
+    entries
+        .iter()
+        .filter(|entry| entry.note().is_some())
+        .map(|entry| SharedString::from(entry.path.clone()))
+        .collect()
+}
+
+/// Word passes kept at once; the oldest is dropped (and so stopped) past it.
+const MAX_WORD_TASKS: usize = 4;
+
+/// Keep `task` for `path`: one per path, at most [`MAX_WORD_TASKS`], FIFO.
+fn keep_task<T>(tasks: &mut VecDeque<(String, T)>, path: String, task: T) {
+    tasks.retain(|(kept, _)| *kept != path);
+    while tasks.len() >= MAX_WORD_TASKS {
+        tasks.pop_front();
+    }
+    tasks.push_back((path, task));
+}
+
+fn parents_of(entries: &[FileEntry]) -> Vec<String> {
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    files::distinguishing_parents(&paths)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where the top of the view is, for the line fills' window: the file at
+/// the top and its top line on each side (a side the view shows none of
+/// takes the other's number, near enough for a window with margins).
+fn fill_top(ready: &Ready, cx: &App) -> Option<line_fills::Top> {
+    let state = ready.state.read(cx);
+    let new = state.top_visible_line(DiffSide::Modified);
+    let old = state.top_visible_line(DiffSide::Original);
+    let at = new.as_ref().or(old.as_ref())?;
+    let file = *ready.index.get(at.path())?;
+    let line = |top: &Option<DiffLinePosition>| {
+        top.as_ref()
+            .filter(|top| top.path() == at.path())
+            .map(|top| top.line() as u32)
+    };
+    let (new, old) = (line(&new), line(&old));
+    Some(line_fills::Top {
+        file,
+        old: old.or(new).unwrap_or(0),
+        new: new.or(old).unwrap_or(0),
+    })
+}
+
+/// Whether a frame draws the Files list (in the rail or the picker), the
+/// same choice `render` makes: a rail beside a wide multi-file view, else
+/// the open picker, and Files, not Threads, in it.
+fn files_list_drawn(
+    ready: bool,
+    narrow: bool,
+    many: bool,
+    picker_open: bool,
+    nav: threads::Nav,
+) -> bool {
+    let shown = if !narrow && many { true } else { picker_open };
+    ready && shown && nav == threads::Nav::Files
+}
+
+/// What a file header reads of the Viewed marks: the viewed files, then
+/// the ones whose saved mark was lost.
+type ViewedSets = (Rc<HashSet<String>>, Rc<HashSet<String>>);
+
+fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(ix, entry)| (SharedString::from(entry.path.clone()), ix))
+        .collect()
+}
+
+/// Each file's Show for its hidden threads, and the header that takes
+/// focus after a file-level card is hidden (hub 1219 A).
+struct HeaderShows {
+    by_path: HashMap<String, threads::HeaderShow>,
+    focus: Option<String>,
+    handle: FocusHandle,
+}
+
+/// A file header: full path, former path, kind and counts, and when the
+/// code is not shown, why, with Load file only where it can succeed and the
+/// browser for the rest (R11, R20, R23).
+#[allow(clippy::too_many_arguments)]
+fn header(
+    file: &DiffFile,
+    entries: &[FileEntry],
+    index: &HashMap<SharedString, usize>,
+    parents: &[String],
+    kept: &[bool],
+    paging: bool,
+    narrow: bool,
+    counts: &HashMap<String, (usize, bool)>,
+    viewed: &ViewedSets,
+    shows: &HeaderShows,
+    view: &WeakEntity<ReaderView>,
+    url: &SharedString,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let Some(&at) = index.get(file.path()) else {
+        return div().child(file.path().clone()).into_any_element();
+    };
+    let entry = &entries[at];
+    let note = entry.note();
+    let former = files::former_path_text(entry).filter(|_| !entry.metadata_only);
+    let load = (entry.loadable() && kept.get(at).copied().unwrap_or(false)).then(|| {
+        let view = view.clone();
+        Button::new(("reader-load-file", at))
+            .xsmall()
+            .label("Load file")
+            .disabled(paging)
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.load_file(at, window, cx));
+            })
+    });
+    let browser = (entry.state != FileState::Shown).then(|| {
+        let link = anchor::file_url(url, &entry.path);
+        Button::new(("reader-open-file", at))
+            .xsmall()
+            .ghost()
+            .label("Open file in browser")
+            .on_click(move |_, _, cx| {
+                crate::open::open_web_url(cx, &link);
+            })
+    });
+    let quiet = |text: String| {
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(text)
+    };
+    let is_viewed = viewed.0.contains(&entry.path);
+    let changed = (!is_viewed && viewed.1.contains(&entry.path))
+        .then(|| quiet(copy::VIEWED_CHANGED.to_owned()));
+    let viewed_box = {
+        let view = view.clone();
+        gpui_component::checkbox::Checkbox::new(("reader-viewed", at))
+            .label(copy::VIEWED)
+            .checked(is_viewed)
+            .small()
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| this.toggle_viewed(at, cx));
+            })
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                // Hub 1198 #4: the short header by default. The name and its
+                // distinguishing parent stay together and shrink last (the
+                // full path on hover and as the accessible name); a rule
+                // sets the status apart, and narrow drops the kind, which the
+                // counts already say.
+                .child({
+                    let parent = parents.get(at).cloned().unwrap_or_default();
+                    let full: SharedString = entry.path.clone().into();
+                    h_flex()
+                        .id(("reader-header-path", at))
+                        .min_w_0()
+                        .gap_2()
+                        .aria_label(full.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                        })
+                        // The parent gives way first: the name keeps its
+                        // width and truncates only at the row's (nit).
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .truncate()
+                                .font_family(theme.mono_font_family.clone())
+                                .child(files::short_name(&entry.path).to_owned()),
+                        )
+                        .when(!parent.is_empty(), |row| {
+                            row.child(quiet(parent).min_w_0().truncate())
+                        })
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .mx_1()
+                        .w(px(1.))
+                        .h(px(12.))
+                        .bg(theme.border),
+                )
+                .when(!narrow, |row| {
+                    row.child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
+                })
+                .child(quiet(files::counts_text(entry.additions, entry.deletions)).flex_none())
+                // Known unresolved threads; nothing while unknown (R29).
+                .children(
+                    counts
+                        .get(&entry.path)
+                        .map(|&(n, exact)| quiet(review::unresolved_label(n, exact)).flex_none()),
+                )
+                // Beside it, only while threads of this file are hidden by
+                // hand (hub 1219 A): the route when their line is off
+                // screen.
+                .children(shows.by_path.get(&entry.path).map(|show| {
+                    let view = view.clone();
+                    let ids = show.ids.clone();
+                    Button::new(("reader-show-hidden", at))
+                        .xsmall()
+                        .ghost()
+                        .label(show.label.clone())
+                        .when(
+                            shows.focus.as_deref() == Some(entry.path.as_str()),
+                            |button| button.track_focus(&shows.handle),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = view
+                                .update(cx, |this, cx| this.show_hidden(&ids, true, window, cx));
+                        })
+                }))
+                .child(div().flex_1())
+                // Load file and the browser link first; Viewed trails
+                // (1169 #5).
+                .children(load)
+                .children(browser)
+                .child(viewed_box),
+        )
+        .children(former.map(quiet))
+        .children(changed)
+        .children(note.map(quiet))
+        .into_any_element()
+}
+
+impl Render for ReaderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.settle_tree();
+        let theme = cx.theme().clone();
+        let narrow = self.narrow(window);
+        let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);
+        // A list not drawn hears no pointer leave it: passive follow would
+        // stay off until the next hover (review 0c5ed7a L1).
+        let ready = matches!(&self.body, Body::Ready(_));
+        if !files_list_drawn(ready, narrow, many, self.picker_open, self.nav) {
+            self.rail_hovered = false;
+        }
+        let body = match &self.body {
+            Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
+            Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
+            Body::Empty(_) => centered(copy::NO_FILE_CHANGES.into(), &theme).into_any_element(),
+            Body::Ready(ready) => self.render_diff(ready, cx),
+        };
+        // One-file comparisons need no permanent rail (R14).
+        let rail = if !narrow && many {
+            self.render_files(false, window, cx)
+        } else {
+            None
+        };
+        let picker = if (narrow || !many) && self.picker_open {
+            self.render_files(true, window, cx)
+        } else {
+            None
+        };
+        // While the picker is open its own heading says "Files"; the
+        // button that opened it would say it twice.
+        let rail_shown = rail.is_some();
+        let files_button = (narrow && many && !self.picker_open).then(|| {
+            Button::new("reader-files")
+                .small()
+                .ghost()
+                .label("Files")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.picker_open = true;
+                    this.nav = threads::Nav::Files;
+                    this.filter.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+        });
+        // Threads stays reachable at every width, rail or not (R14).
+        let threads_button =
+            (!rail_shown && !self.picker_open && matches!(self.body, Body::Ready(_))).then(|| {
+                Button::new("reader-threads")
+                    .small()
+                    .ghost()
+                    .label("Threads")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker_open = true;
+                        this.nav = threads::Nav::Threads;
+                        cx.notify();
+                    }))
+            });
+        let buttons = (files_button.is_some() || threads_button.is_some()).then(|| {
+            h_flex()
+                .px_3()
+                .py_0p5()
+                .gap_1()
+                .children(files_button)
+                .children(threads_button)
+        });
+        let notice = self.render_notice(cx);
+        let status = self.render_status(narrow, cx);
+        v_flex()
+            .id("reader")
+            .key_context("Reader")
+            .track_focus(&self.focus)
+            .size_full()
+            .min_h_0()
+            .bg(theme.background)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(self.render_toolbar(narrow, cx))
+            .children(self.render_layers(narrow, cx))
+            .children(self.render_find(cx))
+            .children(buttons)
+            .children(notice)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .children(rail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            // A scrollbar drag moves the list without the
+                            // diff state knowing: look when it ends (P3).
+                            // A press alone is not a move.
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.reader_input()),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.follow_viewport(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.follow_viewport(cx)),
+                            )
+                            .child(body),
+                    )
+                    .children(
+                        picker.map(|picker| {
+                            div().absolute().top_0().left_0().size_full().child(picker)
+                        }),
+                    ),
+            )
+            .children(status)
+    }
+}
+
+impl ReaderView {
+    /// A failed open says why and offers the way on (spec §5 rows C, D):
+    /// Check sign-in for a denial or a not-found, Try again otherwise, and
+    /// Open in browser either way.
+    fn render_failed(&self, text: &str, sign_in: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let first = if sign_in {
+            Button::new("reader-failed-sign-in")
+                .small()
+                .label(copy::CHECK_SIGN_IN)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::CheckSignIn)))
+        } else {
+            Button::new("reader-failed-retry")
+                .small()
+                .label("Try again")
+                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+        };
+        let url = self.target.url.clone();
+        // A layer switch that failed: Retry, Return to the layer it came
+        // from, or the board (R49).
+        let came_from = self.target.came_from;
+        let switched =
+            came_from.map(|_| prmarmot_core::reader::layers::could_not_open(self.target.number));
+        let return_button = came_from.map(|number| {
+            Button::new("reader-failed-return")
+                .small()
+                .ghost()
+                .label(prmarmot_core::reader::layers::return_to(number))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::OpenLayer(number))))
+        });
+        let board_button = came_from.map(|_| {
+            Button::new("reader-failed-board")
+                .small()
+                .icon(gpui_component::IconName::ChevronLeft)
+                // 3:1 against the toolbar in every look.
+                .border_color(crate::design::way_out_border(&cx.theme().colors))
+                .label("Back to board")
+                .tooltip(copy::BACK_TOOLTIP)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back)))
+        });
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p(px(24.))
+            .text_color(theme.muted_foreground)
+            .children(switched)
+            .child(text.to_owned())
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2()
+                    .child(first)
+                    .children(return_button)
+                    .children(board_button)
+                    .child(
+                        Button::new("reader-failed-browser")
+                            .small()
+                            .ghost()
+                            .label("Open in browser")
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// One of the code's own key actions (its scrolling keys among them).
+fn code_key_action(name: &str) -> bool {
+    name.starts_with("diff::")
+}
+
+/// The file `v` marks: the current file, and only with focus in the code
+/// (Q6). The rail, the Threads list and the find field leave it alone.
+fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
+    current.filter(|_| in_code)
+}
+
+/// Our own scroll or rebuild of the code: where it settles is the new rest.
+fn own_scroll(ready: &mut Ready) {
+    ready.motion.own_scroll();
+}
+
+/// The failed page Try again fetches: none while a reload or another Try
+/// again is in flight, which it would otherwise cancel (review nit).
+fn page_to_retry(refresh_in_flight: bool, stopped: Option<&Stopped>) -> Option<usize> {
+    match stopped {
+        Some(Stopped::PageFailed { page, .. }) if !refresh_in_flight => Some(*page),
+        _ => None,
+    }
+}
+
+/// A later manifest page that failed: Try again, unless it was refused for
+/// size, which only the browser can show (§7, N10).
+/// What paging that stopped says, and the one action it offers (R22).
+/// GitHub's own file limit offers the browser, never Load more: there is
+/// no later page to ask for.
+fn paging_notice(stopped: Option<&Stopped>, evidence: Evidence, listed: usize) -> Option<Notice> {
+    match stopped {
+        Some(Stopped::PageFailed { error, .. }) => Some(page_failed_notice(error)),
+        Some(Stopped::SourceCap) => Some(Notice {
+            text: copy::source_cap(listed).into(),
+            action: Some(NoticeAction::OpenInBrowser),
+        }),
+        // Paged by number and the head couldn't be re-read afterwards:
+        // the files may span two revisions, so say so (R22).
+        None if evidence == Evidence::Unverified => Some(Notice {
+            text: copy::UNVERIFIED_REVISION.into(),
+            action: Some(NoticeAction::LoadLatest),
+        }),
+        None => None,
+    }
+}
+
+fn page_failed_notice(error: &ReaderError) -> Notice {
+    if copy::retry_helps(error) {
+        Notice {
+            text: copy::NEXT_PAGE_FAILED.into(),
+            action: Some(NoticeAction::TryAgainPage),
+        }
+    } else {
+        Notice {
+            text: copy::TOO_LARGE_REST.into(),
+            action: Some(NoticeAction::OpenInBrowser),
+        }
+    }
+}
+
+/// Whether the threads GitHub answered name another head than the code in
+/// view (R8, N18): their places can't be verified until the code is reloaded.
+fn threads_name_another_head(
+    status: &threads::Status,
+    answered: Option<&str>,
+    reading: &str,
+) -> bool {
+    *status == threads::Status::Loaded && answered != Some(reading)
+}
+
+/// Where the previous current match is among the hits counted again: the
+/// same match by its place, or none (N12).
+fn same_match<T: PartialEq>(previous: Option<&T>, hits: &[T]) -> Option<usize> {
+    previous.and_then(|p| hits.iter().position(|hit| hit == p))
+}
+
+/// What one Escape closes (R51: one layer per press, the last to Board).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Find,
+    List,
+    Reader,
+}
+
+fn escape_layer(in_find: bool, find_open: bool, in_filter: bool, picker_open: bool) -> Layer {
+    if in_find {
+        Layer::Find
+    } else if in_filter || picker_open {
+        Layer::List
+    } else if find_open {
+        Layer::Find
+    } else {
+        Layer::Reader
+    }
+}
+
+/// Whether Files or Threads can only be shown in the picker: no rail is on
+/// screen in a narrow window, for one file, or before the code is in (R14).
+fn needs_picker(narrow: bool, files: usize, ready: bool) -> bool {
+    narrow || files <= 1 || !ready
+}
+
+/// What an answer from GitHub becomes, on open and on reload alike (R23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ready,
+    /// GitHub also counts no files: an empty comparison.
+    Empty,
+    /// Files are counted but none came: never "no changes".
+    NotLoaded,
+}
+
+fn outcome(entries: usize, changed_files: usize) -> Outcome {
+    match (entries, changed_files) {
+        (0, 0) => Outcome::Empty,
+        (0, _) => Outcome::NotLoaded,
+        _ => Outcome::Ready,
+    }
+}
+
+/// Whether threads must be asked for again for `head` (R8, N14): answered
+/// for another head, or failed; a first page still on its way is left to
+/// arrive and be placed against the head it names.
+fn review_stale(status: &threads::Status, answered: Option<&str>, head: &str) -> bool {
+    match status {
+        threads::Status::Loading => false,
+        threads::Status::Failed { .. } => true,
+        threads::Status::Loaded => answered != Some(head),
+    }
+}
+
+fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl IntoElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.))
+        .text_color(theme.muted_foreground)
+        .child(text)
+}
+
+/// Which loaded files are folded, as one number: it changes when any fold
+/// does (S1). O(files) bool reads per viewport look.
+fn fold_fingerprint(files: &[DiffFile], state: &DiffState) -> u64 {
+    files.iter().enumerate().fold(0u64, |hash, (ix, file)| {
+        if state.is_file_collapsed(file.path()) {
+            hash.wrapping_mul(0x100_0000_01b3)
+                .wrapping_add(ix as u64 + 1)
+        } else {
+            hash
+        }
+    })
+}
+
+/// The kit's own changed-word emphasis stays off, colouring on or off (hub
+/// 1203 A): it paints its status colour at a fixed 0.3 under syntax inks
+/// that fall below 4.5:1 there, and the application cannot set its ink.
+/// Changed words come from `prmarmot_core::reader::words` instead, drawn
+/// as span highlights (`word_highlights`).
+pub(crate) const KIT_INLINE_UNIT: Option<DiffInlineUnit> = None;
+
+/// The order spans reach the kit, which lets a later span win on the
+/// characters two share (row < word < Find < current Find; a live
+/// selection is drawn over all of them by the kit).
+fn layered<T>(words: Vec<T>, find: Vec<T>) -> Vec<T> {
+    let mut all = words;
+    all.extend(find);
+    all
+}
+
+/// Colouring off: a highlighter that finds nothing, so the kit prepares
+/// no syntax and parses nothing for it.
+fn no_syntax(_: &str, _: &str) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    Vec::new()
+}
+
+/// The ceilings this run applies. A measurement build may switch automatic
+/// admission off with `PRMARMOT_READER_ADMISSION=hard`.
+fn budget() -> Budget {
+    #[cfg(feature = "perf")]
+    if std::env::var("PRMARMOT_READER_ADMISSION").as_deref() == Ok("hard") {
+        return Budget::DEFAULT.hard_only();
+    }
+    // Measurement only: sweep the automatic total to see how the reading
+    // peak scales with what is admitted.
+    #[cfg(feature = "perf")]
+    if let Some(lines) = std::env::var("PRMARMOT_READER_AUTO_LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Budget {
+            auto_total_lines: lines,
+            ..Budget::DEFAULT
+        };
+    }
+    Budget::DEFAULT
+}
+
+/// The find bar's status: count, cap, no matches, or nothing. Until a step
+/// chooses a match it gives the count alone, not "Match 0 of n".
+fn find_status_text(
+    count: usize,
+    truncated: bool,
+    refused: Option<find::Refused>,
+    current: Option<usize>,
+) -> Option<String> {
+    match refused {
+        Some(find::Refused::Empty) => return None,
+        Some(find::Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
+        None => {}
+    }
+    if count == 0 {
+        return Some(copy::NO_MATCHES.into());
+    }
+    let mut text = match current {
+        Some(at) => copy::match_of(at + 1, count),
+        // "First 1000 matches in loaded changes shown" already gives the count.
+        None if truncated => return Some(copy::first_matches_shown(count)),
+        None => copy::match_count(count),
+    };
+    if truncated {
+        text.push_str(" \u{b7} ");
+        text.push_str(&copy::first_matches_shown(count));
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod find_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_stands_alone_until_a_step_chooses_a_match() {
+        assert_eq!(
+            find_status_text(9, false, None, None).as_deref(),
+            Some("9 matches")
+        );
+        assert_eq!(
+            find_status_text(1, false, None, None).as_deref(),
+            Some("1 match")
+        );
+        assert_eq!(
+            find_status_text(9, false, None, Some(1)).as_deref(),
+            Some("Match 2 of 9")
+        );
+    }
+
+    #[test]
+    fn a_capped_search_says_so_before_and_after_a_step() {
+        assert_eq!(
+            find_status_text(1000, true, None, None).as_deref(),
+            Some("First 1000 matches in loaded changes shown")
+        );
+        assert_eq!(
+            find_status_text(1000, true, None, Some(0)).as_deref(),
+            Some("Match 1 of 1000 \u{b7} First 1000 matches in loaded changes shown")
+        );
+    }
+
+    #[test]
+    fn refusals_and_no_matches_keep_their_sentences() {
+        assert_eq!(
+            find_status_text(0, false, Some(find::Refused::Empty), None),
+            None
+        );
+        assert_eq!(
+            find_status_text(0, false, None, None).as_deref(),
+            Some(copy::NO_MATCHES)
+        );
+    }
+}
+
+/// Whether the reader lists every file the pull request counts: no page
+/// stopped short and as many files as the forge counts. Marks for files not
+/// listed are forgotten, and a resumed place judged, only then (S9: one
+/// test where there were two, and the looser one could forget the marks
+/// of files a capped listing never reached).
+fn every_file_listed(ready: &Ready) -> bool {
+    listing_complete(
+        ready.stopped.as_ref(),
+        ready.entries.len(),
+        ready.pull.changed_files,
+    )
+}
+
+fn listing_complete(stopped: Option<&Stopped>, listed: usize, counted: usize) -> bool {
+    stopped.is_none() && listed >= counted
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    /// S9 (review 11fc2f9): a listing is complete only with no page
+    /// stopped and every counted file listed; a listing that ends short of
+    /// the count without a stop (a forge's own file cap) is not.
+    #[test]
+    fn a_listing_short_of_the_count_is_not_complete() {
+        assert!(listing_complete(None, 3, 3));
+        assert!(!listing_complete(None, 2, 3));
+        assert!(!listing_complete(Some(&Stopped::SourceCap), 3, 3));
+    }
+
+    /// Review nit (11fc2f9): word passes over loaded files are kept, one
+    /// per file and a handful at most, oldest out first, instead of
+    /// detached; dropping one stops it.
+    #[test]
+    fn word_passes_are_kept_one_per_file_and_bounded() {
+        let mut tasks = VecDeque::new();
+        keep_task(&mut tasks, "a".into(), 1);
+        keep_task(&mut tasks, "a".into(), 2);
+        assert_eq!(tasks, [("a".to_string(), 2)]);
+        for n in 0..MAX_WORD_TASKS + 2 {
+            keep_task(&mut tasks, format!("f{n}"), n + 10);
+        }
+        assert_eq!(tasks.len(), MAX_WORD_TASKS);
+        assert_eq!(
+            tasks.back(),
+            Some(&(format!("f{}", MAX_WORD_TASKS + 1), MAX_WORD_TASKS + 11))
+        );
+    }
+
+    /// N14: a reload answers the same way an open does: Empty only when
+    /// GitHub also counts no files, a failure when files are counted but
+    /// none came.
+    #[test]
+    fn reload_and_open_read_an_empty_answer_alike() {
+        assert_eq!(outcome(0, 0), Outcome::Empty);
+        assert_eq!(outcome(0, 3), Outcome::NotLoaded);
+        assert_eq!(outcome(2, 2), Outcome::Ready);
+    }
+
+    /// N14: a reader whose review was answered for another head, or failed,
+    /// asks for threads again after a reload; one still loading is left to
+    /// finish.
+    #[test]
+    fn a_reload_asks_for_threads_again_only_when_they_are_stale() {
+        use threads::Status;
+        assert!(review_stale(&Status::Loaded, Some("old"), "new"));
+        assert!(!review_stale(&Status::Loaded, Some("new"), "new"));
+        assert!(review_stale(&Status::Loaded, None, "new"));
+        let failed = Status::Failed {
+            text: copy::THREADS_FAILED,
+            denied: false,
+            retry: true,
+        };
+        assert!(review_stale(&failed, Some("new"), "new"));
+        assert!(!review_stale(&Status::Loading, None, "new"));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    /// N9: Escape pops one layer per press, and an open find bar is a layer
+    /// wherever focus is; only the last press leaves for the board.
+    #[test]
+    fn escape_closes_the_find_bar_before_leaving() {
+        // Focus in the code, find bar open: close it, stay.
+        assert_eq!(escape_layer(false, true, false, false), Layer::Find);
+        assert_eq!(escape_layer(true, true, false, false), Layer::Find);
+        // The picker over the code goes first, then the find bar under it.
+        assert_eq!(escape_layer(false, true, false, true), Layer::List);
+        assert_eq!(escape_layer(false, false, true, false), Layer::List);
+        assert_eq!(escape_layer(false, false, false, false), Layer::Reader);
+    }
+
+    /// N4, N5: with no rail on screen (narrow window, one file, or no code
+    /// yet), showing Files or Threads opens the picker; with a rail it does
+    /// not.
+    #[test]
+    fn the_list_opens_as_a_picker_whenever_no_rail_is_shown() {
+        assert!(!needs_picker(false, 3, true));
+        assert!(needs_picker(true, 3, true));
+        assert!(needs_picker(false, 1, true));
+        assert!(needs_picker(false, 3, false));
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use prmarmot_core::github::GhError;
+
+    /// N10: a later manifest page refused for size routes to the browser
+    /// with the remaining-changes sentence; any other failure offers Try
+    /// again.
+    #[test]
+    fn a_page_too_large_routes_to_the_browser() {
+        let large = page_failed_notice(&ReaderError::TooLarge);
+        assert_eq!(&*large.text, copy::TOO_LARGE_REST);
+        assert!(matches!(large.action, Some(NoticeAction::OpenInBrowser)));
+        let other = page_failed_notice(&ReaderError::Gh(GhError::Timeout("x".into())));
+        assert_eq!(&*other.text, copy::NEXT_PAGE_FAILED);
+        assert!(matches!(other.action, Some(NoticeAction::TryAgainPage)));
+    }
+
+    /// Review nit: Try again never starts while a reload is in flight,
+    /// which it would cancel without a word.
+    #[test]
+    fn try_again_waits_for_a_reload_in_flight() {
+        let failed = Stopped::PageFailed {
+            page: 3,
+            error: ReaderError::Gh(GhError::Timeout("x".into())),
+        };
+        assert_eq!(page_to_retry(false, Some(&failed)), Some(3));
+        assert_eq!(page_to_retry(true, Some(&failed)), None);
+        assert_eq!(page_to_retry(false, None), None);
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    /// N18: threads answered for another head than the code being read
+    /// offer Load latest, not only "couldn't be verified" on every card.
+    #[test]
+    fn threads_from_another_head_offer_the_latest() {
+        use threads::Status;
+        assert!(threads_name_another_head(
+            &Status::Loaded,
+            Some("new"),
+            "old"
+        ));
+        // Pages from two heads leave no answered head: also not this one.
+        assert!(threads_name_another_head(&Status::Loaded, None, "old"));
+        assert!(!threads_name_another_head(
+            &Status::Loaded,
+            Some("old"),
+            "old"
+        ));
+        assert!(!threads_name_another_head(&Status::Loading, None, "old"));
+    }
+}
+
+#[cfg(test)]
+mod find_keep_tests {
+    use super::*;
+
+    /// N12: after new code arrives the current match is the same match, found
+    /// again by its place, not the one now at its old index.
+    #[test]
+    fn the_current_match_is_found_again_by_its_place() {
+        let before = [("b.rs", 4), ("c.rs", 9)];
+        // A loaded file adds a match ahead of them.
+        let after = [("a.rs", 1), ("b.rs", 4), ("c.rs", 9)];
+        assert_eq!(same_match(Some(&before[1]), &after), Some(2));
+        // Gone: no current match, never a different one.
+        assert_eq!(same_match(Some(&("z.rs", 1)), &after), None);
+        assert_eq!(same_match::<(&str, i32)>(None, &after), None);
+    }
+}
+
+#[cfg(test)]
+mod find_work_tests {
+    use prmarmot_core::reader::find::find;
+    use std::time::{Duration, Instant};
+
+    /// N16: Find's work per keystroke is bounded by the text, not by the text
+    /// times the query. The worst case for a naive scan (2 MiB of one letter,
+    /// a 256-byte query that almost matches everywhere) measured 417 ms in a
+    /// release build before; the bound here is loose for a debug build.
+    #[test]
+    fn a_near_miss_query_costs_linear_work() {
+        let line = "A".repeat(64 * 1024 - 1);
+        let lines: Vec<&str> = std::iter::repeat_n(line.as_str(), 32).collect();
+        let query = format!("{}B", "A".repeat(255));
+        let started = Instant::now();
+        let found = find(lines.iter().copied(), &query, 1_000).unwrap();
+        assert!(found.hits.is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // Non-ASCII text takes the same linear path.
+        let wide = "\u{e1}".repeat(16 * 1024);
+        let lines: Vec<&str> = std::iter::repeat_n(wide.as_str(), 32).collect();
+        let query = format!("{}b", "\u{c1}".repeat(120));
+        let started = Instant::now();
+        assert!(find(lines.iter().copied(), &query, 1_000)
+            .unwrap()
+            .hits
+            .is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    #[test]
+    fn v_marks_the_current_file_only_from_the_code() {
+        assert_eq!(viewed_key_target(true, Some(3)), Some(3));
+        assert_eq!(viewed_key_target(false, Some(3)), None);
+        assert_eq!(viewed_key_target(true, None), None);
+    }
+
+    #[test]
+    fn the_codes_key_actions_are_reader_input() {
+        assert!(code_key_action("diff::PageDown"));
+        assert!(code_key_action("diff::ScrollDown"));
+        assert!(!code_key_action("prmarmot::ContinueReading"));
+        assert!(!code_key_action("input::Backspace"));
+    }
+}
+
+#[cfg(test)]
+mod emphasis_tests {
+    use super::*;
+
+    /// R17: Find sees both sides of a change and an unchanged line once,
+    /// and none of the diff's own chrome or a deferred file's placeholder.
+    #[test]
+    fn find_searches_code_lines_once_and_no_chrome() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1,3 +1,3 @@ fn main\n keep\n-old line\n+new line\n tail\n";
+        let file = DiffFile::parse(text).unwrap().remove(0);
+        let entry = FileEntry {
+            path: "Cargo.lock".into(),
+            former_path: None,
+            kind: prmarmot_core::reader::patch::ChangeKind::Modified,
+            additions: 4,
+            deletions: 2,
+            state: prmarmot_core::reader::files::FileState::Deferred(
+                prmarmot_core::reader::admission::Deferred::Lockfile,
+            ),
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let placeholder = DiffFile::parse(&prmarmot_core::reader::files::placeholder_diff(&entry))
+            .unwrap()
+            .remove(0);
+        let files = [file, placeholder];
+        let lines: Vec<&str> = find_lines(&files).collect();
+        assert_eq!(lines, ["keep", "old line", "new line", "tail"]);
+    }
+
+    /// R21: Collapse/Expand loaded acts on files whose code is loaded and
+    /// leaves a deferred file's header alone.
+    #[test]
+    fn collapse_loaded_acts_only_on_files_whose_code_is_loaded() {
+        use prmarmot_core::reader::files::FileState;
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1 +1 @@\n-old\n+new\n";
+        let shown = FileEntry {
+            path: "src/a.rs".into(),
+            former_path: None,
+            kind: prmarmot_core::reader::patch::ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let lock = FileEntry {
+            path: "Cargo.lock".into(),
+            state: FileState::Deferred(prmarmot_core::reader::admission::Deferred::Lockfile),
+            ..shown.clone()
+        };
+        let files = vec![
+            DiffFile::parse(text).unwrap().remove(0),
+            DiffFile::parse(&prmarmot_core::reader::files::placeholder_diff(&lock))
+                .unwrap()
+                .remove(0),
+        ];
+        let entries = [shown, lock];
+        let paths = loaded_paths(&files, &entries, &index_of(&entries));
+        assert_eq!(paths, [SharedString::from("src/a.rs")]);
+    }
+
+    /// R23 rests on the kit: the reader hands it only the patch, and its
+    /// parse makes up no context between two hunks, so the numbers jump
+    /// over the stretch nobody fetched. This pins the kit's behaviour for
+    /// a kit bump; no reader code is under test (review b8ef629).
+    #[test]
+    fn the_kits_parse_makes_up_no_context_between_hunks() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                    @@ -1,2 +1,2 @@\n top\n-one\n+uno\n\
+                    @@ -40,2 +40,2 @@\n-forty\n+cuarenta\n end\n";
+        let file = DiffFile::parse(text).unwrap().remove(0);
+        let lines: Vec<(usize, &str)> = file
+            .source_lines()
+            .map(|(at, text)| (at.line(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (1, "top"),
+                (2, "one"),
+                (2, "uno"),
+                (40, "forty"),
+                (40, "cuarenta"),
+                (41, "end")
+            ]
+        );
+    }
+
+    /// R22: GitHub's file limit offers the browser and never a later page;
+    /// a failed page offers Try again; a verified, complete list says
+    /// nothing.
+    #[test]
+    fn the_file_limit_offers_the_browser_never_a_later_page() {
+        let cap = paging_notice(Some(&Stopped::SourceCap), Evidence::Pinned, 3000).unwrap();
+        assert!(cap.action == Some(NoticeAction::OpenInBrowser));
+        assert!(paging_notice(None, Evidence::Pinned, 12).is_none());
+        assert!(paging_notice(None, Evidence::HeadUnchanged, 12).is_none());
+        let unverified = paging_notice(None, Evidence::Unverified, 12).unwrap();
+        assert!(unverified.action == Some(NoticeAction::LoadLatest));
+    }
+
+    /// R15: Previous/Next file steps from the file the view settled on
+    /// (R13), and a deferred file's header counts as a stop, since it stays
+    /// listed in order with its reason.
+    #[test]
+    fn file_stepping_starts_from_the_followed_file_and_stops_at_deferred_headers() {
+        use prmarmot_core::reader::admission::Deferred;
+        use prmarmot_core::reader::files::{step, FileState};
+        use prmarmot_core::reader::patch::ChangeKind;
+        let entry = |path: &str, state| FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        };
+        let entries = [
+            entry("src/a.rs", FileState::Shown),
+            entry("Cargo.lock", FileState::Deferred(Deferred::Lockfile)),
+            entry("src/b.rs", FileState::Shown),
+        ];
+        let index = index_of(&entries);
+        let current = rail_follows(&index, Some("src/a.rs"), None);
+        assert_eq!(step(entries.len(), current, true), Some(1));
+        let current = rail_follows(&index, Some("Cargo.lock"), current);
+        assert_eq!(step(entries.len(), current, true), Some(2));
+        assert_eq!(step(entries.len(), current, false), Some(0));
+    }
+
+    /// R13: the rail marks the file at the top of the view, keeps its mark
+    /// over a header-only stretch, and ignores a path the list lacks.
+    #[test]
+    fn the_rail_follows_the_file_at_the_top_and_keeps_its_mark_between() {
+        let index: HashMap<SharedString, usize> = [("src/a.rs".into(), 0), ("src/b.rs".into(), 1)]
+            .into_iter()
+            .collect();
+        assert_eq!(rail_follows(&index, Some("src/b.rs"), Some(0)), Some(1));
+        assert_eq!(rail_follows(&index, Some("src/b.rs"), Some(1)), None);
+        assert_eq!(rail_follows(&index, None, Some(1)), None);
+        assert_eq!(rail_follows(&index, Some("src/gone.rs"), Some(1)), None);
+        assert_eq!(rail_follows(&index, Some("src/a.rs"), None), Some(0));
+    }
+
+    #[test]
+    fn the_toolbar_folds_below_eleven_hundred_points() {
+        assert!(is_narrow(900.));
+        assert!(is_narrow(1099.));
+        assert!(is_narrow(1099.9));
+        assert!(!is_narrow(1100.));
+        assert!(!is_narrow(1440.));
+    }
+
+    #[test]
+    fn the_kits_own_word_emphasis_is_off_with_colouring_on_or_off() {
+        assert_eq!(KIT_INLINE_UNIT, None);
+        let source = include_str!("reader.rs");
+        assert!(!source.contains(concat!("set_inline_unit", "(")));
+    }
+
+    /// Hub 1203 A: a Find match inside a changed word takes only the
+    /// characters it covers; the rest of the word keeps the word's fill.
+    #[test]
+    fn a_find_match_inside_a_changed_word_wins_only_its_own_characters() {
+        let order = layered(
+            vec![("word", 2..8)],
+            vec![("find", 4..6), ("current", 9..11)],
+        );
+        // The kit lets the later span win where two overlap.
+        let at = |ch: usize| {
+            order
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains(&ch))
+                .map(|(n, _)| *n)
+        };
+        let drawn: Vec<_> = (0..12).map(at).collect();
+        assert_eq!(
+            drawn,
+            [
+                None,
+                None,
+                Some("word"),
+                Some("word"),
+                Some("find"),
+                Some("find"),
+                Some("word"),
+                Some("word"),
+                None,
+                Some("current"),
+                Some("current"),
+                None
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod rail_hover_tests {
+    use super::*;
+    use threads::Nav;
+
+    /// Review 0c5ed7a L1: every way the Files list stops drawing counts as
+    /// the pointer leaving it.
+    #[test]
+    fn the_files_list_draws_only_in_files_in_the_rail_or_open_picker() {
+        // Wide, many files: the rail, whatever the picker says.
+        assert!(files_list_drawn(true, false, true, false, Nav::Files));
+        // Threads over the rail: no list.
+        assert!(!files_list_drawn(true, false, true, false, Nav::Threads));
+        // Narrow: only while the picker is open.
+        assert!(files_list_drawn(true, true, true, true, Nav::Files));
+        assert!(!files_list_drawn(true, true, true, false, Nav::Files));
+        // One file: no rail; the picker when opened.
+        assert!(!files_list_drawn(true, false, false, false, Nav::Files));
+        assert!(files_list_drawn(true, false, false, true, Nav::Files));
+        // Loading or failed: nothing drawn.
+        assert!(!files_list_drawn(false, false, true, true, Nav::Files));
+    }
+}

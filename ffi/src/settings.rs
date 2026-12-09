@@ -179,6 +179,12 @@ impl From<AppConfig> for FileConfig {
             sort: BTreeMap::new(),
             // A desktop layout choice; the iPad has its own inspector.
             details_position: None,
+            // A desktop reader choice; the iPad has no reader yet.
+            reader_layout: None,
+            reader_syntax: None,
+            reader_resolved: None,
+            reader_comments: None,
+            reader_colors: None,
             colors: None,
             skin: None,
             auth: config.auth.map(|auth| AuthSection {

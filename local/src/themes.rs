@@ -144,11 +144,12 @@ fn file_name(path: &Path) -> String {
 }
 
 fn read_theme_file(path: &Path) -> Result<Vec<UserTheme>, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_THEME_BYTES {
-        return Err(format!("{size} bytes is larger than {MAX_THEME_BYTES}"));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    // Only a regular file, never past the cap: a pipe or a device saved as
+    // `*.json` is refused instead of blocking the launch (review 0c5ed7a
+    // H2). A valid file reads exactly as before, and so does its error.
+    let bytes = crate::bounded_read::read_regular(path, MAX_THEME_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| "stream did not contain valid UTF-8".to_owned())?;
     parse_theme_set(&text, path)
 }
 
@@ -409,6 +410,32 @@ mod tests {
             "Catppuccin Latte"
         );
         assert!(listing.find("nope").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review 0c5ed7a H2: a pipe saved as a theme file is named, never
+    /// read (it would block the launch), and the good file still loads
+    /// exactly as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_folder_is_named_and_the_rest_loads() {
+        let dir = temp_dir("pipe");
+        std::fs::write(dir.join("catppuccin.json"), CATPPUCCIN).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.json"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        std::fs::write(dir.join("bytes.json"), [0xFF, 0xFE, b'{']).unwrap();
+        let listing = list_themes_in(&dir);
+        assert_eq!(listing.themes.len(), 2, "{:?}", listing.problems);
+        assert_eq!(
+            listing.problems,
+            [
+                "ignoring theme file bytes.json: stream did not contain valid UTF-8",
+                "ignoring theme file pipe.json: not a regular file",
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

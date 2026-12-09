@@ -22,6 +22,7 @@ pub mod pickup;
 pub mod process;
 pub mod provider;
 pub mod pushin;
+pub mod reader;
 pub mod report;
 pub mod search;
 pub mod share;

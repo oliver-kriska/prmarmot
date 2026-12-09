@@ -68,8 +68,31 @@ gpui::actions!(
         OpenWebsite,
         OpenReleaseNotes,
         ReportProblem,
+        ContinueReading,
+        ReadChanges,
+        ReadChangesKey,
+        ClearReadingHistory,
+        ToggleIncludeResolved,
+        ExpandAllComments,
+        CollapseAllComments,
+        HideAllComments,
     ]
 );
+
+/// View → Recent reads: open the saved place at this position, newest
+/// first (spec §4 menus; the menu bar is the keyboard and VoiceOver route).
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = prmarmot, no_json)]
+pub struct OpenRecentRead {
+    pub index: usize,
+}
+
+/// View → Recent reads → Forget this place: forget the one at this position.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = prmarmot, no_json)]
+pub struct ForgetRecentRead {
+    pub index: usize,
+}
 
 const ALL_REPOS_LABEL: &str = "All repositories";
 
@@ -143,6 +166,24 @@ pub struct Launch {
     pub sorts: ViewSorts,
     /// `details_position` from the file.
     pub details_position: DetailsPosition,
+    /// `reader_layout = "split"` from the file.
+    pub reader_split: bool,
+    /// Settings → Reading changes: colouring, resolved threads, comments.
+    pub reader_syntax: bool,
+    pub reader_resolved: bool,
+    pub reader_comments: prmarmot_local::config::ReaderComments,
+}
+
+/// Settings' comments choice as the reader's own mode.
+pub(crate) fn comments_from(
+    choice: prmarmot_local::config::ReaderComments,
+) -> crate::reader::Comments {
+    use prmarmot_local::config::ReaderComments;
+    match choice {
+        ReaderComments::Expanded => crate::reader::Comments::Expanded,
+        ReaderComments::Collapsed => crate::reader::Comments::Collapsed,
+        ReaderComments::Hidden => crate::reader::Comments::Hidden,
+    }
 }
 
 /// The right-hand Details panel's width (the iPad's inspector is 360–400 pt).
@@ -273,6 +314,21 @@ struct SettingsSession {
 }
 
 pub struct RootView {
+    /// The open diff reader, shown in place of the board; `None` on the
+    /// board. Dropping it releases everything the reader held.
+    reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
+    /// The board row the open reader came from, by stable ID.
+    reader_row: Option<String>,
+    /// The account the open reader was opened under: its place is saved
+    /// there or nowhere (R46).
+    reader_account: Option<prmarmot_core::attention::SnapshotNamespace>,
+    /// Unified or Split, kept for the next reader this run.
+    reader_mode: gpui_component::diff::DiffMode,
+    /// Settings → Reading changes, for the next reader (syntax also for the
+    /// open one).
+    reader_syntax: bool,
+    reader_resolved: bool,
+    reader_comments: crate::reader::Comments,
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
     repo_select: Entity<SelectState<SearchableVec<String>>>,
@@ -291,7 +347,7 @@ pub struct RootView {
     /// The view the search box's placeholder was last written for.
     placeholder_mode: Mode,
     /// The (view, all repositories) the menu bar was last built for.
-    menus_for: Option<(Mode, bool)>,
+    menus_for: Option<MenuKey>,
     /// The words typed in the search box.
     filter_text: String,
     /// The search box's chips, ANDed with the typed words.
@@ -373,6 +429,24 @@ pub struct RootView {
     onboarding: Entity<crate::onboarding::OnboardingView>,
 }
 
+/// A dialog's way back: the root view, asked at close where focus belongs.
+#[derive(Clone)]
+pub(crate) struct ReturnFocus(gpui::WeakEntity<RootView>);
+
+impl ReturnFocus {
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        let view = self.0.clone();
+        // Deferred: a dialog can close from inside the root view's own update,
+        // where reading it would panic.
+        window.defer(cx, move |window, cx| {
+            if let Some(view) = view.upgrade() {
+                let target = view.read(cx).focus_target(cx);
+                target.focus(window, cx);
+            }
+        });
+    }
+}
+
 impl RootView {
     pub fn new(
         state: Entity<AppState>,
@@ -381,6 +455,18 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Ordinary quit flushes the open reader's place (R38).
+        cx.on_app_quit(|this: &mut Self, cx| {
+            if let Some((reader, _)) = this.reader.as_ref() {
+                let place = reader.read(cx).place(cx);
+                if let (Some(place), Some(account)) = (place, this.reader_account.clone()) {
+                    this.state
+                        .update(cx, |state, _| state.save_place_now(&account, place));
+                }
+            }
+            async {}
+        })
+        .detach();
         // Override the table's Escape-to-clear-selection only while details is open.
         cx.bind_keys([KeyBinding::new(
             "escape",
@@ -568,6 +654,17 @@ impl RootView {
             #[cfg(target_os = "macos")]
             notification_clicks: std::collections::VecDeque::new(),
             onboarding,
+            reader: None,
+            reader_row: None,
+            reader_account: None,
+            reader_syntax: launch.reader_syntax,
+            reader_resolved: launch.reader_resolved,
+            reader_comments: comments_from(launch.reader_comments),
+            reader_mode: if launch.reader_split {
+                gpui_component::diff::DiffMode::Split
+            } else {
+                gpui_component::diff::DiffMode::Unified
+            },
         };
         if this.state.read(cx).attention_preferences.notifications {
             this.state.read(cx).check_notification_permission();
@@ -878,6 +975,9 @@ impl RootView {
             if marks.is_snoozed(&row.id) {
                 attention.snoozed.insert(row.id.clone());
             }
+            if state.place(&row.id).is_some() {
+                attention.reading.insert(row.id.clone());
+            }
         }
         self.visible_count = rows.len();
         let sort = self.sort_here(state);
@@ -903,9 +1003,11 @@ impl RootView {
                     .and_then(|ix| table.delegate().folded_section_at(ix))
             }
         };
+        let reads_changes = self.state.read(cx).transport.reads_changes();
         self.table.update(cx, |table, cx| {
             table.delegate_mut().provider = provider;
             table.delegate_mut().noun = noun;
+            table.delegate_mut().reads_changes = reads_changes;
             table.delegate_mut().set_stale_after_days(stale.after_days);
             table.delegate_mut().set_sort(sort);
             table
@@ -996,8 +1098,12 @@ impl RootView {
             let state = self.state.read(cx);
             state.signed_in_via.zip(state.me.clone())
         };
-        let settings =
-            cx.new(|cx| crate::settings::SettingsView::new(live, self.theme_pref, window, cx));
+        let can_preview = self.reader.is_none();
+        let settings = cx.new(|cx| {
+            let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
+            view.can_preview = can_preview;
+            view
+        });
         self.settings = Some(SettingsSession {
             view: settings.clone(),
             look: crate::skin::look(cx).clone(),
@@ -1058,6 +1164,21 @@ impl RootView {
                     this.collapsed = collapsed;
                     this.sorts = sorts;
                     this.sync_table(cx);
+                }
+                // Reading changes: the next reader starts from these; the
+                // open one takes the colouring now.
+                this.reader_mode = if prmarmot_local::config::reader_split(&file) {
+                    gpui_component::diff::DiffMode::Split
+                } else {
+                    gpui_component::diff::DiffMode::Unified
+                };
+                this.reader_syntax = prmarmot_local::config::reader_syntax(&file);
+                this.reader_resolved = prmarmot_local::config::reader_resolved(&file);
+                this.reader_comments =
+                    comments_from(prmarmot_local::config::reader_comments(&file));
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    let syntax = this.reader_syntax;
+                    reader.update(cx, |reader, cx| reader.set_syntax(syntax, cx));
                 }
                 let position = prmarmot_local::config::details_position(&file);
                 if this.details_position != position {
@@ -1829,7 +1950,7 @@ impl RootView {
         let labels: Vec<String> = picks.iter().map(|(label, _)| label.clone()).collect();
         self.snooze_dialog = Some(SnoozeDialog { rows, picks });
         let view = cx.entity().downgrade();
-        let focus = self.table.focus_handle(cx);
+        let focus = self.return_focus(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let mut options = v_flex().gap_2();
             for (index, label) in labels.iter().enumerate() {
@@ -1996,6 +2117,9 @@ impl RootView {
                 cx.stop_propagation();
             }
             "space" if table_focused => self.toggle_details(window, cx),
+            // Measurement only: trackpad-like scrolling over the table.
+            #[cfg(feature = "perf")]
+            "=" if !platform => crate::perf::wheel(window, 240, 12., 0.4),
             "r" => self.refresh_board(cx),
             "v" if !platform => {
                 let state = self.state.read(cx);
@@ -2037,8 +2161,470 @@ impl RootView {
             "w" if !platform && table_focused => self.toggle_watch(cx),
             "s" if !platform && table_focused => self.show_snooze_menu(window, cx),
             "c" if !platform && table_focused => self.toggle_selected_section(cx),
+            "d" if !platform && table_focused && !multi && !modifiers.shift => {
+                self.open_reader(window, cx);
+                cx.stop_propagation();
+            }
+            // Continue: the last deliberately visited place of this account,
+            // whatever the queue, selection or filters (R35).
+            "d" if !platform && modifiers.shift && !modifiers.alt && !modifiers.control => {
+                let last = self.state.read(cx).recent_places().into_iter().next();
+                if let Some(place) = last {
+                    self.open_place(place, window, cx);
+                    cx.stop_propagation();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Read changes for the one focused real row (spec R1). Headers, empty
+    /// and multiple selections have no reader, and neither do providers that
+    /// cannot read changes.
+    pub(super) fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reader_at(false, window, cx);
+    }
+
+    /// View → Expand / Collapse All Comments, Hide Comments: the open
+    /// reader's cards.
+    fn set_reader_comments(
+        &mut self,
+        mode: crate::reader::Comments,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((reader, _)) = self.reader.as_ref() {
+            reader.update(cx, |reader, cx| reader.set_comments(mode, window, cx));
+        }
+    }
+
+    /// View → Read Changes: the selected row's changes, on the board only,
+    /// never for several rows. It has no key of its own (S2).
+    fn read_changes_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_changes_from(false, window, cx);
+    }
+
+    /// Mod-Enter: the same, and only with focus in the board's table (Q12,
+    /// S2); the binding's context says so too.
+    fn read_changes_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_changes_from(true, window, cx);
+    }
+
+    fn read_changes_from(&mut self, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if key && !self.table.focus_handle(cx).contains_focused(window, cx) {
+            return;
+        }
+        let on_board = self.reader.is_none()
+            && self.settings.is_none()
+            && self.snooze_dialog.is_none()
+            && !window.has_active_dialog(cx);
+        let typing = self.search.focus_handle(cx).contains_focused(window, cx)
+            || self
+                .repo_select
+                .focus_handle(cx)
+                .contains_focused(window, cx);
+        if mod_enter_reads_changes(on_board, typing, self.multi_selection_active(cx)) {
+            self.open_reader(window, cx);
+        }
+    }
+
+    /// Read threads (R2): the same reader, opened at the first thread.
+    pub(super) fn open_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reader_at(true, window, cx);
+    }
+
+    fn open_reader_at(&mut self, threads: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.selected_row(cx);
+        self.open_reader_for(row, threads, window, cx);
+    }
+
+    /// Read changes for `row`: the selected one, or the row whose inline
+    /// action was clicked (hub 1241 #5: that row's identity, whatever the
+    /// caret or a refresh did meanwhile; Back returns to it).
+    fn open_reader_for(
+        &mut self,
+        row: Option<BoardRow>,
+        threads: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.state.read(cx).transport.clone();
+        let me = self.state.read(cx).me.clone();
+        let reads = provider.reads_changes();
+        let target = if threads {
+            threads_target(row.as_ref(), reads, me.as_deref())
+        } else {
+            reader_target(row.as_ref(), reads, me.as_deref())
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let Some(row) = row else {
+            return;
+        };
+        // `d` reads or resumes the selected row (spec §4); Read threads
+        // lands on its threads instead but keeps the saved place and its
+        // cutoff (R39, R31, P4).
+        let mut target = target;
+        target.resume = self.state.read(cx).place(&row.id).cloned();
+        self.reader_row = Some(row.id.clone());
+        self.show_reader(target, window, cx);
+    }
+
+    /// Continue (Shift+D) or a Recent reads entry: reopen a saved place,
+    /// with or without its board row (R35, R36).
+    pub(super) fn open_place(
+        &mut self,
+        place: prmarmot_core::reader::place::Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        let provider = state.transport.clone();
+        if !provider.reads_changes() {
+            return;
+        }
+        let me = state.me.clone();
+        let host = state
+            .reading
+            .as_ref()
+            .map(|reading| reading.namespace().host.clone())
+            .unwrap_or_else(|| "github.com".into());
+        let row = self
+            .table
+            .read(cx)
+            .delegate()
+            .row_by_id(&place.pr_id)
+            .cloned();
+        let mut target = match row.as_ref() {
+            Some(row) => match reader_target(Some(row), true, me.as_deref()) {
+                Some(target) => target,
+                None => return,
+            },
+            None => crate::reader::ReaderTarget {
+                repo: place.repo.clone(),
+                number: place.number,
+                title: String::new(),
+                url: format!("https://{host}/{}/pull/{}", place.repo, place.number),
+                me,
+                author: None,
+                threads: false,
+                resume: None,
+                layers: None,
+                came_from: None,
+            },
+        };
+        target.resume = Some(place);
+        if let Some((reader, _)) = self.reader.as_ref() {
+            // Leaving one reader for another saves the first (R38).
+            let leaving = reader.read(cx).place(cx);
+            self.save_place_as_read(leaving, cx);
+            self.reader = None;
+        }
+        self.reader_row = row.map(|row| row.id);
+        self.show_reader(target, window, cx);
+    }
+
+    /// The stack or branch tree around a PR, from every loaded row
+    /// (R47, R48), not only the rows a filter shows.
+    fn layers_for(
+        &self,
+        repo: &str,
+        number: u64,
+        cx: &App,
+    ) -> Option<prmarmot_core::reader::layers::Layers> {
+        let rows = &self.state.read(cx).rows;
+        let row = rows
+            .iter()
+            .find(|row| row.repo == repo && row.number == number)?;
+        prmarmot_core::reader::layers::Layers::of(row, rows)
+    }
+
+    /// A layer switch (R49): save this reader's place, release it, and
+    /// open the other PR at its own place and comparison. The board-return
+    /// context stays the row the reading started from.
+    fn open_layer(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((reader, _)) = self.reader.as_ref() else {
+            return;
+        };
+        let (repo, from, url) = {
+            let target = reader.read(cx).target();
+            (target.repo.clone(), target.number, target.url.clone())
+        };
+        let leaving = reader.read(cx).place(cx);
+        let state = self.state.read(cx);
+        let me = state.me.clone();
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.repo == repo && row.number == number)
+            .cloned();
+        let mut target = match row
+            .as_ref()
+            .and_then(|row| reader_target(Some(row), true, me.as_deref()))
+        {
+            Some(target) => target,
+            // Gone from the board since: open it by number all the same.
+            None => crate::reader::ReaderTarget {
+                repo: repo.clone(),
+                number,
+                title: String::new(),
+                url: layer_url(&url, from, number).unwrap_or_else(|| {
+                    let host = state
+                        .reading
+                        .as_ref()
+                        .map(|reading| reading.namespace().host.clone())
+                        .unwrap_or_else(|| "github.com".into());
+                    format!("https://{host}/{repo}/pull/{number}")
+                }),
+                me,
+                author: None,
+                threads: false,
+                resume: None,
+                layers: None,
+                came_from: None,
+            },
+        };
+        target.resume = match row.as_ref() {
+            Some(row) => state.place(&row.id).cloned(),
+            None => state
+                .recent_places()
+                .into_iter()
+                .find(|place| place.repo == repo && place.number == number),
+        };
+        target.came_from = Some(from);
+        self.save_place_as_read(leaving, cx);
+        self.reader = None;
+        self.show_reader(target, window, cx);
+    }
+
+    /// View → Continue reading (`None`) or a Recent reads entry by position.
+    fn continue_reading(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self
+            .state
+            .read(cx)
+            .recent_places()
+            .get(index.unwrap_or(0))
+            .cloned();
+        if let Some(place) = place {
+            self.open_place(place, window, cx);
+        }
+    }
+
+    /// View → Recent reads → Forget this place, by position.
+    fn forget_recent(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self
+            .state
+            .read(cx)
+            .recent_places()
+            .get(index)
+            .map(|place| place.pr_id.clone());
+        if let Some(id) = id {
+            self.state
+                .update(cx, |state, cx| state.forget_place(&id, cx));
+        }
+    }
+
+    fn show_reader(
+        &mut self,
+        target: crate::reader::ReaderTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.state.read(cx).transport.clone();
+        let defaults = crate::reader::Defaults {
+            mode: self.reader_mode,
+            syntax: self.reader_syntax,
+            resolved: self.reader_resolved,
+            comments: self.reader_comments,
+        };
+        let mut target = target;
+        target.layers = self.layers_for(&target.repo, target.number, cx);
+        self.reader_account = self.state.read(cx).reading_account();
+        let reader =
+            cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
+        let subscription = cx.subscribe_in(
+            &reader,
+            window,
+            |this, _reader, event: &crate::reader::ReaderEvent, window, cx| match event {
+                crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
+                crate::reader::ReaderEvent::ShowShortcuts => {
+                    if !window.has_active_dialog(cx) {
+                        this.show_shortcuts(window, cx);
+                    }
+                }
+                crate::reader::ReaderEvent::ReadingSettings(invoker) => {
+                    if !window.has_active_dialog(cx) {
+                        this.show_config(window, cx);
+                        if let Some(session) = &mut this.settings {
+                            // Back to More on close, wherever the menu left
+                            // focus while it shut (hub 1203 C).
+                            session.return_focus = Some(invoker.clone());
+                            session
+                                .view
+                                .update(cx, |settings, cx| settings.show_reading(window, cx));
+                        }
+                    }
+                }
+                crate::reader::ReaderEvent::CheckSignIn => {
+                    if !window.has_active_dialog(cx) {
+                        this.show_config(window, cx);
+                    }
+                }
+                crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
+                crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
+                crate::reader::ReaderEvent::Closed(pr_id) => {
+                    let pr_id = pr_id.clone();
+                    this.state
+                        .update(cx, |state, cx| state.forget_place(&pr_id, cx));
+                }
+                crate::reader::ReaderEvent::OpenLayer(number) => {
+                    this.open_layer(*number, window, cx)
+                }
+            },
+        );
+        let root = cx.entity().downgrade();
+        let any_root = root.clone();
+        reader.update(cx, |reader, _| {
+            reader.set_recent(crate::reader::RecentReads {
+                any: std::rc::Rc::new(move |cx| {
+                    any_root.upgrade().is_some_and(|root| {
+                        !root.read(cx).state.read(cx).recent_places().is_empty()
+                    })
+                }),
+                menu: std::rc::Rc::new(move |menu, window, cx| {
+                    chrome::recent_reads_menu(root.clone(), menu, window, cx)
+                }),
+            })
+        });
+        self.reader = Some((reader, subscription));
+        self.sync_menus(cx);
+        // The board is hidden from now on, not from the next tick: its
+        // selected row must not silence an alert meanwhile (R52).
+        self.state
+            .update(cx, |state, _| state.set_focused_selection(None, false));
+        cx.notify();
+    }
+
+    /// Where a dialog's focus goes back to: the reader's code while a reader
+    /// is open (spec R51), otherwise the table.
+    /// Where focus goes when a dialog closes, decided at close: a reload that
+    /// finished meanwhile has replaced the code a handle taken at open would
+    /// name (N7, earlier finding #10).
+    pub(crate) fn return_focus(&self, cx: &Context<Self>) -> ReturnFocus {
+        ReturnFocus(cx.entity().downgrade())
+    }
+
+    fn focus_target(&self, cx: &App) -> gpui::FocusHandle {
+        match &self.reader {
+            Some((reader, _)) => reader.read(cx).code_focus(cx),
+            None => self.table.focus_handle(cx),
+        }
+    }
+
+    /// Back to the board: the reader and everything it holds are dropped
+    /// here, and focus returns to the table.
+    /// View → Refresh while reading reloads the changes, so it says so.
+    pub(crate) fn refresh_menu_label(reading: bool) -> &'static str {
+        if reading {
+            "Reload changes"
+        } else {
+            "Refresh"
+        }
+    }
+
+    /// The menu bar follows the open view, the scope and whether the reader
+    /// is open (View → Refresh reads "Reload changes" there, spec §4).
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let recent: Vec<String> = state
+            .recent_places()
+            .iter()
+            .map(crate::reader::places::menu_label)
+            .collect();
+        let reading = self.reader.as_ref().map(|(reader, _)| {
+            let reader = reader.read(cx);
+            (reader.include_resolved(), reader.comments())
+        });
+        let reads_changes = state.transport.reads_changes();
+        let menus = (
+            state.mode,
+            state.scope.is_all(),
+            reading,
+            recent,
+            reads_changes,
+        );
+        if self.menus_for.as_ref() != Some(&menus) {
+            let first_view = self.first_view_title(menus.1, cx);
+            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4);
+            self.menus_for = Some(menus);
+        }
+    }
+
+    /// Save where the open reader is (R38); nothing while its code isn't in.
+    pub(super) fn save_reader_place(&mut self, cx: &mut Context<Self>) {
+        let Some((reader, _)) = self.reader.as_ref() else {
+            return;
+        };
+        let place = reader.read(cx).place(cx);
+        self.save_place_as_read(place, cx);
+    }
+
+    /// Save a reader's place under the account it was read in (R46).
+    fn save_place_as_read(
+        &mut self,
+        place: Option<prmarmot_core::reader::place::Place>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(place), Some(account)) = (place, self.reader_account.clone()) {
+            self.state
+                .update(cx, |state, cx| state.save_place(&account, place, cx));
+        }
+    }
+
+    fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Back flushes the place before the reader goes (R38).
+        self.save_reader_place(cx);
+        if let Some((reader, _)) = self.reader.take() {
+            self.reader_mode = reader.read(cx).mode();
+            // Measurement: say whether Back really released the reader.
+            #[cfg(feature = "perf")]
+            {
+                let view = reader.downgrade();
+                let diff = reader.read(cx).diff_state();
+                drop(reader);
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    cx.update(|_| {
+                        eprintln!(
+                            "prmarmot perf: reader released: view={} diff={}",
+                            view.upgrade().is_none(),
+                            diff.is_none_or(|d| d.upgrade().is_none())
+                        );
+                    });
+                })
+                .detach();
+            }
+        }
+        self.table.focus_handle(cx).focus(window, cx);
+        // The board left behind is still here; say so if the row is not
+        // (R3). Selection is kept by ID through refreshes.
+        if let Some(id) = self.reader_row.take() {
+            let present = self.table.read(cx).delegate().row_by_id(&id).is_some();
+            if !present {
+                let noun = self.noun(cx).choose("pull request", "merge request");
+                self.show_feedback(format!("This {noun} is no longer on this board."), cx);
+            }
+        }
+        self.sync_menus(cx);
+        cx.notify();
     }
 
     fn show_notification_help(
@@ -2136,6 +2722,7 @@ impl RootView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.show_feedback("Copied to clipboard", cx);
             }
+            RowAction::Read => self.open_reader_for(Some(row), false, window, cx),
             RowAction::Watch => self.watch_row(&row, cx),
             RowAction::Snooze => self.snooze_row(row, window, cx),
             RowAction::CancelSnooze => self
@@ -2353,7 +2940,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Entity<TableState<BoardTableDelegate>> {
         let view = cx.entity().downgrade();
-        cx.new(|cx| {
+        let table = cx.new(|cx| {
             let mut delegate = BoardTableDelegate::new(mode, all_repos);
             delegate.noun = noun;
             let group_view = view.clone();
@@ -2386,7 +2973,10 @@ impl RootView {
                 .col_movable(false)
                 .col_resizable(true)
                 .row_selectable(true)
-        })
+        });
+        #[cfg(all(test, feature = "shots"))]
+        crate::table::SHOTS_TABLE.with(|slot| *slot.borrow_mut() = Some(table.downgrade()));
+        table
     }
 
     /// The repository picker: All repositories first, then the configured
@@ -2507,12 +3097,17 @@ impl RootView {
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.
             let mode = state.read(cx).mode;
-            let menus = (mode, state.read(cx).scope.is_all());
-            if this.menus_for != Some(menus) {
-                this.menus_for = Some(menus);
-                let first_view = this.first_view_title(menus.1, cx);
-                crate::set_app_menus(cx, menus.0, menus.1, first_view);
+            // Another account signed in under an open reader: close it.
+            // Its place is not saved into the new account (R46).
+            // A reader opened before any account loaded saves nowhere and
+            // stays open.
+            if this.reader.is_some()
+                && this.reader_account.is_some()
+                && this.reader_account != state.read(cx).reading_account()
+            {
+                this.close_reader(window, cx);
             }
+            this.sync_menus(cx);
             if this.placeholder_mode != mode {
                 this.placeholder_mode = mode;
                 let noun = this.noun(cx);
@@ -2646,6 +3241,108 @@ impl Focusable for RootView {
     }
 }
 
+impl RootView {
+    /// The window while a reader is open: the title bar and the reader. No
+    /// board handler is attached, so no reader input reaches the hidden
+    /// board (spec R50); only window and app actions stay.
+    fn render_reader_window(
+        &self,
+        reader: Entity<crate::reader::ReaderView>,
+        glacier: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = cx.theme().clone();
+        v_flex()
+            .id("reader-window")
+            .size_full()
+            .relative()
+            .bg(if glacier {
+                crate::skin::Chrome::background(cx)
+            } else {
+                theme.background
+            })
+            .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_config(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_about(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleIncludeResolved, _, cx| {
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    reader.update(cx, |reader, cx| {
+                        let include = !reader.include_resolved();
+                        reader.set_include_resolved(include, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExpandAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HideAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
+                this.continue_reading(None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReadChangesKey, window, cx| {
+                    this.read_changes_key(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
+                this.continue_reading(Some(action.index), window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &ForgetRecentRead, _, cx| {
+                this.forget_recent(action.index, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearReadingHistory, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.confirm_clear_places(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_shortcuts(window, cx);
+                }
+            }))
+            .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+            .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+            // Mod-R reloads the reader's changes, never the hidden board (§4).
+            .on_action({
+                let reader = reader.clone();
+                move |_: &RefreshBoard, window, cx| {
+                    // Never behind a dialog: its result would land unseen (N7).
+                    if !window.has_active_dialog(cx) {
+                        reader.update(cx, |reader, cx| reader.reload_from_menu(window, cx));
+                    }
+                }
+            })
+            // Mod-F / Edit → Find: Find in loaded changes, never the hidden
+            // board's search (§4).
+            .on_action({
+                let reader = reader.clone();
+                move |_: &FocusSearch, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        reader.update(cx, |reader, cx| reader.find_from_menu(window, cx));
+                    }
+                }
+            })
+            .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
+            .child(div().flex_1().min_h_0().child(reader))
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Body state from truth, not `generation` (which also bumps on a switch
@@ -2699,6 +3396,11 @@ impl Render for RootView {
             cx,
         );
         let theme = cx.theme().clone();
+        if let Some((reader, _)) = &self.reader {
+            return self
+                .render_reader_window(reader.clone(), glacier, cx)
+                .into_any_element();
+        }
         let details_right = self.details_open && self.details_on_right(cx);
 
         v_flex()
@@ -2748,6 +3450,45 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.show_about(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleIncludeResolved, _, cx| {
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    reader.update(cx, |reader, cx| {
+                        let include = !reader.include_resolved();
+                        reader.set_include_resolved(include, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExpandAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Expanded, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Collapsed, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HideAllComments, window, cx| {
+                this.set_reader_comments(crate::reader::Comments::Hidden, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ContinueReading, window, cx| {
+                this.continue_reading(None, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReadChangesKey, window, cx| {
+                    this.read_changes_key(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
+                this.continue_reading(Some(action.index), window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &ForgetRecentRead, _, cx| {
+                this.forget_recent(action.index, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearReadingHistory, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.confirm_clear_places(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
@@ -2826,12 +3567,197 @@ impl Render for RootView {
                         .child(settings),
                 )
             })
+            .into_any_element()
     }
+}
+
+/// What the menu bar was last built from: view, all repositories, the
+/// reader's resolved choice, recent reads and whether the provider reads
+/// changes.
+type MenuKey = (
+    Mode,
+    bool,
+    Option<(bool, crate::reader::Comments)>,
+    Vec<String>,
+    bool,
+);
+
+/// Whether Mod-Enter (⌘⏎, Ctrl+Enter elsewhere) reads the selected row's
+/// changes: the board's second key for `d` (Oliver, 2026-12-09). Only on
+/// the board, not while typing; several selected rows keep Enter's open-all
+/// and this does nothing. Plain Enter still opens the row in the browser.
+/// The key context Mod-Enter is bound in: the board's table, so the key
+/// reads changes only with a row focused, while View → Read Changes works
+/// from anywhere on the board (Q12).
+pub(crate) const READ_CHANGES_KEY_CONTEXT: &str = "DataTable";
+
+pub(crate) fn mod_enter_reads_changes(on_board: bool, typing: bool, multi: bool) -> bool {
+    on_board && !typing && !multi
+}
+
+/// What "Read changes" (the Details button or `d`) opens: the selected row,
+/// when its provider reads changes (spec R1). Both paths go through here.
+pub(crate) fn reader_target(
+    row: Option<&BoardRow>,
+    reads_changes: bool,
+    me: Option<&str>,
+) -> Option<crate::reader::ReaderTarget> {
+    let row = row.filter(|_| reads_changes)?;
+    Some(crate::reader::ReaderTarget {
+        repo: row.repo.clone(),
+        number: row.number,
+        title: row.title.clone(),
+        url: row.url.clone(),
+        me: me.map(str::to_owned),
+        author: row.author.clone(),
+        threads: false,
+        resume: None,
+        layers: None,
+        came_from: None,
+    })
+}
+
+/// The browser address of another PR in the same repository, from this
+/// one's: only its trailing number changes.
+fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
+    let base = url.strip_suffix(&format!("/pull/{from}"))?;
+    Some(format!("{base}/pull/{to}"))
+}
+
+/// What "Read threads" opens: the same reader, entered at its first thread,
+/// only on unresolved-thread evidence (spec R2).
+pub(crate) fn threads_target(
+    row: Option<&BoardRow>,
+    reads_changes: bool,
+    me: Option<&str>,
+) -> Option<crate::reader::ReaderTarget> {
+    let row = row.filter(|row| row.unresolved > 0)?;
+    let mut target = reader_target(Some(row), reads_changes, me)?;
+    target.threads = true;
+    Some(target)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::repo_count_status;
+    use super::{
+        chrome, layer_url, mod_enter_reads_changes, reader_target, repo_count_status,
+        threads_target,
+    };
+
+    #[test]
+    fn a_layer_url_changes_only_the_number() {
+        assert_eq!(
+            layer_url("https://github.com/tools/demo/pull/42", 42, 44).as_deref(),
+            Some("https://github.com/tools/demo/pull/44")
+        );
+        // Not ours to guess: the caller builds it from the host instead.
+        assert_eq!(
+            layer_url("https://github.com/tools/demo/pull/420", 42, 44),
+            None
+        );
+    }
+    use prmarmot_core::board::BoardRow;
+
+    fn row() -> BoardRow {
+        BoardRow {
+            id: "https://github.com/acme/widgets/pull/7".into(),
+            repo: "acme/widgets".into(),
+            number: 7,
+            url: "https://github.com/acme/widgets/pull/7".into(),
+            title: "Fix the cache".into(),
+            ..Default::default()
+        }
+    }
+
+    // The "Read changes" button and the `d` key both open the reader through
+    // this one decision; only the pixel click on the button is unverified.
+    #[test]
+    fn read_changes_opens_the_selected_row_when_the_provider_reads_changes() {
+        let target = reader_target(Some(&row()), true, Some("me")).expect("a reader target");
+        assert_eq!(target.repo, "acme/widgets");
+        assert_eq!(target.number, 7);
+        assert_eq!(target.title, "Fix the cache");
+        assert_eq!(target.url, "https://github.com/acme/widgets/pull/7");
+    }
+
+    #[test]
+    fn view_refresh_names_what_it_does_while_reading() {
+        assert_eq!(super::RootView::refresh_menu_label(false), "Refresh");
+        assert_eq!(super::RootView::refresh_menu_label(true), "Reload changes");
+    }
+
+    #[test]
+    fn read_threads_needs_unresolved_evidence_and_enters_at_threads() {
+        assert!(threads_target(Some(&row()), true, None).is_none());
+        let mut evidence = row();
+        evidence.unresolved = 2;
+        evidence.author = Some("kai".into());
+        let target = threads_target(Some(&evidence), true, Some("me")).expect("a threads target");
+        assert!(target.threads);
+        assert_eq!(target.me.as_deref(), Some("me"));
+        assert_eq!(target.author.as_deref(), Some("kai"));
+        assert!(threads_target(Some(&evidence), false, None).is_none());
+        assert!(!reader_target(Some(&evidence), true, None).unwrap().threads);
+    }
+
+    #[test]
+    fn read_changes_needs_the_board_untyped_and_one_row() {
+        assert!(mod_enter_reads_changes(true, false, false));
+        assert!(!mod_enter_reads_changes(true, false, true), "several rows");
+        assert!(!mod_enter_reads_changes(true, true, false), "typing");
+        assert!(
+            !mod_enter_reads_changes(false, false, false),
+            "reading or a dialog"
+        );
+    }
+
+    #[test]
+    fn the_footer_and_the_sheet_teach_the_readers_keys() {
+        use prmarmot_core::provider::RequestNoun;
+        let hints = chrome::single_row_hints();
+        let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
+        // Hub 1241 #2: `d` is the reader control's keycap now, not a hint.
+        assert_eq!(keys, ["↑↓", "⏎", "Space", "w", "s", "r"]);
+        use chrome::{reader_footer, Caret, ReaderFooter};
+        assert_eq!(
+            reader_footer(true, false, Caret::Nothing),
+            ReaderFooter::Disabled
+        );
+        assert_eq!(
+            reader_footer(true, false, Caret::Pr { saved: false }),
+            ReaderFooter::Ready { saved: false }
+        );
+        assert_eq!(
+            reader_footer(true, false, Caret::Pr { saved: true }),
+            ReaderFooter::Ready { saved: true }
+        );
+        for hidden in [
+            reader_footer(false, false, Caret::Pr { saved: false }),
+            reader_footer(true, true, Caret::Pr { saved: false }),
+            reader_footer(true, false, Caret::Other),
+            reader_footer(false, false, Caret::Nothing),
+        ] {
+            assert_eq!(hidden, ReaderFooter::Hidden);
+        }
+
+        let mac = chrome::reader_entry_lines(RequestNoun::Pull, true, true);
+        assert_eq!(
+            mac,
+            [
+                ("Read the selected PR's changes", "d / ⌘⏎"),
+                ("Continue reading", "⇧D"),
+            ]
+        );
+        let other = chrome::reader_entry_lines(RequestNoun::Pull, false, true);
+        assert_eq!(other[0].1, "d / Ctrl Enter");
+        assert!(chrome::reader_entry_lines(RequestNoun::Pull, true, false).is_empty());
+    }
+
+    #[test]
+    fn read_changes_does_nothing_without_a_row_or_a_provider_that_reads_changes() {
+        assert!(reader_target(None, true, None).is_none());
+        assert!(reader_target(Some(&row()), false, None).is_none());
+    }
 
     #[test]
     fn the_repository_count_leaves_out_all_repositories_and_says_one_repository() {

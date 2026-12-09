@@ -1,0 +1,1248 @@
+//! Windowless screenshots for eyes (hub 1240).
+//!
+//! GPUI's `HeadlessAppContext` runs the app on its test platform: windows
+//! are plain structs, there is no NSApplication, no NSWindow, no Dock icon
+//! and no activation. Text is shaped by CoreText (`AppleTextSystem`) and a
+//! frame is drawn by the offscreen Metal renderer straight into a texture,
+//! read back as a PNG. The views are the real ones, built by the same
+//! `Boot` as `main`, with the kit's `Root`, our palette, look and assets.
+//!
+//! Data never leaves the machine: the board's `gh` is the offline demo
+//! stand-in (`scripts/demo/gh`), and config and state live in a fresh
+//! temporary directory, as `scripts/demo.sh` does. Nothing reads Oliver's
+//! own config or state.
+//!
+//! What this does NOT prove: it is not the windowed app. Occlusion and
+//! repaint, real scrolling, drag selection, focus rings under real key
+//! events, VoiceOver and live timing stay hand checks. Draw times taken
+//! here are not comparable with windowed figures.
+//!
+//! Run with `make shots`; PNGs go to `$PRMARMOT_SHOTS_DIR` (else the temp
+//! directory). The tests assert state, never pixels. The scenes set
+//! process environment variables (`PATH`, `XDG_CONFIG_HOME`), so they must
+//! run one at a time: `make shots` passes `--test-threads=1`, and a bare
+//! `cargo test --features shots` has to as well.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{px, size, AnyWindowHandle, AppContext as _, HeadlessAppContext};
+
+/// Where the PNGs go.
+fn out_dir() -> PathBuf {
+    let dir = std::env::var_os("PRMARMOT_SHOTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("prmarmot-shots"));
+    std::fs::create_dir_all(&dir).expect("shots directory");
+    dir
+}
+
+/// A fresh config and state directory, the demo `gh` first on PATH, and
+/// none of the caller's PR Marmot environment. Returns the directory.
+fn isolate(config_toml: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "prmarmot-shots-home-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(home.join("prmarmot")).expect("config dir");
+    std::fs::write(home.join("prmarmot/config.toml"), config_toml).expect("config");
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![demo];
+    paths.extend(std::env::split_paths(&path));
+    // SAFETY-adjacent: `make shots` runs these tests one at a time, and
+    // nothing else in this process reads these variables meanwhile.
+    std::env::set_var("PATH", std::env::join_paths(paths).expect("PATH"));
+    std::env::set_var("XDG_CONFIG_HOME", &home);
+    std::env::set_var("XDG_STATE_HOME", home.join("state"));
+    std::env::set_var("PRMARMOT_DEMO_ATTENTION", "1");
+    std::env::set_var("PRMARMOT_DEMO_NOTIFICATION_DENIED", "1");
+    std::env::remove_var("PRMARMOT_TOKEN");
+    for key in [
+        "PRMARMOT_REPO",
+        "PRMARMOT_REFRESH_SECS",
+        "PRMARMOT_THEME",
+        "PRMARMOT_ISSUE_PATTERN",
+        "PRMARMOT_ISSUE_URL_TEMPLATE",
+        "PRMARMOT_DEFAULT_REVIEWERS",
+        "PRMARMOT_DEMO_UPDATE_AVAILABLE",
+        "PRMARMOT_DEMO_GRAPHQL_DELAY",
+    ] {
+        std::env::remove_var(key);
+    }
+    home
+}
+
+/// The demo board's config, as `scripts/demo.sh` writes it (update
+/// checks off: no network).
+fn demo_config(theme: &str) -> String {
+    format!(
+        r#"repo = "demo-labs/atlas"
+scope = "all"
+repos = ["demo-labs/atlas", "demo-labs/mobile"]
+pinned_repos = ["demo-labs/atlas", "demo-labs/mobile"]
+refresh_secs = 300
+theme = "{theme}"
+colors = "classic"
+skin = "classic"
+view = "authored"
+default_reviewers = ["alex", "sam"]
+automatic_update_checks = false
+
+[issue_link]
+pattern = "DEMO-[0-9]+"
+url_template = "https://example.com/issues/{{id}}"
+"#
+    )
+}
+
+/// A headless app: CoreText shaping, the offscreen Metal renderer, our
+/// assets. Refuses to run on the main thread, where AppKit could be
+/// reached; off it, every `MainThreadMarker` path in the app is a no-op.
+fn headless() -> HeadlessAppContext {
+    assert!(
+        objc2::MainThreadMarker::new().is_none(),
+        "shots must not run on the main thread"
+    );
+    let text = Arc::new(gpui_apple::AppleTextSystem::new());
+    let cx = HeadlessAppContext::with_platform(text, Arc::new(crate::assets::Assets), || {
+        Ok(Some(Box::new(
+            gpui_apple::metal_renderer::MetalHeadlessRenderer::new()?,
+        )))
+    });
+    cx.allow_parking();
+    cx
+}
+
+/// Runs tasks until `done` holds or `limit` real time passes. The demo
+/// `gh` is a subprocess, so a fetch can take real time.
+fn settle(cx: &mut HeadlessAppContext, limit: Duration, done: impl Fn(&mut gpui::App) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        if cx.update(|cx| done(cx)) || start.elapsed() > limit {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Draws the window's current frame and writes it as `<name>.png`.
+fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> PathBuf {
+    cx.update_window(window, |_, window, cx| {
+        window.refresh();
+        let arena = window.draw(cx);
+        arena.clear(cx);
+    })
+    .expect("draw");
+    let image = cx.capture_screenshot(window).expect("render to image");
+    let path = out_dir().join(format!("{name}.png"));
+    image.save(&path).expect("write png");
+    eprintln!("shots: {}", path.display());
+    path
+}
+
+/// The demo board in one appearance, as the app opens it.
+fn board(theme: &str) -> PathBuf {
+    board_scene(&BoardScene {
+        theme,
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        reading: None,
+        name: format!("board-classic-{theme}"),
+    })
+}
+
+/// One board frame: which row is selected and which is under the pointer,
+/// by their place among the PR rows.
+struct BoardScene<'a> {
+    theme: &'a str,
+    skin: &'a str,
+    width: f32,
+    select: Option<usize>,
+    hover: Option<usize>,
+    /// The row with a saved reading place.
+    reading: Option<usize>,
+    name: String,
+}
+
+fn board_scene(scene: &BoardScene) -> PathBuf {
+    let theme = scene.theme;
+    let home = isolate(
+        &demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin)),
+    );
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(scene.width), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        let board = state.read(cx);
+        !board.rows.is_empty() && board.last_synced.is_some()
+    });
+    let rows = cx.update(|cx| state.read(cx).rows.len());
+    assert!(rows > 0, "the demo board loaded no rows");
+    let any: gpui::AnyWindowHandle = window.into();
+    if let Some(n) = scene.reading {
+        // A saved place through the places store, as a reader leaves one.
+        let table = crate::table::SHOTS_TABLE
+            .with(|slot| slot.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+            .expect("the board's table");
+        let id = cx.update(|cx| table.read(cx).delegate().shots_pr_id(n));
+        cx.update(|cx| {
+            state.update(cx, |board, cx| {
+                let row = board
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .expect("the row on display")
+                    .clone();
+                let account = board.reading_account().expect("a places store");
+                let place = prmarmot_core::reader::place::Place {
+                    pr_id: row.id.clone(),
+                    repo: row.repo.clone(),
+                    number: row.number,
+                    inserted: 0,
+                    visited_at: chrono::Utc::now(),
+                    base_ref: row.base_ref_name.clone().unwrap_or_else(|| "main".into()),
+                    base_oid: None,
+                    head_oid: None,
+                    anchor: crate::reader::places::header_anchor("src/retry.rs"),
+                    threads_visit_cutoff: None,
+                    viewed: Vec::new(),
+                    unviewed: Vec::new(),
+                };
+                board.save_place(&account, place, cx);
+            })
+        });
+        assert!(
+            cx.update(|cx| state.read(cx).place(&id).is_some()),
+            "the place was not saved"
+        );
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+    }
+    if scene.select.is_some() || scene.hover.is_some() {
+        let table = crate::table::SHOTS_TABLE
+            .with(|slot| slot.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+            .expect("the board's table");
+        cx.update_window(any, |_, _, cx| {
+            table.update(cx, |table, cx| {
+                let prs = table.delegate().shots_pr_rows();
+                if let Some(n) = scene.select {
+                    table.set_selected_row(prs[n], cx);
+                }
+                table
+                    .delegate_mut()
+                    .shots_hover(scene.hover.map(|n| prs[n]));
+                cx.notify();
+            });
+        })
+        .expect("select");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+    }
+    let path = shoot(&mut cx, any, &scene.name);
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+/// The fixture directory for the reader scenes (`pull.json`,
+/// `compare.diff`, `threads.json`, captured from a real pull request);
+/// `PRMARMOT_SHOTS_READER` names it. Unset, the reader scenes are skipped.
+fn reader_fixture() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("PRMARMOT_SHOTS_READER")?);
+    assert!(
+        dir.join("pull.json").exists(),
+        "no pull.json in {}",
+        dir.display()
+    );
+    Some(dir)
+}
+
+/// One reader scene: the reader alone in a window, loaded from the
+/// fixture through the real provider and the offline demo `gh`.
+struct Reader {
+    theme: &'static str,
+    /// `reader_colors`, as the config file says it.
+    colors: &'static str,
+    split: bool,
+    /// How comments start (`reader_comments`).
+    comments: crate::reader::Comments,
+    /// Done to the loaded reader before the frame is drawn.
+    act: Act,
+    width: f32,
+    height: f32,
+    name: String,
+}
+
+/// One step on the Files tree (hub 1238).
+#[derive(Clone, Copy)]
+pub(crate) enum TreeOp {
+    /// Type this in the path field.
+    Filter(&'static str),
+    /// Tick Unviewed only.
+    UnviewedOnly,
+    /// Mark this file viewed, as its header checkbox does.
+    View(&'static str),
+    /// Open or close the folder kept by this outer path.
+    Fold(&'static str, bool),
+    /// Give the tree keyboard focus.
+    Focus,
+    /// Open the narrow picker.
+    Picker,
+    /// A key in the tree.
+    Key(prmarmot_core::reader::tree::Key),
+    /// Read this file, as Threads or `,` `.` would.
+    Jump(&'static str),
+    /// Scroll the list so this many pixels are above its top.
+    ScrollRail(f32),
+    /// Scroll the code to this new line of the file being read.
+    ScrollCode(usize),
+    /// Render again with nothing changed.
+    Rerender,
+    /// This file changed since it was marked viewed.
+    Changed(&'static str),
+}
+
+/// What a scene does once the changes are shown.
+#[derive(Clone, Copy)]
+enum Act {
+    Nothing,
+    /// Find this text; the first match is current.
+    Find(&'static str),
+    /// Select these new-side lines of the file at this path.
+    Select(&'static str, usize, usize),
+    /// Hide these threads by hand, as each card's Hide does.
+    Hide(&'static [&'static str]),
+    /// Steps on the Files tree, in order (hub 1238).
+    Tree(&'static [TreeOp]),
+    /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
+    TreeAudit,
+    /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
+    /// chevron still draws, so it keeps focus), then Hide all (the card
+    /// goes, so the code takes focus). Asserts both.
+    CollapseThenHide(&'static str),
+    /// Review 0c5ed7a L4: hide this thread, then its header's Show; for a
+    /// thread with no place on the code, focus lands on its Threads entry.
+    HideThenShow(&'static str),
+}
+
+fn reader(scene: Reader, fixture: &Path) -> PathBuf {
+    let home = isolate(&format!(
+        "reader_colors = {:?}\n{}",
+        scene.colors,
+        demo_config(scene.theme)
+    ));
+    std::env::set_var("PRMARMOT_DEMO_READER", fixture);
+    let diffs = home.join("prmarmot/themes/diffs");
+    std::fs::create_dir_all(&diffs).expect("diffs dir");
+    std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    assert!(warnings.values.is_empty(), "{:?}", warnings.values);
+    let look = crate::skin::Look::from_file(&file);
+    assert_eq!(
+        look.code.key(),
+        scene.colors,
+        "the scheme is the one asked for"
+    );
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(look);
+    });
+    let pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    let target = crate::reader::ReaderTarget {
+        repo: pull["base"]["repo"]["full_name"]
+            .as_str()
+            .unwrap_or("demo-labs/atlas")
+            .to_owned(),
+        number: pull["number"].as_u64().unwrap_or(1),
+        title: pull["title"].as_str().unwrap_or("").to_owned(),
+        url: pull["html_url"].as_str().unwrap_or("").to_owned(),
+        me: Some("demo-user".into()),
+        author: pull["user"]["login"].as_str().map(str::to_owned),
+        threads: false,
+        resume: None,
+        layers: None,
+        came_from: None,
+    };
+    let defaults = crate::reader::Defaults {
+        mode: if scene.split {
+            gpui_component::diff::DiffMode::Split
+        } else {
+            gpui_component::diff::DiffMode::Unified
+        },
+        syntax: true,
+        resolved: false,
+        comments: scene.comments,
+    };
+    let theme = crate::theme::ThemePref::resolve(Some(scene.theme));
+    let mut view = None;
+    let window = cx
+        .open_window(size(px(scene.width), px(scene.height)), |window, cx| {
+            theme.apply(window, cx);
+            let provider: Arc<dyn prmarmot_core::provider::Provider> = Arc::new(
+                prmarmot_core::github::provider::GithubProvider::for_cli("github.com"),
+            );
+            let reader =
+                cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
+            view = Some(reader.clone());
+            cx.new(|cx| gpui_component::Root::new(reader, window, cx))
+        })
+        .expect("headless window");
+    let view = view.expect("reader");
+    settle(&mut cx, Duration::from_secs(60), |cx| view.read(cx).shown());
+    assert!(
+        cx.update(|cx| view.read(cx).shown()),
+        "the reader did not load the fixture"
+    );
+    // Debounced follow-ups (word marks, settled places) run on timers.
+    for _ in 0..4 {
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+    let any: AnyWindowHandle = window.into();
+    match scene.act {
+        Act::Nothing => {}
+        Act::Find(query) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
+            })
+            .expect("find");
+        }
+        Act::Tree(ops) => {
+            for op in ops {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_tree(*op, window, cx));
+                })
+                .expect("tree");
+                cx.run_until_parked();
+            }
+            // Settled: the kit animates a checkbox's tick (Amp 1244).
+            for _ in 0..3 {
+                cx.update_window(any, |_, window, cx| {
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("draw");
+                cx.advance_clock(Duration::from_millis(500));
+                cx.run_until_parked();
+            }
+            // Hub 1260: the headers share the reader's Viewed sets.
+            let shared = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_viewed_shared())
+                .expect("viewed");
+            assert!(shared, "a render copied the Viewed sets");
+        }
+        Act::TreeAudit => {
+            use prmarmot_core::reader::tree::Key;
+            let step = |cx: &mut HeadlessAppContext, op: Option<TreeOp>| {
+                if let Some(op) = op {
+                    cx.update_window(any, |_, window, cx| {
+                        view.update(cx, |reader, cx| reader.shots_tree(op, window, cx));
+                    })
+                    .expect("tree");
+                }
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+                cx.update(|cx| view.read(cx).shots_tree_state())
+            };
+            let (start, _) = step(&mut cx, None);
+            // Scrolling the code or the list, and renders with nothing
+            // changed, build nothing.
+            for op in [
+                TreeOp::ScrollCode(8),
+                TreeOp::ScrollRail(96.),
+                TreeOp::Rerender,
+            ] {
+                let (builds, _) = step(&mut cx, Some(op));
+                assert_eq!(builds, start, "a scroll or a plain render rebuilt the tree");
+            }
+            // Each thing the tree shows rebuilds it, once.
+            let mut last = start;
+            for op in [
+                TreeOp::Filter("lib"),
+                TreeOp::Filter(""),
+                TreeOp::UnviewedOnly,
+                TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+                TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+                TreeOp::Focus,
+                TreeOp::Key(Key::Down),
+            ] {
+                let (builds, _) = step(&mut cx, Some(op));
+                let changes = !matches!(op, TreeOp::Focus | TreeOp::Key(Key::Down));
+                assert_eq!(builds > last, changes, "rebuild after {}", builds - start);
+                last = builds;
+            }
+            // A branch opening above the list's top keeps the same row on
+            // top (rows are inserted above it).
+            step(
+                &mut cx,
+                Some(TreeOp::Fold("src/tools/rust-analyzer/.github", false)),
+            );
+            let (_, top) = step(&mut cx, Some(TreeOp::ScrollRail(480.)));
+            let (_, after) = step(
+                &mut cx,
+                Some(TreeOp::Fold("src/tools/rust-analyzer/.github", true)),
+            );
+            assert!(top.is_some());
+            assert_eq!(
+                after, top,
+                "the list's top moved when rows came in above it"
+            );
+        }
+        Act::CollapseThenHide(id) => {
+            let step = |cx: &mut HeadlessAppContext, what: &str| {
+                for _ in 0..3 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+                let at = cx
+                    .update_window(any, |_, window, cx| view.read(cx).shots_focus(window, cx))
+                    .expect("focus");
+                println!("shots: after {what}, focus on {at}");
+                at
+            };
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_focus_card(id, window, cx));
+            })
+            .expect("focus card");
+            assert_eq!(step(&mut cx, "focusing the chevron"), "chevron");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.set_comments(crate::reader::Comments::Collapsed, window, cx)
+                });
+            })
+            .expect("collapse");
+            assert_eq!(step(&mut cx, "Collapse all"), "chevron");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.set_comments(crate::reader::Comments::Hidden, window, cx)
+                });
+            })
+            .expect("hide all");
+            assert_eq!(step(&mut cx, "Hide all"), "code");
+        }
+        Act::HideThenShow(id) => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..3 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.hide_card(id, window, cx));
+            })
+            .expect("hide");
+            draw(&mut cx);
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_show_hidden(&[id.to_owned()], window, cx)
+                });
+            })
+            .expect("show");
+            draw(&mut cx);
+            let at = cx
+                .update_window(any, |_, window, cx| view.read(cx).shots_focus(window, cx))
+                .expect("focus");
+            println!("shots: after the header's Show, focus on {at}");
+            assert_eq!(at, "thread entry");
+        }
+        Act::Hide(ids) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    for id in ids {
+                        reader.hide_card(id, window, cx);
+                    }
+                });
+            })
+            .expect("hide");
+        }
+        Act::Select(path, start, end) => {
+            cx.update(|cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_select(
+                        path,
+                        gpui_component::diff::DiffSide::Modified,
+                        start,
+                        end,
+                        cx,
+                    )
+                })
+            });
+        }
+    }
+    cx.run_until_parked();
+    if std::env::var_os("PRMARMOT_SHOTS_TIME").is_some() {
+        time_draws(&mut cx, any, &scene.name, 30);
+    }
+    let path = shoot(&mut cx, any, &scene.name);
+    std::env::remove_var("PRMARMOT_DEMO_READER");
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn reader_unified_light_and_dark() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let id = fixture
+        .file_name()
+        .map_or("fixture".into(), |n| n.to_string_lossy().into_owned());
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: format!("reader-{id}-unified-{theme}"),
+        };
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+#[test]
+fn board_light_and_dark() {
+    for theme in ["light", "dark"] {
+        assert!(board(theme).exists());
+    }
+}
+
+/// Hub 1222/1240 (c): the throwaway Blue/orange row fills. Unified and
+/// Split, both appearances; the top of the fixture holds a pure addition,
+/// a replacement with word fills and a pure removal. A narrow Split wraps
+/// rows; Find shows its marks and current match over the fills; a
+/// selected line sits over them.
+#[test]
+fn row_fills_blue_orange() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let ci = "src/tools/rust-analyzer/.github/workflows/ci.yaml";
+    let mut scenes = Vec::new();
+    for theme in ["light", "dark"] {
+        for (layout, split, width) in [
+            ("unified", false, 1440.),
+            ("split", true, 1440.),
+            ("split-narrow", true, 1000.),
+        ] {
+            scenes.push(Reader {
+                theme,
+                colors: "blue-orange",
+                split,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Nothing,
+                width,
+                height: 1000.,
+                name: format!("fills-blue-orange-{layout}-{theme}"),
+            });
+        }
+        scenes.push(Reader {
+            theme,
+            colors: "blue-orange",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Find("proc-macro-srv-cli"),
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-blue-orange-find-{theme}"),
+        });
+        scenes.push(Reader {
+            theme,
+            colors: "blue-orange",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Select(ci, 78, 79),
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-blue-orange-selected-{theme}"),
+        });
+    }
+    for scene in scenes {
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// Hub 1240 (e): Review beside Use app colours on the same hunks (the
+/// app scenes are `reader_unified_light_and_dark`).
+#[test]
+fn review_scheme() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: format!("fills-review-unified-{theme}"),
+        };
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// Hub 1238: the Files list as a tree. Open, viewed marks and folds with
+/// the keyboard cursor, a path filter, Unviewed only, an empty filter, the
+/// narrow picker, and dark.
+#[test]
+fn files_tree() {
+    use prmarmot_core::reader::tree::Key;
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+
+    const MARKED: &[TreeOp] = &[
+        TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+        TreeOp::View("src/tools/rust-analyzer/crates/hir-def/src/attrs.rs"),
+        TreeOp::View("src/tools/rust-analyzer/crates/hir-def/src/lib.rs"),
+        TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+        TreeOp::Fold("src/tools/rust-analyzer/crates/hir-expand", false),
+        TreeOp::Focus,
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+        TreeOp::Key(Key::Down),
+    ];
+
+    let scenes: Vec<(&str, f32, &'static [TreeOp])> = vec![
+        ("tree-open-light", 1440., &[]),
+        ("tree-marked-light", 1440., MARKED),
+        ("tree-marked-dark", 1440., MARKED),
+        ("tree-filter-light", 1440., &[TreeOp::Filter("lib.rs")]),
+        (
+            "tree-unviewed-light",
+            1440.,
+            &[
+                TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+                TreeOp::View("src/tools/rust-analyzer/Cargo.toml"),
+                TreeOp::UnviewedOnly,
+            ],
+        ),
+        ("tree-empty-light", 1440., &[TreeOp::Filter("zzz-nothing")]),
+        (
+            "tree-reading-light",
+            1440.,
+            &[
+                TreeOp::Jump("src/tools/rust-analyzer/crates/hir-ty/src/lower.rs"),
+                TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+            ],
+        ),
+        ("tree-picker-light", 760., &[TreeOp::Picker]),
+    ];
+    for (name, width, ops) in scenes {
+        reader(
+            Reader {
+                theme: if name.ends_with("dark") {
+                    "dark"
+                } else {
+                    "light"
+                },
+                colors: "review",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Tree(ops),
+                width,
+                height: 1000.,
+                name: name.into(),
+            },
+            &fixture,
+        );
+    }
+}
+
+/// Hub 1245 #1 and #4 through the real reader: scrolls and plain renders
+/// reuse the tree; each thing it shows rebuilds it; a branch opening above
+/// the list's top keeps that row on top.
+#[test]
+fn files_tree_audit() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::TreeAudit,
+            width: 1440.,
+            height: 1000.,
+            name: "tree-audit-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Amp 1244 #6: every change letter (A, M, D, R, C) and a file changed
+/// since it was viewed, from a small fixture named by
+/// `PRMARMOT_SHOTS_KINDS`; light and dark.
+#[test]
+fn files_tree_kinds() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; change kinds skipped");
+        return;
+    };
+    const MARKS: &[TreeOp] = &[TreeOp::View("docs/guide.md"), TreeOp::Changed("src/lib.rs")];
+    for theme in ["light", "dark"] {
+        reader(
+            Reader {
+                theme,
+                colors: "review",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Tree(MARKS),
+                width: 1200.,
+                height: 520.,
+                name: format!("tree-kinds-{theme}"),
+            },
+            &fixture,
+        );
+    }
+}
+
+/// Hub 1238: above 200 files only the way to the entry file opens.
+#[test]
+fn files_tree_compact() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; compact tree skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            // Named by its fixture: the 3,000-file synthetic one is not a
+            // real pull request (Amp 1244).
+            name: format!(
+                "tree-compact-{}-light",
+                fixture
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        },
+        &fixture,
+    );
+}
+
+/// Review b8ef629 #8: Collapse all leaves focus on a chevron that still
+/// draws; Hide all hands it to the code.
+#[test]
+fn comments_all_at_once_keep_focus_on_what_still_draws() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::CollapseThenHide("PRRT_a"),
+            width: 1440.,
+            height: 1000.,
+            name: "focus-collapse-then-hide".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1240 (d): hidden threads. One hidden thread is the bubble in the
+/// marker lane and "Show 1 hidden thread" in its file's header; two on
+/// different rows are two bubbles; in a narrow Split the lane beside the
+/// code; Hide all leaves the footer's "Comments hidden · Show".
+#[test]
+fn hidden_threads() {
+    hidden_threads_scenes();
+}
+
+/// Review 0c5ed7a L4: Show on a header for an outdated thread brings up
+/// its Threads entry, and focus with it.
+#[test]
+fn show_for_an_unplaced_thread_focuses_its_entry() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HideThenShow("PRRT_g"),
+            width: 1440.,
+            height: 1000.,
+            name: "show-unplaced-thread-entry-light".into(),
+        },
+        &fixture,
+    );
+}
+
+fn hidden_threads_scenes() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let mut scenes = Vec::new();
+    for theme in ["light", "dark"] {
+        scenes.push(Reader {
+            theme,
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Hide(&["PRRT_a"]),
+            width: 1440.,
+            height: 1000.,
+            name: format!("hidden-one-unified-{theme}"),
+        });
+    }
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Hide(&["PRRT_a", "PRRT_b"]),
+        width: 1440.,
+        height: 1000.,
+        name: "hidden-two-unified-light".into(),
+    });
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: true,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Hide(&["PRRT_a"]),
+        width: 1000.,
+        height: 1000.,
+        name: "hidden-one-split-narrow-light".into(),
+    });
+    scenes.push(Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Hidden,
+        act: Act::Nothing,
+        width: 1440.,
+        height: 1000.,
+        name: "hidden-all-unified-light".into(),
+    });
+    // Hub 1229 #1: the same views with nothing hidden, to compare the
+    // code columns with the hidden ones above.
+    for (layout, split, width) in [("unified", false, 1440.), ("split-narrow", true, 1000.)] {
+        scenes.push(Reader {
+            theme: "light",
+            colors: "review",
+            split,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width,
+            height: 1000.,
+            name: format!("hidden-none-{layout}-light"),
+        });
+    }
+    for scene in scenes {
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// The format example of hub 1223, light only.
+const SEA_GLASS: &str = r##"{ "name": "Sea glass", "inherits": "review",
+  "light": { "palette": {"foam":"#E2F5EF","sea":"#A8E2CF","sand":"#FFF1E5","clay":"#FFD8B5","ink":"#263A40"},
+             "highlight": { "diff.added.background":"$foam", "diff.added.word.background":"$sea",
+                            "diff.removed.background":"$sand", "diff.removed.word.background":"$clay",
+                            "diff.word.foreground":"$ink",
+                            "syntax": {"comment":{"color":"$ink","font_style":"italic"},"comment_doc":{"color":"$ink"}} } } }"##;
+
+/// Hub 1223: a user scheme from the diffs folder, light (its own) and dark
+/// (no dark variant: Review dark).
+#[test]
+fn user_scheme() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            colors: "user:sea-glass",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: format!("user-sea-glass-unified-{theme}"),
+        };
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// Hub 1223: Settings > Reading changes > Diff colours with a user scheme
+/// in the folder, each choice's preview. The picker lists the built-ins,
+/// then the file by its label; the preview follows the choice.
+#[test]
+fn diff_colours_picker() {
+    for (theme, label, syntax_off, name) in [
+        ("light", "Use app colours", false, "settings-diff-app-light"),
+        ("light", "Review", false, "settings-diff-review-light"),
+        (
+            "light",
+            "Blue/orange",
+            false,
+            "settings-diff-blue-orange-light",
+        ),
+        (
+            "light",
+            "Use app colours",
+            true,
+            "settings-diff-app-syntax-off-light",
+        ),
+        (
+            "light",
+            "Review",
+            true,
+            "settings-diff-review-syntax-off-light",
+        ),
+        ("dark", "Review", false, "settings-diff-review-dark"),
+        (
+            "light",
+            "Sea glass · light only",
+            false,
+            "settings-diff-sea-glass-light",
+        ),
+        (
+            "dark",
+            "Sea glass · light only",
+            false,
+            "settings-diff-sea-glass-dark",
+        ),
+    ] {
+        let home = isolate(&demo_config(theme));
+        let diffs = home.join("prmarmot/themes/diffs");
+        std::fs::create_dir_all(&diffs).expect("diffs dir");
+        std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
+        let (file, _) = crate::config::ConfigWarnings::load();
+        let look = crate::skin::Look::from_file(&file);
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(look);
+        });
+        let mut view = None;
+        let window = cx
+            .open_window(size(px(720.), px(900.)), |window, cx| {
+                crate::theme::ThemePref::resolve(Some(theme)).apply(window, cx);
+                let settings = cx.new(|cx| {
+                    crate::settings::SettingsView::new(
+                        None,
+                        crate::theme::ThemePref::resolve(Some(theme)),
+                        window,
+                        cx,
+                    )
+                });
+                view = Some(settings.clone());
+                cx.new(|cx| gpui_component::Root::new(settings, window, cx))
+            })
+            .expect("headless window");
+        let view = view.expect("settings");
+        let any: gpui::AnyWindowHandle = window.into();
+        // The app's LookChanged route (apply_look): the draft's look as the
+        // global, the theme re-applied, so the reader's code colours are
+        // the ones a real picker click previews.
+        let _applies = cx.update(|cx| {
+            cx.subscribe(&view, move |settings, event, cx| {
+                if let crate::settings::SettingsEvent::LookChanged = event {
+                    let (look, theme) = settings.read(cx).preview();
+                    cx.set_global(look);
+                    let _ = any.update(cx, |_, window, cx| theme.apply(window, cx));
+                }
+            })
+        });
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |settings, cx| {
+                settings.shots_pick_diff(label, window, cx);
+                if syntax_off {
+                    settings.shots_toggle_syntax(cx);
+                }
+                settings.shots_reading(window, cx);
+            });
+        })
+        .expect("pick");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+        // The jump lands past the row; draw once, then back up to it.
+        let _ = shoot(&mut cx, any, &format!("{name}-jump"));
+        cx.update(|cx| view.update(cx, |settings, cx| settings.shots_scroll_up(140., cx)));
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+        let chosen = cx.update(|cx| view.read(cx).shots_diff().key());
+        let expected = if label.starts_with("Sea glass") {
+            "user:sea-glass"
+        } else {
+            match label {
+                "Review" => "review",
+                "Blue/orange" => "blue-orange",
+                _ => "app",
+            }
+        };
+        assert_eq!(chosen, expected);
+        assert!(shoot(&mut cx, any, name).exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+/// Hub 1241: the board's way into the reader in both skins, wide and at
+/// 900 pt. The second PR row is selected (its title ends in Diff, the
+/// footer says Read changes), the fourth is under the pointer (Diff too);
+/// every other row is as it was. Then nothing selected (the footer's
+/// disabled control).
+#[test]
+fn board_reader_entry() {
+    for skin in ["classic", "glacier"] {
+        for (width, tag) in [(1440., "wide"), (900., "900")] {
+            board_scene(&BoardScene {
+                theme: "light",
+                skin,
+                width,
+                select: Some(1),
+                hover: Some(3),
+                reading: None,
+                name: format!("entry-{skin}-{tag}-light"),
+            });
+        }
+    }
+    board_scene(&BoardScene {
+        theme: "dark",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: Some(3),
+        reading: None,
+        name: "entry-classic-wide-dark".into(),
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        reading: None,
+        name: "entry-classic-none-light".into(),
+    });
+    // Amp 1244 #6: "Resume" on a selected row with a saved place (the
+    // footer says Continue reading), at 900 pt in both skins.
+    for skin in ["classic", "glacier"] {
+        board_scene(&BoardScene {
+            theme: "light",
+            skin,
+            width: 900.,
+            select: Some(1),
+            hover: None,
+            reading: Some(1),
+            name: format!("entry-{skin}-900-resume-light"),
+        });
+    }
+}
+
+/// Review b8ef629 #5: headless draw time of the reader on
+/// `PRMARMOT_SHOTS_BIG` (a fixture with thousands of files and many
+/// threads). Headless Metal, offscreen: NOT comparable with windowed
+/// figures, only with itself before and after a change.
+#[test]
+fn reader_draw_time() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; draw time skipped");
+        return;
+    };
+    std::env::set_var("PRMARMOT_SHOTS_TIME", "1");
+    let scene = Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Nothing,
+        width: 1440.,
+        height: 1000.,
+        name: "big-reader".into(),
+    };
+    reader(scene, &fixture);
+    std::env::remove_var("PRMARMOT_SHOTS_TIME");
+}
+
+/// Draws the window `frames` times after it settled and prints the times.
+fn time_draws(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str, frames: usize) {
+    let mut times = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let start = std::time::Instant::now();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            let arena = window.draw(cx);
+            arena.clear(cx);
+        })
+        .expect("draw");
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    let mean = times.iter().sum::<f64>() / times.len() as f64;
+    println!(
+        "shots: {name} draw (headless, not comparable with windowed): mean {mean:.2} ms, median {:.2} ms, max {:.2} ms over {frames} frames",
+        times[times.len() / 2],
+        times[times.len() - 1],
+    );
+}

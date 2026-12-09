@@ -651,6 +651,12 @@ def graphql(args):
         if "$tracked" in query:
             data["tracked"] = tracked
         return {"data": data}
+    # The diff reader's review threads, from threads.json beside the reader
+    # fixture (PRMARMOT_DEMO_READER); none there means no threads.
+    if "reviewThreads(first:" in query and os.environ.get("PRMARMOT_DEMO_READER"):
+        return review_threads(Path(os.environ["PRMARMOT_DEMO_READER"]), query, fields)
+    if "on PullRequestReviewThread" in query and os.environ.get("PRMARMOT_DEMO_READER"):
+        return review_replies(Path(os.environ["PRMARMOT_DEMO_READER"]), fields)
     # `prmarmot-cli watch --pr`: resolve owner/name#number, then follow it.
     if "pullRequest(number:" in query:
         repo = f"{fields.get('owner')}/{fields.get('name')}"
@@ -999,6 +1005,12 @@ def main():
               and args[3] == "repos/oliver-kriska/prmarmot/releases/latest"):
             tag = "v99.0.0" if os.environ.get("PRMARMOT_DEMO_UPDATE_AVAILABLE") else "v0.0.0"
             print(release_line(tag))
+        elif (len(args) >= 6 and args[:4] == ["api", "--method", "GET", "-H"]
+              and os.environ.get("PRMARMOT_DEMO_READER")):
+            # The diff reader's reads, answered from a fixture directory
+            # captured from a real pull request: pull.json, compare.diff (or
+            # none, for one GitHub refuses) and files-<page>.json.
+            reader_fixture(Path(os.environ["PRMARMOT_DEMO_READER"]), args)
         elif len(args) >= 2 and args[:2] == ["api", "graphql"]:
             # scripts/demo.sh --slow-gh SECS: answer as slowly as GitHub's
             # searches can, to watch the loading steps. Capped at a minute.
@@ -1021,6 +1033,88 @@ def main():
     except (ValueError, KeyError) as error:
         print(f"fake gh: {error}: {' '.join(args)}", file=sys.stderr)
         raise SystemExit(64)
+
+
+def demo_threads(root):
+    path = root / "threads.json"
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def demo_comment(comment):
+    return {"id": comment["id"], "author": {"login": comment["author"]},
+            "createdAt": comment["createdAt"], "body": comment["body"],
+            "url": comment.get("url"), "originalCommit": None}
+
+
+def review_threads(root, query, fields):
+    # One page of 25, cursors "T<n>", in GitHub's shape for the reader's query.
+    threads = demo_threads(root)
+    size = int(query.split("reviewThreads(first:", 1)[1].split(")", 1)[0].split(",", 1)[0])
+    start = int(fields.get("after", "T0")[1:])
+    chunk = threads[start:start + size]
+    end = start + len(chunk)
+    nodes = []
+    for thread in chunk:
+        comments = thread["comments"]
+        root_comment = dict(demo_comment(comments[0]), diffHunk=thread.get("diffHunk"))
+        nodes.append({
+            "id": thread["id"], "isResolved": thread.get("isResolved", False),
+            "isOutdated": thread.get("isOutdated", False), "path": thread["path"],
+            "subjectType": thread.get("subjectType", "LINE"),
+            "diffSide": thread.get("diffSide"), "line": thread.get("line"),
+            "startDiffSide": thread.get("startDiffSide"), "startLine": thread.get("startLine"),
+            "originalLine": thread.get("originalLine"),
+            "originalStartLine": thread.get("originalStartLine"),
+            "root": {"totalCount": len(comments), "pageInfo": {"endCursor": "R1"},
+                     "nodes": [root_comment]},
+            "latest": {"nodes": [{"author": {"login": comments[-1]["author"]},
+                                  "createdAt": comments[-1]["createdAt"]}]},
+        })
+    head = json.loads((root / "pull.json").read_text())["head"]["sha"]
+    return {"data": {"rateLimit": rate(1), "repository": {"pullRequest": {
+        "headRefOid": head,
+        "reviewThreads": {"totalCount": len(threads),
+                          "pageInfo": {"hasNextPage": end < len(threads), "endCursor": f"T{end}"},
+                          "nodes": nodes}}}}}
+
+
+def review_replies(root, fields):
+    # Replies after the cursor "R<n>", ten at a time.
+    thread = next((t for t in demo_threads(root) if t["id"] == fields.get("id")), None)
+    if thread is None:
+        return {"data": {"node": None}}
+    start = int(fields.get("after", "R1")[1:])
+    comments = thread["comments"]
+    chunk = comments[start:start + 10]
+    end = start + len(chunk)
+    return {"data": {"rateLimit": rate(1), "node": {"comments": {
+        "pageInfo": {"hasNextPage": end < len(comments), "endCursor": f"R{end}"},
+        "nodes": [demo_comment(c) for c in chunk]}}}}
+
+
+def reader_fixture(root, args):
+    # PRMARMOT_DEMO_READER_DELAY SECS: answer slowly, to leave a reader
+    # before its changes arrive. Capped at a minute.
+    delay = float(os.environ.get("PRMARMOT_DEMO_READER_DELAY") or 0)
+    if delay > 0:
+        time.sleep(min(delay, 60))
+    path = args[5]
+    fields = dict(arg.split("=", 1) for arg in args[6:] if "=" in arg)
+    parts = path.split("/")
+    if len(parts) >= 5 and parts[3] == "compare":
+        diff = root / "compare.diff"
+        if not diff.exists():
+            print("gh: Sorry, the diff exceeded the maximum number of files (300). (HTTP 406)",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        sys.stdout.buffer.write(diff.read_bytes())
+    elif len(parts) == 6 and parts[3] == "pulls" and parts[5] == "files":
+        page = root / f"files-{int(fields.get('page', '1'))}.json"
+        sys.stdout.write(page.read_text() if page.exists() else "[]")
+    elif len(parts) == 5 and parts[3] == "pulls":
+        sys.stdout.write((root / "pull.json").read_text())
+    else:
+        raise ValueError("unexpected reader path")
 
 
 if __name__ == "__main__":

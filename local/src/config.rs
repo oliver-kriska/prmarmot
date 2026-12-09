@@ -69,6 +69,32 @@ pub struct FileConfig {
     /// is wide enough, otherwise at the bottom), `bottom` or `right`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details_position: Option<String>,
+    /// The diff reader's layout on this device: `unified` (the default) or
+    /// `split`. Written when you choose one; changing width never does.
+    /// Read as any value, as `reader_syntax` (review b8ef629 #4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_layout: Option<toml::Value>,
+    /// `reader_syntax = false` draws the diff reader's code without syntax
+    /// colouring; on is the default. Read as any value, so a wrong type
+    /// falls back to the default and is named instead of losing the file
+    /// (Q7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_syntax: Option<toml::Value>,
+    /// `reader_resolved = true` lists resolved review threads when a
+    /// reader opens; off is the default. Any value, as `reader_syntax`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_resolved: Option<toml::Value>,
+    /// How review comments start in the diff reader: `expanded` (the
+    /// default), `collapsed` (one line each) or `hidden` (in the Threads
+    /// list only). Any value, as `reader_syntax`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_comments: Option<toml::Value>,
+    /// The diff reader's code colours: `app` (the default: the chosen
+    /// colour set's own) or `review` (a reader-only palette that follows
+    /// light and dark). The board and theme files are never changed.
+    /// Any value, as `reader_syntax`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_colors: Option<toml::Value>,
     /// `colors`: `classic` (the default), `studio`, `mineral`, or the name
     /// of a theme in the `themes/` folder beside this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +156,11 @@ impl Default for FileConfig {
             agent_authors: Vec::new(),
             section_order: Vec::new(),
             details_position: None,
+            reader_layout: None,
+            reader_syntax: None,
+            reader_resolved: None,
+            reader_comments: None,
+            reader_colors: None,
             colors: None,
             skin: None,
             auth: None,
@@ -321,6 +352,15 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
     collapsed_section_warnings(file, &mut warnings);
     sort_warnings(file, &mut warnings);
     warnings.extend(details_position_warning(file));
+    warnings.extend(reader_bool_warning("reader_syntax", &file.reader_syntax));
+    warnings.extend(reader_bool_warning(
+        "reader_resolved",
+        &file.reader_resolved,
+    ));
+    warnings.extend(reader_comments_warning(file));
+    warnings.extend(reader_layout_warning(file));
+    warnings.extend(reader_colors_warning(file));
+    warnings.extend(diff_scheme_warnings(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
     warnings
@@ -363,6 +403,231 @@ impl DetailsPosition {
 
 /// Where the file says Details opens; an unknown value is `auto`, and
 /// [`ignored_values`] names it.
+/// `reader_layout = "split"`: whether the reader starts in Split. Anything
+/// else is Unified, the default (spec R6).
+pub fn reader_split(file: &FileConfig) -> bool {
+    text(&file.reader_layout).is_some_and(|layout| layout.trim().eq_ignore_ascii_case("split"))
+}
+
+/// `reader_syntax`: syntax colouring in the diff reader, on unless off.
+pub fn reader_syntax(file: &FileConfig) -> bool {
+    file.reader_syntax
+        .as_ref()
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// `reader_resolved`: whether a reader opens listing resolved threads.
+pub fn reader_resolved(file: &FileConfig) -> bool {
+    file.reader_resolved
+        .as_ref()
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// How review comments start in each diff reader visit (`reader_comments`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReaderComments {
+    #[default]
+    Expanded,
+    Collapsed,
+    Hidden,
+}
+
+impl ReaderComments {
+    pub const ALL: [Self; 3] = [Self::Expanded, Self::Collapsed, Self::Hidden];
+
+    /// The `reader_comments` value.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Collapsed => "collapsed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.key().eq_ignore_ascii_case(key.trim()))
+    }
+}
+
+/// Where the file says comments start; an unknown value is Expanded, and
+/// [`ignored_values`] names it.
+pub fn reader_comments(file: &FileConfig) -> ReaderComments {
+    text(&file.reader_comments)
+        .and_then(ReaderComments::from_key)
+        .unwrap_or_default()
+}
+
+/// The diff reader's code colours (`reader_colors`, hub 1219).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReaderColors {
+    /// The colour set's own syntax inks. For the built-in colour sets this
+    /// draws exactly as before; a user theme's comment, doc and attribute
+    /// inks are now kept where they read at 4.5:1 (review b8ef629 #9).
+    #[default]
+    App,
+    /// The reader's Review scheme.
+    Review,
+    /// Blue additions, orange deletions.
+    BlueOrange,
+    /// A scheme file in `themes/diffs`, by its file stem (`user:<stem>`).
+    User(String),
+}
+
+impl ReaderColors {
+    /// The choices that are not files, in Settings order.
+    pub const BUILT_IN: [Self; 3] = [Self::App, Self::Review, Self::BlueOrange];
+
+    /// The `reader_colors` value.
+    pub fn key(&self) -> String {
+        match self {
+            Self::App => "app".into(),
+            Self::Review => crate::diff_schemes::REVIEW.key.into(),
+            Self::BlueOrange => crate::diff_schemes::BLUE_ORANGE.key.into(),
+            Self::User(stem) => format!("user:{stem}"),
+        }
+    }
+
+    /// The built-in scheme it names: `None` for the app's own colours and
+    /// for a file, which the scheme listing resolves.
+    pub fn built_in(&self) -> Option<&'static crate::diff_schemes::BuiltIn> {
+        match self {
+            Self::App | Self::User(_) => None,
+            Self::Review => Some(&crate::diff_schemes::REVIEW),
+            Self::BlueOrange => Some(&crate::diff_schemes::BLUE_ORANGE),
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        let key = key.trim();
+        if let Some((prefix, stem)) = key.split_once(':') {
+            let stem = stem.trim();
+            // A bare file stem: never a path, a hidden file or empty; the
+            // same rule the folder's listing applies.
+            let plain = crate::diff_schemes::stem_problem(stem).is_none();
+            return (prefix.eq_ignore_ascii_case("user") && plain)
+                .then(|| Self::User(stem.to_owned()));
+        }
+        Self::BUILT_IN
+            .into_iter()
+            .find(|colors| colors.key().eq_ignore_ascii_case(key))
+    }
+}
+
+/// The reader's code colours; an unknown value is App, and
+/// [`ignored_values`] names it.
+pub fn reader_colors(file: &FileConfig) -> ReaderColors {
+    text(&file.reader_colors)
+        .and_then(ReaderColors::from_key)
+        .unwrap_or_default()
+}
+
+fn reader_colors_warning(file: &FileConfig) -> Option<String> {
+    choice_warning(
+        "reader_colors",
+        &file.reader_colors,
+        |value| ReaderColors::from_key(value).is_some(),
+        "app, review, blue-orange or user:<file name>",
+    )
+}
+
+/// The diff colours folder's problems, and a chosen user scheme that is
+/// not there (the reader then uses app colours).
+fn diff_scheme_warnings(file: &FileConfig) -> Vec<String> {
+    let dir = crate::diff_schemes::schemes_dir();
+    diff_scheme_warnings_in(file, crate::diff_schemes::list_schemes_in(&dir), &dir)
+}
+
+/// [`diff_scheme_warnings`] over a listing already read from `dir`.
+fn diff_scheme_warnings_in(
+    file: &FileConfig,
+    listing: crate::diff_schemes::SchemeListing,
+    dir: &std::path::Path,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let ReaderColors::User(stem) = reader_colors(file) {
+        if listing.find(&stem).is_none() {
+            warnings.push(format!(
+                "ignoring reader_colors = \"user:{stem}\": no {stem}.json in {}; using app colours",
+                dir.display()
+            ));
+        }
+    }
+    warnings.extend(listing.problems);
+    warnings
+}
+
+/// A value read as any type: its text, when it is a string.
+fn text(value: &Option<toml::Value>) -> Option<&str> {
+    value.as_ref().and_then(toml::Value::as_str)
+}
+
+/// The ignored-config line for a word setting: a value that is not a
+/// string, or one `known` refuses. A wrong type no longer drops the file.
+fn choice_warning(
+    key: &str,
+    value: &Option<toml::Value>,
+    known: impl Fn(&str) -> bool,
+    choices: &str,
+) -> Option<String> {
+    let value = value.as_ref()?;
+    match value.as_str() {
+        Some(word) if known(word) => None,
+        Some(word) => Some(format!("ignoring {key} = {word:?}: use {choices}")),
+        None => Some(format!(
+            "ignoring {key} = {}: use {choices}",
+            one_line(value)
+        )),
+    }
+}
+
+fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
+    let value = value.as_ref().filter(|v| !v.is_bool())?;
+    Some(format!(
+        "ignoring {key} = {}: use true or false",
+        one_line(value)
+    ))
+}
+
+/// A value as the banner names it: on one line, a string escaped and cut
+/// short, a list or table by kind only.
+fn one_line(value: &toml::Value) -> String {
+    const MAX_CHARS: usize = 24;
+    match value {
+        toml::Value::String(text) => {
+            let cut: String = text.chars().take(MAX_CHARS).collect();
+            let more = if cut.len() < text.len() { "…" } else { "" };
+            format!("{cut:?}{more}")
+        }
+        toml::Value::Array(_) => "a list".into(),
+        toml::Value::Table(_) => "a table".into(),
+        other => other.to_string(),
+    }
+}
+
+fn reader_comments_warning(file: &FileConfig) -> Option<String> {
+    choice_warning(
+        "reader_comments",
+        &file.reader_comments,
+        |value| ReaderComments::from_key(value).is_some(),
+        "expanded, collapsed or hidden",
+    )
+}
+
+/// Any string is a layout (anything but `split` is Unified, R6); only a
+/// value of another type is named.
+fn reader_layout_warning(file: &FileConfig) -> Option<String> {
+    choice_warning(
+        "reader_layout",
+        &file.reader_layout,
+        |_| true,
+        "unified or split",
+    )
+}
+
 pub fn details_position(file: &FileConfig) -> DetailsPosition {
     file.details_position
         .as_deref()
@@ -1008,6 +1273,23 @@ pub fn state_root() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Review nit (11fc2f9): a reader_* warning stays one line in the
+    /// banner, whatever the file holds.
+    #[test]
+    fn a_reader_bool_warning_is_one_line() {
+        for text in [
+            "reader_syntax = \"\"\"on\nplease\"\"\"",
+            "reader_syntax = [1, 2]",
+            "reader_syntax = { a = 1, b = \"x\" }",
+            "reader_syntax = \"yes\"",
+        ] {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let warning = reader_bool_warning("reader_syntax", &file.reader_syntax).unwrap();
+            assert!(!warning.contains('\n'), "{text}: {warning:?}");
+            assert!(warning.chars().count() <= 80, "{text}: {warning:?}");
+        }
+    }
+
     #[test]
     fn every_ignored_value_is_its_own_line() {
         let file: FileConfig = toml::from_str(
@@ -1059,6 +1341,152 @@ mod tests {
         assert_eq!(
             ignored_values(&side),
             ["ignoring details_position = \"side\": use auto, bottom or right"]
+        );
+    }
+
+    /// Q7: a wrongly typed reader key falls back to its default and the
+    /// banner names it; the rest of the file is kept.
+    #[test]
+    fn a_wrongly_typed_reader_key_keeps_the_rest_of_the_file() {
+        let odd: FileConfig =
+            toml::from_str("repo = \"tools/demo\"\nreader_syntax = \"off\"\nreader_resolved = 1\n")
+                .unwrap();
+        assert_eq!(odd.repo.as_deref(), Some("tools/demo"));
+        assert!(reader_syntax(&odd), "default: on");
+        assert!(!reader_resolved(&odd), "default: off");
+        assert_eq!(
+            ignored_values(&odd),
+            [
+                "ignoring reader_syntax = \"off\": use true or false",
+                "ignoring reader_resolved = 1: use true or false",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reader_section_reads_its_keys_with_their_defaults() {
+        let none = FileConfig::default();
+        assert!(reader_syntax(&none), "colouring is on by default");
+        assert!(!reader_resolved(&none));
+        assert_eq!(reader_comments(&none), ReaderComments::Expanded);
+        let set: FileConfig = toml::from_str(
+            "reader_syntax = false\nreader_resolved = true\nreader_comments = \"Collapsed\"\n",
+        )
+        .unwrap();
+        assert!(!reader_syntax(&set));
+        assert!(reader_resolved(&set));
+        assert_eq!(reader_comments(&set), ReaderComments::Collapsed);
+        assert!(ignored_values(&set).is_empty());
+        let odd: FileConfig = toml::from_str("reader_comments = \"folded\"").unwrap();
+        assert_eq!(reader_comments(&odd), ReaderComments::Expanded);
+        assert_eq!(
+            ignored_values(&odd),
+            ["ignoring reader_comments = \"folded\": use expanded, collapsed or hidden"]
+        );
+    }
+
+    /// Review b8ef629 #4: a reader value of the wrong type is named and
+    /// falls back to its default; the rest of the file still applies.
+    #[test]
+    fn a_wrongly_typed_reader_value_keeps_the_rest_of_the_file() {
+        let file: FileConfig = toml::from_str(
+            "repo = \"o/r\"\nreader_colors = true\nreader_comments = 1\nreader_layout = [\"split\"]\n",
+        )
+        .expect("the file still parses");
+        assert_eq!(file.repo.as_deref(), Some("o/r"));
+        assert_eq!(reader_colors(&file), ReaderColors::App);
+        assert_eq!(reader_comments(&file), ReaderComments::Expanded);
+        assert!(!reader_split(&file));
+        let ignored = ignored_values(&file);
+        for key in ["reader_colors", "reader_comments", "reader_layout"] {
+            assert!(
+                ignored
+                    .iter()
+                    .any(|line| line.starts_with(&format!("ignoring {key} = "))),
+                "{key} named: {ignored:?}"
+            );
+        }
+        // Strings read as before.
+        let file: FileConfig = toml::from_str(
+            "reader_colors = \"Review\"\nreader_comments = \"hidden\"\nreader_layout = \"Split\"",
+        )
+        .unwrap();
+        assert_eq!(reader_colors(&file), ReaderColors::Review);
+        assert_eq!(reader_comments(&file), ReaderComments::Hidden);
+        assert!(reader_split(&file));
+        assert!(ignored_values(&file).is_empty());
+    }
+
+    /// Hub 1223 #2: `user:<file stem>` names a scheme file; a stem that is
+    /// empty, too long or a path is App with the ignored-config line, and
+    /// the rest of the file still reads.
+    #[test]
+    fn a_user_scheme_is_named_by_its_file_stem() {
+        let read = |value: &str| {
+            let file: FileConfig =
+                toml::from_str(&format!("repo = \"o/r\"\nreader_colors = {value:?}")).unwrap();
+            (
+                reader_colors(&file),
+                reader_colors_warning(&file),
+                file.repo,
+            )
+        };
+        let (colors, ignored, repo) = read("user:sea-glass");
+        assert_eq!(colors, ReaderColors::User("sea-glass".into()));
+        assert_eq!(colors.key(), "user:sea-glass");
+        assert!(ignored.is_none(), "{ignored:?}");
+        assert_eq!(repo.as_deref(), Some("o/r"));
+        // A well-formed name whose file is not there: app colours, said once.
+        let file: FileConfig = toml::from_str("reader_colors = \"user:sea-glass\"").unwrap();
+        let dir = std::path::Path::new("/nowhere/diffs");
+        let missing = diff_scheme_warnings_in(&file, Default::default(), dir);
+        assert_eq!(
+            missing,
+            ["ignoring reader_colors = \"user:sea-glass\": no sea-glass.json in /nowhere/diffs; using app colours"]
+        );
+        assert_eq!(
+            read(" User:Sea Glass ").0,
+            ReaderColors::User("Sea Glass".into())
+        );
+        // Review 0c5ed7a: the prefix in any case; a stem may hold a colon.
+        assert_eq!(read("USER:sea").0, ReaderColors::User("sea".into()));
+        assert_eq!(read("user:a:b").0, ReaderColors::User("a:b".into()));
+        let long = format!(
+            "user:{}",
+            "s".repeat(crate::diff_schemes::MAX_NAME_CHARS + 1)
+        );
+        for bad in [
+            "user:",
+            "user:  ",
+            "user:../x",
+            "user:a/b",
+            "user:a\\b",
+            "user:.hidden",
+            long.as_str(),
+        ] {
+            let (colors, ignored, repo) = read(bad);
+            assert_eq!(colors, ReaderColors::App, "{bad}");
+            assert!(
+                ignored
+                    .iter()
+                    .any(|line| line.starts_with("ignoring reader_colors = ")),
+                "{bad}: {ignored:?}"
+            );
+            assert_eq!(repo.as_deref(), Some("o/r"));
+        }
+    }
+
+    #[test]
+    fn reader_colors_are_the_apps_unless_review_is_chosen() {
+        assert_eq!(reader_colors(&FileConfig::default()), ReaderColors::App);
+        let review: FileConfig = toml::from_str("reader_colors = \"Review\"").unwrap();
+        assert_eq!(reader_colors(&review), ReaderColors::Review);
+        assert!(ignored_values(&review).is_empty());
+        let odd: FileConfig = toml::from_str("reader_colors = \"github\"").unwrap();
+        assert_eq!(reader_colors(&odd), ReaderColors::App);
+        assert_eq!(
+            ignored_values(&odd),
+            ["ignoring reader_colors = \"github\": use app, review, blue-orange or user:<file name>"]
         );
     }
 
