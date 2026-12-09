@@ -109,6 +109,7 @@ impl ThemePref {
         }
         crate::design::apply_geometry(cx, skin);
         crate::design::apply_skin(cx, skin);
+        crate::design::apply_syntax_inks(cx);
         // The table paints its body, header band and selection from the
         // theme's tokens, not its colours. A built-in set projects every
         // token from its palette (critique 2026-10-21: Classic kept the

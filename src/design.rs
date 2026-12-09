@@ -796,6 +796,100 @@ const FIND_CURRENT_ALPHAS: [f32; 6] = [0.7, 0.6, 0.5, 0.45, 0.4, 0.35];
 /// The diff's changed-row wash (gpui-component 0.13.0 `diff/mod.rs`).
 pub(crate) const DIFF_ROW_WASH: f64 = 0.12;
 
+/// Annotations and attributes in light code (hub 1198 #2): a subdued
+/// ochre, upright, in place of the kit's #957931.
+pub(crate) const ATTRIBUTE_OCHRE: u32 = 0x765A24;
+
+/// The kit's dark comment ink (gpui-component 0.13.0 `default-theme.json`).
+pub(crate) const KIT_DARK_COMMENT: u32 = 0x9D9D9D;
+
+/// The rows code is drawn on: the page, an added row, a removed row.
+pub(crate) fn code_rows(background: u32, success: u32, danger: u32) -> [u32; 3] {
+    use prmarmot_local::themes::blend;
+    [
+        background,
+        blend(success, background, DIFF_ROW_WASH),
+        blend(danger, background, DIFF_ROW_WASH),
+    ]
+}
+
+/// `ink`, moved toward `toward` in steps until it keeps 4.5:1 on every
+/// row; `toward` itself if nothing short of it does.
+pub(crate) fn readable_ink(ink: u32, toward: u32, rows: &[u32]) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    (0..=20)
+        .map(|step| blend(toward, ink, f64::from(step) / 20.0))
+        .find(|candidate| {
+            rows.iter()
+                .all(|row| contrast_ratio(*candidate, *row) >= 4.5)
+        })
+        .unwrap_or(toward)
+}
+
+/// Code's comment ink, and the attribute ink where the app sets one, from
+/// the look's colours (`[background, foreground, muted, success, danger]`).
+pub(crate) fn code_inks(dark: bool, look: [u32; 5]) -> (u32, Option<u32>) {
+    let [background, foreground, muted, success, danger] = look;
+    let rows = code_rows(background, success, danger);
+    if dark {
+        (readable_ink(KIT_DARK_COMMENT, foreground, &rows), None)
+    } else {
+        (
+            readable_ink(muted, foreground, &rows),
+            Some(readable_ink(ATTRIBUTE_OCHRE, foreground, &rows)),
+        )
+    }
+}
+
+#[cfg(test)]
+fn light_syntax_inks(p: &Palette) -> (u32, u32) {
+    let look = [
+        p.background,
+        p.foreground,
+        p.muted_foreground,
+        p.success,
+        p.danger,
+    ];
+    let (comment, attribute) = code_inks(false, look);
+    (comment, attribute.unwrap_or_default())
+}
+
+/// An upright syntax style in one ink. The kit's style keeps its fields to
+/// itself; its serialised form is public.
+pub(crate) fn syntax_style(ink: u32) -> gpui_component::highlighter::ThemeStyle {
+    serde_json::from_value(serde_json::json!({
+        "color": format!("#{ink:06x}"),
+        "font_style": "normal",
+    }))
+    .expect("a colour and a font style make a theme style")
+}
+
+/// Code's comment and attribute inks for the look (hub 1198 #2). Light:
+/// comments in the look's muted ink and attributes in ochre, both upright.
+/// Dark: the kit's comment ink, attributes untouched. Each moves toward
+/// the text ink where a colour set needs it to keep 4.5:1 on every row.
+pub(crate) fn apply_syntax_inks(cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+    let t = &theme.colors;
+    let look = [
+        t.background,
+        t.foreground,
+        t.muted_foreground,
+        t.success,
+        t.danger,
+    ]
+    .map(hex);
+    let (comment, attribute) = code_inks(theme.mode.is_dark(), look);
+    let mut highlight = (*theme.highlight_theme).clone();
+    let syntax = &mut highlight.style.syntax;
+    syntax.comment = Some(syntax_style(comment));
+    syntax.comment_doc = Some(syntax_style(comment));
+    if let Some(attribute) = attribute {
+        syntax.attribute = Some(syntax_style(attribute));
+    }
+    theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
 /// Find's fills with an ink that keeps 4.5:1 on a plain, added or removed
 /// row. Any fill strong enough to see takes some syntax colour below AA, so
 /// a match is drawn in the text or page colour, whichever reads better; the
@@ -1177,6 +1271,62 @@ mod contrast {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// Hub 1198 #2: in every light look comments take the look's muted ink
+    /// and attributes a subdued ochre, both upright and both at 4.5:1 on a
+    /// plain, an added and a removed row; Classic light's comment is
+    /// #626A72 as designed. A dark look's own comment ink still passes.
+    #[test]
+    fn light_comments_and_attributes_read_on_every_row() {
+        for (name, set) in BUILT_IN {
+            let p = set.light;
+            let rows = code_rows(p.background, p.success, p.danger);
+            let (comment, attribute) = light_syntax_inks(p);
+            for (what, ink) in [("comment", comment), ("attribute", attribute)] {
+                let worst = rows
+                    .iter()
+                    .map(|row| ratio(ink, *row))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(worst >= 4.5, "{name} light {what} #{ink:06X}: {worst:.2}:1");
+            }
+            assert_eq!(attribute, ATTRIBUTE_OCHRE, "{name}");
+            if name == "classic" {
+                assert_eq!(comment, 0x626A72);
+            }
+            // Dark: the kit's comment ink stays where it passes (Classic,
+            // Studio) and moves toward the text where it does not (Mineral
+            // dark, 4.41:1).
+            let d = set.dark;
+            let dark_rows = code_rows(d.background, d.success, d.danger);
+            let look = [
+                d.background,
+                d.foreground,
+                d.muted_foreground,
+                d.success,
+                d.danger,
+            ];
+            let (ink, none) = code_inks(true, look);
+            assert_eq!(none, None, "dark attributes stay the kit's");
+            let worst = dark_rows
+                .iter()
+                .map(|row| ratio(ink, *row))
+                .fold(f64::INFINITY, f64::min);
+            assert!(worst >= 4.5, "{name} dark comment: {worst:.2}:1");
+            if name != "mineral" {
+                assert_eq!(ink, KIT_DARK_COMMENT, "{name}");
+            }
+        }
+        // A colour set whose muted ink misses moves toward its text ink.
+        let faint = readable_ink(0xBBBBBB, 0x000000, &[0xFFFFFF]);
+        assert!(ratio(faint, 0xFFFFFF) >= 4.5 && faint != 0x000000);
+    }
+
+    #[test]
+    fn a_syntax_style_is_upright_in_the_ink_given() {
+        let style: gpui::HighlightStyle = syntax_style(0x765A24).into();
+        assert_eq!(style.font_style, Some(gpui::FontStyle::Normal));
+        assert_eq!(style.color.map(hex), Some(0x765A24));
+    }
+
     /// Every built-in keeps the full selection tint but Classic light, whose
     /// link ink caps it at 0.08; none falls to the floor.
     #[test]
@@ -1197,7 +1347,8 @@ mod contrast {
     }
 
     /// The kit's default syntax inks (gpui-component 0.13.0
-    /// `default-theme.json`): the app never replaces the highlight theme.
+    /// `default-theme.json`). The app sets comments (and light attributes)
+    /// itself: `code_inks`, which the measurement below substitutes.
     pub(crate) const SYNTAX_LIGHT: [(&str, u32); 14] = [
         ("attribute", 0x957931),
         ("boolean/constant", 0xC5060B),
@@ -1281,9 +1432,21 @@ mod contrast {
                 ("light", set.light, SYNTAX_LIGHT),
             ] {
                 println!("== {name} {mode}");
+                let look = [
+                    p.background,
+                    p.foreground,
+                    p.muted_foreground,
+                    p.success,
+                    p.danger,
+                ];
+                let (comment, attribute) = code_inks(mode == "dark", look);
                 let inks: Vec<(&str, u32)> = syntax
                     .iter()
-                    .copied()
+                    .map(|&(ink, colour)| match ink {
+                        "comment" => (ink, comment),
+                        "attribute" => (ink, attribute.unwrap_or(colour)),
+                        _ => (ink, colour),
+                    })
                     .chain([("foreground", p.foreground)])
                     .collect();
                 let mut surfaces = diff_surfaces(p, wash);
