@@ -68,16 +68,22 @@ impl WordMarks {
     ) -> Vec<DiffSpanHighlight> {
         let [added_fill, added_ink, removed_fill, removed_ink] = look;
         let (added, removed) = ((added_fill, added_ink), (removed_fill, removed_ink));
-        let counts: Vec<usize> = entries
+        // Counts for the files a frame can draw from `top`, not for every
+        // file (review b8ef629 #5): `drawn_files` never looks further.
+        let start = top.unwrap_or(0).min(entries.len());
+        let counts: Vec<usize> = entries[start..]
             .iter()
+            .take(words::MAX_WORD_FILES_DRAWN)
             .map(|entry| self.spans.get(&entry.path).map_or(0, Vec::len))
             .collect();
+        let window = words::drawn_files(Some(0), &counts);
+        let window = start + window.start..start + window.end;
         let mut built = self.built.borrow_mut();
         if built.0 != Some(look) {
             *built = (Some(look), HashMap::new());
         }
         let mut out = Vec::new();
-        for entry in &entries[words::drawn_files(top, &counts)] {
+        for entry in &entries[window] {
             let Some(spans) = self.spans.get(&entry.path) else {
                 continue;
             };

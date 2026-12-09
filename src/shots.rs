@@ -371,6 +371,9 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         }
     }
     cx.run_until_parked();
+    if std::env::var_os("PRMARMOT_SHOTS_TIME").is_some() {
+        time_draws(&mut cx, any, &scene.name, 30);
+    }
     let path = shoot(&mut cx, any, &scene.name);
     std::env::remove_var("PRMARMOT_DEMO_READER");
     let _ = std::fs::remove_dir_all(home);
@@ -702,4 +705,51 @@ fn board_reader_entry() {
         hover: None,
         name: "entry-classic-none-light".into(),
     });
+}
+
+/// Review b8ef629 #5: headless draw time of the reader on
+/// `PRMARMOT_SHOTS_BIG` (a fixture with thousands of files and many
+/// threads). Headless Metal, offscreen: NOT comparable with windowed
+/// figures, only with itself before and after a change.
+#[test]
+fn reader_draw_time() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; draw time skipped");
+        return;
+    };
+    std::env::set_var("PRMARMOT_SHOTS_TIME", "1");
+    let scene = Reader {
+        theme: "light",
+        colors: "review",
+        split: false,
+        comments: crate::reader::Comments::Expanded,
+        act: Act::Nothing,
+        width: 1440.,
+        height: 1000.,
+        name: "big-reader".into(),
+    };
+    reader(scene, &fixture);
+    std::env::remove_var("PRMARMOT_SHOTS_TIME");
+}
+
+/// Draws the window `frames` times after it settled and prints the times.
+fn time_draws(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str, frames: usize) {
+    let mut times = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let start = std::time::Instant::now();
+        cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            let arena = window.draw(cx);
+            arena.clear(cx);
+        })
+        .expect("draw");
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    let mean = times.iter().sum::<f64>() / times.len() as f64;
+    println!(
+        "shots: {name} draw (headless, not comparable with windowed): mean {mean:.2} ms, median {:.2} ms, max {:.2} ms over {frames} frames",
+        times[times.len() / 2],
+        times[times.len() - 1],
+    );
 }

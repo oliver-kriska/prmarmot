@@ -709,11 +709,6 @@ pub fn entry_thread(
     first
 }
 
-/// What the reader shows of `path`, for placement.
-pub fn file_shown(entries: &[prmarmot_core::reader::files::FileEntry], path: &str) -> FileShown {
-    FileShown::of(entries.iter().find(|e| e.path == path))
-}
-
 /// "Dec 8, 14:21" in local time. No clock is read: the date is always
 /// shown, so nothing here goes stale at midnight.
 pub fn time_text(at: Option<DateTime<Utc>>) -> String {
@@ -1084,7 +1079,14 @@ impl super::ReaderView {
             thread,
             &ready.pull.head_oid,
             self.review.answered_head.as_deref(),
-            file_shown(&ready.entries, &thread.path),
+            // The reader's path index, not a scan: this runs for every
+            // thread on every frame (review b8ef629 #5).
+            FileShown::of(
+                ready
+                    .index
+                    .get(thread.path.as_str())
+                    .and_then(|&at| ready.entries.get(at)),
+            ),
             |side, line| {
                 state.has_line(&DiffLinePosition::new(
                     thread.path.clone(),
