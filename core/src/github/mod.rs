@@ -288,6 +288,19 @@ pub trait GithubTransport: Send + Sync {
             ))
         }
     }
+
+    /// The diff reader's review read: one GraphQL call whose answer is kept
+    /// only up to `max_bytes`. `Ok(None)` when the answer was longer; none
+    /// of it is kept. Transports that never serve a reader keep the default
+    /// refusal.
+    fn graphql_bounded(
+        &self,
+        _query: &str,
+        _variables: &[(&str, &str)],
+        _max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        Err(GhError::Parse("this sign-in cannot read reviews".into()))
+    }
 }
 
 /// Where the API token comes from. `GhCliTransport` never touches a token

@@ -2072,9 +2072,25 @@ impl RootView {
     /// and multiple selections have no reader, and neither do providers that
     /// cannot read changes.
     pub(super) fn open_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reader_at(false, window, cx);
+    }
+
+    /// Read threads (R2): the same reader, opened at the first thread.
+    pub(super) fn open_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_reader_at(true, window, cx);
+    }
+
+    fn open_reader_at(&mut self, threads: bool, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.state.read(cx).transport.clone();
+        let me = self.state.read(cx).me.clone();
         let row = self.selected_row(cx);
-        let Some(target) = reader_target(row.as_ref(), provider.reads_changes()) else {
+        let reads = provider.reads_changes();
+        let target = if threads {
+            threads_target(row.as_ref(), reads, me.as_deref())
+        } else {
+            reader_target(row.as_ref(), reads, me.as_deref())
+        };
+        let Some(target) = target else {
             return;
         };
         let Some(row) = row else {
@@ -3001,6 +3017,7 @@ impl Render for RootView {
 pub(crate) fn reader_target(
     row: Option<&BoardRow>,
     reads_changes: bool,
+    me: Option<&str>,
 ) -> Option<crate::reader::ReaderTarget> {
     let row = row.filter(|_| reads_changes)?;
     Some(crate::reader::ReaderTarget {
@@ -3008,12 +3025,28 @@ pub(crate) fn reader_target(
         number: row.number,
         title: row.title.clone(),
         url: row.url.clone(),
+        me: me.map(str::to_owned),
+        author: row.author.clone(),
+        threads: false,
     })
+}
+
+/// What "Read threads" opens: the same reader, entered at its first thread,
+/// only on unresolved-thread evidence (spec R2).
+pub(crate) fn threads_target(
+    row: Option<&BoardRow>,
+    reads_changes: bool,
+    me: Option<&str>,
+) -> Option<crate::reader::ReaderTarget> {
+    let row = row.filter(|row| row.unresolved > 0)?;
+    let mut target = reader_target(Some(row), reads_changes, me)?;
+    target.threads = true;
+    Some(target)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{reader_target, repo_count_status};
+    use super::{reader_target, repo_count_status, threads_target};
     use prmarmot_core::board::BoardRow;
 
     fn row() -> BoardRow {
@@ -3031,7 +3064,7 @@ mod tests {
     // this one decision; only the pixel click on the button is unverified.
     #[test]
     fn read_changes_opens_the_selected_row_when_the_provider_reads_changes() {
-        let target = reader_target(Some(&row()), true).expect("a reader target");
+        let target = reader_target(Some(&row()), true, Some("me")).expect("a reader target");
         assert_eq!(target.repo, "acme/widgets");
         assert_eq!(target.number, 7);
         assert_eq!(target.title, "Fix the cache");
@@ -3039,9 +3072,23 @@ mod tests {
     }
 
     #[test]
+    fn read_threads_needs_unresolved_evidence_and_enters_at_threads() {
+        assert!(threads_target(Some(&row()), true, None).is_none());
+        let mut evidence = row();
+        evidence.unresolved = 2;
+        evidence.author = Some("kai".into());
+        let target = threads_target(Some(&evidence), true, Some("me")).expect("a threads target");
+        assert!(target.threads);
+        assert_eq!(target.me.as_deref(), Some("me"));
+        assert_eq!(target.author.as_deref(), Some("kai"));
+        assert!(threads_target(Some(&evidence), false, None).is_none());
+        assert!(!reader_target(Some(&evidence), true, None).unwrap().threads);
+    }
+
+    #[test]
     fn read_changes_does_nothing_without_a_row_or_a_provider_that_reads_changes() {
-        assert!(reader_target(None, true).is_none());
-        assert!(reader_target(Some(&row()), false).is_none());
+        assert!(reader_target(None, true, None).is_none());
+        assert!(reader_target(Some(&row()), false, None).is_none());
     }
 
     #[test]

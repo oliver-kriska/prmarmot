@@ -128,6 +128,50 @@ impl GithubTransport for HttpTransport {
         let body = self.graphql_body(query, variables, ids)?;
         self.post_json(&self.graphql_url.clone(), &body)
     }
+
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        variables: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<Value>, GhError> {
+        let body = self.graphql_body(query, variables, &[])?;
+        let cap = max_bytes.min(MAX_RESPONSE_BYTES as usize);
+        let mut request = self
+            .agent
+            .post(&self.graphql_url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = self.bearer()? {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let payload = serde_json::to_string(&body)
+            .map_err(|e| GhError::Parse(format!("could not encode the request: {e}")))?;
+        let mut response = request.send(payload.as_str()).map_err(transport_error)?;
+        let meta = ResponseMeta {
+            status: response.status().as_u16(),
+            remaining: header_u64(&response, "x-ratelimit-remaining"),
+            reset_epoch: header_u64(&response, "x-ratelimit-reset"),
+            retry_after_secs: header_u64(&response, "retry-after"),
+        };
+        // One byte past the ceiling tells "exactly at" from "over".
+        let read = response
+            .body_mut()
+            .with_config()
+            .limit(cap as u64 + 1)
+            .read_to_vec();
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(ureq::Error::BodyExceedsLimit(_)) => return Ok(None),
+            Err(e) => {
+                return Err(GhError::Network(format!(
+                    "could not read the response: {e}"
+                )))
+            }
+        };
+        bounded_classify(meta, &bytes, cap)
+    }
 }
 
 impl AuthTransport for HttpTransport {
@@ -223,6 +267,19 @@ impl RestTransport for HttpTransport {
     }
 }
 
+/// [`classify`] for a body read under `cap` bytes: longer is `Ok(None)`,
+/// before any of it is parsed.
+fn bounded_classify(
+    meta: ResponseMeta,
+    bytes: &[u8],
+    cap: usize,
+) -> Result<Option<Value>, GhError> {
+    if bytes.len() > cap {
+        return Ok(None);
+    }
+    classify(meta, &String::from_utf8_lossy(bytes)).map(Some)
+}
+
 /// Status and body of one response, mapped onto the `GhError` variants the UI
 /// already renders.
 fn finish(sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, GhError> {
@@ -267,6 +324,26 @@ fn header_u64(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bounded_body_past_its_ceiling_is_refused_before_parsing() {
+        let meta = |status| ResponseMeta {
+            status,
+            remaining: None,
+            reset_epoch: None,
+            retry_after_secs: None,
+        };
+        let body = br#"{"data":{"x":1}}"#;
+        assert_eq!(
+            bounded_classify(meta(200), body, body.len()).unwrap(),
+            Some(serde_json::json!({"data": {"x": 1}}))
+        );
+        assert_eq!(
+            bounded_classify(meta(200), body, body.len() - 1).unwrap(),
+            None
+        );
+        assert!(bounded_classify(meta(502), b"{}", 64).is_err());
+    }
 
     #[test]
     fn the_user_agent_is_set_because_github_403s_without_one() {

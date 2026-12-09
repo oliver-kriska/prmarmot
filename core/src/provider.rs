@@ -211,12 +211,14 @@ pub trait Provider: Send + Sync {
     }
 
     /// The reader's review request: one GraphQL call, never part of a board
-    /// refresh. Only a provider that reads changes answers it.
+    /// refresh, keeping at most `max_bytes` of the answer (`Ok(None)` when it
+    /// was longer). Only a provider that reads changes answers it.
     fn reader_graphql(
         &self,
         _query: &str,
         _variables: &[(&str, &str)],
-    ) -> Result<serde_json::Value, GhError> {
+        _max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
         Err(GhError::Parse("this provider cannot read reviews".into()))
     }
 

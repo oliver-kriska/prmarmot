@@ -26,6 +26,15 @@ pub fn match_of(at: usize, count: usize) -> String {
     format!("Match {at} of {count}")
 }
 
+/// "41 matches", before the first step chooses one.
+pub fn match_count(count: usize) -> String {
+    if count == 1 {
+        "1 match".into()
+    } else {
+        format!("{count} matches")
+    }
+}
+
 /// "First 1000 matches shown" — the search stopped at its cap.
 pub fn first_matches_shown(count: usize) -> String {
     format!("First {count} matches shown")
@@ -74,11 +83,131 @@ pub fn failure(error: &crate::github::diff::ReaderError, noun: &str) -> String {
     }
 }
 
+// Review threads (spec §5, T rows).
+pub const LOADING_THREADS: &str = "Loading review threads…";
+pub const LOADING_REPLIES: &str = "Loading replies…";
+pub const THREADS_FAILED: &str = "Couldn’t load review threads.";
+pub const REPLIES_FAILED: &str = "Couldn’t load replies.";
+pub const THREADS_DENIED: &str = "This sign-in can’t read review threads.";
+pub const NO_UNRESOLVED: &str = "No unresolved review threads.";
+pub const NO_THREADS: &str = "No review threads.";
+pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
+pub const MORE_THREADS: &str = "More threads are available.";
+pub const MORE_REPLIES: &str = "More replies are available.";
+pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
+pub const EARLIER_VERSIONS: &str = "Earlier versions";
+pub const ON_EARLIER_VERSION: &str = "This thread is on an earlier version.";
+pub const UNRESOLVED: &str = "Unresolved";
+pub const RESOLVED: &str = "Resolved";
+pub const AUTHOR_UNAVAILABLE: &str = "Author unavailable";
+pub const TIME_UNAVAILABLE: &str = "Time unavailable";
+
+/// "Showing the first 100 threads. Open the review in your browser for the rest."
+pub fn first_threads_shown(count: usize) -> String {
+    format!("Showing the first {count} threads. Open the review in your browser for the rest.")
+}
+
+/// "Showing 40 comments. Open the thread in your browser for the rest."
+pub fn comments_shown(count: usize) -> String {
+    format!("Showing {count} comments. Open the thread in your browser for the rest.")
+}
+
+/// "src/retry.rs · New 86", "src/retry.rs · Old 12–14" or "src/retry.rs · File".
+pub fn thread_location(
+    path: &str,
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Some(Side::Old) => "Old",
+        Some(Side::New) => "New",
+        None => return format!("{path} \u{b7} File"),
+    };
+    match (start, end) {
+        (Some(start), Some(end)) if start < end => {
+            format!("{path} \u{b7} {side} {start}\u{2013}{end}")
+        }
+        (_, Some(end)) => format!("{path} \u{b7} {side} {end}"),
+        _ => format!("{path} \u{b7} File"),
+    }
+}
+
+/// The Threads state sentence for a refused review request: a denial
+/// offers Check sign-in, anything else Try again (spec §5).
+pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str, bool) {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    let denied = match error {
+        ReaderError::Gh(GhError::NotAuthenticated)
+        | ReaderError::Gh(GhError::Http {
+            status: 401 | 403, ..
+        }) => true,
+        ReaderError::Gh(GhError::GraphqlErrors(messages)) => messages.iter().any(|m| {
+            let m = m.to_lowercase();
+            m.contains("forbidden") || m.contains("not accessible") || m.contains("permission")
+        }),
+        _ => false,
+    };
+    if denied {
+        (THREADS_DENIED, true)
+    } else {
+        (THREADS_FAILED, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::github::diff::ReaderError;
     use crate::github::GhError;
+
+    #[test]
+    fn a_thread_location_names_side_and_range() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            thread_location("src/retry.rs", Some(Side::New), None, Some(86)),
+            "src/retry.rs \u{b7} New 86"
+        );
+        assert_eq!(
+            thread_location("a.rs", Some(Side::Old), Some(12), Some(14)),
+            "a.rs \u{b7} Old 12\u{2013}14"
+        );
+        assert_eq!(
+            thread_location("a.rs", Some(Side::Old), Some(14), Some(14)),
+            "a.rs \u{b7} Old 14"
+        );
+        assert_eq!(
+            thread_location("a.rs", None, None, None),
+            "a.rs \u{b7} File"
+        );
+    }
+
+    #[test]
+    fn a_review_denial_is_told_apart_from_a_failure() {
+        let denied = ReaderError::Gh(GhError::GraphqlErrors(vec![
+            "Resource not accessible by integration".into(),
+        ]));
+        assert_eq!(review_failure(&denied), (THREADS_DENIED, true));
+        let forbidden = ReaderError::Gh(GhError::Http {
+            status: 403,
+            message: String::new(),
+        });
+        assert_eq!(review_failure(&forbidden), (THREADS_DENIED, true));
+        assert_eq!(
+            review_failure(&ReaderError::TooLarge),
+            (THREADS_FAILED, false)
+        );
+        let timeout = ReaderError::Gh(GhError::Timeout("x".into()));
+        assert_eq!(review_failure(&timeout), (THREADS_FAILED, false));
+    }
+
+    #[test]
+    fn a_match_count_is_singular_for_one() {
+        assert_eq!(match_count(1), "1 match");
+        assert_eq!(match_count(41), "41 matches");
+    }
 
     #[test]
     fn each_refusal_gets_its_own_sentence() {

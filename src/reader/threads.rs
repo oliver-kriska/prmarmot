@@ -1,0 +1,1211 @@
+//! Review threads in the reader (spec R24–R34): the state of the reader's
+//! own review request, where each thread's card goes, and the Threads list.
+//! Nothing here gates the code: the review request runs beside it, and a
+//! refused or slow answer leaves the code exactly as it is (R24).
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::Body;
+use chrono::{DateTime, Local, Utc};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    div, px, AnyElement, App, AppContext, Context, ElementId, Focusable, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    Window,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::diff::{DiffAnnotation, DiffLinePosition, DiffSide};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
+use prmarmot_core::github::diff::ReaderError;
+use prmarmot_core::github::review_threads::{self, ReplyPage, ThreadPage};
+use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use prmarmot_core::reader::copy;
+use prmarmot_core::reader::place::Side;
+use prmarmot_core::reader::review::{
+    self, Comment, FileShown, Placement, ReviewIndex, Thread, Turn, MAX_COMMENTS_PER_THREAD,
+};
+
+/// The first page's state: the Threads list shows it, never the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Loading,
+    Loaded,
+    Failed { text: &'static str, denied: bool },
+}
+
+/// A later page or a thread's replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paging {
+    Loading,
+    Failed,
+}
+
+/// Everything the reader knows about its pull request's review threads.
+pub struct Review {
+    pub index: ReviewIndex,
+    pub status: Status,
+    /// Where More threads starts, only while it is worth offering.
+    pub next: Option<String>,
+    /// The head GitHub answered for; `None` when pages disagreed.
+    pub answered_head: Option<String>,
+    pub more: Option<Paging>,
+    /// Replies loading or refused, per thread; bounded by the threads held.
+    pub replies: HashMap<String, Paging>,
+    /// Cards opened to their whole conversation; bounded likewise.
+    pub expanded: HashSet<String>,
+    pub include_resolved: bool,
+    /// The thread last chosen in the list or by a step.
+    pub current: Option<String>,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            index: ReviewIndex::default(),
+            status: Status::Loading,
+            next: None,
+            answered_head: None,
+            more: None,
+            replies: HashMap::new(),
+            expanded: HashSet::new(),
+            include_resolved: false,
+            current: None,
+        }
+    }
+}
+
+impl Review {
+    /// One page of threads, or the reason it did not come. A refused first
+    /// page fails the list; a refused later page keeps every loaded card
+    /// and offers to try that page again (R34).
+    pub fn add_page(&mut self, page: Result<ThreadPage, ReaderError>, first: bool) {
+        match page {
+            Ok(page) => {
+                if first {
+                    self.answered_head = page.head_oid.clone();
+                } else if self.answered_head != page.head_oid {
+                    // Pages from two heads place nothing (R25).
+                    self.answered_head = None;
+                }
+                let last = page.next.is_none();
+                self.index.add_page(page.threads, last);
+                self.next = page.next.filter(|_| self.index.may_load_more());
+                self.status = Status::Loaded;
+                self.more = None;
+            }
+            Err(error) if first => {
+                let (text, denied) = copy::review_failure(&error);
+                self.status = Status::Failed { text, denied };
+            }
+            Err(_) => self.more = Some(Paging::Failed),
+        }
+    }
+
+    pub fn add_replies(&mut self, thread_id: &str, page: Result<ReplyPage, ReaderError>) {
+        match page {
+            Ok(page) => {
+                self.index.add_replies(thread_id, page.replies, page.next);
+                self.replies.remove(thread_id);
+            }
+            Err(_) => {
+                self.replies.insert(thread_id.to_owned(), Paging::Failed);
+            }
+        }
+    }
+
+    pub fn thread(&self, id: &str) -> Option<&Thread> {
+        self.index.threads().iter().find(|t| t.id == id)
+    }
+
+    /// Open or close a card. Only a held thread can be opened, so the set
+    /// never outgrows the index.
+    pub fn toggle(&mut self, id: &str) {
+        if !self.expanded.remove(id) && self.thread(id).is_some() {
+            self.expanded.insert(id.to_owned());
+        }
+    }
+
+    /// Whether the list shows `thread`: resolved ones only on request (R27).
+    pub fn shows(&self, thread: &Thread) -> bool {
+        !thread.resolved || self.include_resolved
+    }
+
+    /// Unresolved threads per path and whether the count is exact (R29).
+    /// Unknown, while the first page is missing, is no entry at all.
+    pub fn counts(&self) -> HashMap<String, (usize, bool)> {
+        let mut counts = HashMap::new();
+        if self.status != Status::Loaded {
+            return counts;
+        }
+        let exact = self.index.complete;
+        for thread in self.index.threads().iter().filter(|t| !t.resolved) {
+            counts.entry(thread.path.clone()).or_insert((0, exact)).0 += 1;
+        }
+        counts
+    }
+
+    /// The sentence under the list's heading, if any (spec §5, T rows).
+    pub fn coverage_text(&self) -> Option<String> {
+        match &self.status {
+            Status::Loading => return Some(copy::LOADING_THREADS.into()),
+            Status::Failed { text, .. } => return Some((*text).into()),
+            Status::Loaded => {}
+        }
+        let held = self.index.threads();
+        if self.index.capped {
+            return Some(copy::first_threads_shown(held.len()));
+        }
+        if self.next.is_some() {
+            return Some(copy::MORE_THREADS.into());
+        }
+        if held.is_empty() {
+            return Some(copy::NO_THREADS.into());
+        }
+        if !self.include_resolved && held.iter().all(|t| t.resolved) {
+            return Some(copy::NO_UNRESOLVED.into());
+        }
+        None
+    }
+}
+
+/// One thread as the list and its card show it.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub id: String,
+    pub placement: Placement,
+}
+
+/// The visible Threads list in stepping order (R28): what `review` holds
+/// and shows, placed by `place`, ordered by manifest path through
+/// `manifest`. Earlier versions come last.
+pub fn items(
+    review: &Review,
+    manifest: impl Fn(&str) -> Option<usize>,
+    place: impl Fn(&Thread) -> Placement,
+) -> Vec<Item> {
+    let threads = review.index.threads();
+    let placements: Vec<Placement> = threads.iter().map(&place).collect();
+    let placed = |t: &Thread| {
+        threads
+            .iter()
+            .position(|o| o.id == t.id)
+            .is_some_and(|ix| matches!(placements[ix], Placement::Line { .. } | Placement::File))
+    };
+    review::thread_order(threads, manifest, placed)
+        .into_iter()
+        .filter(|&ix| review.shows(&threads[ix]))
+        .map(|ix| Item {
+            id: threads[ix].id.clone(),
+            placement: placements[ix],
+        })
+        .collect()
+}
+
+/// The thread before or after `current` in `items`, never wrapping (R28).
+/// With no current thread, Next starts at the first and Previous at none.
+pub fn step(items: &[Item], current: Option<&str>, forward: bool) -> Option<usize> {
+    let at = current.and_then(|id| items.iter().position(|item| item.id == id));
+    match (at, forward) {
+        (None, true) => (!items.is_empty()).then_some(0),
+        (None, false) => None,
+        (Some(at), true) => (at + 1 < items.len()).then_some(at + 1),
+        (Some(at), false) => at.checked_sub(1),
+    }
+}
+
+/// The thread Read threads opens at (R2): the first your-turn thread in
+/// list order, else the first unresolved one; `None` leaves Threads open
+/// on its coverage instead of jumping elsewhere.
+pub fn entry_thread(
+    review: &Review,
+    items: &[Item],
+    turns: impl Fn(&Thread) -> Option<Turn>,
+) -> Option<String> {
+    let unresolved = items
+        .iter()
+        .filter_map(|item| review.thread(&item.id))
+        .filter(|t| !t.resolved);
+    let mut first = None;
+    for thread in unresolved {
+        if turns(thread) == Some(Turn::YourTurn) {
+            return Some(thread.id.clone());
+        }
+        first.get_or_insert_with(|| thread.id.clone());
+    }
+    first
+}
+
+/// What the reader shows of `path`, for placement.
+pub fn file_shown(entries: &[prmarmot_core::reader::files::FileEntry], path: &str) -> FileShown {
+    FileShown::of(entries.iter().find(|e| e.path == path))
+}
+
+/// "Dec 8, 14:21" in local time. No clock is read: the date is always
+/// shown, so nothing here goes stale at midnight.
+pub fn time_text(at: Option<DateTime<Utc>>) -> String {
+    match at {
+        Some(at) => at.with_timezone(&Local).format("%b %-d, %H:%M").to_string(),
+        None => copy::TIME_UNAVAILABLE.into(),
+    }
+}
+
+pub fn author_text(comment: &Comment) -> String {
+    comment
+        .author
+        .clone()
+        .unwrap_or_else(|| copy::AUTHOR_UNAVAILABLE.into())
+}
+
+/// The first line of a body, for a compact card.
+pub fn first_line(body: &str) -> String {
+    let line = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut text: String = line.chars().take(160).collect();
+    if line.chars().count() > 160 {
+        text.push('\u{2026}');
+    }
+    text
+}
+
+/// Where a thread is, in words (spec §5): current anchor, or the original
+/// one for Earlier versions.
+pub fn location(thread: &Thread) -> String {
+    located(thread, &thread.path)
+}
+
+/// A Threads-list row: the file name and place first, then the folder, so
+/// rows in one deep folder stay apart when the rail cuts them.
+pub fn row_label(thread: &Thread) -> (String, String) {
+    let (dir, name) = match thread.path.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_owned(), name),
+        None => (String::new(), thread.path.as_str()),
+    };
+    (located(thread, name), dir)
+}
+
+fn located(thread: &Thread, path: &str) -> String {
+    if thread.subject == review::Subject::File {
+        return copy::thread_location(path, None, None, None);
+    }
+    if thread.outdated {
+        return copy::thread_location(
+            path,
+            thread.side.or(Some(Side::New)),
+            thread.original_start_line,
+            thread.original_line,
+        );
+    }
+    copy::thread_location(path, thread.side, thread.start_line, thread.line)
+}
+
+/// The cap sentence under a conversation, when one applies (spec §5).
+pub fn conversation_cap(thread: &Thread) -> Option<String> {
+    let held = usize::from(thread.root.is_some()) + thread.replies.len();
+    let more = thread.total_comments.is_some_and(|total| total > held);
+    (more && (held >= MAX_COMMENTS_PER_THREAD || thread.replies_cursor.is_none()))
+        .then(|| copy::comments_shown(held))
+}
+
+/// Whether Load more replies is worth offering.
+pub fn more_replies(thread: &Thread) -> bool {
+    !thread.replies_complete
+        && thread.replies_cursor.is_some()
+        && usize::from(thread.root.is_some()) + thread.replies.len() < MAX_COMMENTS_PER_THREAD
+}
+
+/// Which list the navigator shows (spec §2: `[Files | Threads]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Files,
+    Threads,
+}
+
+/// A thread as a card draws it: cut to what is shown, so a frame copies a
+/// first line rather than a conversation unless the card is open.
+#[derive(Clone)]
+pub struct Card {
+    pub id: String,
+    pub resolved: bool,
+    pub turn: Option<Turn>,
+    pub location: String,
+    /// The Threads-list row: file name and place, then the folder.
+    pub row: (String, String),
+    /// Why it is not on a line, or that it is on an earlier version.
+    pub reason: Option<&'static str>,
+    pub author: String,
+    pub time: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub expanded: bool,
+    pub excerpt: Option<String>,
+    /// Author, time, body and whether the body was cut, oldest first.
+    pub replies: Vec<(String, String, String, bool)>,
+    pub hidden_replies: usize,
+    pub replies_state: Option<Paging>,
+    pub more_replies: bool,
+    pub cap: Option<String>,
+    pub permalink: Option<String>,
+    pub current: bool,
+}
+
+impl Card {
+    pub fn of(thread: &Thread, review: &Review, placement: Placement, turn: Option<Turn>) -> Card {
+        let expanded = review.expanded.contains(&thread.id);
+        let root = thread.root.as_ref();
+        let body = root.map(|c| c.body.as_str()).unwrap_or("");
+        let reason = match placement {
+            Placement::Earlier => Some(copy::ON_EARLIER_VERSION),
+            Placement::Unplaced(why) => Some(why.text()),
+            _ => None,
+        };
+        let replies = if expanded {
+            thread
+                .replies
+                .iter()
+                .map(|c| {
+                    (
+                        author_text(c),
+                        time_text(c.created_at),
+                        c.body.clone(),
+                        c.body_truncated,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let held = thread.replies.len();
+        let more_on_github = thread
+            .total_comments
+            .map_or(0, |total| total.saturating_sub(1 + held));
+        Card {
+            id: thread.id.clone(),
+            resolved: thread.resolved,
+            turn,
+            location: location(thread),
+            row: row_label(thread),
+            reason,
+            author: root
+                .map(author_text)
+                .unwrap_or_else(|| copy::AUTHOR_UNAVAILABLE.into()),
+            time: time_text(root.and_then(|c| c.created_at)),
+            body: if expanded {
+                body.to_owned()
+            } else {
+                first_line(body)
+            },
+            body_truncated: root.is_some_and(|c| c.body_truncated),
+            expanded,
+            excerpt: expanded
+                .then(|| thread.excerpt.clone())
+                .flatten()
+                .filter(|_| reason.is_some()),
+            replies,
+            hidden_replies: held + more_on_github,
+            replies_state: review.replies.get(&thread.id).copied(),
+            more_replies: more_replies(thread),
+            cap: conversation_cap(thread),
+            permalink: root.and_then(|c| c.permalink.clone()),
+            current: review.current.as_deref() == Some(thread.id.as_str()),
+        }
+    }
+}
+
+impl super::ReaderView {
+    /// Start the reader's own review request (R24): one page, beside the
+    /// code, never before it. `after` continues from a cursor.
+    pub(super) fn spawn_review(
+        &mut self,
+        after: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self.provider.clone();
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        let first = after.is_none();
+        if first {
+            self.review.status = Status::Loading;
+        } else {
+            self.review.more = Some(Paging::Loading);
+        }
+        self._review = Some(cx.spawn_in(window, async move |this, cx| {
+            let page = cx
+                .background_spawn(async move {
+                    let graphql = |query: &str, vars: &[(&str, &str)]| {
+                        provider.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
+                    };
+                    review_threads::fetch_threads(&graphql, &repo, number, after.as_deref())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this._review = None;
+                this.review.add_page(page, first);
+                this.enter_threads(window, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// A new comparison or Try again: the list starts over.
+    pub(super) fn restart_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = (self.review.include_resolved, self.review.current.take());
+        self.review = Review {
+            include_resolved: keep.0,
+            current: keep.1,
+            ..Review::default()
+        };
+        self._replies = None;
+        self.spawn_review(None, window, cx);
+        cx.notify();
+    }
+
+    fn load_more_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._review.is_some() {
+            return;
+        }
+        if let Some(next) = self.review.next.clone() {
+            self.spawn_review(Some(next), window, cx);
+            cx.notify();
+        }
+    }
+
+    fn load_replies(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self._replies.is_some() {
+            return;
+        }
+        let Some(cursor) = self
+            .review
+            .thread(id)
+            .and_then(|t| t.replies_cursor.clone())
+        else {
+            return;
+        };
+        let provider = self.provider.clone();
+        let thread = id.to_owned();
+        self.review.replies.insert(thread.clone(), Paging::Loading);
+        self._replies = Some(cx.spawn_in(window, async move |this, cx| {
+            let id = thread.clone();
+            let page = cx
+                .background_spawn(async move {
+                    let graphql = |query: &str, vars: &[(&str, &str)]| {
+                        provider.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
+                    };
+                    review_threads::fetch_replies(&graphql, &id, &cursor)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._replies = None;
+                this.review.add_replies(&thread, page);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.review.toggle(id);
+        self.review.current = Some(id.to_owned());
+        if self.review.expanded.contains(id) {
+            self.first_replies(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opening a card is a deliberate action: it reads the thread's first
+    /// replies if none are loaded. Later pages come on Load more replies.
+    fn first_replies(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self
+            .review
+            .thread(id)
+            .is_some_and(|t| t.replies.is_empty() && more_replies(t));
+        if wanted && !self.review.replies.contains_key(id) {
+            self.load_replies(id, window, cx);
+        }
+    }
+
+    fn turn_of(&self, thread: &Thread) -> Option<Turn> {
+        let me = self.target.me.as_deref()?;
+        review::turn(thread, me, self.target.author.as_deref())
+    }
+
+    /// Where each held thread goes in the code being read.
+    fn placement_of(&self, thread: &Thread, cx: &App) -> Placement {
+        let Body::Ready(ready) = &self.body else {
+            return Placement::Unplaced(review::Unplaced::NotLoaded);
+        };
+        let state = ready.state.read(cx);
+        review::placement(
+            thread,
+            &ready.pull.head_oid,
+            self.review.answered_head.as_deref(),
+            file_shown(&ready.entries, &thread.path),
+            |side, line| {
+                state.has_line(&DiffLinePosition::new(
+                    thread.path.clone(),
+                    diff_side(side),
+                    line as usize,
+                ))
+            },
+        )
+    }
+
+    /// The visible Threads list, in stepping order (R28).
+    pub(super) fn thread_items(&self, cx: &App) -> Vec<Item> {
+        let index = match &self.body {
+            Body::Ready(ready) => Some(ready.index.clone()),
+            _ => None,
+        };
+        items(
+            &self.review,
+            |path| index.as_ref().and_then(|i| i.get(path).copied()),
+            |thread| self.placement_of(thread, cx),
+        )
+    }
+
+    /// Reveal a thread: its card on the code when it has a place there,
+    /// otherwise open in the Threads list, never on a guessed line.
+    pub(super) fn go_to_thread(
+        &mut self,
+        id: &str,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review.current = Some(id.to_owned());
+        if self.review.thread(id).is_some() {
+            self.review.expanded.insert(id.to_owned());
+            self.first_replies(id, window, cx);
+        }
+        let path = self.review.thread(id).map(|t| t.path.clone());
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        match (placement, path) {
+            (Placement::Line { side, line }, Some(path)) => {
+                ready.moved = true;
+                let position = DiffLinePosition::new(path, diff_side(side), line as usize);
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                ready.state.focus_handle(cx).focus(window, cx);
+                self.picker_open = false;
+            }
+            (Placement::File, Some(path)) => {
+                ready.moved = true;
+                ready
+                    .state
+                    .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+                ready.state.focus_handle(cx).focus(window, cx);
+                self.picker_open = false;
+            }
+            _ => {
+                // Shown in Threads, where its reason and conversation are.
+                self.nav = Nav::Threads;
+                if self.narrow(window) {
+                    self.picker_open = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shift+N / Shift+P: the next or previous thread in the list (R28).
+    pub(super) fn step_thread(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.thread_items(cx);
+        match step(&items, self.review.current.as_deref(), forward) {
+            Some(at) => {
+                let item = items[at].clone();
+                self.go_to_thread(&item.id, item.placement, window, cx);
+            }
+            None => cx.notify(),
+        }
+    }
+
+    /// Read threads (R2): once both the code and the first page are in,
+    /// open at the first your-turn thread, else the first unresolved one;
+    /// with none, show Threads and its coverage rather than jump.
+    pub(super) fn enter_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.target.threads || !matches!(self.body, Body::Ready(_)) {
+            return;
+        }
+        if self.review.status == Status::Loading {
+            return;
+        }
+        self.target.threads = false;
+        self.nav = Nav::Threads;
+        let items = self.thread_items(cx);
+        match entry_thread(&self.review, &items, |t| self.turn_of(t)) {
+            Some(id) => {
+                let placement = items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map_or(Placement::Unplaced(review::Unplaced::NotLoaded), |i| {
+                        i.placement
+                    });
+                self.go_to_thread(&id, placement, window, cx);
+            }
+            None => {
+                if self.narrow(window) {
+                    self.picker_open = true;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Cards on the code: unresolved threads on a verified line or file,
+    /// and resolved ones folded when Include resolved is on (R25, R27).
+    pub(super) fn annotations(
+        &self,
+        cx: &App,
+    ) -> (Vec<DiffAnnotation>, Rc<HashMap<SharedString, Card>>) {
+        let mut annotations = Vec::new();
+        let mut cards = HashMap::new();
+        for thread in self.review.index.threads() {
+            if !self.review.shows(thread) {
+                continue;
+            }
+            let placement = self.placement_of(thread, cx);
+            let id = SharedString::from(thread.id.clone());
+            let annotation = match placement {
+                Placement::Line { side, line } => DiffAnnotation::line(
+                    ElementId::Name(id.clone()),
+                    DiffLinePosition::new(thread.path.clone(), diff_side(side), line as usize),
+                ),
+                Placement::File => {
+                    DiffAnnotation::file(ElementId::Name(id.clone()), thread.path.clone())
+                }
+                _ => continue,
+            };
+            annotations.push(annotation);
+            cards.insert(
+                id,
+                Card::of(thread, &self.review, placement, self.turn_of(thread)),
+            );
+        }
+        (annotations, Rc::new(cards))
+    }
+
+    /// The Threads list: Include resolved, coverage, threads in stepping
+    /// order with placed ones first, then Earlier versions (R26–R28).
+    pub(super) fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let view = cx.entity().downgrade();
+        let items = self.thread_items(cx);
+        let include = self.review.include_resolved;
+        let mut list = v_flex().gap_0p5();
+        let mut earlier_heading = false;
+        for item in &items {
+            let Some(thread) = self.review.thread(&item.id) else {
+                continue;
+            };
+            if item.placement == Placement::Earlier && !earlier_heading {
+                earlier_heading = true;
+                let count = items
+                    .iter()
+                    .filter(|i| i.placement == Placement::Earlier)
+                    .count();
+                list = list.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} ({count})", copy::EARLIER_VERSIONS)),
+                );
+            }
+            let card = Card::of(thread, &self.review, item.placement, self.turn_of(thread));
+            let label = if card.resolved {
+                Some(copy::RESOLVED.to_owned())
+            } else {
+                card.turn.map(|t| t.text().to_owned())
+            };
+            let placement = item.placement;
+            let id = item.id.clone();
+            let row_view = view.clone();
+            let in_code = matches!(placement, Placement::Line { .. } | Placement::File);
+            list = list.child(
+                v_flex()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("thread-row-{}", item.id)))
+                            .w_full()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .when(card.current, |row| row.bg(theme.list_active))
+                            .hover(|row| row.bg(theme.list_hover))
+                            .child(div().flex_none().text_sm().child(card.row.0.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(card.row.1.clone()),
+                            )
+                            .children(label.map(|label| {
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(label)
+                            }))
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                let _ = row_view.update(cx, |this, cx| {
+                                    if in_code {
+                                        this.go_to_thread(&id, placement, window, cx);
+                                    } else {
+                                        this.toggle_thread(&id, window, cx);
+                                    }
+                                });
+                            }),
+                    )
+                    // A thread with no place in the code opens here (spec T).
+                    .when(!in_code && card.expanded, |row| {
+                        row.child(div().px_2().pb_1().child(render_card(&card, &view, cx)))
+                    }),
+            );
+        }
+        let coverage = self.review.coverage_text();
+        let retry = match &self.review.status {
+            Status::Failed { denied: false, .. } => Some("Try again"),
+            _ => None,
+        };
+        let more = self
+            .review
+            .next
+            .is_some()
+            .then_some(match self.review.more {
+                Some(Paging::Loading) => (copy::LOADING_THREADS, false),
+                Some(Paging::Failed) => (copy::THREADS_FAILED, true),
+                None => ("Load more threads", true),
+            });
+        v_flex()
+            .id("reader-threads")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pb_2()
+            .child(
+                h_flex().px_2().py_1().child(
+                    Button::new("reader-include-resolved")
+                        .xsmall()
+                        .ghost()
+                        .toggled(include)
+                        .label("Include resolved")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.review.include_resolved = !this.review.include_resolved;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .children(coverage.map(|text| {
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(text)
+            }))
+            .children(retry.map(|label| {
+                h_flex().px_3().child(
+                    Button::new("reader-threads-retry")
+                        .xsmall()
+                        .label(label)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.restart_review(window, cx)),
+                        ),
+                )
+            }))
+            .child(list)
+            .children(more.map(|(label, actionable)| {
+                h_flex().px_3().pt_1().child(
+                    Button::new("reader-threads-more")
+                        .xsmall()
+                        .label(if actionable && label == copy::THREADS_FAILED {
+                            "Try again"
+                        } else {
+                            label
+                        })
+                        .disabled(!actionable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review.more = None;
+                            this.load_more_threads(window, cx)
+                        })),
+                )
+            }))
+            .into_any_element()
+    }
+}
+
+fn diff_side(side: Side) -> DiffSide {
+    match side {
+        Side::Old => DiffSide::Original,
+        Side::New => DiffSide::Modified,
+    }
+}
+
+/// One thread's card, on the code or inside the Threads list (R27, R34).
+pub(super) fn render_card(
+    card: &Card,
+    view: &WeakEntity<super::ReaderView>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let status = if card.resolved {
+        copy::RESOLVED
+    } else {
+        copy::UNRESOLVED
+    };
+    let mut heading = vec![status.to_owned()];
+    if let Some(turn) = card.turn {
+        heading.push(turn.text().to_owned());
+    }
+    let id = card.id.clone();
+    let toggle_view = view.clone();
+    let toggle_label = match (card.resolved, card.expanded) {
+        (true, false) => "Show thread",
+        (true, true) => "Hide thread",
+        (false, false) => "Show replies",
+        (false, true) => "Hide replies",
+    };
+    let show_toggle = card.resolved || card.hidden_replies > 0 || card.expanded;
+    let toggle = show_toggle.then(|| {
+        let id = id.clone();
+        Button::new(SharedString::from(format!("thread-toggle-{id}")))
+            .xsmall()
+            .ghost()
+            .label(toggle_label)
+            .on_click(move |_, window, cx| {
+                let _ = toggle_view.update(cx, |this, cx| this.toggle_thread(&id, window, cx));
+            })
+    });
+    let browser = card.permalink.clone().map(|link| {
+        Button::new(SharedString::from(format!("thread-open-{id}")))
+            .xsmall()
+            .ghost()
+            .label("Open thread in browser")
+            .on_click(move |_, _, cx| {
+                crate::open::open_web_url(cx, &link);
+            })
+    });
+    let replies_view = view.clone();
+    let more = (card.expanded && card.more_replies).then(|| {
+        let id = id.clone();
+        let (label, enabled) = match card.replies_state {
+            Some(Paging::Loading) => (copy::LOADING_REPLIES, false),
+            Some(Paging::Failed) => ("Try again", true),
+            None => ("Load more replies", true),
+        };
+        Button::new(SharedString::from(format!("thread-more-{id}")))
+            .xsmall()
+            .label(label)
+            .disabled(!enabled)
+            .on_click(move |_, window, cx| {
+                let _ = replies_view.update(cx, |this, cx| this.load_replies(&id, window, cx));
+            })
+    });
+    let replies_failed =
+        (card.replies_state == Some(Paging::Failed)).then_some(copy::REPLIES_FAILED);
+    let quiet = |text: String| div().text_xs().text_color(muted).child(text);
+    let prose = |text: String| div().text_sm().whitespace_normal().child(text);
+    let folded = card.resolved && !card.expanded;
+    v_flex()
+        .id(SharedString::from(format!("thread-card-{id}")))
+        .my_1()
+        .mx_2()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .max_w(px(760.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(if card.current {
+            theme.ring
+        } else {
+            theme.border
+        })
+        .bg(theme.secondary)
+        .text_color(theme.foreground)
+        .child(quiet(heading.join(" \u{b7} ")))
+        .children(card.reason.map(|reason| quiet(reason.to_owned())))
+        .children(card.reason.map(|_| quiet(card.location.clone())))
+        .children(card.excerpt.clone().map(|excerpt| {
+            div()
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(muted)
+                .whitespace_normal()
+                .child(excerpt)
+        }))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(quiet(format!("{} \u{b7} {}", card.author, card.time)).flex_none())
+                .when(!card.expanded, |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(card.body.clone()),
+                    )
+                }),
+        )
+        .when(card.expanded && !folded, |c| {
+            c.child(prose(card.body.clone()))
+        })
+        .when(card.expanded && card.body_truncated, |c| {
+            c.child(quiet(copy::PART_OF_COMMENT.to_owned()))
+        })
+        .children(card.replies.iter().map(|(author, time, body, cut)| {
+            v_flex()
+                .pl_3()
+                .border_l_2()
+                .border_color(theme.border)
+                .child(quiet(format!("{author} \u{b7} {time}")))
+                .child(prose(body.clone()))
+                .when(*cut, |c| c.child(quiet(copy::PART_OF_COMMENT.to_owned())))
+        }))
+        .children(replies_failed.map(|text| quiet(text.to_owned())))
+        .children(
+            (card.expanded)
+                .then(|| card.cap.clone())
+                .flatten()
+                .map(quiet),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .children(toggle)
+                .children(more)
+                .children(browser),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prmarmot_core::github::GhError;
+    use prmarmot_core::reader::review::Subject;
+
+    fn thread(id: &str, path: &str, line: u32, resolved: bool) -> Thread {
+        Thread {
+            id: id.into(),
+            path: path.into(),
+            subject: Subject::Line,
+            resolved,
+            outdated: false,
+            side: Some(Side::New),
+            line: Some(line),
+            start_side: None,
+            start_line: None,
+            original_line: Some(line),
+            original_start_line: None,
+            excerpt: None,
+            root: Some(Comment {
+                id: format!("{id}-root"),
+                author: Some("mae".into()),
+                created_at: None,
+                body: "Does this time out?".into(),
+                body_truncated: false,
+                original_commit: None,
+                permalink: None,
+            }),
+            latest: None,
+            total_comments: Some(1),
+            replies: Vec::new(),
+            replies_complete: true,
+            replies_cursor: None,
+        }
+    }
+
+    fn page(threads: Vec<Thread>, next: Option<&str>, head: &str) -> ThreadPage {
+        ThreadPage {
+            threads,
+            total: None,
+            next: next.map(str::to_owned),
+            head_oid: Some(head.into()),
+        }
+    }
+
+    #[test]
+    fn a_refused_later_page_keeps_the_loaded_threads() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(vec![thread("a", "x.rs", 1, false)], Some("c1"), "h")),
+            true,
+        );
+        assert_eq!(review.status, Status::Loaded);
+        assert_eq!(review.next.as_deref(), Some("c1"));
+        review.add_page(Err(ReaderError::Gh(GhError::Timeout("t".into()))), false);
+        assert_eq!(review.index.threads().len(), 1);
+        assert_eq!(review.status, Status::Loaded);
+        assert_eq!(review.more, Some(Paging::Failed));
+        assert_eq!(review.next.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn a_refused_first_page_says_why_and_whether_it_is_a_denial() {
+        let mut review = Review::default();
+        review.add_page(
+            Err(ReaderError::Gh(GhError::Http {
+                status: 403,
+                message: String::new(),
+            })),
+            true,
+        );
+        assert_eq!(
+            review.status,
+            Status::Failed {
+                text: copy::THREADS_DENIED,
+                denied: true
+            }
+        );
+        assert!(review.counts().is_empty(), "unknown is not zero");
+    }
+
+    #[test]
+    fn pages_from_two_heads_place_nothing() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(vec![thread("a", "x.rs", 1, false)], Some("c1"), "h1")),
+            true,
+        );
+        review.add_page(
+            Ok(page(vec![thread("b", "x.rs", 2, false)], None, "h2")),
+            false,
+        );
+        assert_eq!(review.answered_head, None);
+    }
+
+    #[test]
+    fn counts_are_exact_only_on_complete_coverage() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(
+                vec![
+                    thread("a", "x.rs", 1, false),
+                    thread("b", "x.rs", 2, true),
+                    thread("c", "y.rs", 2, false),
+                ],
+                Some("c1"),
+                "h",
+            )),
+            true,
+        );
+        let counts = review.counts();
+        assert_eq!(counts.get("x.rs"), Some(&(1, false)));
+        assert_eq!(counts.get("y.rs"), Some(&(1, false)));
+        // A repeated thread on the last page is not counted twice.
+        review.add_page(
+            Ok(page(vec![thread("a", "x.rs", 1, false)], None, "h")),
+            false,
+        );
+        assert_eq!(review.counts().get("x.rs"), Some(&(1, true)));
+    }
+
+    #[test]
+    fn the_list_hides_resolved_until_asked_and_steps_without_wrapping() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(
+                vec![
+                    thread("b", "b.rs", 5, false),
+                    thread("r", "a.rs", 9, true),
+                    thread("a", "a.rs", 3, false),
+                ],
+                None,
+                "h",
+            )),
+            true,
+        );
+        let manifest = |path: &str| ["a.rs", "b.rs"].iter().position(|p| *p == path);
+        let place = |t: &Thread| Placement::Line {
+            side: Side::New,
+            line: t.line.unwrap(),
+        };
+        let ids = |items: &[Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let list = items(&review, manifest, place);
+        assert_eq!(ids(&list), ["a", "b"]);
+        assert_eq!(step(&list, None, true), Some(0));
+        assert_eq!(step(&list, None, false), None);
+        assert_eq!(step(&list, Some("b"), true), None);
+        assert_eq!(step(&list, Some("b"), false), Some(0));
+        review.include_resolved = true;
+        assert_eq!(ids(&items(&review, manifest, place)), ["a", "r", "b"]);
+    }
+
+    #[test]
+    fn read_threads_prefers_your_turn_then_the_first_unresolved() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(
+                vec![thread("a", "a.rs", 1, false), thread("b", "b.rs", 1, false)],
+                None,
+                "h",
+            )),
+            true,
+        );
+        let manifest = |path: &str| ["a.rs", "b.rs"].iter().position(|p| *p == path);
+        let place = |_: &Thread| Placement::File;
+        let list = items(&review, manifest, place);
+        let b_is_yours = |t: &Thread| (t.id == "b").then_some(Turn::YourTurn);
+        assert_eq!(
+            entry_thread(&review, &list, b_is_yours).as_deref(),
+            Some("b")
+        );
+        assert_eq!(entry_thread(&review, &list, |_| None).as_deref(), Some("a"));
+        assert_eq!(entry_thread(&Review::default(), &[], |_| None), None);
+    }
+
+    #[test]
+    fn rows_in_one_deep_folder_lead_with_their_own_file_and_line() {
+        let dir = "src/tools/rust-analyzer/crates/hir-def/src";
+        let a = thread("a", &format!("{dir}/attrs.rs"), 262, false);
+        let b = thread("b", &format!("{dir}/lib.rs"), 12, false);
+        let top = thread("c", "Cargo.toml", 3, false);
+        assert_eq!(
+            row_label(&a),
+            ("attrs.rs \u{b7} New 262".into(), dir.into())
+        );
+        assert_eq!(row_label(&b).0, "lib.rs \u{b7} New 12");
+        assert_eq!(
+            row_label(&top),
+            ("Cargo.toml \u{b7} New 3".into(), String::new())
+        );
+        // The card itself keeps the whole path.
+        assert_eq!(location(&a), format!("{dir}/attrs.rs \u{b7} New 262"));
+    }
+
+    #[test]
+    fn a_card_opens_only_for_a_held_thread() {
+        let mut review = Review::default();
+        review.add_page(
+            Ok(page(vec![thread("a", "a.rs", 1, false)], None, "h")),
+            true,
+        );
+        review.toggle("zz");
+        assert!(review.expanded.is_empty());
+        review.toggle("a");
+        assert!(review.expanded.contains("a"));
+        review.toggle("a");
+        assert!(review.expanded.is_empty());
+    }
+}

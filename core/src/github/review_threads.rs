@@ -15,8 +15,9 @@ use crate::reader::review::{
     bounded_body, Comment, Edge, Subject, Thread, REPLIES_PER_PAGE, THREADS_PER_PAGE,
 };
 
-/// One GraphQL call with string variables (the transport's only kind).
-pub type Graphql<'a> = &'a dyn Fn(&str, &[(&str, &str)]) -> Result<Value, GhError>;
+/// One GraphQL call with string variables (the transport's only kind), read
+/// under the reader's review ceiling: `Ok(None)` when the answer was longer.
+pub type Graphql<'a> = &'a dyn Fn(&str, &[(&str, &str)]) -> Result<Option<Value>, GhError>;
 
 const COMMENT_FIELDS: &str = "id author{ login } createdAt body url originalCommit{ oid }";
 
@@ -74,7 +75,9 @@ pub fn fetch_threads(
     if let Some(after) = after {
         vars.push(("after", after));
     }
-    let body = graphql(&query, &vars)?;
+    let Some(body) = graphql(&query, &vars)? else {
+        return Err(ReaderError::TooLarge);
+    };
     parse_threads(&body)
 }
 
@@ -87,7 +90,9 @@ pub fn fetch_replies(
     if thread_id.is_empty() || after.is_empty() {
         return Err(ReaderError::Invalid("no thread or cursor".into()));
     }
-    let body = graphql(&replies_query(), &[("id", thread_id), ("after", after)])?;
+    let Some(body) = graphql(&replies_query(), &[("id", thread_id), ("after", after)])? else {
+        return Err(ReaderError::TooLarge);
+    };
     parse_replies(&body)
 }
 
@@ -375,7 +380,7 @@ mod tests {
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
             ));
-            Ok(page())
+            Ok(Some(page()))
         };
         fetch_threads(&graphql, "o/r", 7, None).unwrap();
         fetch_threads(&graphql, "o/r", 7, Some("T25")).unwrap();
@@ -402,8 +407,21 @@ mod tests {
         assert_eq!(page.next, None);
         let ids: Vec<_> = page.replies.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["PRRC_2", "PRRC_3"]);
-        let empty = |_: &str, _: &[(&str, &str)]| Ok(json!({}));
+        let empty = |_: &str, _: &[(&str, &str)]| Ok(Some(json!({})));
         assert!(fetch_replies(&empty, "PRRT_1", "").is_err());
         assert!(fetch_replies(&empty, "PRRT_1", "C1").is_err());
+    }
+
+    #[test]
+    fn an_answer_past_the_review_ceiling_is_too_large_not_empty() {
+        let over = |_: &str, _: &[(&str, &str)]| Ok(None);
+        assert!(matches!(
+            fetch_threads(&over, "o/r", 7, None),
+            Err(ReaderError::TooLarge)
+        ));
+        assert!(matches!(
+            fetch_replies(&over, "PRRT_1", "C1"),
+            Err(ReaderError::TooLarge)
+        ));
     }
 }

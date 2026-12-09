@@ -289,6 +289,7 @@ impl RootView {
                         super::reader_target(
                             selected,
                             self.state.read(cx).transport.reads_changes(),
+                            None,
                         )
                         .is_some(),
                         |bar| {
@@ -298,6 +299,26 @@ impl RootView {
                                     .label("Read changes")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_reader(window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                    // Read threads: the same reader at its first thread, on
+                    // unresolved-thread evidence only (spec R2).
+                    .when(
+                        super::threads_target(
+                            selected,
+                            self.state.read(cx).transport.reads_changes(),
+                            None,
+                        )
+                        .is_some(),
+                        |bar| {
+                            bar.child(
+                                crate::skin::quiet(Button::new("read-threads-detail"), cx)
+                                    .small()
+                                    .label("Read threads")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_threads(window, cx)
                                     })),
                             )
                         },

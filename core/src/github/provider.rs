@@ -54,8 +54,10 @@ impl Provider for GithubProvider {
         &self,
         query: &str,
         variables: &[(&str, &str)],
-    ) -> Result<serde_json::Value, GhError> {
-        self.transport.graphql(query, variables)
+        max_bytes: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        let cap = max_bytes.min(crate::reader::admission::MAX_REVIEW_RESPONSE_BYTES);
+        self.transport.graphql_bounded(query, variables, cap)
     }
 
     fn get_text(

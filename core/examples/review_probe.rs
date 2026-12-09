@@ -41,7 +41,13 @@ fn main() {
             ))
         }
     };
-    let graphql = |q: &str, v: &[(&str, &str)]| provider.reader_graphql(q, v);
+    let graphql = |q: &str, v: &[(&str, &str)]| {
+        provider.reader_graphql(
+            q,
+            v,
+            prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES,
+        )
+    };
     let mut index = ReviewIndex::default();
     let mut after: Option<String> = None;
     let mut pages = 0;

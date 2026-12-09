@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 
+use super::admission::MAX_REVIEW_BYTES;
 use super::place::Side;
 
 /// Proposed product maxima (spec §6), not measured throughput.
@@ -91,6 +92,8 @@ pub struct ReviewIndex {
     threads: Vec<Thread>,
     seen: HashSet<String>,
     comments: usize,
+    /// Text held, charged against `MAX_REVIEW_BYTES` (spec §7).
+    bytes: usize,
     /// Every page GitHub has has arrived.
     pub complete: bool,
     /// A count or byte bound stopped further pages.
@@ -105,18 +108,21 @@ impl ReviewIndex {
             if !self.seen.insert(thread.id.clone()) {
                 continue;
             }
+            thread
+                .replies
+                .truncate(MAX_COMMENTS_PER_THREAD.saturating_sub(1));
             let cost = usize::from(thread.root.is_some()) + thread.replies.len();
+            let bytes = thread_bytes(&thread);
             if self.threads.len() >= MAX_THREADS_PER_READER
                 || self.comments + cost > MAX_COMMENTS_PER_READER
+                || self.bytes + bytes > MAX_REVIEW_BYTES
             {
                 self.seen.remove(&thread.id);
                 self.capped = true;
                 continue;
             }
-            thread
-                .replies
-                .truncate(MAX_COMMENTS_PER_THREAD.saturating_sub(1));
-            self.comments += usize::from(thread.root.is_some()) + thread.replies.len();
+            self.comments += cost;
+            self.bytes += bytes;
             self.threads.push(thread);
         }
         self.complete = last_page && !self.capped;
@@ -150,10 +156,11 @@ impl ReviewIndex {
             if duplicate {
                 continue;
             }
-            if added == room {
+            if added == room || self.bytes + reply.body.len() > MAX_REVIEW_BYTES {
                 refused = true;
                 break;
             }
+            self.bytes += reply.body.len();
             thread.replies.push(reply);
             added += 1;
         }
@@ -174,6 +181,11 @@ impl ReviewIndex {
         &self.threads
     }
 
+    /// Comment and excerpt bytes held, charged against `MAX_REVIEW_BYTES`.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Unresolved threads on `path`, and whether that number is exact.
     pub fn unresolved_on(&self, path: &str) -> (usize, bool) {
         let n = self
@@ -183,6 +195,113 @@ impl ReviewIndex {
             .count();
         (n, self.complete)
     }
+}
+
+/// Why a current thread has no card on a line (R26): a location reason,
+/// never "outdated".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unplaced {
+    /// GitHub answered for another head than the one being read (R8).
+    OtherRevision,
+    /// GitHub supplied no side or line.
+    NoAnchor,
+    /// Its file is not loaded: held, refused or not reached yet.
+    NotLoaded,
+    /// Its file has no patch to place a line in.
+    NoPatch,
+    /// The patch does not carry that line on that side.
+    LineNotInChanges,
+}
+
+impl Unplaced {
+    pub fn text(self) -> &'static str {
+        match self {
+            Unplaced::OtherRevision | Unplaced::NoAnchor => {
+                "This thread\u{2019}s line couldn\u{2019}t be verified."
+            }
+            Unplaced::NotLoaded => "This thread is in a file that hasn\u{2019}t been loaded.",
+            Unplaced::NoPatch => "This thread\u{2019}s file has no patch.",
+            Unplaced::LineNotInChanges => "This line isn\u{2019}t in these changes.",
+        }
+    }
+}
+
+/// Where a thread's card goes (R25, R26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Below the end of its range on this side and line.
+    Line { side: Side, line: u32 },
+    /// Below its file's header: a true file subject.
+    File,
+    /// Under Earlier versions: GitHub marked it outdated.
+    Earlier,
+    /// Listed in Threads with its reason, never on a guessed line.
+    Unplaced(Unplaced),
+}
+
+/// What the reader shows of one path, for [`placement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileShown {
+    /// Not among the loaded files.
+    Absent,
+    /// A header whose code is held back or refused.
+    Held,
+    /// A header with no patch: metadata only, none supplied, or unreadable.
+    NoPatch,
+    Code,
+}
+
+impl FileShown {
+    pub fn of(entry: Option<&super::files::FileEntry>) -> FileShown {
+        use super::admission::Withheld;
+        use super::files::FileState;
+        let Some(entry) = entry else {
+            return FileShown::Absent;
+        };
+        match &entry.state {
+            FileState::Shown if entry.note().is_some() => FileShown::NoPatch,
+            FileState::Shown => FileShown::Code,
+            FileState::Unsupported | FileState::Withheld(Withheld::NoPatch) => FileShown::NoPatch,
+            FileState::Deferred(_) | FileState::Withheld(_) => FileShown::Held,
+        }
+    }
+}
+
+/// Where `thread` goes in a reader showing `head`: `answered_head` is the
+/// head GitHub answered the review page for, `file` what is shown of the
+/// thread's path and `has_line` whether the loaded patch carries a line.
+/// A card attaches only to a verified line of the same revision.
+pub fn placement(
+    thread: &Thread,
+    head: &str,
+    answered_head: Option<&str>,
+    file: FileShown,
+    has_line: impl Fn(Side, u32) -> bool,
+) -> Placement {
+    if thread.outdated {
+        return Placement::Earlier;
+    }
+    if answered_head != Some(head) {
+        return Placement::Unplaced(Unplaced::OtherRevision);
+    }
+    match (thread.subject, file) {
+        (_, FileShown::Absent) => Placement::Unplaced(Unplaced::NotLoaded),
+        (Subject::File, _) => Placement::File,
+        (Subject::Line, FileShown::Held) => Placement::Unplaced(Unplaced::NotLoaded),
+        (Subject::Line, FileShown::NoPatch) => Placement::Unplaced(Unplaced::NoPatch),
+        (Subject::Line, FileShown::Code) => match (thread.side, thread.line) {
+            (Some(side), Some(line)) if has_line(side, line) => Placement::Line { side, line },
+            (Some(_), Some(_)) => Placement::Unplaced(Unplaced::LineNotInChanges),
+            _ => Placement::Unplaced(Unplaced::NoAnchor),
+        },
+    }
+}
+
+/// What one thread holds in text: root, replies and the supplied excerpt.
+fn thread_bytes(thread: &Thread) -> usize {
+    thread.root.as_ref().map_or(0, |c| c.body.len())
+        + thread.excerpt.as_ref().map_or(0, String::len)
+        + thread.replies.iter().map(|c| c.body.len()).sum::<usize>()
 }
 
 /// "3 unresolved", or "3 unresolved shown" when coverage is partial.
@@ -317,6 +436,126 @@ mod tests {
             original_commit: None,
             permalink: None,
         }
+    }
+
+    #[test]
+    fn a_card_attaches_only_to_a_verified_line_of_the_same_revision() {
+        let t = thread("a", "x.rs", 12, Side::Old);
+        let only_old_12 = |side, line| side == Side::Old && line == 12;
+        assert_eq!(
+            placement(&t, "h1", Some("h1"), FileShown::Code, only_old_12),
+            Placement::Line {
+                side: Side::Old,
+                line: 12
+            }
+        );
+        // The same number on the opposite side is not this line.
+        let only_new_12 = |side, line| side == Side::New && line == 12;
+        assert_eq!(
+            placement(&t, "h1", Some("h1"), FileShown::Code, only_new_12),
+            Placement::Unplaced(Unplaced::LineNotInChanges)
+        );
+        // Another head: never attached, whatever the patch carries.
+        assert_eq!(
+            placement(&t, "h1", Some("h2"), FileShown::Code, only_old_12),
+            Placement::Unplaced(Unplaced::OtherRevision)
+        );
+        assert_eq!(
+            placement(&t, "h1", None, FileShown::Code, only_old_12),
+            Placement::Unplaced(Unplaced::OtherRevision)
+        );
+        assert_eq!(
+            placement(&t, "h1", Some("h1"), FileShown::Held, only_old_12),
+            Placement::Unplaced(Unplaced::NotLoaded)
+        );
+        assert_eq!(
+            placement(&t, "h1", Some("h1"), FileShown::NoPatch, only_old_12),
+            Placement::Unplaced(Unplaced::NoPatch)
+        );
+        assert_eq!(
+            placement(&t, "h1", Some("h1"), FileShown::Absent, only_old_12),
+            Placement::Unplaced(Unplaced::NotLoaded)
+        );
+        let mut no_line = t.clone();
+        no_line.line = None;
+        assert_eq!(
+            placement(&no_line, "h1", Some("h1"), FileShown::Code, only_old_12),
+            Placement::Unplaced(Unplaced::NoAnchor)
+        );
+    }
+
+    #[test]
+    fn outdated_goes_to_earlier_versions_and_a_file_subject_under_its_header() {
+        let mut old = thread("a", "x.rs", 12, Side::New);
+        old.outdated = true;
+        let any = |_, _| true;
+        // Outdated wins even when still unresolved and the line exists.
+        assert_eq!(
+            placement(&old, "h1", Some("h1"), FileShown::Code, any),
+            Placement::Earlier
+        );
+        let mut file = thread("b", "x.rs", 1, Side::New);
+        file.subject = Subject::File;
+        file.line = None;
+        assert_eq!(
+            placement(&file, "h1", Some("h1"), FileShown::Held, any),
+            Placement::File
+        );
+        assert_eq!(
+            placement(&file, "h1", Some("h1"), FileShown::Absent, any),
+            Placement::Unplaced(Unplaced::NotLoaded)
+        );
+    }
+
+    #[test]
+    fn threads_past_the_byte_ceiling_are_refused() {
+        use crate::reader::admission::{MAX_COMMENT_BYTES, MAX_REVIEW_BYTES};
+        let heavy = |id: &str| {
+            let mut t = thread(id, "x.rs", 1, Side::New);
+            if let Some(root) = t.root.as_mut() {
+                root.body = "x".repeat(MAX_COMMENT_BYTES);
+            }
+            t.excerpt = Some("y".repeat(MAX_COMMENT_BYTES));
+            t
+        };
+        let per_thread = 2 * MAX_COMMENT_BYTES;
+        let fit = MAX_REVIEW_BYTES / per_thread;
+        let mut index = ReviewIndex::default();
+        index.add_page(
+            (0..fit + 4).map(|n| heavy(&format!("t{n}"))).collect(),
+            true,
+        );
+        assert_eq!(index.threads().len(), fit);
+        assert!(index.capped);
+        assert!(!index.complete);
+        assert!(!index.may_load_more());
+        assert!(index.bytes() <= MAX_REVIEW_BYTES);
+    }
+
+    #[test]
+    fn replies_past_the_byte_ceiling_are_refused() {
+        use crate::reader::admission::{MAX_COMMENT_BYTES, MAX_REVIEW_BYTES};
+        let mut index = ReviewIndex::default();
+        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], true);
+        let before = index.bytes();
+        let reply = |n: usize| {
+            let mut c = comment(&format!("r{n}"), Some("kai"), Some(t(11)));
+            c.body = "z".repeat(MAX_COMMENT_BYTES);
+            c
+        };
+        let fit = (MAX_REVIEW_BYTES - before) / MAX_COMMENT_BYTES;
+        assert!(
+            fit < MAX_COMMENTS_PER_THREAD - 1,
+            "the byte bound must bind first"
+        );
+        for page in 0..4 {
+            let replies = (page * 10..page * 10 + 10).map(reply).collect();
+            index.add_replies("a", replies, Some(format!("c{page}")));
+        }
+        assert_eq!(index.threads()[0].replies.len(), fit);
+        assert!(index.capped);
+        assert_eq!(index.threads()[0].replies_cursor, None);
+        assert!(index.bytes() <= MAX_REVIEW_BYTES);
     }
 
     #[test]

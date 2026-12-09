@@ -12,6 +12,7 @@
 //! parse (spec §7).
 
 mod load;
+mod threads;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,7 +33,7 @@ use gpui_component::diff::{
     Diff, DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::MAX_FIND_HITS;
@@ -40,6 +41,7 @@ use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
+use prmarmot_core::reader::review;
 use prmarmot_core::reader::{anchor, copy};
 
 /// What the reader was opened for: enough to fetch it and to name it while
@@ -50,6 +52,12 @@ pub struct ReaderTarget {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// The signed-in login and the PR's author, for whose turn a thread is
+    /// on (R30); unknown means no turn label.
+    pub me: Option<String>,
+    pub author: Option<String>,
+    /// Opened by Read threads: go to the first thread once it is known (R2).
+    pub threads: bool,
 }
 
 pub enum ReaderEvent {
@@ -138,6 +146,11 @@ pub struct ReaderView {
     /// Find in loaded changes, while its bar is open (R17–R19).
     find: Option<FindBar>,
     notice: Option<Notice>,
+    /// Review threads, loaded beside the code and never before it (R24).
+    review: threads::Review,
+    nav: threads::Nav,
+    _review: Option<Task<()>>,
+    _replies: Option<Task<()>>,
     /// Set when the view goes away, so a load still running stops at its
     /// next request or parse instead of finishing for nobody (spec §7).
     cancel: Arc<AtomicBool>,
@@ -192,6 +205,10 @@ impl ReaderView {
             picker_open: false,
             find: None,
             notice: None,
+            review: threads::Review::default(),
+            nav: threads::Nav::Files,
+            _review: None,
+            _replies: None,
             cancel,
             _load: None,
             _refresh: None,
@@ -201,6 +218,7 @@ impl ReaderView {
             switch_started: None,
         };
         this._load = Some(this.spawn_open(window, cx));
+        this.spawn_review(None, window, cx);
         this
     }
 
@@ -263,6 +281,7 @@ impl ReaderView {
             Ok(opened) => Body::Ready(Box::new(self.ready(opened, window, cx))),
         };
         self.notice = self.stopped_notice();
+        self.enter_threads(window, cx);
         cx.notify();
     }
 
@@ -611,9 +630,16 @@ impl ReaderView {
                 this._refresh = None;
                 match opened {
                     Ok(opened) if !opened.batch.entries.is_empty() => {
+                        let moved = this.review.answered_head.as_deref()
+                            != Some(opened.pull.head_oid.as_str());
                         let ready = this.ready(opened, window, cx);
                         this.body = Body::Ready(Box::new(ready));
                         this.notice = this.stopped_notice();
+                        // Threads are placed against the head being read:
+                        // a new head asks for them again.
+                        if moved {
+                            this.restart_review(window, cx);
+                        }
                     }
                     Ok(_) => {
                         this.notice = Some(Notice {
@@ -839,21 +865,7 @@ impl ReaderView {
 
     /// The find bar's status: count, cap, no matches, or nothing.
     fn find_status(bar: &FindBar) -> Option<String> {
-        match bar.refused {
-            Some(find::Refused::Empty) => return None,
-            Some(find::Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
-            None => {}
-        }
-        if bar.hits.is_empty() {
-            return Some(copy::NO_MATCHES.into());
-        }
-        let count = bar.hits.len();
-        let mut text = copy::match_of(bar.current.map_or(0, |at| at + 1), count);
-        if bar.truncated {
-            text.push_str(" · ");
-            text.push_str(&copy::first_matches_shown(count));
-        }
-        Some(text)
+        find_status_text(bar.hits.len(), bar.truncated, bar.refused, bar.current)
     }
 
     fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1004,6 +1016,21 @@ impl ReaderView {
         {
             self.mark_moved();
         }
+        // Shift+N / Shift+P: next or previous thread; modifiers must match
+        // exactly (spec §4).
+        let only_shift = modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.function;
+        if !in_filter && !in_find && only_shift {
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "n" || key == "p" {
+                self.step_thread(key == "n", window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         // In a text field every other key types (spec §4).
         if in_filter || in_find || modifiers.modified() {
             return;
@@ -1094,14 +1121,20 @@ impl ReaderView {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
             )
             .child(div().text_color(theme.muted_foreground).child(reference))
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            // Title and branches sit together and give way in that order:
+            // the title shrinks first, the branches keep a readable width,
+            // and the spacer, not the title, takes what is left over.
+            .child(div().min_w_0().truncate().child(title))
             .children(branches.map(|text| {
                 div()
+                    .flex_shrink_0()
+                    .max_w(px(280.))
                     .text_color(theme.muted_foreground)
                     .font_family(theme.mono_font_family.clone())
                     .truncate()
                     .child(text)
             }))
+            .child(div().flex_1())
             .child(
                 h_flex()
                     .gap_1()
@@ -1269,6 +1302,7 @@ impl ReaderView {
         let current = ready.current;
         let view = cx.entity().downgrade();
         let count = rows.len();
+        let counts = Rc::new(self.review.counts());
         let list = if count == 0 {
             div()
                 .p_3()
@@ -1284,7 +1318,15 @@ impl ReaderView {
                     range
                         .filter_map(|row| {
                             let at = *rows.get(row)?;
-                            Some(file_row(&entries[at], at, current == Some(at), &view, cx))
+                            let unresolved = counts.get(&entries[at].path).map(|c| c.0);
+                            Some(file_row(
+                                &entries[at],
+                                at,
+                                current == Some(at),
+                                unresolved,
+                                &view,
+                                cx,
+                            ))
                         })
                         .collect::<Vec<_>>()
                 },
@@ -1294,22 +1336,45 @@ impl ReaderView {
             .min_h_0()
             .into_any_element()
         };
+        let threads_nav = self.nav == threads::Nav::Threads;
+        let tab =
+            |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
+                Button::new(id)
+                    .xsmall()
+                    .ghost()
+                    .toggled(self.nav == nav)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.nav = nav;
+                        if nav == threads::Nav::Files {
+                            this.filter.update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        cx.notify();
+                    }))
+            };
+        let tabs = h_flex()
+            .px_2()
+            .pt_1()
+            .gap_1()
+            .child(tab("reader-nav-files", "Files", threads::Nav::Files, cx))
+            .child(tab(
+                "reader-nav-threads",
+                "Threads",
+                threads::Nav::Threads,
+                cx,
+            ));
         let close = picker.then(|| {
-            h_flex()
-                .px_3()
-                .py_1()
-                .child(div().flex_1().font_semibold().child("Files"))
-                .child(
-                    Button::new("reader-picker-close")
-                        .small()
-                        .ghost()
-                        .label("Close")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.picker_open = false;
-                            this.focus_code(window, cx);
-                            cx.notify();
-                        })),
-                )
+            h_flex().px_3().py_1().child(div().flex_1()).child(
+                Button::new("reader-picker-close")
+                    .small()
+                    .ghost()
+                    .label("Close")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.picker_open = false;
+                        this.focus_code(window, cx);
+                        cx.notify();
+                    })),
+            )
         });
         Some(
             v_flex()
@@ -1329,13 +1394,17 @@ impl ReaderView {
                 })
                 .when(picker, |picker| picker.size_full())
                 .children(close)
-                .child(
-                    div()
-                        .px_2()
-                        .py_1p5()
-                        .child(Input::new(&self.filter).small().cleanable(true)),
-                )
-                .child(list)
+                .child(tabs)
+                .when(!threads_nav, |nav| {
+                    nav.child(
+                        div()
+                            .px_2()
+                            .py_1p5()
+                            .child(Input::new(&self.filter).small().cleanable(true)),
+                    )
+                    .child(list)
+                })
+                .when(threads_nav, |nav| nav.child(self.render_threads(cx)))
                 .into_any_element(),
         )
     }
@@ -1371,13 +1440,27 @@ impl ReaderView {
                 })
                 .collect::<Vec<_>>()
         });
+        let counts = Rc::new(self.review.counts());
+        let (annotations, cards) = self.annotations(cx);
+        let card_view = view.clone();
         Diff::new(&ready.state)
             .span_highlights(highlights.unwrap_or_default())
             .syntax_highlight(SYNTAX)
             .soft_wrap(split)
             .sticky_header(true)
             .render_header(move |file, _window, cx| {
-                header(file, &entries, &index, &kept, &view, &url, cx)
+                header(file, &entries, &index, &kept, &counts, &view, &url, cx)
+            })
+            .annotations(annotations)
+            .render_annotation(move |annotation, _window, cx| {
+                let card = match annotation.id() {
+                    gpui::ElementId::Name(id) => cards.get(id),
+                    _ => None,
+                };
+                match card {
+                    Some(card) => threads::render_card(card, &card_view, cx),
+                    None => div().into_any_element(),
+                }
             })
             .size_full()
             .into_any_element()
@@ -1428,6 +1511,7 @@ fn file_row(
     entry: &FileEntry,
     at: usize,
     current: bool,
+    unresolved: Option<usize>,
     view: &WeakEntity<ReaderView>,
     cx: &App,
 ) -> AnyElement {
@@ -1473,17 +1557,27 @@ fn file_row(
                 .text_color(theme.muted_foreground)
                 .child(dir),
         )
+        // "(1)": known unresolved threads on this file (R29).
+        .children(unresolved.filter(|n| *n > 0).map(|n| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("({n})"))
+        }))
         .into_any_element()
 }
 
 /// A file header: full path, former path, kind and counts, and when the
 /// code is not shown, why, with Load file only where it can succeed and the
 /// browser for the rest (R11, R20, R23).
+#[allow(clippy::too_many_arguments)]
 fn header(
     file: &DiffFile,
     entries: &[FileEntry],
     index: &HashMap<SharedString, usize>,
     kept: &[bool],
+    counts: &HashMap<String, (usize, bool)>,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
     cx: &App,
@@ -1536,6 +1630,12 @@ fn header(
                 )
                 .child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
                 .child(quiet(files::counts_text(entry.additions, entry.deletions)).flex_none())
+                // Known unresolved threads; nothing while unknown (R29).
+                .children(
+                    counts
+                        .get(&entry.path)
+                        .map(|&(n, exact)| quiet(review::unresolved_label(n, exact)).flex_none()),
+                )
                 .child(div().flex_1())
                 .children(load)
                 .children(browser),
@@ -1562,13 +1662,14 @@ impl Render for ReaderView {
         } else {
             None
         };
-        let picker = if narrow && self.picker_open {
+        let picker = if (narrow || !many) && self.picker_open {
             self.render_files(true, cx)
         } else {
             None
         };
         // While the picker is open its own heading says "Files"; the
         // button that opened it would say it twice.
+        let rail_shown = rail.is_some();
         let files_button = (narrow && many && !self.picker_open).then(|| {
             Button::new("reader-files")
                 .small()
@@ -1576,9 +1677,31 @@ impl Render for ReaderView {
                 .label("Files")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.picker_open = true;
+                    this.nav = threads::Nav::Files;
                     this.filter.update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
                 }))
+        });
+        // Threads stays reachable at every width, rail or not (R14).
+        let threads_button =
+            (!rail_shown && !self.picker_open && matches!(self.body, Body::Ready(_))).then(|| {
+                Button::new("reader-threads")
+                    .small()
+                    .ghost()
+                    .label("Threads")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker_open = true;
+                        this.nav = threads::Nav::Threads;
+                        cx.notify();
+                    }))
+            });
+        let buttons = (files_button.is_some() || threads_button.is_some()).then(|| {
+            h_flex()
+                .px_3()
+                .py_0p5()
+                .gap_1()
+                .children(files_button)
+                .children(threads_button)
         });
         let notice = self.render_notice(cx);
         let status = self.render_status(cx);
@@ -1592,7 +1715,7 @@ impl Render for ReaderView {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_toolbar(cx))
             .children(self.render_find(cx))
-            .children(files_button.map(|button| h_flex().px_3().py_0p5().child(button)))
+            .children(buttons)
             .children(notice)
             .child(
                 h_flex()
@@ -1662,4 +1785,78 @@ fn budget() -> Budget {
         };
     }
     Budget::DEFAULT
+}
+
+/// The find bar's status: count, cap, no matches, or nothing. Until a step
+/// chooses a match it gives the count alone, not "Match 0 of n".
+fn find_status_text(
+    count: usize,
+    truncated: bool,
+    refused: Option<find::Refused>,
+    current: Option<usize>,
+) -> Option<String> {
+    match refused {
+        Some(find::Refused::Empty) => return None,
+        Some(find::Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
+        None => {}
+    }
+    if count == 0 {
+        return Some(copy::NO_MATCHES.into());
+    }
+    let mut text = match current {
+        Some(at) => copy::match_of(at + 1, count),
+        // "First 1000 matches shown" already gives the count.
+        None if truncated => return Some(copy::first_matches_shown(count)),
+        None => copy::match_count(count),
+    };
+    if truncated {
+        text.push_str(" \u{b7} ");
+        text.push_str(&copy::first_matches_shown(count));
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod find_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_stands_alone_until_a_step_chooses_a_match() {
+        assert_eq!(
+            find_status_text(9, false, None, None).as_deref(),
+            Some("9 matches")
+        );
+        assert_eq!(
+            find_status_text(1, false, None, None).as_deref(),
+            Some("1 match")
+        );
+        assert_eq!(
+            find_status_text(9, false, None, Some(1)).as_deref(),
+            Some("Match 2 of 9")
+        );
+    }
+
+    #[test]
+    fn a_capped_search_says_so_before_and_after_a_step() {
+        assert_eq!(
+            find_status_text(1000, true, None, None).as_deref(),
+            Some("First 1000 matches shown")
+        );
+        assert_eq!(
+            find_status_text(1000, true, None, Some(0)).as_deref(),
+            Some("Match 1 of 1000 \u{b7} First 1000 matches shown")
+        );
+    }
+
+    #[test]
+    fn refusals_and_no_matches_keep_their_sentences() {
+        assert_eq!(
+            find_status_text(0, false, Some(find::Refused::Empty), None),
+            None
+        );
+        assert_eq!(
+            find_status_text(0, false, None, None).as_deref(),
+            Some(copy::NO_MATCHES)
+        );
+    }
 }
