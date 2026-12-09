@@ -196,6 +196,11 @@ pub struct ReaderView {
     /// Syntax colouring (Settings, on by default); turning it off swaps in
     /// an empty highlighter, so nothing is parsed for it.
     syntax: bool,
+    /// A trial (hub 1165 B4): headers show the file name and the fewest
+    /// parent folders that tell it apart, the full path in the tooltip.
+    /// Off unless `PRMARMOT_READER_SHORT_HEADERS` is set; the full-path
+    /// header stays until Oliver chooses.
+    short_headers: bool,
     target: ReaderTarget,
     provider: Arc<dyn Provider>,
     body: Body,
@@ -311,6 +316,7 @@ impl ReaderView {
         });
         let mut this = Self {
             syntax: defaults.syntax,
+            short_headers: std::env::var_os("PRMARMOT_READER_SHORT_HEADERS").is_some(),
             target,
             provider,
             body: Body::Loading,
@@ -2428,6 +2434,7 @@ impl ReaderView {
         let viewed = Rc::new((self.viewed.clone(), self.viewed_changed.clone()));
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
+        let short = self.short_headers;
         Diff::new(&ready.state)
             .span_highlights(highlights.unwrap_or_default())
             .syntax_highlight(self.syntax)
@@ -2435,7 +2442,7 @@ impl ReaderView {
             .sticky_header(true)
             .render_header(move |file, _window, cx| {
                 header(
-                    file, &entries, &index, &kept, paging, &counts, &viewed, &view, &url, cx,
+                    file, &entries, &index, &kept, paging, short, &counts, &viewed, &view, &url, cx,
                 )
             })
             .annotations(annotations)
@@ -2582,6 +2589,7 @@ fn header(
     index: &HashMap<SharedString, usize>,
     kept: &[bool],
     paging: bool,
+    short: bool,
     counts: &HashMap<String, (usize, bool)>,
     viewed: &(HashSet<String>, HashSet<String>),
     view: &WeakEntity<ReaderView>,
@@ -2641,13 +2649,34 @@ fn header(
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(
+                .child(if short {
+                    let listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+                    let parent = files::distinguishing_parent(&entry.path, &listed).to_owned();
+                    let full: SharedString = entry.path.clone().into();
+                    h_flex()
+                        .id(("reader-header-path", at))
+                        .min_w_0()
+                        .gap_2()
+                        .aria_label(full.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme.mono_font_family.clone())
+                                .child(files::short_name(&entry.path).to_owned()),
+                        )
+                        .child(quiet(parent).min_w_0().truncate())
+                        .into_any_element()
+                } else {
                     div()
                         .min_w_0()
                         .truncate()
                         .font_family(theme.mono_font_family.clone())
-                        .child(entry.path.clone()),
-                )
+                        .child(entry.path.clone())
+                        .into_any_element()
+                })
                 .child(quiet(files::kind_label(entry.kind).to_owned()).flex_none())
                 .child(quiet(files::counts_text(entry.additions, entry.deletions)).flex_none())
                 // Known unresolved threads; nothing while unknown (R29).

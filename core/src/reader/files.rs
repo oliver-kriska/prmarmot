@@ -192,9 +192,75 @@ pub fn short_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The parent folders a header shows beside a file's name (hub 1165 B4,
+/// a trial): the fewest trailing folders that tell this path apart from
+/// every other listed path with the same name, and at least its own folder.
+/// Empty at the root. The full path stays reachable from the header.
+pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&str]) -> &'a str {
+    let Some((parent, name)) = path.rsplit_once('/') else {
+        return "";
+    };
+    let folders = |p: &'a str| p.split('/').rev();
+    let rivals: Vec<&str> = listed
+        .iter()
+        .copied()
+        .filter(|other| *other != path && short_name(other) == name)
+        .map(|other| other.rsplit_once('/').map_or("", |(dir, _)| dir))
+        .collect();
+    let depth = parent.split('/').count();
+    for k in 1..depth {
+        let mine: Vec<&str> = folders(parent).take(k).collect();
+        let clash = rivals.iter().any(|dir| {
+            let theirs: Vec<&str> = dir
+                .split('/')
+                .rev()
+                .filter(|f| !f.is_empty())
+                .take(k)
+                .collect();
+            theirs == mine
+        });
+        if !clash {
+            // The last k folders, as a slice of the path itself.
+            let start = parent
+                .rmatch_indices('/')
+                .nth(k - 1)
+                .map_or(0, |(ix, _)| ix + 1);
+            return &parent[start..];
+        }
+    }
+    parent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_shows_the_fewest_parents_that_tell_a_file_apart() {
+        let listed = [
+            "core/src/reader/copy.rs",
+            "src/reader/copy.rs",
+            "src/app.rs",
+            "core/src/lib.rs",
+            "local/src/lib.rs",
+            "a/x/mod.rs",
+            "b/x/mod.rs",
+            "README.md",
+        ];
+        let parent = |p| distinguishing_parent(p, &listed);
+        assert_eq!(parent("src/app.rs"), "src", "unique name: its own folder");
+        assert_eq!(parent("README.md"), "", "at the root");
+        assert_eq!(parent("core/src/lib.rs"), "core/src");
+        assert_eq!(parent("local/src/lib.rs"), "local/src");
+        assert_eq!(parent("core/src/reader/copy.rs"), "core/src/reader");
+        assert_eq!(parent("src/reader/copy.rs"), "src/reader");
+        assert_eq!(parent("a/x/mod.rs"), "a/x");
+        // A name listed once more at the root needs no extra folder.
+        assert_eq!(
+            distinguishing_parent("lib/a.rs", &["lib/a.rs", "a.rs"]),
+            "lib"
+        );
+    }
 
     fn entry(path: &str, former: Option<&str>) -> FileEntry {
         FileEntry {
