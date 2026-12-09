@@ -876,8 +876,13 @@ impl ReaderView {
     /// Open or close a folder of the tree; the code is not touched.
     pub(crate) fn fold_folder(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
         let searching = self.searching();
-        if let Some(folds) = &mut self.tree_folds {
-            folds.set(key, open, searching);
+        let before = self.tree_rows();
+        let folder = before.iter().find_map(|row| match row {
+            tree::Row::Folder(folder) if folder.key == key => Some(folder.clone()),
+            _ => None,
+        });
+        if let (Some(folds), Some(folder)) = (&mut self.tree_folds, &folder) {
+            folds.open_row(folder, open, searching);
         }
         // A deliberate fold: the folded row, if it straddles the list's
         // edge, comes fully into view, as little as needed (Amp 1244 #1). A

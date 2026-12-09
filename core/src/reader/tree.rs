@@ -170,6 +170,32 @@ impl Folds {
         self.generation += 1;
     }
 
+    /// Open or close a folder row. Opening a chain row `a/b/c` opens
+    /// every real folder in it, so a later page that splits the chain
+    /// leaves what the user opened open (review 0c5ed7a H1); closing
+    /// closes the outer folder, which the row is kept by.
+    pub fn open_row(&mut self, folder: &Folder, open: bool, searching: bool) {
+        self.set(&folder.key, open, searching);
+        if !open {
+            return;
+        }
+        let inner = folder
+            .path
+            .strip_prefix(folder.key.as_str())
+            .and_then(|rest| rest.strip_prefix('/'));
+        if let Some(inner) = inner {
+            let store = if searching {
+                &mut self.search
+            } else {
+                &mut self.browse
+            };
+            for (at, _) in inner.match_indices('/') {
+                store.set(&folder.path[..folder.key.len() + 1 + at], true);
+            }
+            store.set(&folder.path, true);
+        }
+    }
+
     /// The query was cleared: folds made during it go.
     pub fn end_search(&mut self) {
         self.search = Bounded::default();
@@ -855,6 +881,48 @@ mod tests {
         assert_eq!(locate(&opened, "a/b/c"), Some(1));
         assert_eq!(locate(&opened, "a/b"), Some(1), "inside the chain");
         assert_eq!(locate(&opened, "a/y.rs"), Some(3));
+    }
+
+    /// Review 0c5ed7a H1: over 200 files everything starts closed; a chain
+    /// row the user opens stays open, files and all, when a later page
+    /// splits the chain.
+    #[test]
+    fn an_opened_chain_stays_open_when_a_page_splits_it() {
+        let mut folds = Folds::new(Shape::Compact, None);
+        let first = rows(&all(&["x/y/z/f.rs"]), &folds, false, None);
+        assert_eq!(outline(&first), ["x/y/z/ +1"]);
+        let Row::Folder(chain) = &first[0] else {
+            panic!("a folder row")
+        };
+        folds.open_row(chain, true, false);
+        let opened = rows(&all(&["x/y/z/f.rs"]), &folds, false, None);
+        assert_eq!(outline(&opened), ["x/y/z/", "  f.rs"]);
+        // Page 2 gives `x` a file of its own: the chain splits at `x`.
+        let split = rows(&all(&["x/y/z/f.rs", "x/g.rs"]), &folds, false, None);
+        assert_eq!(outline(&split), ["x/", "  y/z/", "    f.rs", "  g.rs"]);
+        // And at `y`.
+        let deeper = rows(
+            &all(&["x/y/z/f.rs", "x/g.rs", "x/y/h.rs"]),
+            &folds,
+            false,
+            None,
+        );
+        assert_eq!(
+            outline(&deeper),
+            ["x/", "  y/", "    z/", "      f.rs", "    h.rs", "  g.rs"]
+        );
+        // Closing the row closes its outer folder only, as ruled.
+        let Row::Folder(outer) = &deeper[0] else {
+            panic!("a folder row")
+        };
+        folds.open_row(outer, false, false);
+        let closed = rows(
+            &all(&["x/y/z/f.rs", "x/g.rs", "x/y/h.rs"]),
+            &folds,
+            false,
+            None,
+        );
+        assert_eq!(outline(&closed), ["x/ +3"]);
     }
 
     #[test]
