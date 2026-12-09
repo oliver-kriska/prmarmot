@@ -70,6 +70,7 @@ gpui::actions!(
         ReportProblem,
         ContinueReading,
         ReadChanges,
+        ReadChangesKey,
         ClearReadingHistory,
         ToggleIncludeResolved,
         ExpandAllComments,
@@ -2195,9 +2196,22 @@ impl RootView {
         }
     }
 
-    /// Mod-Enter, from the key or View → Read Changes: the selected row's
-    /// changes, on the board only, and never for several rows.
+    /// View → Read Changes: the selected row's changes, on the board only,
+    /// never for several rows. It has no key of its own (S2).
+    fn read_changes_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_changes_from(false, window, cx);
+    }
+
+    /// Mod-Enter: the same, and only with focus in the board's table (Q12,
+    /// S2); the binding's context says so too.
     fn read_changes_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_changes_from(true, window, cx);
+    }
+
+    fn read_changes_from(&mut self, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if key && !self.table.focus_handle(cx).contains_focused(window, cx) {
+            return;
+        }
         let on_board = self.reader.is_none()
             && self.settings.is_none()
             && self.snooze_dialog.is_none()
@@ -3260,7 +3274,12 @@ impl RootView {
                 this.continue_reading(None, window, cx)
             }))
             .on_action(
-                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_key(window, cx)),
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReadChangesKey, window, cx| {
+                    this.read_changes_key(window, cx)
+                }),
             )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
@@ -3435,7 +3454,12 @@ impl Render for RootView {
                 this.continue_reading(None, window, cx)
             }))
             .on_action(
-                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_key(window, cx)),
+                cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReadChangesKey, window, cx| {
+                    this.read_changes_key(window, cx)
+                }),
             )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
@@ -3655,22 +3679,6 @@ mod tests {
         assert_eq!(target.author.as_deref(), Some("kai"));
         assert!(threads_target(Some(&evidence), false, None).is_none());
         assert!(!reader_target(Some(&evidence), true, None).unwrap().threads);
-    }
-
-    /// Q12: the key is bound in the table's own context, so focus in
-    /// Details or on a toolbar control never reaches it.
-    #[test]
-    fn mod_enter_is_bound_only_in_the_boards_table() {
-        let source = include_str!("main.rs");
-        let binding = source
-            .split("app::ReadChanges,")
-            .nth(1)
-            .and_then(|rest| rest.lines().nth(1))
-            .unwrap_or_default();
-        assert!(
-            binding.contains("READ_CHANGES_KEY_CONTEXT"),
-            "the cmd-enter binding names the table context: {binding:?}"
-        );
     }
 
     #[test]

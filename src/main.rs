@@ -41,9 +41,10 @@ const APPLICATION_NAME: &str = "prmarmot";
 
 gpui::actions!(prmarmot, [Quit]);
 
-fn install_app_menu(cx: &mut App, noun: RequestNoun) {
-    let macos = cfg!(target_os = "macos");
-    cx.bind_keys([
+/// The app's own key bindings (the board's, the window's), apart from the
+/// menu so a test can read them.
+fn app_key_bindings(macos: bool) -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new(if macos { "cmd-q" } else { "ctrl-q" }, Quit, None),
         // Same as `/`. Global, and bound after gpui-component's own
         // find-in-input key, so it also wins inside the search field. Inputs
@@ -84,10 +85,15 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         // row focused; plain Enter still opens the row in the browser.
         KeyBinding::new(
             if macos { "cmd-enter" } else { "ctrl-enter" },
-            app::ReadChanges,
+            app::ReadChangesKey,
             Some(app::READ_CHANGES_KEY_CONTEXT),
         ),
-    ]);
+    ]
+}
+
+fn install_app_menu(cx: &mut App, noun: RequestNoun) {
+    let macos = cfg!(target_os = "macos");
+    cx.bind_keys(app_key_bindings(macos));
     if macos {
         cx.bind_keys([KeyBinding::new("cmd-m", app::MinimizeWindow, None)]);
     }
@@ -559,5 +565,39 @@ mod cli_tests {
         );
         assert!(!paths.upgrade_receipt.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// S2 (review 11fc2f9): macOS gives a menu item the key of any binding
+    /// for its action, and fires the item wherever focus is. So View > Read
+    /// Changes has no binding, and Mod-Enter is its own action, bound in the
+    /// board's table only.
+    #[test]
+    fn mod_enter_is_its_own_action_bound_in_the_table_and_the_menu_has_none() {
+        for macos in [true, false] {
+            let bindings = app_key_bindings(macos);
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|b| b.action().partial_eq(&app::ReadChanges)),
+                "View > Read Changes would show and fire this key from anywhere"
+            );
+            let keys: Vec<_> = bindings
+                .iter()
+                .filter(|b| b.action().partial_eq(&app::ReadChangesKey))
+                .collect();
+            assert_eq!(keys.len(), 1);
+            let key = &keys[0];
+            let stroke = &key.keystrokes()[0];
+            assert_eq!(stroke.key(), "enter");
+            assert_eq!(stroke.modifiers().platform, macos);
+            assert_eq!(stroke.modifiers().control, !macos);
+            let context = key.predicate().map(|p| p.to_string()).unwrap_or_default();
+            assert_eq!(context, app::READ_CHANGES_KEY_CONTEXT);
+        }
     }
 }
