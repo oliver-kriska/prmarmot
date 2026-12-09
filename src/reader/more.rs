@@ -2,9 +2,10 @@
 //! the reader rows of the shortcuts table and the "Reader toolbar/More"
 //! menu list). One list each, so the menu, the sheet and the tests agree.
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
+use prmarmot_core::reader::files;
 
-use super::{threads, ReaderEvent, ReaderView};
+use super::{threads, Body, ReaderEvent, ReaderView};
 
 /// A More menu entry. Back to board, Unified and Split stay on the toolbar
 /// itself; everything else the spec lists for More is here.
@@ -89,7 +90,60 @@ pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Where the reader stands, for which More entries can do anything: whether
+/// the code is in, and whether a file or a thread lies back and ahead.
+#[derive(Debug, Clone, Copy)]
+pub struct Bounds {
+    pub ready: bool,
+    pub files: (bool, bool),
+    pub threads: (bool, bool),
+}
+
+/// Whether an entry would do something now. A direction at its bound is
+/// disabled rather than silently doing nothing. Changes stay offered: the
+/// widget says nothing about where the next change is until it moves, and
+/// the reader names the wrap when it happens.
+pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
+    match item {
+        MoreItem::Files
+        | MoreItem::Threads
+        | MoreItem::Reload
+        | MoreItem::OpenInBrowser
+        | MoreItem::Shortcuts => true,
+        MoreItem::FindFile
+        | MoreItem::FindInChanges
+        | MoreItem::PreviousChange
+        | MoreItem::NextChange
+        | MoreItem::CollapseLoaded
+        | MoreItem::ExpandLoaded => bounds.ready,
+        MoreItem::PreviousFile => bounds.ready && bounds.files.0,
+        MoreItem::NextFile => bounds.ready && bounds.files.1,
+        MoreItem::PreviousThread => bounds.threads.0,
+        MoreItem::NextThread => bounds.threads.1,
+    }
+}
+
 impl ReaderView {
+    /// The reader's bounds for the More menu, read when it opens.
+    pub(super) fn more_bounds(&self, cx: &App) -> Bounds {
+        let (ready, files) = match &self.body {
+            Body::Ready(ready) => {
+                let len = ready.entries.len();
+                let step = |forward| files::step(len, ready.current, forward).is_some();
+                (true, (step(false), step(true)))
+            }
+            _ => (false, (false, false)),
+        };
+        let items = self.thread_items(cx);
+        let current = self.review.current.as_deref();
+        let thread = |forward| threads::step(&items, current, forward).is_some();
+        Bounds {
+            ready,
+            files,
+            threads: (thread(false), thread(true)),
+        }
+    }
+
     pub(super) fn run_more(&mut self, item: MoreItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MoreItem::Files | MoreItem::Threads => {
@@ -130,6 +184,55 @@ impl ReaderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_direction_is_disabled_at_its_bound() {
+        let middle = Bounds {
+            ready: true,
+            files: (true, true),
+            threads: (true, true),
+        };
+        assert!(MORE.iter().flatten().all(|&item| enabled(item, middle)));
+        let first = Bounds {
+            files: (false, true),
+            threads: (false, true),
+            ..middle
+        };
+        assert!(!enabled(MoreItem::PreviousFile, first));
+        assert!(enabled(MoreItem::NextFile, first));
+        assert!(!enabled(MoreItem::PreviousThread, first));
+        assert!(enabled(MoreItem::NextThread, first));
+        let last = Bounds {
+            files: (true, false),
+            threads: (true, false),
+            ..middle
+        };
+        assert!(enabled(MoreItem::PreviousFile, last));
+        assert!(!enabled(MoreItem::NextFile, last));
+        assert!(!enabled(MoreItem::NextThread, last));
+        // Before the code is in, only what works without it is offered.
+        let loading = Bounds {
+            ready: false,
+            files: (false, false),
+            threads: (false, false),
+        };
+        let offered: Vec<&str> = MORE
+            .iter()
+            .flatten()
+            .filter(|&&item| enabled(item, loading))
+            .map(|item| item.label())
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "Files",
+                "Threads",
+                "Reload changes",
+                "Open in browser",
+                "Keyboard shortcuts"
+            ]
+        );
+    }
 
     #[test]
     fn more_lists_the_spec_entries_once_in_order() {

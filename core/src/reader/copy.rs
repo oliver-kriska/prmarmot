@@ -83,6 +83,28 @@ pub fn failure(error: &crate::github::diff::ReaderError, noun: &str) -> String {
     }
 }
 
+/// Whether a failed open is about what this sign-in may read (spec §5 row
+/// C: denied or not found), so the page offers Check sign-in rather than
+/// Try again. Never read as "deleted".
+pub fn about_sign_in(error: &crate::github::diff::ReaderError) -> bool {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    matches!(
+        error,
+        ReaderError::Gh(
+            GhError::NotAuthenticated
+                | GhError::PullRequestNotFound(_)
+                | GhError::Http {
+                    status: 401 | 403 | 404,
+                    ..
+                }
+        )
+    )
+}
+
+/// The Check sign-in action's label (spec §5).
+pub const CHECK_SIGN_IN: &str = "Check sign-in";
+
 // Review threads (spec §5, T rows).
 pub const LOADING_THREADS: &str = "Loading review threads…";
 pub const LOADING_REPLIES: &str = "Loading replies…";
@@ -95,6 +117,41 @@ pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
 pub const MORE_THREADS: &str = "More threads are available.";
 pub const MORE_REPLIES: &str = "More replies are available.";
 pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
+/// A suggested-change block's label, and its words when it removes lines
+/// (spec §5: an empty replacement needs words).
+pub const SUGGESTED_CHANGE: &str = "Suggested change";
+pub const REMOVE_THESE_LINES: &str = "Remove these lines";
+
+/// A thread card's accessible name: what it is, its state, whose turn,
+/// where, and who started it.
+pub fn thread_name(status: &str, turn: Option<&str>, location: &str, author: &str) -> String {
+    let mut parts = vec!["Review thread", status];
+    parts.extend(turn);
+    parts.push(location);
+    parts.push(author);
+    parts.join(". ")
+}
+
+/// A comment's accessible name.
+pub fn comment_name(author: &str, time: &str) -> String {
+    format!("Comment from {author}, {time}")
+}
+
+/// Said after a paragraph that holds links, so a listener knows where a
+/// click would go before making it.
+pub fn links_description(urls: &[&str]) -> String {
+    format!("Links open in the browser: {}", urls.join(", "))
+}
+
+/// An image in a comment is never fetched; its alt text stands in.
+pub fn image_not_loaded(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "Image not loaded".to_owned()
+    } else {
+        format!("Image not loaded: {alt}")
+    }
+}
 pub const EARLIER_VERSIONS: &str = "Earlier versions";
 pub const ON_EARLIER_VERSION: &str = "This thread is on an earlier version.";
 pub const UNRESOLVED: &str = "Unresolved";
@@ -160,6 +217,30 @@ pub fn review_failure(error: &crate::github::diff::ReaderError) -> (&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_and_comments_have_spoken_names() {
+        assert_eq!(
+            thread_name(
+                "Unresolved",
+                Some("Your turn"),
+                "src/a.rs, line 12",
+                "alice"
+            ),
+            "Review thread. Unresolved. Your turn. src/a.rs, line 12. alice"
+        );
+        assert_eq!(
+            thread_name("Resolved", None, "File", "Author unavailable"),
+            "Review thread. Resolved. File. Author unavailable"
+        );
+        assert_eq!(comment_name("bob", "2 h ago"), "Comment from bob, 2 h ago");
+        assert_eq!(
+            links_description(&["https://a.org", "https://b.org/x"]),
+            "Links open in the browser: https://a.org, https://b.org/x"
+        );
+        assert_eq!(image_not_loaded("  "), "Image not loaded");
+        assert_eq!(image_not_loaded("chart"), "Image not loaded: chart");
+    }
     use crate::github::diff::ReaderError;
     use crate::github::GhError;
 
@@ -222,6 +303,16 @@ mod tests {
             "This pull request couldn’t be found with this sign-in."
         );
         assert_eq!(failure(&http(403), "pull request"), NO_ACCESS);
+        // The sign-in failures offer Check sign-in; the rest Try again.
+        for status in [401, 403, 404] {
+            assert!(about_sign_in(&http(status)), "{status}");
+        }
+        assert!(about_sign_in(&ReaderError::Gh(GhError::NotAuthenticated)));
+        assert!(!about_sign_in(&http(502)));
+        assert!(!about_sign_in(&ReaderError::TooLarge));
+        assert!(!about_sign_in(&ReaderError::Gh(GhError::Timeout(
+            "x".into()
+        ))));
         assert_eq!(failure(&http(500), "pull request"), COULD_NOT_LOAD);
         assert_eq!(
             failure(&ReaderError::TooLarge, "pull request"),

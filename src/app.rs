@@ -2110,6 +2110,11 @@ impl RootView {
                         this.show_shortcuts(window, cx);
                     }
                 }
+                crate::reader::ReaderEvent::CheckSignIn => {
+                    if !window.has_active_dialog(cx) {
+                        this.show_config(window, cx);
+                    }
+                }
             },
         );
         self.reader = Some((reader, subscription));

@@ -1,0 +1,357 @@
+//! Drawing a comment's parsed Markdown (core `reader::comment`) as native,
+//! inert text (spec R32, R33). Links are the only actions, and they only
+//! ever open an `http(s)` URL in the browser on a click; images show their
+//! alt text; nothing here loads anything.
+
+use std::ops::Range;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    div, px, AnyElement, App, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, UnderlineStyle,
+};
+use gpui_component::{h_flex, v_flex, ActiveTheme};
+use prmarmot_core::reader::comment::{Block, Inline};
+use prmarmot_core::reader::copy;
+
+/// How one stretch of a paragraph is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub strong: bool,
+    pub emphasis: bool,
+    pub code: bool,
+    pub link: bool,
+    pub image: bool,
+}
+
+/// A paragraph as one string with non-overlapping styled stretches and the
+/// link targets of its clickable ranges.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Flat {
+    pub text: String,
+    pub spans: Vec<(Range<usize>, Marks)>,
+    pub links: Vec<(Range<usize>, String)>,
+}
+
+pub fn flatten(inlines: &[Inline], base: Marks) -> Flat {
+    let mut flat = Flat::default();
+    walk(inlines, base, &mut flat);
+    flat
+}
+
+fn push(flat: &mut Flat, text: &str, marks: Marks) {
+    let start = flat.text.len();
+    flat.text.push_str(text);
+    if marks != Marks::default() && !text.is_empty() {
+        flat.spans.push((start..flat.text.len(), marks));
+    }
+}
+
+fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => push(flat, text, marks),
+            Inline::Code(text) => push(
+                flat,
+                text,
+                Marks {
+                    code: true,
+                    ..marks
+                },
+            ),
+            Inline::Strong(inner) => walk(
+                inner,
+                Marks {
+                    strong: true,
+                    ..marks
+                },
+                flat,
+            ),
+            Inline::Emphasis(inner) => walk(
+                inner,
+                Marks {
+                    emphasis: true,
+                    ..marks
+                },
+                flat,
+            ),
+            Inline::Link { label, url } => {
+                let start = flat.text.len();
+                walk(
+                    label,
+                    Marks {
+                        link: true,
+                        ..marks
+                    },
+                    flat,
+                );
+                if flat.text.len() > start {
+                    flat.links.push((start..flat.text.len(), url.clone()));
+                }
+            }
+            Inline::Image { alt } => push(
+                flat,
+                &copy::image_not_loaded(alt),
+                Marks {
+                    image: true,
+                    ..marks
+                },
+            ),
+            Inline::Break => push(flat, "\n", Marks::default()),
+        }
+    }
+}
+
+/// A comment's blocks. `id` must be unique in the window (a comment ID).
+pub fn render_blocks(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
+    v_flex()
+        .gap_1p5()
+        .children(
+            blocks
+                .iter()
+                .enumerate()
+                .map(|(n, block)| render_block(&format!("{id}-{n}"), block, cx)),
+        )
+        .into_any_element()
+}
+
+fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    match block {
+        Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), cx),
+        Block::Heading(inlines) => paragraph(
+            id,
+            inlines,
+            Marks {
+                strong: true,
+                ..Marks::default()
+            },
+            cx,
+        ),
+        Block::Quote(blocks) => div()
+            .id(SharedString::from(format!("mdq-{id}")))
+            .role(gpui::Role::Blockquote)
+            .pl_2()
+            .border_l_2()
+            .border_color(theme.border)
+            .text_color(theme.muted_foreground)
+            .child(render_blocks(id, blocks, cx))
+            .into_any_element(),
+        Block::List { start, items } => v_flex()
+            .gap_0p5()
+            .children(items.iter().enumerate().map(|(n, item)| {
+                let marker = match start {
+                    Some(first) => format!("{}.", first.saturating_add(n as u64)),
+                    None => "\u{2022}".to_owned(),
+                };
+                h_flex()
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(14.))
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w_0().child(render_blocks(
+                        &format!("{id}-{n}"),
+                        item,
+                        cx,
+                    )))
+            }))
+            .into_any_element(),
+        Block::Code(text) => code_box(id, text, cx),
+        Block::Suggestion { text, complete } => {
+            // Read-only replacement text: never an Apply, never the
+            // clipboard on its own (R33).
+            let label = if text.is_empty() {
+                format!("{}: {}", copy::SUGGESTED_CHANGE, copy::REMOVE_THESE_LINES)
+            } else {
+                copy::SUGGESTED_CHANGE.to_owned()
+            };
+            v_flex()
+                .id(SharedString::from(format!("mds-{id}")))
+                .role(gpui::Role::Group)
+                .aria_label(label.clone())
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .when(!text.is_empty(), |c| c.child(code_box(id, text, cx)))
+                .when(!complete, |c| {
+                    c.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(copy::PART_OF_COMMENT),
+                    )
+                })
+                .into_any_element()
+        }
+        Block::Rule => div().h(px(1.)).w_full().bg(theme.border).into_any_element(),
+    }
+}
+
+/// Code and suggestions keep their whitespace, one row per line.
+fn code_box(id: &str, text: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .id(SharedString::from(format!("mdc-{id}")))
+        .role(gpui::Role::Code)
+        .px_2()
+        .py_1()
+        .rounded(theme.radius)
+        .bg(theme.muted)
+        .text_xs()
+        .font_family(theme.mono_font_family.clone())
+        .children(text.split('\n').map(|line| {
+            // Tabs as four spaces; an empty line keeps its height.
+            let line = line.replace('\t', "    ");
+            div().child(if line.is_empty() {
+                " ".to_owned()
+            } else {
+                line
+            })
+        }))
+        .into_any_element()
+}
+
+fn paragraph(id: &str, inlines: &[Inline], base: Marks, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let flat = flatten(inlines, base);
+    let link = theme.link;
+    let code_bg = theme.muted;
+    let quiet = theme.muted_foreground;
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = flat
+        .spans
+        .iter()
+        .map(|(range, marks)| {
+            (
+                range.clone(),
+                HighlightStyle {
+                    font_weight: marks.strong.then_some(FontWeight::BOLD),
+                    font_style: (marks.emphasis || marks.image).then_some(FontStyle::Italic),
+                    background_color: marks.code.then_some(code_bg),
+                    color: if marks.link {
+                        Some(link)
+                    } else if marks.image {
+                        Some(quiet)
+                    } else {
+                        None
+                    },
+                    underline: marks.link.then_some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(link),
+                        wavy: false,
+                    }),
+                    ..HighlightStyle::default()
+                },
+            )
+        })
+        .collect();
+    let styled = StyledText::new(flat.text).with_highlights(highlights);
+    let (ranges, urls): (Vec<_>, Vec<String>) = flat.links.into_iter().unzip();
+    let described = (!urls.is_empty()).then(|| {
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        copy::links_description(&urls)
+    });
+    let text = if ranges.is_empty() {
+        styled.into_any_element()
+    } else {
+        InteractiveText::new(SharedString::from(format!("md-{id}")), styled)
+            .on_click(ranges, move |index, _, cx| {
+                if let Some(url) = urls.get(index) {
+                    // A deliberate click on an http(s) link, nothing else.
+                    crate::open::open_web_url(cx, url);
+                }
+            })
+            .into_any_element()
+    };
+    div()
+        .id(SharedString::from(format!("mdp-{id}")))
+        .role(gpui::Role::Paragraph)
+        .when_some(described, |p, text| p.aria_description(text))
+        .text_sm()
+        .whitespace_normal()
+        .child(text)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prmarmot_core::reader::comment::parse;
+
+    fn first(body: &str) -> Vec<Inline> {
+        match parse(body, false).into_iter().next() {
+            Some(Block::Paragraph(inlines)) => inlines,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn spans_do_not_overlap_and_nested_marks_combine() {
+        let flat = flatten(&first("a **b _c_ d** `e`"), Marks::default());
+        assert_eq!(flat.text, "a b c d e");
+        let strong = Marks {
+            strong: true,
+            ..Marks::default()
+        };
+        assert_eq!(
+            flat.spans,
+            vec![
+                (2..4, strong),
+                (
+                    4..5,
+                    Marks {
+                        emphasis: true,
+                        ..strong
+                    }
+                ),
+                (5..7, strong),
+                (
+                    8..9,
+                    Marks {
+                        code: true,
+                        ..Marks::default()
+                    }
+                ),
+            ]
+        );
+        for pair in flat.spans.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+    }
+
+    #[test]
+    fn links_are_clickable_ranges_and_images_are_words() {
+        let flat = flatten(
+            &first("see [the docs](https://e.org/x) and ![chart](https://t.example/p.png)"),
+            Marks::default(),
+        );
+        assert_eq!(flat.text, "see the docs and Image not loaded: chart");
+        assert_eq!(flat.links, vec![(4..12, "https://e.org/x".to_owned())]);
+        // Nothing the image pointed at survives into what is drawn.
+        assert!(!format!("{flat:?}").contains("t.example"));
+    }
+
+    #[test]
+    fn a_heading_is_bold_throughout() {
+        let flat = flatten(
+            &[Inline::Text("Title".into())],
+            Marks {
+                strong: true,
+                ..Marks::default()
+            },
+        );
+        assert_eq!(flat.spans.len(), 1);
+        assert!(flat.spans[0].1.strong);
+    }
+}

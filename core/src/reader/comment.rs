@@ -1,0 +1,917 @@
+//! A review comment's Markdown as inert blocks (spec R32, R33).
+//!
+//! The subset GitHub review comments use most: paragraphs with their line
+//! breaks, emphasis, lists, quotes, headings, inline and fenced code,
+//! explicit HTTP(S) links and suggested changes. Everything else stays the
+//! literal text it was typed as, HTML included. Images become their alt
+//! text: nothing here, and nothing drawn from it, ever fetches a URL.
+//!
+//! Bounded: blocks and inline spans are capped, nesting is capped, and the
+//! search for a closing delimiter draws on one scan budget per comment, so
+//! a hostile body costs linear work and then reads as plain text.
+//!
+//! No front-end types: the desktop draws these, and the iPad can too.
+
+/// Blocks kept per comment; the rest of the body is one literal paragraph.
+pub const MAX_BLOCKS: usize = 400;
+/// Inline spans kept per block; the rest is literal text.
+pub const MAX_INLINES: usize = 2_000;
+/// Quote and list nesting kept; deeper markers stay literal.
+pub const MAX_DEPTH: usize = 6;
+/// Bytes the inline parser may scan looking for closing delimiters, per
+/// comment. Past it, the remaining text is literal.
+pub const MAX_INLINE_SCAN: usize = 1 << 20;
+/// Longest link kept as a link.
+pub const MAX_LINK_BYTES: usize = 2_048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inline {
+    Text(String),
+    Emphasis(Vec<Inline>),
+    Strong(Vec<Inline>),
+    Code(String),
+    /// Only ever an `http` or `https` URL with a host (see [`safe_link`]).
+    Link {
+        label: Vec<Inline>,
+        url: String,
+    },
+    /// Drawn as "Image not loaded: {alt}"; the URL is dropped here.
+    Image {
+        alt: String,
+    },
+    Break,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Paragraph(Vec<Inline>),
+    Heading(Vec<Inline>),
+    Quote(Vec<Block>),
+    List {
+        /// The first number of an ordered list.
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
+    Code(String),
+    /// A suggested change: the replacement text exactly, whitespace kept.
+    /// Empty means "remove these lines". `complete` is false when the body
+    /// was cut inside the block, which must not read as the whole change.
+    Suggestion {
+        text: String,
+        complete: bool,
+    },
+    Rule,
+}
+
+/// Parse a comment body. `truncated` says the body was cut at the byte
+/// ceiling, so an open fence at its end is incomplete rather than closed by
+/// the end of the comment.
+pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut budget = MAX_INLINE_SCAN;
+    let mut parser = Parser {
+        budget: &mut budget,
+        blocks: 0,
+        truncated,
+    };
+    parser.blocks(&lines, 0)
+}
+
+/// The text a reader sees, without markup: for a collapsed card's first
+/// line and for accessible names.
+pub fn plain_text(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        block_text(block, &mut out);
+    }
+    out
+}
+
+/// A URL that may become a link action: `http` or `https`, a host, no
+/// whitespace or control characters, not too long. Anything else (local
+/// files, custom schemes, `javascript:`, protocol-relative) is refused.
+pub fn safe_link(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    let url = url
+        .strip_prefix('<')
+        .and_then(|u| u.strip_suffix('>'))
+        .unwrap_or(url);
+    if url.is_empty() || url.len() > MAX_LINK_BYTES {
+        return None;
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') || host.starts_with('.') {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
+struct Parser<'b> {
+    budget: &'b mut usize,
+    blocks: usize,
+    truncated: bool,
+}
+
+/// A fence opener: its character, its length and its info word.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed[len..].trim();
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, len, info.split_whitespace().next().unwrap_or("")))
+}
+
+fn closes(line: &str, ch: char, len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let run = trimmed.chars().take_while(|&c| c == ch).count();
+    run >= len && trimmed[run * ch.len_utf8()..].trim().is_empty()
+}
+
+fn heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(rest.trim().trim_end_matches('#').trim_end())
+}
+
+fn rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(ch) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(ch, '-' | '*' | '_') {
+        return false;
+    }
+    let marks = trimmed.chars().filter(|&c| c == ch).count();
+    marks >= 3 && trimmed.chars().all(|c| c == ch || c == ' ')
+}
+
+fn quote(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+/// A list marker: the ordered start (if any), and the content's column.
+fn list_marker(line: &str) -> Option<(Option<u64>, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    let (start, marker_len) = if matches!(first, '-' | '*' | '+') {
+        (None, 1)
+    } else {
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let after = rest[digits..].chars().next()?;
+        if after != '.' && after != ')' {
+            return None;
+        }
+        (rest[..digits].parse().ok(), digits + 1)
+    };
+    let after = &rest[marker_len..];
+    if after.is_empty() {
+        return Some((start, indent + marker_len));
+    }
+    if !after.starts_with(' ') {
+        return None;
+    }
+    let spaces = after.len() - after.trim_start_matches(' ').len();
+    // Four or more spaces after the marker would be code; keep one.
+    let gap = if spaces > 4 { 1 } else { spaces };
+    Some((start, indent + marker_len + gap))
+}
+
+fn dedent(line: &str, columns: usize) -> &str {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    &line[spaces.min(columns)..]
+}
+
+impl Parser<'_> {
+    fn blocks(&mut self, lines: &[&str], depth: usize) -> Vec<Block> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if self.blocks >= MAX_BLOCKS {
+                // The rest reads as typed.
+                let rest = lines[i..].join("\n");
+                if !rest.trim().is_empty() {
+                    out.push(Block::Paragraph(vec![Inline::Text(rest)]));
+                }
+                break;
+            }
+            let line = lines[i];
+            if line.trim().is_empty() {
+                i += 1;
+                continue;
+            }
+            self.blocks += 1;
+            if let Some((ch, len, info)) = fence(line) {
+                let suggestion = info.eq_ignore_ascii_case("suggestion");
+                let mut body = Vec::new();
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < lines.len() {
+                    if closes(lines[j], ch, len) {
+                        closed = true;
+                        break;
+                    }
+                    body.push(lines[j]);
+                    j += 1;
+                }
+                let text = body.join("\n");
+                out.push(if suggestion {
+                    Block::Suggestion {
+                        text,
+                        complete: closed || !self.truncated,
+                    }
+                } else {
+                    Block::Code(text)
+                });
+                i = if closed { j + 1 } else { j };
+                continue;
+            }
+            if let Some(text) = heading(line) {
+                out.push(Block::Heading(self.inlines(text, 0)));
+                i += 1;
+                continue;
+            }
+            if rule(line) {
+                out.push(Block::Rule);
+                i += 1;
+                continue;
+            }
+            if depth < MAX_DEPTH && quote(line).is_some() {
+                let mut inner = Vec::new();
+                while i < lines.len() {
+                    match quote(lines[i]) {
+                        Some(rest) => inner.push(rest),
+                        None => break,
+                    }
+                    i += 1;
+                }
+                let blocks = self.blocks(&inner, depth + 1);
+                out.push(Block::Quote(blocks));
+                continue;
+            }
+            if depth < MAX_DEPTH {
+                if let Some((start, _)) = list_marker(line) {
+                    let ordered = start.is_some();
+                    let mut items: Vec<Vec<&str>> = Vec::new();
+                    while i < lines.len() {
+                        let current = lines[i];
+                        match list_marker(current) {
+                            Some((s, column)) if s.is_some() == ordered => {
+                                items.push(vec![dedent(&current[column.min(current.len())..], 0)]);
+                                i += 1;
+                            }
+                            _ => {
+                                let indent = current.len() - current.trim_start_matches(' ').len();
+                                if current.trim().is_empty() {
+                                    // A blank line continues the list only if
+                                    // an item or its body follows.
+                                    let next = lines.get(i + 1).copied().unwrap_or("");
+                                    let continues = list_marker(next)
+                                        .is_some_and(|(s, _)| s.is_some() == ordered)
+                                        || (!next.trim().is_empty()
+                                            && next.len() - next.trim_start_matches(' ').len()
+                                                >= 2);
+                                    if !continues || items.is_empty() {
+                                        break;
+                                    }
+                                    if let Some(item) = items.last_mut() {
+                                        item.push("");
+                                    }
+                                    i += 1;
+                                } else if indent >= 2 || !items.is_empty() && !starts_block(current)
+                                {
+                                    if let Some(item) = items.last_mut() {
+                                        item.push(dedent(current, 4));
+                                    }
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let items = items
+                        .into_iter()
+                        .map(|item| self.blocks(&item, depth + 1))
+                        .collect();
+                    out.push(Block::List { start, items });
+                    continue;
+                }
+            }
+            // A paragraph: lines up to a blank line or another block.
+            let mut text = vec![line.trim_start()];
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.trim().is_empty() || starts_block(next) {
+                    break;
+                }
+                text.push(next.trim_start());
+                i += 1;
+            }
+            out.push(Block::Paragraph(self.paragraph(&text)));
+        }
+        out
+    }
+
+    fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
+        let mut out = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0 {
+                // A comment's line breaks are kept, as GitHub shows them.
+                out.push(Inline::Break);
+            }
+            if out.len() >= MAX_INLINES {
+                // Past the cap the rest reads as typed, never cut off.
+                out.push(Inline::Text(lines[n..].join("\n")));
+                break;
+            }
+            let line = line.trim_end_matches(' ').trim_end_matches('\\');
+            out.extend(self.inlines(line, 0));
+        }
+        out
+    }
+
+    fn inlines(&mut self, text: &str, depth: usize) -> Vec<Inline> {
+        let mut out: Vec<Inline> = Vec::new();
+        let mut plain = String::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < text.len() {
+            if out.len() >= MAX_INLINES {
+                plain.push_str(&text[i..]);
+                break;
+            }
+            let c = bytes[i];
+            // Backslash escapes an ASCII punctuation mark.
+            if c == b'\\' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if next.is_ascii_punctuation() {
+                        plain.push(next as char);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            if c == b'`' {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(end) = self.find_run(text, i + run, b'`', run) {
+                    flush(&mut plain, &mut out);
+                    let inner = &text[i + run..end];
+                    let inner = if inner.len() >= 2
+                        && inner.starts_with(' ')
+                        && inner.ends_with(' ')
+                        && !inner.trim().is_empty()
+                    {
+                        &inner[1..inner.len() - 1]
+                    } else {
+                        inner
+                    };
+                    out.push(Inline::Code(inner.to_owned()));
+                    i = end + run;
+                    continue;
+                }
+                plain.push_str(&text[i..i + run]);
+                i += run;
+                continue;
+            }
+            if c == b'!' && bytes.get(i + 1) == Some(&b'[') {
+                if let Some((label, _url, end)) = self.link_parts(text, i + 1) {
+                    flush(&mut plain, &mut out);
+                    out.push(Inline::Image {
+                        alt: plain_inlines(&self.inlines(label, depth + 1)),
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            if c == b'[' && depth < MAX_DEPTH {
+                if let Some((label, url, end)) = self.link_parts(text, i) {
+                    flush(&mut plain, &mut out);
+                    let label = self.inlines(label, depth + 1);
+                    match safe_link(url) {
+                        Some(url) => out.push(Inline::Link { label, url }),
+                        // A refused link keeps its words, not its target.
+                        None => out.extend(label),
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            if c == b'<' {
+                // An autolink is short: look no further than a link can be.
+                let window = (i + 2 + MAX_LINK_BYTES).min(bytes.len());
+                let found = bytes[i + 1..window].iter().position(|&b| b == b'>');
+                if let Some(close) = found.filter(|&n| self.spend(n)) {
+                    let inner = &text[i + 1..i + 1 + close];
+                    if !inner.contains(' ') {
+                        if let Some(url) = safe_link(inner) {
+                            flush(&mut plain, &mut out);
+                            out.push(Inline::Link {
+                                label: vec![Inline::Text(url.clone())],
+                                url,
+                            });
+                            i += close + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (c == b'*' || c == b'_') && depth < MAX_DEPTH {
+                let run = bytes[i..].iter().take_while(|&&b| b == c).count();
+                let left_ok = i == 0 || c == b'*' || !bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = bytes.get(i + run).is_some_and(|b| !b.is_ascii_whitespace());
+                if left_ok && next_ok && run <= 3 {
+                    let want = if run >= 2 { 2 } else { 1 };
+                    if let Some(end) = self.find_closer(text, i + want, c, want) {
+                        flush(&mut plain, &mut out);
+                        let inner = self.inlines(&text[i + want..end], depth + 1);
+                        out.push(if want == 2 {
+                            Inline::Strong(inner)
+                        } else {
+                            Inline::Emphasis(inner)
+                        });
+                        i = end + want;
+                        continue;
+                    }
+                }
+                plain.push_str(&text[i..i + run]);
+                i += run;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            plain.push(ch);
+            i += ch.len_utf8();
+        }
+        flush(&mut plain, &mut out);
+        out
+    }
+
+    /// Take from the scan budget; false when it is spent.
+    fn spend(&mut self, bytes: usize) -> bool {
+        if *self.budget < bytes {
+            *self.budget = 0;
+            return false;
+        }
+        *self.budget -= bytes;
+        true
+    }
+
+    /// The start of a run of exactly `len` `byte`s after `from`.
+    fn find_run(&mut self, text: &str, from: usize, byte: u8, len: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut j = from;
+        while j < bytes.len() {
+            if !self.spend(1) {
+                return None;
+            }
+            if bytes[j] == byte {
+                let run = bytes[j..].iter().take_while(|&&b| b == byte).count();
+                if run == len {
+                    return Some(j);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    }
+
+    /// A closing `*`/`_` run of `len` that follows a non-space.
+    fn find_closer(&mut self, text: &str, from: usize, byte: u8, len: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut j = from;
+        while j < bytes.len() {
+            if !self.spend(1) {
+                return None;
+            }
+            if bytes[j] == b'`' {
+                // Code spans hide delimiters.
+                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                match self.find_run(text, j + run, b'`', run) {
+                    Some(end) => j = end + run,
+                    None => j += run,
+                }
+                continue;
+            }
+            if bytes[j] == byte {
+                let run = bytes[j..].iter().take_while(|&&b| b == byte).count();
+                let before_ok = j > from && !bytes[j - 1].is_ascii_whitespace();
+                let after_ok = byte == b'*'
+                    || bytes
+                        .get(j + run)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric());
+                if run >= len && before_ok && after_ok {
+                    return Some(j + run - len);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    }
+
+    /// `[label](url "title")` starting at `open`: label, url and the end.
+    fn link_parts<'t>(&mut self, text: &'t str, open: usize) -> Option<(&'t str, &'t str, usize)> {
+        let bytes = text.as_bytes();
+        let mut depth = 0usize;
+        let mut j = open;
+        let mut close = None;
+        while j < bytes.len() {
+            if !self.spend(1) {
+                return None;
+            }
+            match bytes[j] {
+                b'\\' => j += 1,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let close = close?;
+        if bytes.get(close + 1) != Some(&b'(') {
+            return None;
+        }
+        let rest = &text[close + 2..];
+        // A link target is short: look no further than a link can be.
+        let window = rest.len().min(MAX_LINK_BYTES + 256);
+        let end = rest.as_bytes()[..window].iter().position(|&b| b == b')')?;
+        if !self.spend(end) {
+            return None;
+        }
+        let target = rest[..end].trim();
+        let url = target.split_whitespace().next().unwrap_or("");
+        Some((&text[open + 1..close], url, close + 2 + end + 1))
+    }
+}
+
+/// A line that starts a block of its own, ending a paragraph.
+fn starts_block(line: &str) -> bool {
+    fence(line).is_some()
+        || heading(line).is_some()
+        || quote(line).is_some()
+        || rule(line)
+        || list_marker(line).is_some_and(|(_, column)| column < line.len())
+}
+
+fn flush(plain: &mut String, out: &mut Vec<Inline>) {
+    if !plain.is_empty() {
+        out.push(Inline::Text(std::mem::take(plain)));
+    }
+}
+
+fn plain_inlines(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    inline_text(inlines, &mut out);
+    out
+}
+
+fn inline_text(inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) | Inline::Code(text) => out.push_str(text),
+            Inline::Emphasis(inner) | Inline::Strong(inner) => inline_text(inner, out),
+            Inline::Link { label, .. } => inline_text(label, out),
+            Inline::Image { alt } => out.push_str(&crate::reader::copy::image_not_loaded(alt)),
+            Inline::Break => out.push('\n'),
+        }
+    }
+}
+
+fn block_text(block: &Block, out: &mut String) {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading(inlines) => inline_text(inlines, out),
+        Block::Quote(blocks) => out.push_str(&plain_text(blocks)),
+        Block::List { items, .. } => {
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&plain_text(item));
+            }
+        }
+        Block::Code(text) => out.push_str(text),
+        Block::Suggestion { text, .. } => {
+            out.push_str(crate::reader::copy::SUGGESTED_CHANGE);
+            if text.is_empty() {
+                out.push_str(": ");
+                out.push_str(crate::reader::copy::REMOVE_THESE_LINES);
+            }
+        }
+        Block::Rule => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Inline {
+        Inline::Text(s.into())
+    }
+
+    #[test]
+    fn paragraphs_keep_their_line_breaks_and_split_on_blank_lines() {
+        assert_eq!(
+            parse("one\ntwo\n\nthree", false),
+            vec![
+                Block::Paragraph(vec![text("one"), Inline::Break, text("two")]),
+                Block::Paragraph(vec![text("three")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn emphasis_strong_and_code_spans() {
+        assert_eq!(
+            parse("a **b** _c_ `d *e*` f", false),
+            vec![Block::Paragraph(vec![
+                text("a "),
+                Inline::Strong(vec![text("b")]),
+                text(" "),
+                Inline::Emphasis(vec![text("c")]),
+                text(" "),
+                Inline::Code("d *e*".into()),
+                text(" f"),
+            ])]
+        );
+        // Intraword underscores and unmatched stars stay literal.
+        assert_eq!(
+            parse("snake_case_name and 2 * 3", false),
+            vec![Block::Paragraph(vec![text("snake_case_name and 2 * 3")])]
+        );
+    }
+
+    #[test]
+    fn only_explicit_http_links_become_links() {
+        let blocks = parse(
+            "[docs](https://example.com/a?b#c) [x](javascript:alert(1)) [f](file:///etc/passwd) \
+             <https://e.org> [rel](/local) https://bare.example",
+            false,
+        );
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        let links: Vec<&str> = inlines
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Link { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, ["https://example.com/a?b#c", "https://e.org"]);
+        // Refused links keep their words; a bare URL is text.
+        let plain = plain_text(&blocks);
+        assert!(
+            plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
+        );
+        assert!(!plain.contains("javascript"));
+    }
+
+    #[test]
+    fn safe_link_refuses_every_other_scheme_and_shape() {
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:x",
+            "file:///etc/passwd",
+            "vscode://open",
+            "//evil.example",
+            "/relative",
+            "https://",
+            "https:///path",
+            "https://user@",
+            "https://exa mple.com",
+            "https://example.com/\u{0}",
+            "data:text/html,hi",
+        ] {
+            assert_eq!(safe_link(bad), None, "{bad}");
+        }
+        assert_eq!(
+            safe_link(" HTTPS://Example.com/x "),
+            Some("HTTPS://Example.com/x".into())
+        );
+        assert_eq!(
+            safe_link(&format!("https://e.com/{}", "a".repeat(MAX_LINK_BYTES))),
+            None
+        );
+    }
+
+    #[test]
+    fn images_are_alt_text_and_their_urls_are_dropped() {
+        let blocks = parse(
+            "see ![a chart](https://tracker.example/p.png) and ![](x.png)",
+            false,
+        );
+        assert_eq!(
+            blocks,
+            vec![Block::Paragraph(vec![
+                text("see "),
+                Inline::Image {
+                    alt: "a chart".into()
+                },
+                text(" and "),
+                Inline::Image { alt: String::new() },
+            ])]
+        );
+        assert!(!format!("{blocks:?}").contains("tracker"));
+        // HTML images stay literal, inert text.
+        assert_eq!(
+            parse("<img src=\"https://t.example/x.gif\">", false),
+            vec![Block::Paragraph(vec![text(
+                "<img src=\"https://t.example/x.gif\">"
+            )])]
+        );
+    }
+
+    #[test]
+    fn lists_quotes_headings_rules_and_code() {
+        let blocks = parse(
+            "## Title\n- one\n- two\n  more\n\n3. three\n4. four\n\n> quoted\n> *still*\n\n---\n```rust\nlet a = 1;\n```",
+            false,
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading(vec![text("Title")]),
+                Block::List {
+                    start: None,
+                    items: vec![
+                        vec![Block::Paragraph(vec![text("one")])],
+                        vec![Block::Paragraph(vec![
+                            text("two"),
+                            Inline::Break,
+                            text("more")
+                        ])],
+                    ],
+                },
+                Block::List {
+                    start: Some(3),
+                    items: vec![
+                        vec![Block::Paragraph(vec![text("three")])],
+                        vec![Block::Paragraph(vec![text("four")])],
+                    ],
+                },
+                Block::Quote(vec![Block::Paragraph(vec![
+                    text("quoted"),
+                    Inline::Break,
+                    Inline::Emphasis(vec![text("still")]),
+                ])]),
+                Block::Rule,
+                Block::Code("let a = 1;".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_keep_whitespace_and_say_when_they_remove_or_are_cut() {
+        assert_eq!(
+            parse("Try:\n```suggestion\n    let x = 1;\n\tlet y;\n```", false),
+            vec![
+                Block::Paragraph(vec![text("Try:")]),
+                Block::Suggestion {
+                    text: "    let x = 1;\n\tlet y;".into(),
+                    complete: true,
+                },
+            ]
+        );
+        // An empty suggestion removes the lines.
+        let empty = parse("```suggestion\n```", false);
+        assert_eq!(
+            empty,
+            vec![Block::Suggestion {
+                text: String::new(),
+                complete: true
+            }]
+        );
+        assert!(plain_text(&empty).contains("Remove these lines"));
+        // Cut at the byte ceiling inside the fence: not the whole change.
+        assert_eq!(
+            parse("```suggestion\nlet x =", true),
+            vec![Block::Suggestion {
+                text: "let x =".into(),
+                complete: false
+            }]
+        );
+        // An unclosed fence in a whole body runs to the end, as GitHub reads it.
+        assert_eq!(
+            parse("```suggestion\nlet x = 1;", false),
+            vec![Block::Suggestion {
+                text: "let x = 1;".into(),
+                complete: true
+            }]
+        );
+    }
+
+    #[test]
+    fn escapes_and_unsupported_markup_stay_literal() {
+        assert_eq!(
+            parse("\\*not\\* ~~struck~~ <b>bold</b> | a | table |", false),
+            vec![Block::Paragraph(vec![text(
+                "*not* ~~struck~~ <b>bold</b> | a | table |"
+            )])]
+        );
+    }
+
+    #[test]
+    fn hostile_bodies_cost_bounded_work_and_read_as_text() {
+        // Thousands of unmatched openers: linear, then literal.
+        let body = "*a ".repeat(200_000);
+        let blocks = parse(&body, false);
+        assert_eq!(plain_text(&blocks), body.trim_end());
+        // Unclosed links, autolinks and code spans, by the hundred thousand.
+        for hostile in [
+            "[x](".repeat(100_000),
+            "<a".repeat(150_000),
+            "`` `".repeat(100_000),
+            "![[".repeat(100_000),
+            "**_".repeat(100_000),
+        ] {
+            // Every scan for a closer draws on MAX_INLINE_SCAN, so this is
+            // linear; past the caps the rest survives as typed, to its end.
+            let blocks = parse(&hostile, false);
+            let plain = plain_text(&blocks);
+            let tail = &hostile.trim_end()[hostile.trim_end().len() - 64..];
+            assert!(plain.ends_with(tail), "{} lost its tail", &hostile[..4]);
+        }
+        // Deep quotes stop nesting at the cap and keep their text.
+        let deep = format!("{}deep", "> ".repeat(50));
+        let blocks = parse(&deep, false);
+        let mut depth = 0;
+        let mut level = &blocks;
+        while let Some(Block::Quote(inner)) = level.first() {
+            depth += 1;
+            level = inner;
+        }
+        assert_eq!(depth, MAX_DEPTH);
+        assert!(plain_text(&blocks).ends_with("deep"));
+        // Block count is capped; the rest is one literal paragraph.
+        let many = "x\n\n".repeat(MAX_BLOCKS + 50);
+        assert_eq!(parse(&many, false).len(), MAX_BLOCKS + 1);
+    }
+
+    #[test]
+    fn plain_text_drops_markup_for_first_lines() {
+        assert_eq!(
+            plain_text(&parse("**Nit**: use `foo` ([why](https://x.org))", false)),
+            "Nit: use foo (why)"
+        );
+    }
+}

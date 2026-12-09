@@ -12,6 +12,7 @@
 //! parse (spec §7).
 
 mod load;
+mod markdown;
 pub mod more;
 mod threads;
 
@@ -35,7 +36,7 @@ use gpui_component::diff::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::MAX_FIND_HITS;
@@ -67,6 +68,9 @@ pub enum ReaderEvent {
     Back,
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
+    /// Check sign-in after a denial: the window opens Settings, which shows
+    /// the account this sign-in reads with.
+    CheckSignIn,
 }
 
 /// Below this window width the file rail becomes a picker over the code
@@ -78,7 +82,8 @@ const RAIL_WIDTH: f32 = 280.;
 
 enum Body {
     Loading,
-    Failed(String),
+    /// The sentence, and whether it is about the sign-in.
+    Failed(String, bool),
     Empty(PullIdentity),
     Ready(Box<Ready>),
 }
@@ -273,14 +278,17 @@ impl ReaderView {
     ) {
         self._load = None;
         self.body = match opened {
-            Err(error) => Body::Failed(copy::failure(&error, self.noun)),
+            Err(error) => Body::Failed(
+                copy::failure(&error, self.noun),
+                copy::about_sign_in(&error),
+            ),
             // Empty only when GitHub also counts no files: a scan that finds
             // nothing in a non-empty comparison is not "no changes" (R23).
             Ok(opened) if opened.batch.entries.is_empty() && opened.pull.changed_files == 0 => {
                 Body::Empty(opened.pull)
             }
             Ok(opened) if opened.batch.entries.is_empty() => {
-                Body::Failed(copy::COULD_NOT_LOAD.into())
+                Body::Failed(copy::COULD_NOT_LOAD.into(), false)
             }
             Ok(opened) => Body::Ready(Box::new(self.ready(opened, window, cx))),
         };
@@ -1191,19 +1199,23 @@ impl ReaderView {
                     .ghost()
                     .label("More")
                     .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, _, _| {
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
                         for entry in more::MORE {
                             let Some(item) = *entry else {
                                 menu = menu.separator();
                                 continue;
                             };
                             let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(item.label()).on_click(
-                                move |_, window, cx| {
-                                    let _ =
-                                        view.update(cx, |this, cx| this.run_more(item, window, cx));
-                                },
-                            ));
+                            let enabled = bounds.is_some_and(|b| more::enabled(item, b));
+                            menu = menu.item(
+                                PopupMenuItem::new(item.label())
+                                    .disabled(!enabled)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view
+                                            .update(cx, |this, cx| this.run_more(item, window, cx));
+                                    }),
+                            );
                         }
                         menu
                     })
@@ -1374,9 +1386,11 @@ impl ReaderView {
         let threads_nav = self.nav == threads::Nav::Threads;
         let tab =
             |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
+                // Selected draws the state; toggled is its accessible value.
                 Button::new(id)
                     .xsmall()
                     .ghost()
+                    .selected(self.nav == nav)
                     .toggled(self.nav == nav)
                     .label(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1687,7 +1701,7 @@ impl Render for ReaderView {
         let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);
         let body = match &self.body {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
-            Body::Failed(text) => centered(text.clone().into(), &theme).into_any_element(),
+            Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
             Body::Empty(_) => centered(copy::NO_FILE_CHANGES.into(), &theme).into_any_element(),
             Body::Ready(ready) => self.render_diff(ready, cx),
         };
@@ -1778,6 +1792,47 @@ impl Render for ReaderView {
                     ),
             )
             .children(status)
+    }
+}
+
+impl ReaderView {
+    /// A failed open says why and offers the way on (spec §5 rows C, D):
+    /// Check sign-in for a denial or a not-found, Try again otherwise, and
+    /// Open in browser either way.
+    fn render_failed(&self, text: &str, sign_in: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let first = if sign_in {
+            Button::new("reader-failed-sign-in")
+                .small()
+                .label(copy::CHECK_SIGN_IN)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::CheckSignIn)))
+        } else {
+            Button::new("reader-failed-retry")
+                .small()
+                .label("Try again")
+                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+        };
+        let url = self.target.url.clone();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p(px(24.))
+            .text_color(theme.muted_foreground)
+            .child(text.to_owned())
+            .child(
+                h_flex().gap_2().child(first).child(
+                    Button::new("reader-failed-browser")
+                        .small()
+                        .ghost()
+                        .label("Open in browser")
+                        .on_click(move |_, _, cx| {
+                            crate::open::open_web_url(cx, &url);
+                        }),
+                ),
+            )
+            .into_any_element()
     }
 }
 

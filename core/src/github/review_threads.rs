@@ -310,6 +310,40 @@ mod tests {
         }}}})
     }
 
+    /// Image privacy, counted (R32): a page whose comments carry images in
+    /// every form GitHub accepts costs exactly the one threads request, and
+    /// what the reader keeps to draw names no image address at all.
+    #[test]
+    fn images_in_comments_cost_no_request_and_leave_no_address() {
+        let mut body = page();
+        let images = "![chart](https://img.tracker.example/p.png) \
+            <img src=\"https://img.tracker.example/q.gif\"> \
+            ![logo][ref]\n\n[ref]: https://img.tracker.example/r.svg \
+            [![badge](https://img.tracker.example/s.svg)](https://ci.example/run)";
+        body["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["root"]["nodes"]
+            [0]["body"] = json!(images);
+        let calls = RefCell::new(0usize);
+        let graphql = |_: &str, _: &[(&str, &str)]| {
+            *calls.borrow_mut() += 1;
+            Ok(Some(body.clone()))
+        };
+        let page = fetch_threads(&graphql, "o/r", 7, None).unwrap();
+        assert_eq!(*calls.borrow(), 1);
+        let root = page.threads[0].root.as_ref().unwrap();
+        let blocks = crate::reader::comment::parse(&root.body, root.body_truncated);
+        let drawn = format!("{blocks:?}");
+        // Inline and linked images keep only their words. The HTML tag and
+        // the reference definition are literal text, drawn, never followed.
+        assert!(!drawn.contains("p.png"), "{drawn}");
+        assert!(!drawn.contains("s.svg"), "{drawn}");
+        assert!(drawn.contains("Image { alt: \"chart\" }"));
+        assert!(drawn.contains("Image { alt: \"badge\" }"));
+        // The only link left is the explicit one around the badge.
+        let links: Vec<&str> = drawn.matches("url: ").collect();
+        assert_eq!(links.len(), 1, "{drawn}");
+        assert!(drawn.contains("url: \"https://ci.example/run\""));
+    }
+
     #[test]
     fn a_page_of_threads_is_read_without_guessing() {
         let page = parse_threads(&page()).unwrap();

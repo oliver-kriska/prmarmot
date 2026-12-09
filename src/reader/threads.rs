@@ -15,11 +15,13 @@ use gpui::{
     Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::diff::{DiffAnnotation, DiffLinePosition, DiffSide};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::github::review_threads::{self, ReplyPage, ThreadPage};
 use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use prmarmot_core::reader::comment::{self, Block};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::review::{
@@ -57,6 +59,25 @@ pub struct Review {
     pub include_resolved: bool,
     /// The thread last chosen in the list or by a step.
     pub current: Option<String>,
+    /// Each held comment's body, parsed once when it arrives (R32), keyed by
+    /// comment ID; bounded by the comments the index holds.
+    pub bodies: HashMap<String, Rc<ParsedBody>>,
+}
+
+/// A comment body as cards draw it: inert blocks, and the first line for a
+/// closed card.
+#[derive(Debug, Default)]
+pub struct ParsedBody {
+    pub blocks: Vec<Block>,
+    pub first: String,
+}
+
+impl ParsedBody {
+    pub fn of(comment: &prmarmot_core::reader::review::Comment) -> ParsedBody {
+        let blocks = comment::parse(&comment.body, comment.body_truncated);
+        let first = first_line(&comment::plain_text(&blocks));
+        ParsedBody { blocks, first }
+    }
 }
 
 impl Default for Review {
@@ -71,6 +92,7 @@ impl Default for Review {
             expanded: HashSet::new(),
             include_resolved: false,
             current: None,
+            bodies: HashMap::new(),
         }
     }
 }
@@ -90,6 +112,7 @@ impl Review {
                 }
                 let last = page.next.is_none();
                 self.index.add_page(page.threads, last);
+                self.parse_bodies();
                 self.next = page.next.filter(|_| self.index.may_load_more());
                 self.status = Status::Loaded;
                 self.more = None;
@@ -106,12 +129,33 @@ impl Review {
         match page {
             Ok(page) => {
                 self.index.add_replies(thread_id, page.replies, page.next);
+                self.parse_bodies();
                 self.replies.remove(thread_id);
             }
             Err(_) => {
                 self.replies.insert(thread_id.to_owned(), Paging::Failed);
             }
         }
+    }
+
+    /// Parse the bodies of comments that arrived since the last call. Only
+    /// what the index admitted is parsed, so this is bounded by it.
+    fn parse_bodies(&mut self) {
+        let Review { index, bodies, .. } = self;
+        for thread in index.threads() {
+            for comment in thread.root.iter().chain(thread.replies.iter()) {
+                if !bodies.contains_key(&comment.id) {
+                    bodies.insert(comment.id.clone(), Rc::new(ParsedBody::of(comment)));
+                }
+            }
+        }
+    }
+
+    fn body(&self, comment: &prmarmot_core::reader::review::Comment) -> Rc<ParsedBody> {
+        self.bodies
+            .get(&comment.id)
+            .cloned()
+            .unwrap_or_else(|| Rc::new(ParsedBody::of(comment)))
     }
 
     pub fn thread(&self, id: &str) -> Option<&Thread> {
@@ -334,12 +378,12 @@ pub struct Card {
     pub reason: Option<&'static str>,
     pub author: String,
     pub time: String,
-    pub body: String,
+    pub body: Rc<ParsedBody>,
     pub body_truncated: bool,
     pub expanded: bool,
     pub excerpt: Option<String>,
     /// Author, time, body and whether the body was cut, oldest first.
-    pub replies: Vec<(String, String, String, bool)>,
+    pub replies: Vec<(String, String, Rc<ParsedBody>, bool)>,
     pub hidden_replies: usize,
     pub replies_state: Option<Paging>,
     pub more_replies: bool,
@@ -352,7 +396,7 @@ impl Card {
     pub fn of(thread: &Thread, review: &Review, placement: Placement, turn: Option<Turn>) -> Card {
         let expanded = review.expanded.contains(&thread.id);
         let root = thread.root.as_ref();
-        let body = root.map(|c| c.body.as_str()).unwrap_or("");
+        let body = root.map(|c| review.body(c)).unwrap_or_default();
         let reason = match placement {
             Placement::Earlier => Some(copy::ON_EARLIER_VERSION),
             Placement::Unplaced(why) => Some(why.text()),
@@ -366,7 +410,7 @@ impl Card {
                     (
                         author_text(c),
                         time_text(c.created_at),
-                        c.body.clone(),
+                        review.body(c),
                         c.body_truncated,
                     )
                 })
@@ -389,11 +433,7 @@ impl Card {
                 .map(author_text)
                 .unwrap_or_else(|| copy::AUTHOR_UNAVAILABLE.into()),
             time: time_text(root.and_then(|c| c.created_at)),
-            body: if expanded {
-                body.to_owned()
-            } else {
-                first_line(body)
-            },
+            body,
             body_truncated: root.is_some_and(|c| c.body_truncated),
             expanded,
             excerpt: expanded
@@ -779,8 +819,10 @@ impl super::ReaderView {
             );
         }
         let coverage = self.review.coverage_text();
+        // A refusal offers Try again; a denial offers Check sign-in (T row).
         let retry = match &self.review.status {
-            Status::Failed { denied: false, .. } => Some("Try again"),
+            Status::Failed { denied: false, .. } => Some(("Try again", false)),
+            Status::Failed { denied: true, .. } => Some((copy::CHECK_SIGN_IN, true)),
             _ => None,
         };
         let more = self
@@ -799,14 +841,15 @@ impl super::ReaderView {
             .overflow_y_scroll()
             .pb_2()
             .child(
-                h_flex().px_2().py_1().child(
-                    Button::new("reader-include-resolved")
-                        .xsmall()
-                        .ghost()
-                        .toggled(include)
+                // A checkbox: its state shows as a mark, not colour, and is
+                // the control's accessible value.
+                h_flex().px_3().py_1().child(
+                    Checkbox::new("reader-include-resolved")
+                        .small()
+                        .checked(include)
                         .label("Include resolved")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.review.include_resolved = !this.review.include_resolved;
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.review.include_resolved = *checked;
                             cx.notify();
                         })),
                 ),
@@ -819,14 +862,18 @@ impl super::ReaderView {
                     .text_color(theme.muted_foreground)
                     .child(text)
             }))
-            .children(retry.map(|label| {
+            .children(retry.map(|(label, sign_in)| {
                 h_flex().px_3().child(
                     Button::new("reader-threads-retry")
                         .xsmall()
                         .label(label)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.restart_review(window, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if sign_in {
+                                cx.emit(super::ReaderEvent::CheckSignIn);
+                            } else {
+                                this.restart_review(window, cx);
+                            }
+                        })),
                 )
             }))
             .child(list)
@@ -921,10 +968,18 @@ pub(super) fn render_card(
     let replies_failed =
         (card.replies_state == Some(Paging::Failed)).then_some(copy::REPLIES_FAILED);
     let quiet = |text: String| div().text_xs().text_color(muted).child(text);
-    let prose = |text: String| div().text_sm().whitespace_normal().child(text);
     let folded = card.resolved && !card.expanded;
+    let name = copy::thread_name(
+        status,
+        card.turn.map(|t| t.text()),
+        &card.location,
+        &card.author,
+    );
     v_flex()
         .id(SharedString::from(format!("thread-card-{id}")))
+        .role(gpui::Role::Group)
+        .aria_label(name)
+        .aria_expanded(card.expanded)
         .my_1()
         .mx_2()
         .px_3()
@@ -963,25 +1018,47 @@ pub(super) fn render_card(
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .child(card.body.clone()),
+                            .child(card.body.first.clone()),
                     )
                 }),
         )
         .when(card.expanded && !folded, |c| {
-            c.child(prose(card.body.clone()))
+            c.child(
+                div()
+                    .id(SharedString::from(format!("thread-root-{id}")))
+                    .role(gpui::Role::Comment)
+                    .aria_label(copy::comment_name(&card.author, &card.time))
+                    .child(super::markdown::render_blocks(
+                        &format!("{id}-root"),
+                        &card.body.blocks,
+                        cx,
+                    )),
+            )
         })
         .when(card.expanded && card.body_truncated, |c| {
             c.child(quiet(copy::PART_OF_COMMENT.to_owned()))
         })
-        .children(card.replies.iter().map(|(author, time, body, cut)| {
-            v_flex()
-                .pl_3()
-                .border_l_2()
-                .border_color(theme.border)
-                .child(quiet(format!("{author} \u{b7} {time}")))
-                .child(prose(body.clone()))
-                .when(*cut, |c| c.child(quiet(copy::PART_OF_COMMENT.to_owned())))
-        }))
+        .children(
+            card.replies
+                .iter()
+                .enumerate()
+                .map(|(n, (author, time, body, cut))| {
+                    v_flex()
+                        .id(SharedString::from(format!("thread-reply-{id}-{n}")))
+                        .role(gpui::Role::Comment)
+                        .aria_label(copy::comment_name(author, time))
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(theme.border)
+                        .child(quiet(format!("{author} \u{b7} {time}")))
+                        .child(super::markdown::render_blocks(
+                            &format!("{id}-r{n}"),
+                            &body.blocks,
+                            cx,
+                        ))
+                        .when(*cut, |c| c.child(quiet(copy::PART_OF_COMMENT.to_owned())))
+                }),
+        )
         .children(replies_failed.map(|text| quiet(text.to_owned())))
         .children(
             (card.expanded)

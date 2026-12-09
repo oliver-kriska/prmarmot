@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod anchor;
+pub mod comment;
 pub mod comparison;
 pub mod copy;
 pub mod files;
