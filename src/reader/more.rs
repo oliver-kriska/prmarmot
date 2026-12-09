@@ -82,6 +82,7 @@ pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
         ("Previous change / Next change", "[ / ]"),
         ("Previous file / Next file", ", / ."),
         ("Previous thread / Next thread", "⇧P / ⇧N"),
+        ("Previous layer / Next layer", "P / N"),
         ("Find file by path", "/"),
         ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl F" }),
         ("Next match / Previous match", "Enter / ⇧Enter"),
@@ -263,14 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_names_the_platform_modifier_and_no_unbuilt_key() {
+    fn the_sheet_names_the_platform_modifier_and_the_layer_keys() {
         let mac = shortcut_lines(true);
         let other = shortcut_lines(false);
         assert!(mac.contains(&("Find in loaded changes", "⌘F")));
         assert!(other.contains(&("Find in loaded changes", "Ctrl F")));
         assert!(other.contains(&("Reload changes", "Ctrl R")));
         assert!(!other.iter().any(|(_, keys)| keys.contains('⌘')));
-        // Stack layers (`p` / `n`) are not built yet, so not taught.
-        assert!(!mac.iter().any(|(label, _)| label.contains("layer")));
+        // Stack layers and branch-tree steps (`p` / `n`) are built: taught
+        // (R56, matrix finding).
+        assert!(mac.contains(&("Previous layer / Next layer", "P / N")));
     }
 }

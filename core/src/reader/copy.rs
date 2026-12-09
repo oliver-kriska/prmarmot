@@ -35,9 +35,10 @@ pub fn match_count(count: usize) -> String {
     }
 }
 
-/// "First 1000 matches shown" — the search stopped at its cap.
+/// "First 1000 matches in loaded changes shown" — the search stopped at its
+/// cap; like every Find result it names its scope (R19).
 pub fn first_matches_shown(count: usize) -> String {
-    format!("First {count} matches shown")
+    format!("First {count} matches in loaded changes shown")
 }
 
 /// "This pull request changed. You’re reading 1a2b3c4."

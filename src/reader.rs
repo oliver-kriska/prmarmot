@@ -2659,7 +2659,7 @@ fn find_status_text(
     }
     let mut text = match current {
         Some(at) => copy::match_of(at + 1, count),
-        // "First 1000 matches shown" already gives the count.
+        // "First 1000 matches in loaded changes shown" already gives the count.
         None if truncated => return Some(copy::first_matches_shown(count)),
         None => copy::match_count(count),
     };
@@ -2694,11 +2694,11 @@ mod find_status_tests {
     fn a_capped_search_says_so_before_and_after_a_step() {
         assert_eq!(
             find_status_text(1000, true, None, None).as_deref(),
-            Some("First 1000 matches shown")
+            Some("First 1000 matches in loaded changes shown")
         );
         assert_eq!(
             find_status_text(1000, true, None, Some(0)).as_deref(),
-            Some("Match 1 of 1000 \u{b7} First 1000 matches shown")
+            Some("Match 1 of 1000 \u{b7} First 1000 matches in loaded changes shown")
         );
     }
 
