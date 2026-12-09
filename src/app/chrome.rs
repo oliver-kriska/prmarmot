@@ -969,6 +969,7 @@ impl RootView {
         let focus = self.return_focus(cx);
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         let noun = self.noun(cx);
+        let reading = self.reader.is_some();
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -1004,6 +1005,22 @@ impl RootView {
                 ("Close dialog or details", "Esc"),
                 ("Quit", if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl Q" }),
             ]);
+            // The reader's keys have their own section, first while reading
+            // (spec §4: the sheet takes focus ahead of the reader).
+            let reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
+            type Lines<'a> = Vec<(&'a str, &'a str)>;
+            let sections: Vec<(Option<&str>, Lines)> = if reading {
+                vec![(Some("Reader"), reader_lines), (Some("Board"), lines)]
+            } else {
+                vec![(None, lines), (Some("Reader"), reader_lines)]
+            };
+            for (heading, lines) in sections {
+            if let Some(heading) = heading {
+                rows = rows.child(
+                    div().pt_1().text_size(type_size::SMALL).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground).child(heading),
+                );
+            }
             for (label, keys) in lines {
                 // A key is drawn as the footer's keycap; search grammar is
                 // typed, not pressed, so it is drawn as text (Amp,
@@ -1020,6 +1037,7 @@ impl RootView {
                             keycap(keys, cx).flex_shrink_0()
                         }),
                 );
+            }
             }
             let focus = focus.clone();
             dialog.title("Keyboard shortcuts").w(px(460.)).close_button(false).child(rows)

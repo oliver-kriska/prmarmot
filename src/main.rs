@@ -113,6 +113,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         Mode::Authored,
         true,
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
+        false,
     );
 }
 
@@ -120,7 +121,13 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
-pub(crate) fn set_app_menus(cx: &mut App, mode: Mode, all_repos: bool, first_view: &'static str) {
+pub(crate) fn set_app_menus(
+    cx: &mut App,
+    mode: Mode,
+    all_repos: bool,
+    first_view: &'static str,
+    reading: bool,
+) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus(vec![
         Menu {
@@ -162,7 +169,10 @@ pub(crate) fn set_app_menus(cx: &mut App, mode: Mode, all_repos: bool, first_vie
                     .checked(mode == Mode::AllOpen)
                     .disabled(all_repos),
                 MenuItem::separator(),
-                MenuItem::action("Refresh", app::RefreshBoard),
+                MenuItem::action(
+                    app::RootView::refresh_menu_label(reading),
+                    app::RefreshBoard,
+                ),
             ],
             disabled: false,
         },

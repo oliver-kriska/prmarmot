@@ -12,6 +12,7 @@
 //! parse (spec §7).
 
 mod load;
+pub mod more;
 mod threads;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use gpui_component::diff::{
     Diff, DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
@@ -63,6 +65,8 @@ pub struct ReaderTarget {
 pub enum ReaderEvent {
     /// Leave for the board.
     Back,
+    /// More → Keyboard shortcuts: the window's sheet, reader rows first.
+    ShowShortcuts,
 }
 
 /// Below this window width the file rail becomes a picker over the code
@@ -1062,6 +1066,13 @@ impl ReaderView {
                 crate::perf::wheel(window, 240, 12., 0.7);
                 true
             }
+            // Measurement only: the shortcut sheet by key, since a posted
+            // click cannot open More.
+            #[cfg(feature = "perf")]
+            "`" => {
+                cx.emit(ReaderEvent::ShowShortcuts);
+                true
+            }
             // Measurement only: a key for the layout switch, since a posted
             // click is not a GPUI click.
             #[cfg(feature = "perf")]
@@ -1173,6 +1184,30 @@ impl ReaderView {
                         crate::open::open_web_url(cx, &this.target.url);
                     })),
             )
+            .child({
+                let view = cx.entity().downgrade();
+                Button::new("reader-more")
+                    .small()
+                    .ghost()
+                    .label("More")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for entry in more::MORE {
+                            let Some(item) = *entry else {
+                                menu = menu.separator();
+                                continue;
+                            };
+                            let view = view.clone();
+                            menu = menu.item(PopupMenuItem::new(item.label()).on_click(
+                                move |_, window, cx| {
+                                    let _ =
+                                        view.update(cx, |this, cx| this.run_more(item, window, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            })
     }
 
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {

@@ -300,7 +300,7 @@ pub struct RootView {
     /// The view the search box's placeholder was last written for.
     placeholder_mode: Mode,
     /// The (view, all repositories) the menu bar was last built for.
-    menus_for: Option<(Mode, bool)>,
+    menus_for: Option<(Mode, bool, bool)>,
     /// The words typed in the search box.
     filter_text: String,
     /// The search box's chips, ANDed with the typed words.
@@ -2105,9 +2105,15 @@ impl RootView {
             window,
             |this, _reader, event: &crate::reader::ReaderEvent, window, cx| match event {
                 crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
+                crate::reader::ReaderEvent::ShowShortcuts => {
+                    if !window.has_active_dialog(cx) {
+                        this.show_shortcuts(window, cx);
+                    }
+                }
             },
         );
         self.reader = Some((reader, subscription));
+        self.sync_menus(cx);
         // The board is hidden from now on, not from the next tick: its
         // selected row must not silence an alert meanwhile (R52).
         self.state
@@ -2126,6 +2132,27 @@ impl RootView {
 
     /// Back to the board: the reader and everything it holds are dropped
     /// here, and focus returns to the table.
+    /// View → Refresh while reading reloads the changes, so it says so.
+    pub(crate) fn refresh_menu_label(reading: bool) -> &'static str {
+        if reading {
+            "Reload changes"
+        } else {
+            "Refresh"
+        }
+    }
+
+    /// The menu bar follows the open view, the scope and whether the reader
+    /// is open (View → Refresh reads "Reload changes" there, spec §4).
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let menus = (state.mode, state.scope.is_all(), self.reader.is_some());
+        if self.menus_for != Some(menus) {
+            self.menus_for = Some(menus);
+            let first_view = self.first_view_title(menus.1, cx);
+            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2);
+        }
+    }
+
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
@@ -2160,6 +2187,7 @@ impl RootView {
                 self.show_feedback(format!("This {noun} is no longer on this board."), cx);
             }
         }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -2629,12 +2657,7 @@ impl RootView {
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.
             let mode = state.read(cx).mode;
-            let menus = (mode, state.read(cx).scope.is_all());
-            if this.menus_for != Some(menus) {
-                this.menus_for = Some(menus);
-                let first_view = this.first_view_title(menus.1, cx);
-                crate::set_app_menus(cx, menus.0, menus.1, first_view);
-            }
+            this.sync_menus(cx);
             if this.placeholder_mode != mode {
                 this.placeholder_mode = mode;
                 let noun = this.noun(cx);
@@ -2797,6 +2820,11 @@ impl RootView {
             .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.show_about(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_shortcuts(window, cx);
                 }
             }))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
@@ -3069,6 +3097,12 @@ mod tests {
         assert_eq!(target.number, 7);
         assert_eq!(target.title, "Fix the cache");
         assert_eq!(target.url, "https://github.com/acme/widgets/pull/7");
+    }
+
+    #[test]
+    fn view_refresh_names_what_it_does_while_reading() {
+        assert_eq!(super::RootView::refresh_menu_label(false), "Refresh");
+        assert_eq!(super::RootView::refresh_menu_label(true), "Reload changes");
     }
 
     #[test]
