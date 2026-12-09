@@ -171,8 +171,8 @@ fn apply_settings(doc: &mut toml_edit::DocumentMut, update: &SettingsUpdate) -> 
             doc["reader_comments"] = toml_edit::value(comments.key());
         }
     }
-    if let Some(colors) = update.reader_colors {
-        if colors == crate::config::ReaderColors::default() {
+    if let Some(colors) = &update.reader_colors {
+        if *colors == crate::config::ReaderColors::default() {
             doc.remove("reader_colors");
         } else {
             doc["reader_colors"] = toml_edit::value(colors.key());

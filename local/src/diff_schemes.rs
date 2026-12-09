@@ -6,6 +6,8 @@
 //! The built-in fills are Primer's diff colours (github.com/primer/primitives,
 //! MIT, Copyright (c) 2018 GitHub Inc.); the inks are PR Marmot's own.
 
+use std::path::{Path, PathBuf};
+
 use crate::themes::{blend, contrast_ratio, MIN_TEXT_CONTRAST};
 
 /// The roles a scheme colours.
@@ -211,9 +213,680 @@ pub fn drawn(fills: Fills, background: u32, success: u32, danger: u32) -> Drawn 
     }
 }
 
+// ---------------------------------------------------------------------
+// User schemes: standalone files in `themes/diffs/*.json` (hub 1223 #3).
+// ---------------------------------------------------------------------
+
+/// Scheme files read from the folder at most; the rest are named.
+pub const MAX_SCHEME_FILES: usize = 32;
+/// A scheme file larger than this is ignored (a full one is ~3 KiB).
+pub const MAX_SCHEME_BYTES: u64 = 64 * 1024;
+/// Palette entries one variant keeps; the rest are named.
+pub const MAX_PALETTE_ENTRIES: usize = 64;
+/// A scheme's name, a palette name or a `user:` file name, in characters.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// The folder user schemes live in: `themes/diffs` beside `config.toml`.
+pub fn schemes_dir() -> PathBuf {
+    crate::themes::themes_dir().join("diffs")
+}
+
+/// A syntax style a file sets for one kit role, as the kit reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Style {
+    /// `0xRRGGBB`.
+    pub color: Option<u32>,
+    pub font_style: Option<String>,
+    pub font_weight: Option<u16>,
+}
+
+/// What one variant of a file sets; everything it leaves out is its
+/// parent's. Fills are `0xRRGGBBAA`, the word ink `0xRRGGBB`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub added: Option<u32>,
+    pub added_word: Option<u32>,
+    pub removed: Option<u32>,
+    pub removed_word: Option<u32>,
+    pub word_ink: Option<u32>,
+    /// Kit role name and style, in file order.
+    pub syntax: Vec<(String, Style)>,
+}
+
+/// One scheme file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserScheme {
+    /// The file name without `.json`: what `reader_colors = "user:…"` names.
+    pub stem: String,
+    pub name: String,
+    pub parent: &'static BuiltIn,
+    pub light: Option<Overrides>,
+    pub dark: Option<Overrides>,
+}
+
+/// What the reader draws with in one appearance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub inks: [(Role, u32); 8],
+    pub fills: Fills,
+    /// The ink inside a changed word, when the scheme sets one; else the
+    /// text ink.
+    pub word_ink: Option<u32>,
+    /// Per-role styles laid over the eight inks.
+    pub syntax: Vec<(String, Style)>,
+}
+
+/// A built-in scheme for one appearance.
+pub fn resolve_built_in(scheme: &BuiltIn, dark: bool) -> Resolved {
+    Resolved {
+        inks: scheme.inks(dark),
+        fills: scheme.fills(dark),
+        word_ink: None,
+        syntax: Vec::new(),
+    }
+}
+
+impl UserScheme {
+    /// The parent for this appearance, then only what the file supplies.
+    pub fn resolve(&self, dark: bool) -> Resolved {
+        let mut resolved = resolve_built_in(self.parent, dark);
+        let Some(own) = (if dark { &self.dark } else { &self.light }) else {
+            return resolved;
+        };
+        let fills = &mut resolved.fills;
+        for (value, slot) in [
+            (own.added, &mut fills.added),
+            (own.added_word, &mut fills.added_word),
+            (own.removed, &mut fills.removed),
+            (own.removed_word, &mut fills.removed_word),
+        ] {
+            if let Some(value) = value {
+                *slot = value;
+            }
+        }
+        resolved.word_ink = own.word_ink;
+        resolved.syntax = own.syntax.clone();
+        resolved
+    }
+
+    /// How Settings lists it: `Sea glass · light only` when one-sided.
+    pub fn label(&self) -> String {
+        match (&self.light, &self.dark) {
+            (Some(_), None) => format!("{} · light only", self.name),
+            (None, Some(_)) => format!("{} · dark only", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// Said in Settings when the appearance on screen has no variant.
+    pub fn missing_variant(&self, dark: bool) -> Option<String> {
+        let own = if dark { &self.dark } else { &self.light };
+        own.is_none().then(|| {
+            let mode = if dark { "dark" } else { "light" };
+            format!("No {mode} variant. Using {} {mode}.", self.parent.name)
+        })
+    }
+}
+
+/// Every scheme in the folder, and one line per problem (said where theme
+/// file problems are).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SchemeListing {
+    pub schemes: Vec<UserScheme>,
+    pub problems: Vec<String>,
+}
+
+impl SchemeListing {
+    /// The scheme a `user:<stem>` value names.
+    pub fn find(&self, stem: &str) -> Option<&UserScheme> {
+        self.schemes.iter().find(|scheme| scheme.stem == stem)
+    }
+}
+
+/// The schemes in [`schemes_dir`]; a missing folder is an empty listing.
+pub fn list_schemes() -> SchemeListing {
+    list_schemes_in(&schemes_dir())
+}
+
+/// The schemes in `dir`: every `.json` file in name order, at most
+/// [`MAX_SCHEME_FILES`].
+pub fn list_schemes_in(dir: &Path) -> SchemeListing {
+    let mut listing = SchemeListing::default();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return listing;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    files.sort();
+    if files.len() > MAX_SCHEME_FILES {
+        listing.problems.push(format!(
+            "ignoring {} diff colour files past the first {MAX_SCHEME_FILES} in {}",
+            files.len() - MAX_SCHEME_FILES,
+            dir.display()
+        ));
+        files.truncate(MAX_SCHEME_FILES);
+    }
+    for path in files {
+        let file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match read_scheme(&path).and_then(|text| parse_scheme(&stem, &file, &text)) {
+            Ok((scheme, problems)) => {
+                listing.problems.extend(problems);
+                if listing
+                    .schemes
+                    .iter()
+                    .any(|known| known.name.eq_ignore_ascii_case(&scheme.name))
+                {
+                    listing.problems.push(format!(
+                        "ignoring diff colours {file}: {:?} is already loaded",
+                        scheme.name
+                    ));
+                } else {
+                    listing.schemes.push(scheme);
+                }
+            }
+            Err(problem) => listing
+                .problems
+                .push(format!("ignoring diff colours {file}: {problem}")),
+        }
+    }
+    listing
+}
+
+fn read_scheme(path: &Path) -> Result<String, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_SCHEME_BYTES {
+        return Err(format!("{size} bytes is larger than {MAX_SCHEME_BYTES}"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned())
+}
+
+/// One file's text: the scheme and its problems, or why it is refused.
+/// A problem names the file, the key and why; that value is the parent's.
+pub fn parse_scheme(
+    stem: &str,
+    file: &str,
+    text: &str,
+) -> Result<(UserScheme, Vec<String>), String> {
+    use serde_json::Value;
+    // serde_json stops at 128 levels of nesting: an error, never a panic.
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let object = value.as_object().ok_or("not a JSON object")?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("no \"name\"")?;
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!("a name longer than {MAX_NAME_CHARS} characters"));
+    }
+    let mut problems = Vec::new();
+    let parent = match object.get("inherits") {
+        None => &REVIEW,
+        Some(value) => match value.as_str().and_then(built_in) {
+            Some(parent) => parent,
+            None => {
+                problems.push(format!(
+                    "{file}: inherits {}: use review or blue-orange; using review",
+                    one_line(value)
+                ));
+                &REVIEW
+            }
+        },
+    };
+    let mut variant = |mode: &str| {
+        object
+            .get(mode)
+            .map(|value| overrides(file, mode, value, &mut problems))
+    };
+    let (light, dark) = (variant("light"), variant("dark"));
+    if light.is_none() && dark.is_none() {
+        return Err("neither \"light\" nor \"dark\"".into());
+    }
+    let scheme = UserScheme {
+        stem: stem.to_owned(),
+        name: name.to_owned(),
+        parent,
+        light,
+        dark,
+    };
+    Ok((scheme, problems))
+}
+
+const WORD_INK_KEY: &str = "diff.word.foreground";
+
+/// One variant's palette and highlight.
+fn overrides(
+    file: &str,
+    mode: &str,
+    value: &serde_json::Value,
+    problems: &mut Vec<String>,
+) -> Overrides {
+    use serde_json::Value;
+    let mut out = Overrides::default();
+    let Some(variant) = value.as_object() else {
+        problems.push(format!("{file}: {mode}: not a JSON object"));
+        return out;
+    };
+    let mut say = |key: &str, why: String| problems.push(format!("{file}: {mode} {key}: {why}"));
+    // The palette: literal colours only, local to this variant.
+    let mut palette: Vec<(&str, u32)> = Vec::new();
+    if let Some(entries) = variant.get("palette").and_then(Value::as_object) {
+        for (count, (name, value)) in entries.iter().enumerate() {
+            if count == MAX_PALETTE_ENTRIES {
+                say(
+                    "palette",
+                    format!(
+                        "ignoring {} entries past the first {MAX_PALETTE_ENTRIES}",
+                        entries.len() - count
+                    ),
+                );
+                break;
+            }
+            let key = format!("palette {name}");
+            match value.as_str() {
+                Some(text) if text.trim_start().starts_with('$') => {
+                    say(&key, "a palette entry is a colour, not a reference".into())
+                }
+                Some(text) => match parse_rgba(text) {
+                    Some(colour) if name.chars().count() <= MAX_NAME_CHARS => {
+                        palette.push((name.as_str(), colour))
+                    }
+                    Some(_) => say(
+                        &key,
+                        format!("a name longer than {MAX_NAME_CHARS} characters"),
+                    ),
+                    None => say(
+                        &key,
+                        format!("{} is not #RRGGBB or #RRGGBBAA", one_line(value)),
+                    ),
+                },
+                None => say(
+                    &key,
+                    format!("{} is not #RRGGBB or #RRGGBBAA", one_line(value)),
+                ),
+            }
+        }
+    }
+    // A value: a literal colour, or one hop into the palette.
+    let colour = |value: &Value| -> Result<u32, String> {
+        let text = value
+            .as_str()
+            .ok_or_else(|| format!("{} is not #RRGGBB or #RRGGBBAA", one_line(value)))?;
+        match text.trim().strip_prefix('$') {
+            Some(name) => palette
+                .iter()
+                .find(|(each, _)| *each == name)
+                .map(|(_, colour)| *colour)
+                .ok_or_else(|| format!("${name} is not in the {mode} palette")),
+            None => parse_rgba(text)
+                .ok_or_else(|| format!("{} is not #RRGGBB or #RRGGBBAA", one_line(value))),
+        }
+    };
+    let Some(highlight) = variant.get("highlight") else {
+        return out;
+    };
+    let Some(highlight) = highlight.as_object() else {
+        say("highlight", "not a JSON object".into());
+        return out;
+    };
+    for (key, value) in highlight {
+        let slot = match key.as_str() {
+            "diff.added.background" => Some(&mut out.added),
+            "diff.added.word.background" => Some(&mut out.added_word),
+            "diff.removed.background" => Some(&mut out.removed),
+            "diff.removed.word.background" => Some(&mut out.removed_word),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            match colour(value) {
+                Ok(colour) => *slot = Some(colour),
+                Err(why) => say(key, why),
+            }
+        } else if key == WORD_INK_KEY {
+            match colour(value) {
+                // An ink is drawn opaque: any alpha is dropped.
+                Ok(colour) => out.word_ink = Some(colour >> 8),
+                Err(why) => say(key, why),
+            }
+        } else if key == "syntax" {
+            let Some(roles) = value.as_object() else {
+                say("syntax", "not a JSON object".into());
+                continue;
+            };
+            for (role, style) in roles {
+                let key = format!("syntax {role}");
+                if !KIT_ROLES.iter().any(|(name, _)| name == role) {
+                    say(&key, "not a syntax role".into());
+                    continue;
+                }
+                let Some(style) = style.as_object() else {
+                    say(&key, "not a JSON object".into());
+                    continue;
+                };
+                let mut parsed = Style::default();
+                if let Some(value) = style.get("color") {
+                    match colour(value) {
+                        Ok(colour) => parsed.color = Some(colour >> 8),
+                        Err(why) => say(&format!("syntax {role}.color"), why),
+                    }
+                }
+                if let Some(value) = style.get("font_style") {
+                    match value.as_str() {
+                        Some(word @ ("normal" | "italic" | "oblique")) => {
+                            parsed.font_style = Some(word.to_owned())
+                        }
+                        _ => say(
+                            &format!("syntax {role}.font_style"),
+                            format!("{}: use normal, italic or oblique", one_line(value)),
+                        ),
+                    }
+                }
+                if let Some(value) = style.get("font_weight") {
+                    match value.as_u64().filter(|w| (100..=900).contains(w)) {
+                        Some(weight) => parsed.font_weight = Some(weight as u16),
+                        None => say(
+                            &format!("syntax {role}.font_weight"),
+                            format!("{}: use a weight from 100 to 900", one_line(value)),
+                        ),
+                    }
+                }
+                if parsed != Style::default() {
+                    out.syntax.push((role.clone(), parsed));
+                }
+            }
+        } else {
+            // Hunk band, line numbers, signs and anything else: deferred
+            // or unknown; named, never fatal (hub 1223 #4).
+            say(key, "not supported in this version".into());
+        }
+    }
+    out
+}
+
+/// `#RRGGBB` (opaque) or `#RRGGBBAA` as `0xRRGGBBAA`.
+pub fn parse_rgba(text: &str) -> Option<u32> {
+    let digits = text.trim().strip_prefix('#')?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match digits.len() {
+        6 => u32::from_str_radix(digits, 16)
+            .ok()
+            .map(|rgb| (rgb << 8) | 0xFF),
+        8 => u32::from_str_radix(digits, 16).ok(),
+        _ => None,
+    }
+}
+
+/// A JSON value as a short quoted line for a problem.
+fn one_line(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(40) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEA: &str = r##"{
+      "name": "Sea glass", "inherits": "review",
+      "light": {
+        "palette": {"foam": "#E2F5EF", "sea": "#A8E2CF", "sand": "#FFF1E5", "clay": "#FFD8B5", "ink": "#263A40"},
+        "highlight": {
+          "diff.added.background": "$foam", "diff.added.word.background": "$sea",
+          "diff.removed.background": "$sand", "diff.removed.word.background": "$clay",
+          "diff.word.foreground": "$ink",
+          "syntax": {"comment": {"color": "$ink"}, "comment_doc": {"color": "$ink", "font_style": "italic"}}
+        }
+      }
+    }"##;
+
+    fn parsed(text: &str) -> (UserScheme, Vec<String>) {
+        parse_scheme("sea-glass", "sea-glass.json", text).expect("read")
+    }
+
+    #[test]
+    fn built_ins_resolve_per_appearance() {
+        let light = resolve_built_in(&BLUE_ORANGE, false);
+        let dark = resolve_built_in(&BLUE_ORANGE, true);
+        assert_eq!(light.fills, BLUE_ORANGE.light);
+        assert_eq!(dark.fills, BLUE_ORANGE.dark);
+        assert_eq!(dark.inks, BLUE_ORANGE.inks(true));
+        assert_eq!(light.word_ink, None);
+        assert!(light.syntax.is_empty());
+    }
+
+    /// Hub 1223 #3: the parent for the active appearance, then only the
+    /// fields the file supplies; no cascade from one fill to another.
+    #[test]
+    fn a_file_overlays_only_what_it_supplies() {
+        let (scheme, problems) = parsed(SEA);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(scheme.name, "Sea glass");
+        let light = scheme.resolve(false);
+        assert_eq!(light.fills.added, 0xE2F5EFFF);
+        assert_eq!(light.fills.removed_word, 0xFFD8B5FF);
+        assert_eq!(light.word_ink, Some(0x263A40));
+        assert_eq!(
+            light.inks,
+            REVIEW.inks(false),
+            "inks it leaves out are Review's"
+        );
+        assert_eq!(
+            light.syntax,
+            [
+                (
+                    "comment".to_owned(),
+                    Style {
+                        color: Some(0x263A40),
+                        ..Style::default()
+                    }
+                ),
+                (
+                    "comment_doc".to_owned(),
+                    Style {
+                        color: Some(0x263A40),
+                        font_style: Some("italic".into()),
+                        font_weight: None
+                    }
+                ),
+            ]
+        );
+        // One fill set: the others stay the parent's, nothing derived.
+        let (one, _) = parsed(
+            r##"{"name": "One", "inherits": "blue-orange",
+            "dark": {"highlight": {"diff.added.background": "#11223344"}}}"##,
+        );
+        let dark = one.resolve(true);
+        assert_eq!(dark.fills.added, 0x11223344);
+        assert_eq!(dark.fills.added_word, BLUE_ORANGE.dark.added_word);
+        assert_eq!(dark.fills.removed, BLUE_ORANGE.dark.removed);
+    }
+
+    /// A one-sided file: listed as such; the other appearance is the
+    /// inherited built-in for that appearance, never an inversion.
+    #[test]
+    fn a_one_sided_file_says_so_and_uses_its_parent_for_the_other() {
+        let (scheme, _) = parsed(SEA);
+        assert_eq!(scheme.label(), "Sea glass · light only");
+        assert_eq!(scheme.missing_variant(false), None);
+        assert_eq!(
+            scheme.missing_variant(true).as_deref(),
+            Some("No dark variant. Using Review dark.")
+        );
+        assert_eq!(scheme.resolve(true), resolve_built_in(&REVIEW, true));
+        let (both, _) = parsed(r##"{"name": "Both", "light": {}, "dark": {}}"##);
+        assert_eq!(both.label(), "Both");
+        assert_eq!(both.missing_variant(true), None);
+    }
+
+    /// `$name` is one hop into the variant's own palette. A palette entry
+    /// naming another, an unknown name or a bad colour is named with its
+    /// key and falls back to the parent's value; the file is still used.
+    #[test]
+    fn references_are_one_hop_and_failures_fall_back() {
+        let (scheme, problems) = parse_scheme("odd", "odd.json", r##"{"name": "Odd", "light": {
+            "palette": {"a": "#102030", "b": "$a", "c": "red"},
+            "highlight": {
+              "diff.added.background": "$b",
+              "diff.removed.background": "$nope",
+              "diff.added.word.background": "#12345",
+              "diff.removed.word.background": "$a",
+              "diff.hunk.background": "#FFFFFF",
+              "editor.background": "#FFFFFF",
+              "syntax": {"keyword": {"color": "$a"}, "nonsense": {"color": "#000000"}, "string": {"color": 3}}
+            }}}"##).expect("read");
+        let light = scheme.resolve(false);
+        assert_eq!(light.fills.removed_word, 0x102030FF, "one hop works");
+        assert_eq!(light.fills.added, REVIEW.light.added);
+        assert_eq!(light.fills.removed, REVIEW.light.removed);
+        assert_eq!(light.fills.added_word, REVIEW.light.added_word);
+        assert_eq!(
+            light.syntax,
+            [(
+                "keyword".to_owned(),
+                Style {
+                    color: Some(0x102030),
+                    ..Style::default()
+                }
+            )]
+        );
+        let said = problems.join("\n");
+        for part in [
+            "odd.json: light palette b: a palette entry is a colour, not a reference",
+            "odd.json: light palette c: \"red\" is not #RRGGBB or #RRGGBBAA",
+            "odd.json: light diff.added.background: $b is not in the light palette",
+            "odd.json: light diff.removed.background: $nope is not in the light palette",
+            "odd.json: light diff.added.word.background: \"#12345\" is not #RRGGBB or #RRGGBBAA",
+            "odd.json: light diff.hunk.background: not supported in this version",
+            "odd.json: light editor.background: not supported in this version",
+            "odd.json: light syntax nonsense: not a syntax role",
+            "odd.json: light syntax string.color: 3 is not #RRGGBB or #RRGGBBAA",
+        ] {
+            assert!(said.contains(part), "missing {part:?} in\n{said}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_name_or_variant_is_refused_and_inherits_names_built_ins() {
+        let refuse = |text: &str| parse_scheme("x", "x.json", text).unwrap_err();
+        assert_eq!(refuse("[]"), "not a JSON object");
+        assert_eq!(refuse(r#"{"light": {}}"#), "no \"name\"");
+        assert_eq!(refuse(r#"{"name": "  ", "light": {}}"#), "no \"name\"");
+        assert_eq!(refuse(r#"{"name": "N"}"#), "neither \"light\" nor \"dark\"");
+        assert!(refuse("{").starts_with("not JSON"));
+        let long = format!(
+            r#"{{"name": "{}", "light": {{}}}}"#,
+            "n".repeat(MAX_NAME_CHARS + 1)
+        );
+        assert_eq!(
+            refuse(&long),
+            format!("a name longer than {MAX_NAME_CHARS} characters")
+        );
+        let (scheme, problems) = parse_scheme(
+            "x",
+            "x.json",
+            r#"{"name": "N", "inherits": "user:other", "light": {}}"#,
+        )
+        .unwrap();
+        assert_eq!(scheme.parent, &REVIEW);
+        assert_eq!(
+            problems,
+            ["x.json: inherits \"user:other\": use review or blue-orange; using review"]
+        );
+    }
+
+    #[test]
+    fn a_palette_past_its_bound_keeps_the_first_entries() {
+        let entries: Vec<String> = (0..MAX_PALETTE_ENTRIES + 3)
+            .map(|i| format!(r##""c{i:03}": "#000000""##))
+            .collect();
+        let text = format!(
+            r##"{{"name": "Big", "light": {{"palette": {{{}}}, "highlight": {{"diff.added.background": "$c{:03}"}}}}}}"##,
+            entries.join(","),
+            MAX_PALETTE_ENTRIES + 1
+        );
+        let (scheme, problems) = parse_scheme("big", "big.json", &text).unwrap();
+        assert_eq!(scheme.resolve(false).fills.added, REVIEW.light.added);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains(&format!("past the first {MAX_PALETTE_ENTRIES}"))),
+            "{problems:?}"
+        );
+    }
+
+    /// Hub 1223 #9: user data never panics the app. Non-UTF-8, a huge
+    /// file, deep nesting, a duplicate name and too many files are each
+    /// named; the rest of the folder still loads.
+    #[test]
+    fn a_folder_of_bad_files_is_named_and_the_good_ones_load() {
+        let dir = std::env::temp_dir().join(format!("prmarmot-schemes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-sea.json"), SEA).unwrap();
+        std::fs::write(dir.join("b-bytes.json"), [0xFF, 0xFE, b'{']).unwrap();
+        std::fs::write(
+            dir.join("c-huge.json"),
+            vec![b' '; MAX_SCHEME_BYTES as usize + 1],
+        )
+        .unwrap();
+        std::fs::write(dir.join("d-deep.json"), "[".repeat(60_000)).unwrap();
+        std::fs::write(dir.join("e-twin.json"), SEA.replace("light", "dark")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a scheme").unwrap();
+        let listing = list_schemes_in(&dir);
+        assert_eq!(listing.schemes.len(), 1, "{:?}", listing.problems);
+        assert_eq!(
+            listing.find("a-sea").map(|s| s.name.as_str()),
+            Some("Sea glass")
+        );
+        assert!(listing.find("e-twin").is_none());
+        let said = listing.problems.join("\n");
+        for part in [
+            "b-bytes.json",
+            "c-huge.json",
+            "d-deep.json",
+            "e-twin.json: \"Sea glass\" is already loaded",
+        ] {
+            assert!(said.contains(part), "missing {part:?} in\n{said}");
+        }
+        for i in 0..MAX_SCHEME_FILES {
+            std::fs::write(
+                dir.join(format!("z{i:02}.json")),
+                r#"{"name": "Z", "light": {}}"#.replace('Z', &format!("Z{i}")),
+            )
+            .unwrap();
+        }
+        let listing = list_schemes_in(&dir);
+        assert!(listing.schemes.len() <= MAX_SCHEME_FILES);
+        assert!(listing
+            .problems
+            .iter()
+            .any(|p| p.contains(&format!("past the first {MAX_SCHEME_FILES}"))));
+        assert_eq!(
+            list_schemes_in(&dir.join("missing")),
+            SchemeListing::default()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_fill_is_drawn_over_its_surface() {

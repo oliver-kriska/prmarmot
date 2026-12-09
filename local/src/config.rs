@@ -461,7 +461,7 @@ pub fn reader_comments(file: &FileConfig) -> ReaderComments {
 }
 
 /// The diff reader's code colours (`reader_colors`, hub 1219).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ReaderColors {
     /// The colour set's own syntax inks, exactly as before.
     #[default]
@@ -470,33 +470,50 @@ pub enum ReaderColors {
     Review,
     /// Blue additions, orange deletions.
     BlueOrange,
+    /// A scheme file in `themes/diffs`, by its file stem (`user:<stem>`).
+    User(String),
 }
 
 impl ReaderColors {
-    pub const ALL: [Self; 3] = [Self::App, Self::Review, Self::BlueOrange];
+    /// The choices that are not files, in Settings order.
+    pub const BUILT_IN: [Self; 3] = [Self::App, Self::Review, Self::BlueOrange];
 
     /// The `reader_colors` value.
-    pub fn key(self) -> &'static str {
+    pub fn key(&self) -> String {
         match self {
-            Self::App => "app",
-            Self::Review => crate::diff_schemes::REVIEW.key,
-            Self::BlueOrange => crate::diff_schemes::BLUE_ORANGE.key,
+            Self::App => "app".into(),
+            Self::Review => crate::diff_schemes::REVIEW.key.into(),
+            Self::BlueOrange => crate::diff_schemes::BLUE_ORANGE.key.into(),
+            Self::User(stem) => format!("user:{stem}"),
         }
     }
 
-    /// The built-in scheme it names, `None` for the app's own colours.
-    pub fn built_in(self) -> Option<&'static crate::diff_schemes::BuiltIn> {
+    /// The built-in scheme it names: `None` for the app's own colours and
+    /// for a file, which the scheme listing resolves.
+    pub fn built_in(&self) -> Option<&'static crate::diff_schemes::BuiltIn> {
         match self {
-            Self::App => None,
+            Self::App | Self::User(_) => None,
             Self::Review => Some(&crate::diff_schemes::REVIEW),
             Self::BlueOrange => Some(&crate::diff_schemes::BLUE_ORANGE),
         }
     }
 
     fn from_key(key: &str) -> Option<Self> {
-        Self::ALL
+        let key = key.trim();
+        if let Some((prefix, stem)) = key.split_once(':') {
+            let stem = stem.trim();
+            // A bare file stem: never a path, a hidden file or empty.
+            let plain = !stem.is_empty()
+                && stem.chars().count() <= crate::diff_schemes::MAX_NAME_CHARS
+                && !stem.starts_with('.')
+                && !stem.contains(['/', '\\'])
+                && !stem.chars().any(char::is_control);
+            return (prefix.eq_ignore_ascii_case("user") && plain)
+                .then(|| Self::User(stem.to_owned()));
+        }
+        Self::BUILT_IN
             .into_iter()
-            .find(|colors| colors.key().eq_ignore_ascii_case(key.trim()))
+            .find(|colors| colors.key().eq_ignore_ascii_case(key))
     }
 }
 
@@ -513,7 +530,7 @@ fn reader_colors_warning(file: &FileConfig) -> Option<String> {
         "reader_colors",
         &file.reader_colors,
         |value| ReaderColors::from_key(value).is_some(),
-        "app, review or blue-orange",
+        "app, review, blue-orange or user:<file name>",
     )
 }
 
@@ -1374,6 +1391,50 @@ mod tests {
         assert!(ignored_values(&file).is_empty());
     }
 
+    /// Hub 1223 #2: `user:<file stem>` names a scheme file; a stem that is
+    /// empty, too long or a path is App with the ignored-config line, and
+    /// the rest of the file still reads.
+    #[test]
+    fn a_user_scheme_is_named_by_its_file_stem() {
+        let read = |value: &str| {
+            let file: FileConfig =
+                toml::from_str(&format!("repo = \"o/r\"\nreader_colors = {value:?}")).unwrap();
+            (reader_colors(&file), ignored_values(&file), file.repo)
+        };
+        let (colors, ignored, repo) = read("user:sea-glass");
+        assert_eq!(colors, ReaderColors::User("sea-glass".into()));
+        assert_eq!(colors.key(), "user:sea-glass");
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(repo.as_deref(), Some("o/r"));
+        assert_eq!(
+            read(" User:Sea Glass ").0,
+            ReaderColors::User("Sea Glass".into())
+        );
+        let long = format!(
+            "user:{}",
+            "s".repeat(crate::diff_schemes::MAX_NAME_CHARS + 1)
+        );
+        for bad in [
+            "user:",
+            "user:  ",
+            "user:../x",
+            "user:a/b",
+            "user:a\\b",
+            "user:.hidden",
+            long.as_str(),
+        ] {
+            let (colors, ignored, repo) = read(bad);
+            assert_eq!(colors, ReaderColors::App, "{bad}");
+            assert!(
+                ignored
+                    .iter()
+                    .any(|line| line.starts_with("ignoring reader_colors = ")),
+                "{bad}: {ignored:?}"
+            );
+            assert_eq!(repo.as_deref(), Some("o/r"));
+        }
+    }
+
     #[test]
     fn reader_colors_are_the_apps_unless_review_is_chosen() {
         assert_eq!(reader_colors(&FileConfig::default()), ReaderColors::App);
@@ -1384,7 +1445,7 @@ mod tests {
         assert_eq!(reader_colors(&odd), ReaderColors::App);
         assert_eq!(
             ignored_values(&odd),
-            ["ignoring reader_colors = \"github\": use app, review or blue-orange"]
+            ["ignoring reader_colors = \"github\": use app, review, blue-orange or user:<file name>"]
         );
     }
 

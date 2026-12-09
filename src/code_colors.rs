@@ -66,7 +66,7 @@ fn syntax(scheme: &BuiltIn, dark: bool, look: Look) -> Option<SyntaxColors> {
 
 /// The syntax colours a diff colours choice lays over the look, or `None`
 /// to leave the colour set's own exactly as they are (App).
-pub(crate) fn code_syntax(colors: ReaderColors, dark: bool, look: Look) -> Option<SyntaxColors> {
+pub(crate) fn code_syntax(colors: &ReaderColors, dark: bool, look: Look) -> Option<SyntaxColors> {
     syntax(colors.built_in()?, dark, look)
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn word_ink(foreground: u32, word: u32) -> u32 {
 
 /// The fills the reader draws itself, `None` for the app's own (the kit's
 /// change wash and the adaptive word fill, exactly as before).
-pub(crate) fn line_fills(colors: ReaderColors, dark: bool, look: Look) -> Option<Drawn> {
+pub(crate) fn line_fills(colors: &ReaderColors, dark: bool, look: Look) -> Option<Drawn> {
     Some(drawn(colors.built_in()?, dark, look))
 }
 
@@ -205,22 +205,22 @@ mod tests {
         for (_, set) in BUILT_IN {
             for dark in [false, true] {
                 let look = look(set.palette(dark));
-                assert!(code_syntax(ReaderColors::App, dark, look).is_none());
-                assert!(line_fills(ReaderColors::App, dark, look).is_none());
+                assert!(code_syntax(&ReaderColors::App, dark, look).is_none());
+                assert!(line_fills(&ReaderColors::App, dark, look).is_none());
                 for colors in [ReaderColors::Review, ReaderColors::BlueOrange] {
-                    assert!(code_syntax(colors, dark, look).is_some());
-                    assert!(line_fills(colors, dark, look).is_some());
+                    assert!(code_syntax(&colors, dark, look).is_some());
+                    assert!(line_fills(&colors, dark, look).is_some());
                 }
             }
         }
         assert_ne!(
             line_fills(
-                ReaderColors::Review,
+                &ReaderColors::Review,
                 false,
                 look(crate::design::CLASSIC.light)
             ),
             line_fills(
-                ReaderColors::BlueOrange,
+                &ReaderColors::BlueOrange,
                 false,
                 look(crate::design::CLASSIC.light)
             )

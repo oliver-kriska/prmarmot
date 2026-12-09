@@ -2588,7 +2588,7 @@ impl ReaderView {
         let theme = cx.theme();
         let code_look = crate::design::code_look(theme);
         let scheme = crate::code_colors::line_fills(
-            crate::skin::look(cx).code,
+            &crate::skin::look(cx).code,
             theme.mode.is_dark(),
             code_look,
         );

@@ -447,8 +447,8 @@ impl SettingsView {
             section_order,
             details_position,
             saved_details_position: details_position,
+            saved_reader: reader.clone(),
             reader,
-            saved_reader: reader,
             saved_colors: colors.clone(),
             colors,
             skin,
@@ -577,7 +577,7 @@ impl SettingsView {
             reader_comments: (self.reader.comments != self.saved_reader.comments)
                 .then_some(self.reader.comments),
             reader_colors: (self.reader.colors != self.saved_reader.colors)
-                .then_some(self.reader.colors),
+                .then_some(self.reader.colors.clone()),
         };
         match config::save_settings(&update) {
             Ok(()) => {
@@ -1467,7 +1467,7 @@ impl Render for SettingsView {
 
 /// The diff reader's section of Settings: only options the reader really
 /// has (hub 1160).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ReaderSection {
     split: bool,
     syntax: bool,
@@ -1497,7 +1497,7 @@ impl SettingsView {
                 .text_color(muted)
                 .child(text)
         };
-        let reader = self.reader;
+        let reader = self.reader.clone();
         let section = v_flex()
             .gap_2()
             .child(heading(READING_SECTION))
@@ -1607,11 +1607,11 @@ impl SettingsView {
                         ButtonGroup::new("settings-reader-colors")
                             .small()
                             .compact()
-                            .children(ReaderColors::ALL.into_iter().enumerate().map(
+                            .children(ReaderColors::BUILT_IN.into_iter().enumerate().map(
                                 |(ix, colors)| {
                                     segment(
                                         Button::new(("settings-reader-colors", ix))
-                                            .label(code_colors_label(colors)),
+                                            .label(code_colors_label(&colors)),
                                         reader.colors == colors,
                                         cx,
                                     )
@@ -1619,7 +1619,7 @@ impl SettingsView {
                             ))
                             .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
                                 if let Some(&ix) = selected.first() {
-                                    this.reader.colors = ReaderColors::ALL[ix];
+                                    this.reader.colors = ReaderColors::BUILT_IN[ix].clone();
                                     cx.notify();
                                 }
                             })),
@@ -1636,7 +1636,7 @@ impl SettingsView {
 }
 
 /// A code colours choice as Settings names it.
-fn code_colors_label(colors: ReaderColors) -> &'static str {
+fn code_colors_label(colors: &ReaderColors) -> &'static str {
     match colors {
         ReaderColors::App => "Use app colours",
         scheme => scheme

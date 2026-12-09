@@ -996,7 +996,7 @@ pub(crate) fn apply_syntax_inks(
 /// change nothing; Review replaces every syntax role with its palette,
 /// each ink checked on this colour set's rows. Only the reader draws
 /// highlighted code, so the board is untouched.
-pub(crate) fn apply_code_colors(cx: &mut App, colors: prmarmot_local::config::ReaderColors) {
+pub(crate) fn apply_code_colors(cx: &mut App, colors: &prmarmot_local::config::ReaderColors) {
     let theme = Theme::global_mut(cx);
     let look = code_look(theme);
     let Some(syntax) = crate::code_colors::code_syntax(colors, theme.mode.is_dark(), look) else {
