@@ -570,7 +570,7 @@ pub(crate) fn apply_palette(cx: &mut App, p: &Palette) {
 
 /// One palette's tokens into theme colours: what [`apply_palette`] does,
 /// without the global, so tests read the colours the app draws.
-fn paint(t: &mut gpui_component::theme::ThemeColor, p: &Palette) {
+pub(crate) fn paint(t: &mut gpui_component::theme::ThemeColor, p: &Palette) {
     // Surfaces & text.
     t.background = c(p.background);
     t.foreground = c(p.foreground);
@@ -684,23 +684,15 @@ pub(crate) fn apply_geometry(cx: &mut App, skin: Skin) {
 /// rows are parted by a quiet rule of the text colour rather than the
 /// palette's hairline.
 pub(crate) fn apply_skin(cx: &mut App, skin: Skin) {
+    skin_colors(&mut Theme::global_mut(cx).colors, skin);
+}
+
+/// A skin's colour changes, without the global, so tests read the colours
+/// the app draws.
+pub(crate) fn skin_colors(t: &mut gpui_component::theme::ThemeColor, skin: Skin) {
     if skin == Skin::Glacier {
-        let theme = Theme::global_mut(cx);
-        let (fg, bg, primary, link) = (
-            theme.foreground,
-            theme.background,
-            theme.primary,
-            theme.link,
-        );
-        let texts = [
-            fg,
-            theme.muted_foreground,
-            link,
-            theme.danger,
-            theme.warning,
-            theme.success,
-        ];
-        let t = &mut theme.colors;
+        let (fg, bg, primary, link) = (t.foreground, t.background, t.primary, t.link);
+        let texts = [fg, t.muted_foreground, link, t.danger, t.warning, t.success];
         t.table_row_border = tint(fg, bg, RULE_TINT);
         // The caret row's fill, painted by the table itself, and the edge
         // the rail and outline take. The hover is a breath of the text's
@@ -1144,6 +1136,12 @@ pub(crate) fn find_inks_on(
 }
 
 /// A colour as `0xRRGGBB`, its own alpha dropped.
+/// `fill` as it shows over the opaque `surface`, its alpha honoured: a
+/// translucent hover is checked as drawn, never as if opaque.
+pub(crate) fn over_surface(fill: Hsla, surface: Hsla) -> u32 {
+    prmarmot_local::themes::blend(hex(fill), hex(surface), f64::from(fill.a))
+}
+
 pub(crate) fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
     let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;

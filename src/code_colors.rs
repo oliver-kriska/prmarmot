@@ -146,6 +146,18 @@ pub(crate) fn kind_inks(
     }
 }
 
+/// The Files list's three row surfaces as drawn (hub 1245 #3): the rail's
+/// background, the hover over it, and the current row's tint over it, each
+/// composited with its own alpha.
+pub(crate) fn rail_rows(colors: &gpui_component::theme::ThemeColor) -> [u32; 3] {
+    let over = |fill| crate::design::over_surface(fill, colors.background);
+    [
+        crate::design::hex(colors.background),
+        over(colors.list_hover),
+        over(colors.accent),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +399,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rows a colour set and skin paint in the Files list.
+    fn painted(
+        set: &crate::design::ColorSet,
+        dark: bool,
+        skin: prmarmot_local::config::Skin,
+    ) -> gpui_component::theme::ThemeColor {
+        let mut t = gpui_component::theme::ThemeColor::default();
+        crate::design::paint(&mut t, set.palette(dark));
+        crate::design::skin_colors(&mut t, skin);
+        t
+    }
+
+    /// Hub 1245 #3: on every built-in colour set, skin and appearance, with
+    /// the app's colours and each built-in scheme, every change letter reads
+    /// 4.5:1 on the rail's idle, hover and current rows as they are drawn.
+    #[test]
+    fn kind_letters_read_on_the_rows_the_rail_draws() {
+        use crate::design::hex;
+        use prmarmot_local::config::Skin;
+        for (name, set) in BUILT_IN {
+            for dark in [false, true] {
+                for skin in [Skin::Classic, Skin::Glacier] {
+                    let t = painted(set, dark, skin);
+                    let rows = rail_rows(&t);
+                    let app = [hex(t.success), hex(t.danger), hex(t.warning), hex(t.link)];
+                    for base in [None, Some("review"), Some("blue-orange")] {
+                        let inks = kind_inks(base, dark, app, hex(t.foreground), &rows);
+                        for ink in [inks.added, inks.removed, inks.modified, inks.moved] {
+                            for row in rows {
+                                assert!(
+                                    contrast_ratio(ink, row) >= 4.5,
+                                    "{name} {dark} {skin:?} {base:?}: {ink:06X} on {row:06X}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A translucent hover (a user colour set may give one) is checked over
+    /// the rail's surface, not as if it were opaque.
+    #[test]
+    fn a_translucent_row_fill_is_checked_as_drawn() {
+        let mut t = painted(
+            &crate::design::CLASSIC,
+            false,
+            prmarmot_local::config::Skin::Classic,
+        );
+        t.list_hover = gpui::hsla(0., 0., 0., 0.5);
+        t.accent = gpui::hsla(0.6, 1., 0.5, 0.25);
+        let rows = rail_rows(&t);
+        let surface = crate::design::hex(t.background);
+        assert_eq!(
+            rows[1],
+            prmarmot_local::themes::blend(0x000000, surface, 0.5)
+        );
+        assert_ne!(rows[1], crate::design::hex(t.list_hover));
+        assert_ne!(rows[2], crate::design::hex(t.accent));
     }
 }

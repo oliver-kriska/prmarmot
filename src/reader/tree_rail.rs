@@ -238,3 +238,101 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
         })
         .into_any_element()
 }
+
+/// What one projection of the tree depends on (hub 1245 #4). Scrolling the
+/// code or the list touches none of it, so a scroll never rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TreeKey {
+    /// The listing's identity: every page, load or reload makes a new one.
+    pub listing: usize,
+    pub query: String,
+    pub unviewed_only: bool,
+    /// Changes to the Viewed marks.
+    pub viewed: u64,
+    /// Changes to the folds (0 before the visit's folds exist).
+    pub folds: u64,
+    pub current: Option<usize>,
+}
+
+/// One projection: the rows, each entry's Viewed slot and how many loaded
+/// files the filters keep.
+#[derive(Clone, Default)]
+pub(super) struct Projection {
+    pub rows: std::rc::Rc<Vec<tree::Row>>,
+    pub marks: std::rc::Rc<Vec<Mark>>,
+    pub matching: usize,
+}
+
+/// The single cached projection, and the listing it was built from (held,
+/// so its address is never reused while it is the key).
+#[derive(Default)]
+pub(super) struct TreeCache {
+    built: Option<(TreeKey, std::rc::Rc<Vec<FileEntry>>, Projection)>,
+    /// How many times a projection was built, for tests.
+    pub builds: u64,
+}
+
+impl TreeCache {
+    /// The projection for `key`: the cached one when nothing it depends on
+    /// changed, otherwise a new one from `build`.
+    pub fn get(
+        &mut self,
+        key: TreeKey,
+        listing: &std::rc::Rc<Vec<FileEntry>>,
+        build: impl FnOnce() -> Projection,
+    ) -> Projection {
+        if let Some((held, _, projection)) = &self.built {
+            if *held == key {
+                return projection.clone();
+            }
+        }
+        let projection = build();
+        self.builds += 1;
+        self.built = Some((key, listing.clone(), projection.clone()));
+        projection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn key() -> TreeKey {
+        TreeKey {
+            listing: 1,
+            query: String::new(),
+            unviewed_only: false,
+            viewed: 0,
+            folds: 1,
+            current: Some(0),
+        }
+    }
+
+    /// Hub 1245 #4: the same key (a render after a scroll changes no part
+    /// of it) reuses the projection; each part of the key rebuilds it.
+    #[test]
+    fn the_tree_is_rebuilt_only_when_what_it_shows_changes() {
+        let listing = Rc::new(Vec::new());
+        let mut cache = TreeCache::default();
+        let first = cache.get(key(), &listing, Projection::default);
+        let again = cache.get(key(), &listing, || unreachable!("a scroll rebuilt"));
+        assert!(Rc::ptr_eq(&first.rows, &again.rows));
+        assert_eq!(cache.builds, 1);
+        let changes: [fn(&mut TreeKey); 6] = [
+            |k| k.listing = 2,
+            |k| k.query = "lib".into(),
+            |k| k.unviewed_only = true,
+            |k| k.viewed = 1,
+            |k| k.folds = 2,
+            |k| k.current = Some(1),
+        ];
+        for (at, change) in changes.iter().enumerate() {
+            let mut changed = key();
+            change(&mut changed);
+            cache.get(changed, &listing, Projection::default);
+            assert_eq!(cache.builds, 2 + 2 * at as u64, "part {at} rebuilds");
+            cache.get(key(), &listing, Projection::default);
+        }
+    }
+}

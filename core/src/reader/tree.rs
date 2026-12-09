@@ -7,7 +7,7 @@
 //! chain that splits leaves them where they belong.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use super::admission::MAX_MANIFEST_FILES;
 use super::patch::ChangeKind;
@@ -116,6 +116,8 @@ pub struct Folds {
     shape: Shape,
     browse: Bounded,
     search: Bounded,
+    /// Counts every change, so a cached projection knows it is stale.
+    generation: u64,
 }
 
 impl Folds {
@@ -126,6 +128,7 @@ impl Folds {
             shape,
             browse: Bounded::default(),
             search: Bounded::default(),
+            generation: 0,
         };
         if shape == Shape::Compact {
             if let Some((dir, _)) = entry.and_then(|path| path.rsplit_once('/')) {
@@ -140,6 +143,11 @@ impl Folds {
 
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+
+    /// How many changes these folds have seen.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether the folder kept by `key` is open.
@@ -159,11 +167,13 @@ impl Folds {
         } else {
             self.browse.set(key, open);
         }
+        self.generation += 1;
     }
 
     /// The query was cleared: folds made during it go.
     pub fn end_search(&mut self) {
         self.search = Bounded::default();
+        self.generation += 1;
     }
 }
 
@@ -402,6 +412,36 @@ pub fn locate(rows: &[Row], path: &str) -> Option<usize> {
                 .max()
                 .map(|(_, at)| at)
         })
+}
+
+/// Where the row that was at the top of the list (`before[top]`) is now:
+/// its real path's row, or its nearest displayed ancestor. A page that
+/// arrives keeps the list's top on the same file or folder.
+pub fn keep_top(before: &[Row], top: usize, after: &[Row]) -> Option<usize> {
+    locate(after, before.get(top)?.path())
+}
+
+/// The keyboard cursor once the rows change: it stays on its own path while
+/// that path, or a displayed ancestor, is shown; otherwise it moves to the
+/// next row of `before` that survives, else the previous one, else the
+/// first row. `None` only when the tree is empty. Moving never activates.
+pub fn follow_cursor(before: &[Row], after: &[Row], cursor: &str) -> Option<String> {
+    if after.is_empty() {
+        return None;
+    }
+    if locate(after, cursor).is_some() {
+        return Some(cursor.to_owned());
+    }
+    let kept: HashSet<&str> = after.iter().map(Row::path).collect();
+    let survivor = |row: &&Row| kept.contains(row.path());
+    let next = match before.iter().position(|row| row.path() == cursor) {
+        Some(at) => before[at + 1..]
+            .iter()
+            .find(survivor)
+            .or_else(|| before[..at].iter().rev().find(survivor)),
+        None => None,
+    };
+    Some(next.unwrap_or(&after[0]).path().to_owned())
 }
 
 /// A key in the tree.
@@ -953,5 +993,150 @@ mod tests {
         }
         assert!(folds.is_open("d0", false), "the oldest fold went first");
         assert!(!folds.is_open(&format!("d{MAX_FOLDS}"), false));
+    }
+    fn shown<'a>(paths: &[&'a str], keep: impl Fn(&str) -> bool) -> Vec<Item<'a>> {
+        paths
+            .iter()
+            .map(|path| Item {
+                path,
+                shown: keep(path),
+            })
+            .collect()
+    }
+
+    /// Hub 1245 #1: a later page that sorts wholly above the top row moves
+    /// that row down; the list keeps it on top.
+    #[test]
+    fn a_page_wholly_above_the_top_keeps_the_top_row() {
+        let folds = Folds::new(Shape::Open, None);
+        let late: Vec<&str> = PR_164952
+            .iter()
+            .copied()
+            .filter(|p| !p.starts_with("compiler/") && !p.starts_with("library/"))
+            .collect();
+        let before = rows(&all(&late), &folds, false, None);
+        let top = before
+            .iter()
+            .position(|r| r.path() == "src/tools/miri/tests/pass/float.rs")
+            .unwrap();
+        let after = rows(&all(&PR_164952), &folds, false, None);
+        let now = keep_top(&before, top, &after).unwrap();
+        assert!(now > top);
+        assert_eq!(after[now].path(), "src/tools/miri/tests/pass/float.rs");
+    }
+
+    /// A page that splits a joined chain above the top: the top file stays,
+    /// and a top on the chain itself stays on its inner part.
+    #[test]
+    fn a_page_that_splits_a_chain_above_keeps_the_top() {
+        let folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&["lib/a/b/x.rs", "z/y.rs"]), &folds, false, None);
+        assert_eq!(outline(&before), ["lib/a/b/", "  x.rs", "z/", "  y.rs"]);
+        let after = rows(
+            &all(&["lib/a/b/x.rs", "z/y.rs", "lib/c.rs"]),
+            &folds,
+            false,
+            None,
+        );
+        assert_eq!(
+            outline(&after),
+            ["lib/", "  a/b/", "    x.rs", "  c.rs", "z/", "  y.rs"]
+        );
+        assert_eq!(keep_top(&before, 3, &after), Some(5));
+        assert_eq!(keep_top(&before, 0, &after), Some(1));
+    }
+
+    /// A page into a folded branch above the top changes nothing above it.
+    #[test]
+    fn a_page_into_a_folded_branch_keeps_the_top() {
+        let mut folds = Folds::new(Shape::Open, None);
+        folds.set("lib", false, false);
+        let before = rows(&all(&["lib/a/b/x.rs", "z/y.rs"]), &folds, false, None);
+        assert_eq!(outline(&before), ["lib/a/b/ +1", "z/", "  y.rs"]);
+        let after = rows(
+            &all(&["lib/a/b/x.rs", "z/y.rs", "lib/c.rs"]),
+            &folds,
+            false,
+            None,
+        );
+        assert_eq!(outline(&after), ["lib/ +2", "z/", "  y.rs"]);
+        assert_eq!(keep_top(&before, 2, &after), Some(2));
+        assert_eq!(keep_top(&before, 0, &after), Some(0));
+        assert_eq!(keep_top(&before, 9, &after), None);
+    }
+
+    /// Hub 1245 #2 under a text query: the cursor's file and every folder
+    /// above it leave; it moves to the next row that stays, else the
+    /// previous one.
+    #[test]
+    fn a_cursor_that_leaves_a_query_moves_on_never_activating() {
+        let paths = ["a/x.rs", "b/y.rs", "c/z.rs"];
+        let folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&paths), &folds, true, None);
+        let after = rows(&shown(&paths, |p| p != "b/y.rs"), &folds, true, None);
+        assert_eq!(
+            follow_cursor(&before, &after, "b/y.rs").as_deref(),
+            Some("c")
+        );
+        let after = rows(&shown(&paths, |p| p == "a/x.rs"), &folds, true, None);
+        assert_eq!(
+            follow_cursor(&before, &after, "c/z.rs").as_deref(),
+            Some("a/x.rs")
+        );
+        // A surviving cursor keeps its own path.
+        assert_eq!(
+            follow_cursor(&before, &after, "a/x.rs").as_deref(),
+            Some("a/x.rs")
+        );
+        let none = rows(&shown(&paths, |_| false), &folds, true, None);
+        assert_eq!(follow_cursor(&before, &none, "a/x.rs"), None);
+    }
+
+    /// Unviewed only, marking the cursor's own file viewed: with a sibling
+    /// left, the folder shows and the cursor stays on it (its path kept);
+    /// alone in its folder, the cursor moves to the next row.
+    #[test]
+    fn a_cursor_whose_file_is_marked_viewed_under_unviewed_only() {
+        let paths = ["a/x.rs", "a/y.rs", "b/z.rs", "c/w.rs"];
+        let folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&paths), &folds, false, None);
+        let after = rows(&shown(&paths, |p| p != "a/x.rs"), &folds, false, None);
+        let kept = follow_cursor(&before, &after, "a/x.rs").unwrap();
+        assert_eq!(kept, "a/x.rs");
+        assert_eq!(after[locate(&after, &kept).unwrap()].path(), "a");
+        let after = rows(&shown(&paths, |p| p != "b/z.rs"), &folds, false, None);
+        assert_eq!(
+            follow_cursor(&before, &after, "b/z.rs").as_deref(),
+            Some("c")
+        );
+    }
+
+    /// Both at once: a query and Unviewed only remove the cursor's branch
+    /// and the next one; it moves to the previous survivor.
+    #[test]
+    fn a_cursor_under_a_query_and_unviewed_only() {
+        let paths = ["a/x.rs", "b/y.rs", "c/z.rs"];
+        let folds = Folds::new(Shape::Open, None);
+        let before = rows(&shown(&paths, |p| p.ends_with(".rs")), &folds, true, None);
+        // The query drops c, Unviewed only drops b (the cursor's, viewed).
+        let after = rows(&shown(&paths, |p| p == "a/x.rs"), &folds, true, None);
+        assert_eq!(
+            follow_cursor(&before, &after, "b/y.rs").as_deref(),
+            Some("a/x.rs")
+        );
+    }
+
+    /// Hub 1245 #4: every fold change is counted, so a cached projection
+    /// sees it.
+    #[test]
+    fn folds_count_their_changes() {
+        let mut folds = Folds::new(Shape::Compact, Some("a/b/c.rs"));
+        let start = folds.generation();
+        folds.set("a", false, false);
+        assert_eq!(folds.generation(), start + 1);
+        folds.set("a", true, true);
+        assert_eq!(folds.generation(), start + 2);
+        folds.end_search();
+        assert_eq!(folds.generation(), start + 3);
     }
 }

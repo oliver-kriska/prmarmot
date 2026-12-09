@@ -23,6 +23,7 @@ mod word_marks;
 
 pub use threads::Comments;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -32,10 +33,10 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    div, point, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{
@@ -235,6 +236,13 @@ pub struct ReaderView {
     tree_focus: FocusHandle,
     /// A pointer over the list: passive follow leaves its scroll alone.
     rail_hovered: bool,
+    /// The tree's one cached projection (hub 1245 #4): rebuilt when what it
+    /// shows changes, never for a scroll.
+    tree_cache: RefCell<tree_rail::TreeCache>,
+    /// Counts changes to the Viewed marks, for the cache.
+    viewed_gen: u64,
+    /// The rows the list's top and the cursor were last settled on.
+    rail_seen: Option<Rc<Vec<tree::Row>>>,
     picker_open: bool,
     /// Find in loaded changes, while its bar is open (R17–R19).
     find: Option<FindBar>,
@@ -361,6 +369,25 @@ impl ReaderView {
             TreeOp::Focus => self.tree_focus.focus(window, cx),
             TreeOp::Picker => self.picker_open = true,
             TreeOp::Key(key) => self.tree_key(key, window, cx),
+            TreeOp::ScrollRail(y) => {
+                let handle = self.rail_scroll.0.borrow().base_handle.clone();
+                handle.set_offset(point(px(0.), px(-y)));
+            }
+            TreeOp::ScrollCode(line) => {
+                if let Body::Ready(ready) = &self.body {
+                    if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
+                        let position = gpui_component::diff::DiffLinePosition::new(
+                            entry.path.clone(),
+                            gpui_component::diff::DiffSide::Modified,
+                            line,
+                        );
+                        ready
+                            .state
+                            .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                    }
+                }
+            }
+            TreeOp::Rerender => {}
             TreeOp::Jump(path) => {
                 let at = match &self.body {
                     Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
@@ -372,6 +399,18 @@ impl ReaderView {
             }
         }
         cx.notify();
+    }
+
+    /// How many tree projections were built, and the real path of the row at
+    /// the list's top.
+    pub(crate) fn shots_tree_state(&self) -> (u64, Option<String>) {
+        let offset = self.rail_scroll.0.borrow().base_handle.offset();
+        let top = (-offset.y / px(tree_rail::TREE_ROW_HEIGHT)).floor().max(0.) as usize;
+        let rows = self.tree_rows();
+        (
+            self.tree_cache.borrow().builds,
+            rows.get(top).map(|row| row.path().to_owned()),
+        )
     }
 
     /// Put focus on this thread's chevron, as Show on its marker does.
@@ -489,6 +528,9 @@ impl ReaderView {
             tree_cursor: None,
             tree_focus: cx.focus_handle().tab_stop(true),
             rail_hovered: false,
+            tree_cache: RefCell::default(),
+            viewed_gen: 0,
+            rail_seen: None,
             picker_open: false,
             find: None,
             notice: None,
@@ -702,28 +744,90 @@ impl ReaderView {
         shown
     }
 
-    /// The tree's displayed rows.
-    fn tree_rows(&self) -> Vec<tree::Row> {
+    /// The tree as it is drawn now: built once per change of what it shows.
+    fn tree_projection(&self) -> tree_rail::Projection {
         let Body::Ready(ready) = &self.body else {
-            return Vec::new();
+            return tree_rail::Projection::default();
         };
-        let shown = self.tree_shown(ready);
-        let items: Vec<tree::Item> = ready
-            .entries
-            .iter()
-            .zip(&shown)
-            .map(|(entry, &shown)| tree::Item {
-                path: &entry.path,
-                shown,
-            })
-            .collect();
-        let open = tree::Folds::new(tree::Shape::Open, None);
-        let folds = self.tree_folds.as_ref().unwrap_or(&open);
-        tree::rows(&items, folds, self.searching(), ready.current)
+        let key = tree_rail::TreeKey {
+            listing: Rc::as_ptr(&ready.entries) as usize,
+            query: self.filter_text.clone(),
+            unviewed_only: self.unviewed_only,
+            viewed: self.viewed_gen,
+            folds: self.tree_folds.as_ref().map_or(0, |f| f.generation() + 1),
+            current: ready.current,
+        };
+        self.tree_cache.borrow_mut().get(key, &ready.entries, || {
+            let shown = self.tree_shown(ready);
+            let items: Vec<tree::Item> = ready
+                .entries
+                .iter()
+                .zip(&shown)
+                .map(|(entry, &shown)| tree::Item {
+                    path: &entry.path,
+                    shown,
+                })
+                .collect();
+            let open = tree::Folds::new(tree::Shape::Open, None);
+            let folds = self.tree_folds.as_ref().unwrap_or(&open);
+            tree_rail::Projection {
+                rows: Rc::new(tree::rows(&items, folds, self.searching(), ready.current)),
+                marks: Rc::new(
+                    ready
+                        .entries
+                        .iter()
+                        .map(|entry| self.mark_of(&entry.path))
+                        .collect(),
+                ),
+                matching: shown.iter().filter(|&&s| s).count(),
+            }
+        })
+    }
+
+    /// The tree's displayed rows.
+    fn tree_rows(&self) -> Rc<Vec<tree::Row>> {
+        self.tree_projection().rows
+    }
+
+    /// Once the rows change (a page, a filter, a fold): the list's top stays
+    /// on the same real path at the same pixel offset, unless a deliberate
+    /// scroll is on its way, and a cursor whose row went moves to the next
+    /// one that stayed (hub 1245 #1, #2). Reads the list's offset only then.
+    fn settle_tree(&mut self) {
+        let rows = self.tree_rows();
+        let Some(before) = self.rail_seen.replace(rows.clone()) else {
+            return;
+        };
+        if Rc::ptr_eq(&before, &rows) {
+            return;
+        }
+        if let Some(cursor) = self.tree_cursor.take() {
+            self.tree_cursor = tree::follow_cursor(&before, &rows, &cursor);
+        }
+        let handle = {
+            let state = self.rail_scroll.0.borrow();
+            if state.deferred_scroll_to_item.is_some() {
+                return;
+            }
+            state.base_handle.clone()
+        };
+        let offset = handle.offset();
+        let height = px(tree_rail::TREE_ROW_HEIGHT);
+        let scrolled = -offset.y;
+        if scrolled <= px(0.) {
+            return;
+        }
+        let top = (scrolled / height).floor() as usize;
+        let within = scrolled - height * top as f32;
+        if let Some(now) = tree::keep_top(&before, top, &rows) {
+            if now != top {
+                handle.set_offset(point(offset.x, -(height * now as f32 + within)));
+            }
+        }
     }
 
     /// The tree's change letters for the chosen diff colours, each held to
-    /// 4.5:1 on the list's idle, hover and current rows.
+    /// 4.5:1 on the list's idle, hover and current rows as they are drawn.
     fn kind_inks(&self, cx: &App) -> crate::code_colors::KindInks {
         use prmarmot_local::config::ReaderColors;
         let theme = cx.theme();
@@ -745,11 +849,7 @@ impl ReaderView {
                 hex(theme.link),
             ],
             hex(theme.foreground),
-            &[
-                hex(theme.background),
-                hex(theme.list_hover),
-                hex(theme.accent),
-            ],
+            &crate::code_colors::rail_rows(&theme.colors),
         )
     }
 
@@ -862,6 +962,7 @@ impl ReaderView {
         );
         self.viewed = settled.viewed;
         self.viewed_changed = settled.changed;
+        self.viewed_gen += 1;
         self.seeded = settled.seeded;
         if !settled.fold.is_empty() {
             let Body::Ready(ready) = &mut self.body else {
@@ -940,6 +1041,9 @@ impl ReaderView {
             &entry,
         );
         let toggled = toggle != places::Toggle::Refused;
+        if toggled {
+            self.viewed_gen += 1;
+        }
         match toggle {
             places::Toggle::Refused => {
                 self.notice = Some(Notice {
@@ -2774,23 +2878,22 @@ impl ReaderView {
             return None;
         };
         let theme = cx.theme().clone();
-        let rows = Rc::new(self.tree_rows());
+        let projection = self.tree_projection();
+        let rows = projection.rows.clone();
         let entries = ready.entries.clone();
         let view = cx.entity().downgrade();
         let count = rows.len();
         let counts = Rc::new(self.review.counts());
-        let marks: Rc<Vec<tree::Mark>> =
-            Rc::new(entries.iter().map(|e| self.mark_of(&e.path)).collect());
+        let marks = projection.marks.clone();
         let filtered = self.searching() || self.unviewed_only;
         let tree_focused = self.tree_focus.contains_focused(window, cx);
         let cursor = self
             .tree_cursor
             .as_deref()
-            .and_then(|path| tree::locate(&rows, path))
-            .filter(|_| tree_focused);
+            .filter(|_| tree_focused)
+            .and_then(|path| tree::locate(&rows, path));
         let inks = self.kind_inks(cx);
-        let matching = self.tree_shown(ready).iter().filter(|&&s| s).count();
-        let count_text = tree::header_count(matching, entries.len());
+        let count_text = tree::header_count(projection.matching, entries.len());
         let list = if count == 0 {
             let empty = tree::empty(&self.filter_text, self.unviewed_only);
             v_flex()
@@ -3535,6 +3638,7 @@ fn header(
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.settle_tree();
         let theme = cx.theme().clone();
         let narrow = self.narrow(window);
         let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);

@@ -268,6 +268,12 @@ pub(crate) enum TreeOp {
     Key(prmarmot_core::reader::tree::Key),
     /// Read this file, as Threads or `,` `.` would.
     Jump(&'static str),
+    /// Scroll the list so this many pixels are above its top.
+    ScrollRail(f32),
+    /// Scroll the code to this new line of the file being read.
+    ScrollCode(usize),
+    /// Render again with nothing changed.
+    Rerender,
 }
 
 /// What a scene does once the changes are shown.
@@ -282,6 +288,8 @@ enum Act {
     Hide(&'static [&'static str]),
     /// Steps on the Files tree, in order (hub 1238).
     Tree(&'static [TreeOp]),
+    /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
+    TreeAudit,
     /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
@@ -381,6 +389,70 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 .expect("tree");
                 cx.run_until_parked();
             }
+        }
+        Act::TreeAudit => {
+            use prmarmot_core::reader::tree::Key;
+            let step = |cx: &mut HeadlessAppContext, op: Option<TreeOp>| {
+                if let Some(op) = op {
+                    cx.update_window(any, |_, window, cx| {
+                        view.update(cx, |reader, cx| reader.shots_tree(op, window, cx));
+                    })
+                    .expect("tree");
+                }
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+                cx.update(|cx| view.read(cx).shots_tree_state())
+            };
+            let (start, _) = step(&mut cx, None);
+            // Scrolling the code or the list, and renders with nothing
+            // changed, build nothing.
+            for op in [
+                TreeOp::ScrollCode(8),
+                TreeOp::ScrollRail(96.),
+                TreeOp::Rerender,
+            ] {
+                let (builds, _) = step(&mut cx, Some(op));
+                assert_eq!(builds, start, "a scroll or a plain render rebuilt the tree");
+            }
+            // Each thing the tree shows rebuilds it, once.
+            let mut last = start;
+            for op in [
+                TreeOp::Filter("lib"),
+                TreeOp::Filter(""),
+                TreeOp::UnviewedOnly,
+                TreeOp::View("src/tools/rust-analyzer/Cargo.lock"),
+                TreeOp::Fold("src/tools/rust-analyzer/crates/hir-ty", false),
+                TreeOp::Focus,
+                TreeOp::Key(Key::Down),
+            ] {
+                let (builds, _) = step(&mut cx, Some(op));
+                let changes = !matches!(op, TreeOp::Focus | TreeOp::Key(Key::Down));
+                assert_eq!(builds > last, changes, "rebuild after {}", builds - start);
+                last = builds;
+            }
+            // A branch opening above the list's top keeps the same row on
+            // top (rows are inserted above it).
+            step(
+                &mut cx,
+                Some(TreeOp::Fold("src/tools/rust-analyzer/.github", false)),
+            );
+            let (_, top) = step(&mut cx, Some(TreeOp::ScrollRail(480.)));
+            let (_, after) = step(
+                &mut cx,
+                Some(TreeOp::Fold("src/tools/rust-analyzer/.github", true)),
+            );
+            assert!(top.is_some());
+            assert_eq!(
+                after, top,
+                "the list's top moved when rows came in above it"
+            );
         }
         Act::CollapseThenHide(id) => {
             let step = |cx: &mut HeadlessAppContext, what: &str| {
@@ -631,6 +703,30 @@ fn files_tree() {
             &fixture,
         );
     }
+}
+
+/// Hub 1245 #1 and #4 through the real reader: scrolls and plain renders
+/// reuse the tree; each thing it shows rebuilds it; a branch opening above
+/// the list's top keeps that row on top.
+#[test]
+fn files_tree_audit() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::TreeAudit,
+            width: 1440.,
+            height: 1000.,
+            name: "tree-audit-light".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Hub 1238: above 200 files only the way to the entry file opens.
