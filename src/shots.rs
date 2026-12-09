@@ -18,7 +18,10 @@
 //! here are not comparable with windowed figures.
 //!
 //! Run with `make shots`; PNGs go to `$PRMARMOT_SHOTS_DIR` (else the temp
-//! directory). The tests assert state, never pixels.
+//! directory). The tests assert state, never pixels. The scenes set
+//! process environment variables (`PATH`, `XDG_CONFIG_HOME`), so they must
+//! run one at a time: `make shots` passes `--test-threads=1`, and a bare
+//! `cargo test --features shots` has to as well.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

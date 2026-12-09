@@ -249,7 +249,7 @@ impl Platform {
     pub fn check_notification_permission(&self) {
         // Windowless screenshots (`shots`) never reach AppKit or the
         // notification centre: nothing may appear or take focus (hub 1240).
-        if cfg!(feature = "shots") {
+        if cfg!(all(test, feature = "shots")) {
             return;
         }
         if std::env::var_os(DEMO_NOTIFICATION_DENIED).is_some() {
@@ -273,7 +273,7 @@ impl Platform {
     pub fn request_notification_permission(&self) {
         // Windowless screenshots (`shots`) never reach AppKit or the
         // notification centre: nothing may appear or take focus (hub 1240).
-        if cfg!(feature = "shots") {
+        if cfg!(all(test, feature = "shots")) {
             return;
         }
         self.spawn_permission_worker(
@@ -318,7 +318,7 @@ impl Platform {
     ) {
         // Windowless screenshots (`shots`) never reach AppKit or the
         // notification centre: nothing may appear or take focus (hub 1240).
-        if cfg!(feature = "shots") {
+        if cfg!(all(test, feature = "shots")) {
             return;
         }
         let Some(permit) = NotificationPermit::acquire(&self.workers) else {
@@ -396,7 +396,7 @@ impl Platform {
     pub fn set_badge(&self, count: usize, enabled: bool) {
         // Windowless screenshots (`shots`) never reach AppKit or the
         // notification centre: nothing may appear or take focus (hub 1240).
-        if cfg!(feature = "shots") {
+        if cfg!(all(test, feature = "shots")) {
             return;
         }
         let count = if enabled { count } else { 0 };
@@ -473,7 +473,7 @@ fn set_badge(_count: usize) {}
 pub fn set_app_icon(dark: bool) {
     // Windowless screenshots (`shots`) never reach AppKit or the
     // notification centre: nothing may appear or take focus (hub 1240).
-    if cfg!(feature = "shots") {
+    if cfg!(all(test, feature = "shots")) {
         return;
     }
     use std::sync::atomic::{AtomicBool, Ordering};
