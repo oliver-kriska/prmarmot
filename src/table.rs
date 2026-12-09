@@ -830,6 +830,12 @@ impl BoardTableDelegate {
         self.hovered = row_ix;
     }
 
+    /// The stable id of the `n`th PR row on display.
+    pub(crate) fn shots_pr_id(&self, n: usize) -> String {
+        let ix = self.shots_pr_rows()[n];
+        self.row(ix).expect("a PR row").id.clone()
+    }
+
     /// The display indices of the PR rows, in order.
     pub(crate) fn shots_pr_rows(&self) -> Vec<usize> {
         (0..self.display.len())
@@ -2153,13 +2159,18 @@ impl BoardTableDelegate {
             .read_action_at(row_ix)
             .then(|| prmarmot_core::reader::entry::row_action(reading))
             .and_then(|label| {
-                let width =
-                    measure_width_weighted(window, label, None) + px(2.0 * READ_PAD_X + GAP_1);
+                let width = measure_width_weighted(window, label, None)
+                    + px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
                 (avail - width >= px(READ_MIN_TITLE)).then(|| {
                     avail -= width;
                     label
                 })
             });
+        let read_edge = if crate::skin::colour_set(cx) {
+            theme.border
+        } else {
+            theme.input
+        };
         let read = read.and_then(|label| {
             let handler = self.on_row_action.clone()?;
             let id = row.id.clone();
@@ -2174,10 +2185,15 @@ impl BoardTableDelegate {
                     .ml_auto()
                     .px(px(READ_PAD_X))
                     .rounded(px(4.))
+                    // A small secondary button's quiet edge and normal ink,
+                    // transparent at rest and softly filled on its own hover
+                    // (Amp 1244 #2): not a table value, not an urgency.
+                    .border_1()
+                    .border_color(read_edge)
                     .cursor_pointer()
                     .font_weight(FontWeight::NORMAL)
-                    .text_color(muted)
-                    .hover(|style| style.bg(theme.muted).text_color(theme.foreground))
+                    .text_color(theme.foreground)
+                    .hover(|style| style.bg(theme.secondary_hover))
                     .role(gpui::accesskit::Role::Button)
                     .aria_label(name)
                     .child(label)

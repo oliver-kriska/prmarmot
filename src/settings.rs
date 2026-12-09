@@ -520,12 +520,7 @@ impl SettingsView {
                 let SelectEvent::Confirm(Some(label)) = event else {
                     return;
                 };
-                if let Some((_, colors)) = this.diff_choices.iter().find(|(l, _)| l == label) {
-                    this.reader.colors = colors.clone();
-                    // Previewed on whatever is open; Cancel restores it.
-                    cx.emit(SettingsEvent::LookChanged);
-                    cx.notify();
-                }
+                this.choose_diff(label, cx);
             },
         )
         .detach();
@@ -624,6 +619,18 @@ impl SettingsView {
             }
             Err(error) => self.show_error(error, cx),
         }
+    }
+
+    /// A Diff colours choice by its label, as the picker's Confirm makes it:
+    /// previewed on whatever is open; Cancel restores it.
+    fn choose_diff(&mut self, label: &str, cx: &mut Context<Self>) -> bool {
+        let Some((_, colors)) = self.diff_choices.iter().find(|(l, _)| l == label) else {
+            return false;
+        };
+        self.reader.colors = colors.clone();
+        cx.emit(SettingsEvent::LookChanged);
+        cx.notify();
+        true
     }
 
     /// Reuse the parsed themes. Previewing never reads files or fetches PRs.
@@ -1579,10 +1586,7 @@ impl SettingsView {
                             .small()
                             .accessibility_label("Syntax colouring")
                             .label(if reader.syntax { "On" } else { "Off" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reader.syntax = !this.reader.syntax;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_syntax(cx))),
                     ),
                 ),
             )
@@ -1713,11 +1717,17 @@ impl SettingsView {
             .iter()
             .position(|(each, _)| each == label)
             .unwrap_or_else(|| panic!("no Diff colours choice {label:?}"));
-        self.reader.colors = self.diff_choices[ix].1.clone();
         self.diff_select.update(cx, |select, cx| {
             select.set_selected_index(Some(IndexPath::new(ix)), window, cx)
         });
-        cx.notify();
+        // The Confirm route itself: the draft, and LookChanged for whoever
+        // applies the preview.
+        assert!(self.choose_diff(label, cx));
+    }
+
+    /// Syntax colouring's button, as a click makes it.
+    pub(crate) fn shots_toggle_syntax(&mut self, cx: &mut Context<Self>) {
+        self.toggle_syntax(cx);
     }
 
     /// Opens at Reading changes, as More > Reading settings does.
@@ -1804,6 +1814,12 @@ impl SettingsView {
         warnings
     }
 
+    /// Syntax colouring on the draft; the preview follows it.
+    fn toggle_syntax(&mut self, cx: &mut Context<Self>) {
+        self.reader.syntax = !self.reader.syntax;
+        cx.notify();
+    }
+
     /// One replaced line as the chosen colours draw it, on the colour set
     /// on screen: the removed row, the added row, the changed word in each.
     fn diff_preview(&self, cx: &Context<Self>) -> gpui::AnyElement {
@@ -1841,13 +1857,22 @@ impl SettingsView {
                 [side(theme.danger), side(theme.success)]
             }
         };
-        let syntax = &theme.highlight_theme.style.syntax;
+        // The draft's inks for this appearance, as the reader will draw them
+        // (Amp 1244 #4): a scheme's own syntax, else the app's; with Syntax
+        // colouring off the code is plain and only the fills stay.
         let ink = |style: Option<gpui_component::highlighter::ThemeStyle>| {
             style
                 .and_then(|style| gpui::HighlightStyle::from(style).color)
                 .unwrap_or(theme.foreground)
         };
-        let (property, string) = (ink(syntax.property), ink(syntax.string));
+        let (property, string) = if !self.reader.syntax {
+            (theme.foreground, theme.foreground)
+        } else if let Some(own) = crate::code_colors::code_syntax(scheme.as_ref(), code_look) {
+            (ink(own.property), ink(own.string))
+        } else {
+            let app = &theme.highlight_theme.style.syntax;
+            (ink(app.property), ink(app.string))
+        };
         let line = |number: &'static str,
                     sign: &'static str,
                     sign_ink: gpui::Hsla,

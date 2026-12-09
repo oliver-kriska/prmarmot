@@ -388,6 +388,11 @@ impl ReaderView {
                 }
             }
             TreeOp::Rerender => {}
+            TreeOp::Changed(path) => {
+                self.viewed.remove(path);
+                self.viewed_changed.insert(path.to_owned());
+                self.viewed_gen += 1;
+            }
             TreeOp::Jump(path) => {
                 let at = match &self.body {
                     Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
@@ -820,7 +825,11 @@ impl ReaderView {
         let top = (scrolled / height).floor() as usize;
         let within = scrolled - height * top as f32;
         if let Some(now) = tree::keep_top(&before, top, &rows) {
-            if now != top {
+            // On the top row's own path, the same pixel offset; on an
+            // ancestor that closed around it, that row whole (Amp 1244 #1).
+            let same = before.get(top).map(tree::Row::path) == rows.get(now).map(tree::Row::path);
+            let within = if same { within } else { px(0.) };
+            if now != top || !same {
                 handle.set_offset(point(offset.x, -(height * now as f32 + within)));
             }
         }
@@ -869,6 +878,24 @@ impl ReaderView {
         let searching = self.searching();
         if let Some(folds) = &mut self.tree_folds {
             folds.set(key, open, searching);
+        }
+        // A deliberate fold: the folded row, if it straddles the list's
+        // edge, comes fully into view, as little as needed (Amp 1244 #1). A
+        // row wholly out of view is left there; the list's top holds.
+        let rows = self.tree_rows();
+        if let Some(ix) = rows
+            .iter()
+            .position(|row| matches!(row, tree::Row::Folder(f) if f.key == key))
+        {
+            let handle = self.rail_scroll.0.borrow().base_handle.clone();
+            let top = -handle.offset().y;
+            let bottom = top + handle.bounds().size.height;
+            let height = px(tree_rail::TREE_ROW_HEIGHT);
+            let (start, end) = (height * ix as f32, height * (ix + 1) as f32);
+            let straddles = (start < top && end > top) || (start < bottom && end > bottom);
+            if straddles {
+                self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
         }
         cx.notify();
     }

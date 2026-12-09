@@ -19,8 +19,15 @@ use crate::code_colors::KindInks;
 pub(crate) const TREE_ROW_HEIGHT: f32 = 24.;
 /// The Viewed slot at the row's start.
 const SLOT: f32 = 16.;
-/// One displayed level.
+/// One displayed level: the stride, with its guide inside it.
 const INDENT: f32 = 12.;
+/// Where a level's guide sits inside its stride.
+const GUIDE_AT: f32 = 5.;
+/// The disclosure's width: a chevron on folders, kept empty on leaves so a
+/// leaf's name lines up with the folder names at its own level.
+const DISCLOSURE: f32 = 12.;
+/// The Viewed and Changed glyphs fill the slot.
+const MARK: f32 = 16.;
 /// The change letter's fixed column at the row's end.
 const LETTER: f32 = 14.;
 
@@ -56,13 +63,13 @@ fn indent(depth: usize, cx: &App) -> impl IntoElement {
         .flex_none()
         .h_full()
         .children((0..depth).map(move |_| {
-            div()
-                .w(px(INDENT))
-                .h_full()
-                .flex_none()
-                .ml(px(5.))
-                .border_l_1()
-                .border_color(guide)
+            div().w(px(INDENT)).h_full().flex_none().child(
+                div()
+                    .ml(px(GUIDE_AT))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(guide),
+            )
         }))
 }
 
@@ -128,13 +135,13 @@ pub(super) fn leaf_row(
             Mark::Viewed => Some(
                 Icon::empty()
                     .path(VIEWED_ICON)
-                    .xsmall()
+                    .with_size(px(MARK))
                     .text_color(theme.muted_foreground),
             ),
             Mark::Changed => Some(
                 Icon::empty()
                     .path(CHANGED_ICON)
-                    .xsmall()
+                    .with_size(px(MARK))
                     .text_color(theme.muted_foreground),
             ),
         });
@@ -152,6 +159,7 @@ pub(super) fn leaf_row(
         })
         .child(slot)
         .child(indent(leaf.depth, cx))
+        .child(div().w(px(DISCLOSURE)).flex_none())
         .child(
             div()
                 .flex_1()
@@ -189,10 +197,16 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
     let key = folder.key.clone();
     let path = folder.path.clone();
     let open = folder.open;
-    shell(ix, false, look.cursor == Some(ix), cx)
+    let tip: SharedString = folder.path.clone().into();
+    // Closed with the file being read inside: the current row's quiet tint
+    // (only the nearest shown ancestor can be closed around it).
+    shell(ix, folder.reading, look.cursor == Some(ix), cx)
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
         .aria_label(tree::folder_name(folder, look.filtered))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |this, cx| {
                 this.tree_cursor = Some(path.clone());
@@ -202,13 +216,20 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
         .child(div().w(px(SLOT)).flex_none())
         .child(indent(folder.depth, cx))
         .child(
-            Icon::new(if open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .xsmall()
-            .text_color(theme.muted_foreground),
+            div()
+                .w(px(DISCLOSURE))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+                ),
         )
         .child(
             div()

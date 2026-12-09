@@ -151,6 +151,7 @@ fn board(theme: &str) -> PathBuf {
         width: 1440.,
         select: None,
         hover: None,
+        reading: None,
         name: format!("board-classic-{theme}"),
     })
 }
@@ -163,6 +164,8 @@ struct BoardScene<'a> {
     width: f32,
     select: Option<usize>,
     hover: Option<usize>,
+    /// The row with a saved reading place.
+    reading: Option<usize>,
     name: String,
 }
 
@@ -195,6 +198,45 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     let rows = cx.update(|cx| state.read(cx).rows.len());
     assert!(rows > 0, "the demo board loaded no rows");
     let any: gpui::AnyWindowHandle = window.into();
+    if let Some(n) = scene.reading {
+        // A saved place through the places store, as a reader leaves one.
+        let table = crate::table::SHOTS_TABLE
+            .with(|slot| slot.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+            .expect("the board's table");
+        let id = cx.update(|cx| table.read(cx).delegate().shots_pr_id(n));
+        cx.update(|cx| {
+            state.update(cx, |board, cx| {
+                let row = board
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .expect("the row on display")
+                    .clone();
+                let account = board.reading_account().expect("a places store");
+                let place = prmarmot_core::reader::place::Place {
+                    pr_id: row.id.clone(),
+                    repo: row.repo.clone(),
+                    number: row.number,
+                    inserted: 0,
+                    visited_at: chrono::Utc::now(),
+                    base_ref: row.base_ref_name.clone().unwrap_or_else(|| "main".into()),
+                    base_oid: None,
+                    head_oid: None,
+                    anchor: crate::reader::places::header_anchor("src/retry.rs"),
+                    threads_visit_cutoff: None,
+                    viewed: Vec::new(),
+                    unviewed: Vec::new(),
+                };
+                board.save_place(&account, place, cx);
+            })
+        });
+        assert!(
+            cx.update(|cx| state.read(cx).place(&id).is_some()),
+            "the place was not saved"
+        );
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+    }
     if scene.select.is_some() || scene.hover.is_some() {
         let table = crate::table::SHOTS_TABLE
             .with(|slot| slot.borrow().clone())
@@ -274,6 +316,8 @@ pub(crate) enum TreeOp {
     ScrollCode(usize),
     /// Render again with nothing changed.
     Rerender,
+    /// This file changed since it was marked viewed.
+    Changed(&'static str),
 }
 
 /// What a scene does once the changes are shown.
@@ -387,6 +431,17 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                     view.update(cx, |reader, cx| reader.shots_tree(*op, window, cx));
                 })
                 .expect("tree");
+                cx.run_until_parked();
+            }
+            // Settled: the kit animates a checkbox's tick (Amp 1244).
+            for _ in 0..3 {
+                cx.update_window(any, |_, window, cx| {
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("draw");
+                cx.advance_clock(Duration::from_millis(500));
                 cx.run_until_parked();
             }
         }
@@ -729,6 +784,33 @@ fn files_tree_audit() {
     );
 }
 
+/// Amp 1244 #6: every change letter (A, M, D, R, C) and a file changed
+/// since it was viewed, from a small fixture named by
+/// `PRMARMOT_SHOTS_KINDS`; light and dark.
+#[test]
+fn files_tree_kinds() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; change kinds skipped");
+        return;
+    };
+    const MARKS: &[TreeOp] = &[TreeOp::View("docs/guide.md"), TreeOp::Changed("src/lib.rs")];
+    for theme in ["light", "dark"] {
+        reader(
+            Reader {
+                theme,
+                colors: "review",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Tree(MARKS),
+                width: 1200.,
+                height: 520.,
+                name: format!("tree-kinds-{theme}"),
+            },
+            &fixture,
+        );
+    }
+}
+
 /// Hub 1238: above 200 files only the way to the entry file opens.
 #[test]
 fn files_tree_compact() {
@@ -745,7 +827,15 @@ fn files_tree_compact() {
             act: Act::Nothing,
             width: 1440.,
             height: 1000.,
-            name: "tree-compact-light".into(),
+            // Named by its fixture: the 3,000-file synthetic one is not a
+            // real pull request (Amp 1244).
+            name: format!(
+                "tree-compact-{}-light",
+                fixture
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
         },
         &fixture,
     );
@@ -882,18 +972,38 @@ fn user_scheme() {
 /// then the file by its label; the preview follows the choice.
 #[test]
 fn diff_colours_picker() {
-    for (theme, label, name) in [
-        ("light", "Use app colours", "settings-diff-app-light"),
-        ("light", "Review", "settings-diff-review-light"),
-        ("light", "Blue/orange", "settings-diff-blue-orange-light"),
+    for (theme, label, syntax_off, name) in [
+        ("light", "Use app colours", false, "settings-diff-app-light"),
+        ("light", "Review", false, "settings-diff-review-light"),
+        (
+            "light",
+            "Blue/orange",
+            false,
+            "settings-diff-blue-orange-light",
+        ),
+        (
+            "light",
+            "Use app colours",
+            true,
+            "settings-diff-app-syntax-off-light",
+        ),
+        (
+            "light",
+            "Review",
+            true,
+            "settings-diff-review-syntax-off-light",
+        ),
+        ("dark", "Review", false, "settings-diff-review-dark"),
         (
             "light",
             "Sea glass · light only",
+            false,
             "settings-diff-sea-glass-light",
         ),
         (
             "dark",
             "Sea glass · light only",
+            false,
             "settings-diff-sea-glass-dark",
         ),
     ] {
@@ -926,9 +1036,24 @@ fn diff_colours_picker() {
             .expect("headless window");
         let view = view.expect("settings");
         let any: gpui::AnyWindowHandle = window.into();
+        // The app's LookChanged route (apply_look): the draft's look as the
+        // global, the theme re-applied, so the reader's code colours are
+        // the ones a real picker click previews.
+        let _applies = cx.update(|cx| {
+            cx.subscribe(&view, move |settings, event, cx| {
+                if let crate::settings::SettingsEvent::LookChanged = event {
+                    let (look, theme) = settings.read(cx).preview();
+                    cx.set_global(look);
+                    let _ = any.update(cx, |_, window, cx| theme.apply(window, cx));
+                }
+            })
+        });
         cx.update_window(any, |_, window, cx| {
             view.update(cx, |settings, cx| {
                 settings.shots_pick_diff(label, window, cx);
+                if syntax_off {
+                    settings.shots_toggle_syntax(cx);
+                }
                 settings.shots_reading(window, cx);
             });
         })
@@ -969,6 +1094,7 @@ fn board_reader_entry() {
                 width,
                 select: Some(1),
                 hover: Some(3),
+                reading: None,
                 name: format!("entry-{skin}-{tag}-light"),
             });
         }
@@ -979,6 +1105,7 @@ fn board_reader_entry() {
         width: 1440.,
         select: Some(1),
         hover: Some(3),
+        reading: None,
         name: "entry-classic-wide-dark".into(),
     });
     board_scene(&BoardScene {
@@ -987,8 +1114,22 @@ fn board_reader_entry() {
         width: 1440.,
         select: None,
         hover: None,
+        reading: None,
         name: "entry-classic-none-light".into(),
     });
+    // Amp 1244 #6: "Resume" on a selected row with a saved place (the
+    // footer says Continue reading), at 900 pt in both skins.
+    for skin in ["classic", "glacier"] {
+        board_scene(&BoardScene {
+            theme: "light",
+            skin,
+            width: 900.,
+            select: Some(1),
+            hover: None,
+            reading: Some(1),
+            name: format!("entry-{skin}-900-resume-light"),
+        });
+    }
 }
 
 /// Review b8ef629 #5: headless draw time of the reader on
