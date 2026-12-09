@@ -150,14 +150,8 @@ struct Ready {
     /// The file the rail marks: the last explicit destination, or the file
     /// whose line is verified at the top of the viewport (R13).
     current: Option<usize>,
-    /// The top line where our own last rebuild left the code, once laid
-    /// out: a different top line later is the reader moving, by any input
-    /// (N6). Cleared by each rebuild of ours.
-    rest: Option<(SharedString, usize)>,
-    /// Since our own last scroll or rebuild, with no input from the reader
-    /// yet: the top line it settles at (a list clamping at its end
-    /// included) is the new rest, never a move (P10). Input ends it.
-    settling: bool,
+    /// Where the code rests and whether the reader moved it (N6, P10, Q3).
+    motion: places::Motion<(SharedString, usize)>,
     _events: Subscription,
     _observe: Subscription,
 }
@@ -636,6 +630,8 @@ impl ReaderView {
                         .state
                         .update(cx, |state, cx| state.set_file_collapsed(&path, false, cx));
                 }
+                // Unfolding is ours too: never a move (1200).
+                own_scroll(ready);
             }
         }
         // An actual toggle makes this a visit, saved at that file (1169 #1).
@@ -685,9 +681,10 @@ impl ReaderView {
         }
         let events = cx.subscribe_in(&state, window, |this, state, event: &DiffEvent, _, cx| {
             match event {
+                // A wheel packet is input, not a move: only a new settled
+                // top line is (Q3).
                 DiffEvent::Scrolled => {
                     this.reader_input();
-                    this.moved_to_code(cx);
                     this.follow_viewport(cx);
                 }
                 // A file without code has nothing to expand into: the
@@ -734,8 +731,7 @@ impl ReaderView {
             evidence: batch.evidence,
             paged,
             current: None,
-            rest: None,
-            settling: true,
+            motion: places::Motion::default(),
             _events: events,
             _observe: observe,
         }
@@ -962,30 +958,24 @@ impl ReaderView {
         now: chrono::DateTime<chrono::Utc>,
         cx: &App,
     ) -> Option<prmarmot_core::reader::place::Place> {
-        // Unmoved: the chosen thread's file, else the first file.
-        let code = if self.visit.moved {
-            self.top_anchor(ready, cx)?
+        let (code, thread) = if self.visit.moved {
+            (self.top_anchor(ready, cx)?, self.visit.thread.as_deref())
         } else {
             let thread_file = self
                 .visit
                 .thread
                 .as_deref()
                 .and_then(|id| self.review.thread(id))
-                .map(|thread| thread.path.clone())
-                .filter(|path| ready.entries.iter().any(|entry| &entry.path == path));
-            // Else the file whose Viewed mark was toggled (1169 #1).
-            let marked = self
-                .visit
-                .header
-                .clone()
-                .filter(|path| ready.entries.iter().any(|entry| &entry.path == path));
-            let path = match thread_file.or(marked) {
-                Some(path) => path,
-                None => ready.entries.first()?.path.clone(),
-            };
-            places::header_anchor(&path)
+                .map(|thread| thread.path.as_str());
+            let listed = |path: &str| ready.entries.iter().any(|entry| entry.path == path);
+            places::unmoved_place(
+                &self.visit,
+                thread_file,
+                listed,
+                &ready.entries.first()?.path,
+            )
         };
-        let anchor = match &self.visit.thread {
+        let anchor = match thread {
             Some(id) => places::thread_anchor(code, id),
             None => code,
         };
@@ -1183,7 +1173,7 @@ impl ReaderView {
     /// line is the reader moving.
     fn reader_input(&mut self) {
         if let Body::Ready(ready) = &mut self.body {
-            ready.settling = false;
+            ready.motion.input();
         }
     }
 
@@ -1199,15 +1189,7 @@ impl ReaderView {
                 state
                     .top_visible_line(DiffSide::Modified)
                     .or_else(|| state.top_visible_line(DiffSide::Original))
-                    .is_some_and(|top| {
-                        let at = (top.path().clone(), top.line());
-                        if ready.settling {
-                            ready.rest = Some(at);
-                            false
-                        } else {
-                            left_rest(&mut ready.rest, at)
-                        }
-                    })
+                    .is_some_and(|top| ready.motion.at((top.path().clone(), top.line())))
             }
             _ => false,
         };
@@ -1892,15 +1874,9 @@ impl ReaderView {
             cx.stop_propagation();
             return;
         }
-        if !in_filter
-            && !in_find
-            && matches!(
-                keystroke.key.as_str(),
-                "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "space"
-            )
-        {
-            self.moved_to_code(cx);
-        }
+        // Keys move the code only through the code's own bindings, which
+        // follow_viewport sees as a new top line; arrows in the rail, Space
+        // on the Viewed checkbox or a card button are not moves (Q3, 1200).
         // Shift+N / Shift+P: next or previous thread; modifiers must match
         // exactly (spec §4).
         let only_shift = modifiers.shift
@@ -2891,25 +2867,7 @@ fn code_key_action(name: &str) -> bool {
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
 fn own_scroll(ready: &mut Ready) {
-    ready.rest = None;
-    ready.settling = true;
-}
-
-/// Whether the reader left the top line it rested at; the first call after
-/// a rebuild of ours only records it.
-fn left_rest<T: PartialEq>(rest: &mut Option<T>, top: T) -> bool {
-    match rest {
-        Some(at) if *at == top => false,
-        Some(_) => {
-            // Left: the next move is measured from here.
-            *rest = Some(top);
-            true
-        }
-        None => {
-            *rest = Some(top);
-            false
-        }
-    }
+    ready.motion.own_scroll();
 }
 
 /// The failed page Try again fetches: none while a reload or another Try
@@ -3316,21 +3274,6 @@ mod moved_tests {
         assert!(code_key_action("diff::ScrollDown"));
         assert!(!code_key_action("prmarmot::ContinueReading"));
         assert!(!code_key_action("input::Backspace"));
-    }
-
-    #[test]
-    fn a_new_top_line_after_the_first_layout_is_a_move() {
-        let mut rest = None;
-        assert!(!left_rest(&mut rest, ("a.rs", 1)));
-        assert!(!left_rest(&mut rest, ("a.rs", 1)));
-        assert!(left_rest(&mut rest, ("a.rs", 40)));
-        // P3: the next move is measured from where the last one stopped,
-        // so reading on after a thread opened is seen too.
-        assert!(!left_rest(&mut rest, ("a.rs", 40)));
-        assert!(left_rest(&mut rest, ("a.rs", 80)));
-        // A rebuild of ours clears the rest; its first layout is not a move.
-        let mut rest = None;
-        assert!(!left_rest(&mut rest, ("b.rs", 1)));
     }
 }
 

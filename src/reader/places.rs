@@ -222,6 +222,78 @@ pub fn settle_viewed(
     }
 }
 
+/// Where the code rests and whether the reader moved it (P3, P10, Q3). Our
+/// own scroll or rebuild settles: the top line it lands on, clamping
+/// included, is the new rest. After input from the reader (a code key, a
+/// wheel packet) only a top line other than the rest is a move; input that
+/// moved no line is not.
+#[derive(Debug)]
+pub struct Motion<T> {
+    rest: Option<T>,
+    settling: bool,
+}
+
+impl<T> Default for Motion<T> {
+    fn default() -> Self {
+        Self {
+            rest: None,
+            settling: true,
+        }
+    }
+}
+
+impl<T: PartialEq> Motion<T> {
+    /// A scroll or rebuild of ours.
+    pub fn own_scroll(&mut self) {
+        self.rest = None;
+        self.settling = true;
+    }
+
+    /// A code key or a wheel packet from the reader.
+    pub fn input(&mut self) {
+        self.settling = false;
+    }
+
+    /// The top line now; whether the reader moved the code to it.
+    pub fn at(&mut self, top: T) -> bool {
+        if self.settling {
+            self.rest = Some(top);
+            return false;
+        }
+        match &self.rest {
+            Some(at) if *at == top => false,
+            Some(_) => {
+                // The next move is measured from here.
+                self.rest = Some(top);
+                true
+            }
+            None => {
+                self.rest = Some(top);
+                false
+            }
+        }
+    }
+}
+
+/// The place an unmoved visit saves when nothing was saved before, and the
+/// thread it names: a thread the reader chose, else the file whose Viewed
+/// mark was toggled last, else the first file. A thread Read threads
+/// landed on by itself is not a choice (Q9, hub 1200).
+pub fn unmoved_place<'a>(
+    visit: &'a Visit,
+    thread_file: Option<&str>,
+    listed: impl Fn(&str) -> bool,
+    first: &str,
+) -> (Anchor, Option<&'a str>) {
+    let thread = visit.thread.as_deref().filter(|_| visit.chose_thread);
+    let thread_file = thread_file.filter(|path| thread.is_some() && listed(path));
+    let marked = visit.header.as_deref().filter(|path| listed(path));
+    (
+        header_anchor(thread_file.or(marked).unwrap_or(first)),
+        thread,
+    )
+}
+
 /// What a deliberate visit saves: the comparison's identity and where the
 /// reader is. Never source, comment text, title, URL or a scroll offset.
 pub fn checkpoint(
@@ -539,6 +611,101 @@ mod tests {
         // A rebuild after a visit keeps it a visit.
         let (_, after) = after_rebuild(&moved, here()).unwrap();
         assert!(after.qualified);
+    }
+
+    /// Hub 1200 (Amp, call 1197): a Viewed toggle by click, by Space on the
+    /// focused checkbox or by `v` is one input. What each delivers to the
+    /// reader: Space first moves focus to the checkbox and the key itself
+    /// reaches the reader (it is not a code key: no input to the code);
+    /// every toggle folds the file by our own scroll, so the top line it
+    /// lands on is a new rest, never a move.
+    fn toggle_by(input: &str, visit: &mut Visit, motion: &mut Motion<(&'static str, u32)>) {
+        motion.at(("src/a.rs", 40));
+        match input {
+            "click" | "v" => {}
+            "space" => {}
+            _ => unreachable!(),
+        }
+        visit.toggled_viewed("src/b.rs");
+        motion.own_scroll();
+        if motion.at(("src/c.rs", 3)) {
+            visit.moved_in_code();
+        }
+    }
+
+    #[test]
+    fn a_viewed_toggle_keeps_a_saved_line_by_every_input() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let saved = checkpoint(
+            &pull(),
+            line_anchor("src/a.rs", Side::New, 40, None),
+            None,
+            now,
+        );
+        for input in ["click", "space", "v"] {
+            let mut visit = Visit::default();
+            let mut motion = Motion::default();
+            toggle_by(input, &mut visit, &mut motion);
+            let kept = visit_place(Some(&saved), &visit, None, || None).unwrap();
+            assert_eq!(kept.anchor, saved.anchor, "{input}");
+        }
+    }
+
+    #[test]
+    fn with_no_saved_place_a_viewed_toggle_saves_that_files_header_by_every_input() {
+        for input in ["click", "space", "v"] {
+            let mut visit = Visit::default();
+            let mut motion = Motion::default();
+            toggle_by(input, &mut visit, &mut motion);
+            assert!(visit.qualified && !visit.replaces_saved(), "{input}");
+            let place = unmoved_place(&visit, None, |_| true, "src/a.rs");
+            assert_eq!(place, (header_anchor("src/b.rs"), None), "{input}");
+        }
+        // Several toggles: the last one that went through.
+        let mut visit = Visit::default();
+        visit.toggled_viewed("src/b.rs");
+        visit.toggled_viewed("src/c.rs");
+        assert_eq!(
+            unmoved_place(&visit, None, |_| true, "src/a.rs").0,
+            header_anchor("src/c.rs")
+        );
+    }
+
+    /// Q9: Read threads lands on its first thread by itself; a Viewed toggle
+    /// in that visit saves the toggled header, not the automatic thread.
+    #[test]
+    fn a_toggle_in_a_read_threads_visit_saves_the_header_not_the_automatic_thread() {
+        let mut visit = Visit::default();
+        visit.open_thread("PRRT_auto", ThreadOpen::Entry, false);
+        visit.toggled_viewed("src/b.rs");
+        assert_eq!(
+            unmoved_place(&visit, Some("src/t.rs"), |_| true, "src/a.rs"),
+            (header_anchor("src/b.rs"), None)
+        );
+        // A thread the reader chose is a deliberate place: it stays.
+        let mut chosen = Visit::default();
+        chosen.open_thread("PRRT_2", ThreadOpen::Chosen, false);
+        chosen.toggled_viewed("src/b.rs");
+        assert_eq!(
+            unmoved_place(&chosen, Some("src/t.rs"), |_| true, "src/a.rs"),
+            (header_anchor("src/t.rs"), Some("PRRT_2"))
+        );
+    }
+
+    /// Q3: a wheel packet or a key the code did not act on is input, not a
+    /// move; only a new settled top line is.
+    #[test]
+    fn only_a_new_settled_top_line_is_a_move() {
+        let mut motion = Motion::default();
+        assert!(!motion.at(("a.rs", 1)), "our own layout settles");
+        motion.input();
+        assert!(!motion.at(("a.rs", 1)), "a brush that moved no line");
+        assert!(motion.at(("a.rs", 9)), "a line change after input");
+        motion.own_scroll();
+        assert!(!motion.at(("b.rs", 1)), "our own scroll settles");
+        assert!(!motion.at(("b.rs", 4)), "clamping before any input");
+        motion.input();
+        assert!(motion.at(("b.rs", 30)));
     }
 
     #[test]
