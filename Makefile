@@ -5,7 +5,7 @@
 # The GPUI binary (build/run/release) compiles Metal shaders and needs the Xcode
 # Metal Toolchain locally — see CLAUDE.md.
 
-.PHONY: help fmt fmt-check lint lint-all verify test build release run cli install capture check \
+.PHONY: help fmt fmt-check lint lint-all verify test build release run cli install capture shots check \
         ci fix hooks changelog unreleased bump features-check clean
 
 help: ## Show this help
@@ -79,6 +79,9 @@ cli: ## Build the terminal/agent CLI (no Metal) -> target/release/prmarmot-cli
 
 capture: build ## Screenshot every demo scene, light and dark -> target/captures (macOS)
 	scripts/capture.sh
+
+shots: ## Windowless PNGs of the real views (no window, no focus) -> $$PRMARMOT_SHOTS_DIR or $$TMPDIR/prmarmot-shots
+	cargo test -p prmarmot --features shots shots:: -- --test-threads=1 --nocapture
 
 install: ## Release-build and install /Applications/prmarmot.app (where the cask puts it) + link ~/.local/bin/prmarmot-cli (refuses if running)
 	@pgrep -f 'prmarmot.app/Contents/MacOS/prmarmot( |$$)' >/dev/null \

@@ -14,6 +14,8 @@ mod perf;
 mod platform;
 mod reader;
 mod settings;
+#[cfg(all(test, feature = "shots"))]
+mod shots;
 mod skin;
 mod state;
 mod table;
@@ -325,58 +327,11 @@ fn main() {
         );
         std::process::exit(1);
     }
-    // --review/--all-open > persisted `view` in config > authored.
-    let mode = mode_arg.unwrap_or(match file.view.as_deref() {
-        Some("review") => Mode::Review,
-        Some("all") => Mode::AllOpen,
-        _ => Mode::Authored,
-    });
-
-    let env = prmarmot_local::config::EnvOverrides::current();
-    let scope = config::resolve_scope(scope_arg, env.repo, env.scope.as_deref(), &file);
-    let config = board_config(&file);
     for warning in auth_warnings {
         eprintln!("prmarmot: {warning}");
     }
-
-    // Repo-picker entries: config list with the active repo always present.
-    let mut repos = file.repos.clone();
-    let pinned_repos = config::normalized_pins(&file.pinned_repos);
-    for pin in &pinned_repos {
-        if !repos.contains(pin) {
-            repos.push(pin.clone());
-        }
-    }
-    if let BoardScope::Repository(repo) = &scope {
-        if !repos.contains(repo) {
-            repos.insert(0, repo.clone());
-        }
-    }
-    let update_paths = config::update_paths();
-    let look_colors = prmarmot_local::config::colors(&file);
-    let look_skin = prmarmot_local::config::skin(&file);
-    let look_code = prmarmot_local::config::reader_colors(&file);
-    let launch = app::Launch {
-        theme: crate::theme::ThemePref::resolve(file.theme.as_deref()),
-        refresh: crate::state::refresh_interval(file.refresh_secs),
-        repos,
-        pinned_repos,
-        automatic_update_checks: file.automatic_update_checks,
-        update_failure: consume_update_failure(&update_paths),
-        config_warnings,
-        update_paths,
-        section_order: prmarmot_local::config::section_order(&file),
-        collapsed: app::collapsed_from(&file),
-        sorts: app::sorts_from(&file),
-        details_position: prmarmot_local::config::details_position(&file),
-        reader_split: prmarmot_local::config::reader_split(&file),
-        reader_syntax: prmarmot_local::config::reader_syntax(&file),
-        reader_resolved: prmarmot_local::config::reader_resolved(&file),
-        reader_comments: prmarmot_local::config::reader_comments(&file),
-    };
-    let attention_preferences = AttentionPreferences::from_file(&file);
+    let boot = Boot::read(&file, config_warnings, auth, scope_arg, mode_arg);
     let window_pref = file.window;
-    let onboarding_auth = auth.clone();
 
     gpui_platform::application()
         .with_assets(assets::Assets)
@@ -384,7 +339,7 @@ fn main() {
             gpui_component::init(cx);
             // The look (colours and skin) is read before the first window
             // applies its theme.
-            cx.set_global(crate::skin::Look::load(look_colors, look_skin).with_code(look_code));
+            cx.set_global(boot.look());
             cx.activate(true);
             install_app_menu(cx, noun);
 
@@ -408,32 +363,145 @@ fn main() {
 
             // Opening is asynchronous: the task is kept until the window
             // exists, and a window that cannot open still ends the app.
-            let opening = cx.open_window(options, move |window, cx| {
-                let state = cx.new(|_| {
-                    AppState::new(
-                        scope,
-                        mode,
-                        config,
-                        // Replaced by the connector's transport as soon as the
-                        // first setup check resolves; until then `gh`, for the
-                        // configured host.
-                        Arc::new(GithubProvider::for_cli(&auth.host)),
-                        Arc::new(ConfiguredConnector::new(auth)),
-                        attention_preferences,
-                    )
-                });
-                let view = cx.new(|cx| RootView::new(state, launch, onboarding_auth, window, cx));
-                // The app owns the material tint; the component root must not
-                // paint another opaque layer over macOS's native backdrop.
-                cx.new(|cx| {
-                    gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black())
-                })
-            });
+            let opening = cx.open_window(options, move |window, cx| boot.root(window, cx));
             cx.spawn(async move |_| {
                 opening.await.expect("failed to open window");
             })
             .detach();
         });
+}
+
+/// What the board window is built from: the config file, read once.
+/// `main` opens it in a window; the windowless screenshots (`shots`) open
+/// the same board through the same two calls.
+struct Boot {
+    scope: BoardScope,
+    mode: Mode,
+    config: BoardConfig,
+    auth: prmarmot_local::config::AuthSettings,
+    launch: app::Launch,
+    attention: AttentionPreferences,
+    look: (
+        prmarmot_local::config::Colors,
+        prmarmot_local::config::Skin,
+        prmarmot_local::config::ReaderColors,
+    ),
+}
+
+impl Boot {
+    fn read(
+        file: &config::FileConfig,
+        config_warnings: config::ConfigWarnings,
+        auth: prmarmot_local::config::AuthSettings,
+        scope_arg: Option<BoardScope>,
+        mode_arg: Option<Mode>,
+    ) -> Self {
+        // --review/--all-open > persisted `view` in config > authored.
+        let mode = mode_arg.unwrap_or(match file.view.as_deref() {
+            Some("review") => Mode::Review,
+            Some("all") => Mode::AllOpen,
+            _ => Mode::Authored,
+        });
+
+        let env = prmarmot_local::config::EnvOverrides::current();
+        let scope = config::resolve_scope(scope_arg, env.repo, env.scope.as_deref(), file);
+        let config = board_config(file);
+
+        // Repo-picker entries: config list with the active repo always present.
+        let mut repos = file.repos.clone();
+        let pinned_repos = config::normalized_pins(&file.pinned_repos);
+        for pin in &pinned_repos {
+            if !repos.contains(pin) {
+                repos.push(pin.clone());
+            }
+        }
+        if let BoardScope::Repository(repo) = &scope {
+            if !repos.contains(repo) {
+                repos.insert(0, repo.clone());
+            }
+        }
+        let update_paths = config::update_paths();
+        let look_colors = prmarmot_local::config::colors(file);
+        let look_skin = prmarmot_local::config::skin(file);
+        let look_code = prmarmot_local::config::reader_colors(file);
+        let launch = app::Launch {
+            theme: crate::theme::ThemePref::resolve(file.theme.as_deref()),
+            refresh: crate::state::refresh_interval(file.refresh_secs),
+            repos,
+            pinned_repos,
+            automatic_update_checks: file.automatic_update_checks,
+            update_failure: consume_update_failure(&update_paths),
+            config_warnings,
+            update_paths,
+            section_order: prmarmot_local::config::section_order(file),
+            collapsed: app::collapsed_from(file),
+            sorts: app::sorts_from(file),
+            details_position: prmarmot_local::config::details_position(file),
+            reader_split: prmarmot_local::config::reader_split(file),
+            reader_syntax: prmarmot_local::config::reader_syntax(file),
+            reader_resolved: prmarmot_local::config::reader_resolved(file),
+            reader_comments: prmarmot_local::config::reader_comments(file),
+        };
+        let attention_preferences = AttentionPreferences::from_file(file);
+
+        Boot {
+            scope,
+            mode,
+            config,
+            auth,
+            launch,
+            attention: attention_preferences,
+            look: (look_colors, look_skin, look_code),
+        }
+    }
+
+    /// The look global, set before the first window applies its theme.
+    fn look(&self) -> crate::skin::Look {
+        let (colors, skin, code) = &self.look;
+        crate::skin::Look::load(colors.clone(), *skin).with_code(code.clone())
+    }
+
+    /// The board's root view, for a window being opened.
+    fn root(self, window: &mut gpui::Window, cx: &mut App) -> gpui::Entity<gpui_component::Root> {
+        self.open(window, cx).0
+    }
+
+    /// The root view and the board state it draws.
+    fn open(
+        self,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> (gpui::Entity<gpui_component::Root>, gpui::Entity<AppState>) {
+        let Boot {
+            scope,
+            mode,
+            config,
+            auth,
+            launch,
+            attention,
+            ..
+        } = self;
+        let onboarding_auth = auth.clone();
+        let state = cx.new(|_| {
+            AppState::new(
+                scope,
+                mode,
+                config,
+                // Replaced by the connector's transport as soon as the
+                // first setup check resolves; until then `gh`, for the
+                // configured host.
+                Arc::new(GithubProvider::for_cli(&auth.host)),
+                Arc::new(ConfiguredConnector::new(auth)),
+                attention,
+            )
+        });
+        let view = cx.new(|cx| RootView::new(state.clone(), launch, onboarding_auth, window, cx));
+        // The app owns the material tint; the component root must not
+        // paint another opaque layer over macOS's native backdrop.
+        let root =
+            cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black()));
+        (root, state)
+    }
 }
 
 /// What an update helper reported. The app no longer starts one (a Homebrew

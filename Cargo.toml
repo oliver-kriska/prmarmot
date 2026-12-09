@@ -14,6 +14,11 @@ homepage = "https://github.com/oliver-kriska/prmarmot"
 [features]
 # Frame-time measurement for performance work (src/perf.rs); never shipped.
 perf = ["gpui/profiler"]
+# Windowless screenshots for eyes (hub 1240): `make shots` draws the real
+# views through GPUI's HeadlessAppContext and an offscreen Metal renderer
+# to PNG files, with no NSApplication, window, Dock icon or focus change.
+# Test builds only; never shipped. Turns on GPUI's test support.
+shots = ["dep:gpui_apple", "gpui/test-support"]
 # Syntax colouring in the diff reader is on by default (Oliver, 2026-12-09;
 # `reader_syntax = false` or Settings turns it off at run time). The kit's
 # tree-sitter backend: it measured lighter than syntect (+15–50 MB reading
@@ -68,6 +73,9 @@ mac-usernotifications = "=0.3.1"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSPasteboard", "NSAccessibility", "NSWorkspace"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSData", "NSString"] }
+# CoreText shaping and the offscreen Metal renderer for `shots` only. The
+# same version gpui-fast-platform already builds (bump all GPUI pins together).
+gpui_apple = { package = "gpui-fast-apple", version = "=0.1.22", optional = true, features = ["font-kit", "test-support"] }
 
 # Desktop notifications elsewhere (freedesktop D-Bus).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

@@ -247,6 +247,11 @@ impl Platform {
     /// a [`PlatformEvent::NotificationPermissionChanged`] or
     /// [`PlatformEvent::NotificationPermissionError`].
     pub fn check_notification_permission(&self) {
+        // Windowless screenshots (`shots`) never reach AppKit or the
+        // notification centre: nothing may appear or take focus (hub 1240).
+        if cfg!(feature = "shots") {
+            return;
+        }
         if std::env::var_os(DEMO_NOTIFICATION_DENIED).is_some() {
             let _ = self
                 .event_tx
@@ -266,6 +271,11 @@ impl Platform {
     /// This is the only permission API that may display the system prompt. It
     /// does not send a notification. Call it only in response to a user action.
     pub fn request_notification_permission(&self) {
+        // Windowless screenshots (`shots`) never reach AppKit or the
+        // notification centre: nothing may appear or take focus (hub 1240).
+        if cfg!(feature = "shots") {
+            return;
+        }
         self.spawn_permission_worker(
             NotificationPermissionOperation::Request,
             request_notification_permission_blocking,
@@ -306,6 +316,11 @@ impl Platform {
         sound: bool,
         noun: prmarmot_core::provider::RequestNoun,
     ) {
+        // Windowless screenshots (`shots`) never reach AppKit or the
+        // notification centre: nothing may appear or take focus (hub 1240).
+        if cfg!(feature = "shots") {
+            return;
+        }
         let Some(permit) = NotificationPermit::acquire(&self.workers) else {
             return;
         };
@@ -379,6 +394,11 @@ impl Platform {
     }
 
     pub fn set_badge(&self, count: usize, enabled: bool) {
+        // Windowless screenshots (`shots`) never reach AppKit or the
+        // notification centre: nothing may appear or take focus (hub 1240).
+        if cfg!(feature = "shots") {
+            return;
+        }
         let count = if enabled { count } else { 0 };
         if self.shown_badge.replace(Some(count)) != Some(count) {
             set_badge(count);
@@ -451,6 +471,11 @@ fn set_badge(_count: usize) {}
 /// stays the slate one.
 #[cfg(target_os = "macos")]
 pub fn set_app_icon(dark: bool) {
+    // Windowless screenshots (`shots`) never reach AppKit or the
+    // notification centre: nothing may appear or take focus (hub 1240).
+    if cfg!(feature = "shots") {
+        return;
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use objc2::{AnyThread, MainThreadMarker};
