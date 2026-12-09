@@ -731,9 +731,7 @@ impl AppState {
                 match result {
                     Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
-                        state.reading_session_only = reading.storage_error().is_some();
-                        state.reading = Some(reading);
-                        state.reading_gate = Default::default();
+                        state.install_reading(Some(reading));
                         state.transport = connection.transport;
                         state.me = Some(connection.login);
                         state.signed_in_via = Some(connection.via);
@@ -899,12 +897,10 @@ impl AppState {
                     Ok((login, attention)) if state.me.as_deref() != Some(login.as_str()) => {
                         // Another account: never show the previous one's
                         // places, even for a moment (R46).
-                        state.reading = None;
+                        state.install_reading(None);
                         if let Some((attention, reading)) = attention {
                             state.attention = Some(Arc::new(attention));
-                            state.reading_session_only = reading.storage_error().is_some();
-                            state.reading = Some(reading);
-                            state.reading_gate = Default::default();
+                            state.install_reading(Some(reading));
                         }
                         state.me = Some(login);
                         state.cache.clear();
@@ -2073,6 +2069,11 @@ pub fn refresh_interval(config_secs: Option<u64>) -> Duration {
     prmarmot_local::config::refresh_interval(config_secs)
 }
 
+/// Whether these places are this session's only: never for no places.
+fn session_only(reading: Option<&prmarmot_local::reading_state::ReadingState>) -> bool {
+    reading.is_some_and(|reading| reading.storage_error().is_some())
+}
+
 /// The pull requests with a place, owned, to compare after a change.
 fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> {
     reading
@@ -2168,6 +2169,15 @@ impl AppState {
         if changed {
             self.generation += 1;
         }
+    }
+
+    /// This account's places, or none: the session-only warning and the
+    /// write order go with them, so an account without places never
+    /// shows the previous one's warning (review nit).
+    fn install_reading(&mut self, reading: Option<prmarmot_local::reading_state::ReadingState>) {
+        self.reading_session_only = session_only(reading.as_ref());
+        self.reading = reading;
+        self.reading_gate = Default::default();
     }
 
     /// The slow tick: places that expired while the app ran leave the
@@ -2297,6 +2307,13 @@ mod tests {
         );
         assert!(connector.use_host("github.com"));
         assert!(!connector.settings().client_id_is_placeholder());
+    }
+
+    /// Review nit: an account switch that leaves no places clears the
+    /// previous account's session-only warning.
+    #[test]
+    fn no_places_are_never_session_only() {
+        assert!(!session_only(None));
     }
 
     #[test]
