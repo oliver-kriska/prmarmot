@@ -1445,6 +1445,9 @@ pub(super) fn view_toggle(
     Button::new(id)
         .small()
         .toggled(on)
+        // Below the row, as before gpui-component 0.13: its automatic
+        // placement puts it above, over the header's counts and sync time.
+        .tooltip_placement(gpui_component::Placement::Bottom)
         .map(|button| crate::skin::on_control(button, on, cx))
         .accessibility_label(name)
         .child(
