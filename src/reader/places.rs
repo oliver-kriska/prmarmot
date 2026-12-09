@@ -141,6 +141,87 @@ pub fn reconcile_marks(
     (kept, changed)
 }
 
+/// The Viewed ticks after the files or GitHub's marks change.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub viewed: HashSet<String>,
+    /// Files whose mark was lost because they may have changed.
+    pub changed: HashSet<String>,
+    /// Files to fold now, in list order.
+    pub fold: Vec<String>,
+}
+
+/// One rule for every path that changes the files or the marks: an open, a
+/// rebuild (Reload changes, Load latest), GitHub's marks arriving, a Try
+/// again page. `before` and `changed_before` are the ticks and notes
+/// shown until now; `on_github` is GitHub's marks for this head only.
+/// `fresh` says the diff was just built with every file open: every
+/// viewed file folds. Otherwise only files newly ticked fold, never the
+/// one being read (Q1, Q4).
+#[allow(clippy::too_many_arguments)]
+pub fn settle_viewed(
+    marks: &mut Vec<String>,
+    unviewed: &[String],
+    entries: &[FileEntry],
+    before: &HashSet<String>,
+    changed_before: &HashSet<String>,
+    on_github: Option<&[String]>,
+    current: Option<&str>,
+    fresh: bool,
+) -> Settled {
+    let (kept, newly_changed) = reconcile_marks(marks, entries, before);
+    let mut viewed: HashSet<String> = kept.into_iter().collect();
+    let listed: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let mut changed: HashSet<String> = changed_before
+        .iter()
+        .filter(|path| listed.contains(path.as_str()) && !viewed.contains(*path))
+        .cloned()
+        .collect();
+    changed.extend(newly_changed);
+    // GitHub's marks seed files with no local decision; a seed is never a
+    // visit and never sent back (1166).
+    let mut seeded = HashSet::new();
+    if let Some(on_github) = on_github {
+        let files: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.version.as_deref()))
+            .collect();
+        let chosen: HashSet<String> = viewed::seed(on_github, &files, marks, unviewed)
+            .into_iter()
+            .collect();
+        for entry in entries {
+            if let Some(mark) = viewed::mark(&entry.path, entry.version.as_deref())
+                .filter(|mark| chosen.contains(mark))
+            {
+                marks.push(mark);
+                viewed.insert(entry.path.clone());
+                changed.remove(&entry.path);
+                seeded.insert(entry.path.clone());
+            }
+        }
+    }
+    let reading = |path: &str| current == Some(path);
+    let fold = entries
+        .iter()
+        .map(|e| &e.path)
+        .filter(|path| viewed.contains(*path))
+        .filter(|path| {
+            if fresh {
+                // A seed never folds the file being read.
+                !(seeded.contains(*path) && reading(path))
+            } else {
+                !before.contains(*path) && !reading(path)
+            }
+        })
+        .cloned()
+        .collect();
+    Settled {
+        viewed,
+        changed,
+        fold,
+    }
+}
+
 /// What a deliberate visit saves: the comparison's identity and where the
 /// reader is. Never source, comment text, title, URL or a scroll offset.
 pub fn checkpoint(
@@ -763,6 +844,87 @@ mod tests {
         assert_eq!(unviewed, vec![a_mark.clone()]);
         toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
         assert!(unviewed.is_empty() && marks == vec![a_mark]);
+    }
+
+    fn set(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// Q1: a rebuilt diff (Reload changes, Load latest) starts with every
+    /// file open, so every file still viewed folds again; a file whose
+    /// blob changed loses its tick and says so.
+    #[test]
+    fn a_rebuild_folds_every_viewed_file_again_and_unticks_a_changed_one() {
+        let mut marks = vec![
+            viewed::mark("a.rs", Some("1111111")).unwrap(),
+            viewed::mark("b.rs", Some("2222222")).unwrap(),
+        ];
+        let entries = [
+            listed("a.rs", Some("1111111")),
+            listed("b.rs", Some("9999999")),
+        ];
+        let settled = settle_viewed(
+            &mut marks,
+            &[],
+            &entries,
+            &set(&["a.rs", "b.rs"]),
+            &set(&[]),
+            None,
+            Some("a.rs"),
+            true,
+        );
+        assert_eq!(settled.viewed, set(&["a.rs"]));
+        assert_eq!(settled.changed, set(&["b.rs"]));
+        assert_eq!(settled.fold, ["a.rs"]);
+        assert_eq!(marks, [viewed::mark("a.rs", Some("1111111")).unwrap()]);
+    }
+
+    /// Q4: marks arriving later (GitHub's, or a Try again page) fold only
+    /// the files they newly tick, never one already ticked (it may be open
+    /// by hand) and never the file being read.
+    #[test]
+    fn a_later_settle_folds_only_newly_viewed_files_and_not_the_one_being_read() {
+        let mut marks = vec![viewed::mark("a.rs", Some("1111111")).unwrap()];
+        let entries = [
+            listed("a.rs", Some("1111111")),
+            listed("c.rs", Some("3333333")),
+            listed("d.rs", Some("4444444")),
+        ];
+        let on_github = ["c.rs".to_owned(), "d.rs".to_owned()];
+        let settled = settle_viewed(
+            &mut marks,
+            &[],
+            &entries,
+            &set(&["a.rs"]),
+            &set(&[]),
+            Some(&on_github),
+            Some("d.rs"),
+            false,
+        );
+        assert_eq!(settled.viewed, set(&["a.rs", "c.rs", "d.rs"]));
+        assert_eq!(settled.fold, ["c.rs"]);
+    }
+
+    /// The "Changed since viewed" notes are rebuilt, not only added to: a
+    /// file marked again, or no longer listed, drops its note.
+    #[test]
+    fn changed_notes_last_until_the_file_is_marked_again_or_leaves() {
+        let mut marks = vec![viewed::mark("again.rs", Some("5555555")).unwrap()];
+        let entries = [
+            listed("again.rs", Some("5555555")),
+            listed("still.rs", Some("6666666")),
+        ];
+        let settled = settle_viewed(
+            &mut marks,
+            &[],
+            &entries,
+            &set(&["again.rs"]),
+            &set(&["again.rs", "still.rs", "gone.rs"]),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(settled.changed, set(&["still.rs"]));
     }
 
     #[test]

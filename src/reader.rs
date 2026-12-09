@@ -50,7 +50,7 @@ use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy, viewed};
+use prmarmot_core::reader::{anchor, copy};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -229,6 +229,9 @@ pub struct ReaderView {
     /// replaces, and the view going away stops the last, each at its next
     /// request or parse instead of finishing for nobody (spec §7, N1).
     loads: load::Generations,
+    /// The GitHub-marks read in flight: stopped when it is replaced or the
+    /// reader goes (Q2).
+    seeds: load::Generations,
     _load: Option<Task<()>>,
     /// The load in `_load` is a reload from a failed or empty page, so the
     /// threads it finds stale are asked for again (N14); never on first open.
@@ -292,6 +295,7 @@ impl Focusable for ReaderView {
 impl Drop for ReaderView {
     fn drop(&mut self) {
         self.loads.stop();
+        self.seeds.stop();
     }
 }
 
@@ -345,6 +349,7 @@ impl ReaderView {
             _review: None,
             _replies: None,
             loads: load::Generations::default(),
+            seeds: load::Generations::default(),
             _load: None,
             reloading: false,
             closed: false,
@@ -488,65 +493,54 @@ impl ReaderView {
             if review_stale(&self.review.status, answered, &head) {
                 self.restart_review(window, cx);
             }
-            // GitHub's marks belong to one head: read them again for this.
-            if self.github_viewed.as_ref().is_none_or(|(h, _)| h != &head) {
-                self.spawn_viewed_seed(cx);
-            }
+            self.seed_for(&head, cx);
         }
-        self.apply_viewed(cx);
+        self.apply_viewed(true, cx);
         self.apply_resume(window, cx);
         self.enter_threads(window, cx);
         cx.notify();
     }
 
-    /// Fold the files whose saved mark still matches; a mark whose file may
-    /// have changed is lost and its header says so (like GitHub's Viewed).
-    fn apply_viewed(&mut self, cx: &mut Context<Self>) {
+    /// GitHub's marks belong to one head: read them again for another.
+    fn seed_for(&mut self, head: &str, cx: &mut Context<Self>) {
+        if self.github_viewed.as_ref().is_none_or(|(h, _)| h != head) {
+            self.spawn_viewed_seed(cx);
+        }
+    }
+
+    /// Settle the Viewed ticks against the files and GitHub's marks for
+    /// this head (places::settle_viewed): a saved mark folds its file
+    /// while its blob matches; a mark whose file may have changed is lost
+    /// and its header says so. `fresh`: the diff was just built, every file
+    /// open (open, Reload changes, Load latest).
+    fn apply_viewed(&mut self, fresh: bool, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &self.body else {
             return;
         };
-        let (kept, changed) =
-            places::reconcile_marks(&mut self.marks, &ready.entries, &self.viewed);
-        self.viewed = kept.iter().cloned().collect();
-        self.viewed_changed.extend(changed);
-        // GitHub's own marks for this head seed files with no local
-        // decision; a seed is never a visit and never sent back (1166).
-        let mut kept = kept;
-        if let Some((head, on_github)) = self
+        let on_github = self
             .github_viewed
             .as_ref()
             .filter(|(head, _)| *head == ready.pull.head_oid)
-        {
-            let _ = head;
-            let files: Vec<(&str, Option<&str>)> = ready
-                .entries
-                .iter()
-                .map(|e| (e.path.as_str(), e.version.as_deref()))
-                .collect();
-            let seeded: HashSet<String> =
-                viewed::seed(on_github, &files, &self.marks, &self.unviewed)
-                    .into_iter()
-                    .collect();
-            for entry in ready.entries.iter() {
-                if let Some(mark) = viewed::mark(&entry.path, entry.version.as_deref())
-                    .filter(|mark| seeded.contains(mark))
-                {
-                    self.marks.push(mark);
-                    self.viewed.insert(entry.path.clone());
-                    // A seed arriving late never folds the file being
-                    // read: its mark shows, its code stays put.
-                    let reading = ready
-                        .current
-                        .and_then(|at| ready.entries.get(at))
-                        .is_some_and(|current| current.path == entry.path);
-                    if !reading {
-                        kept.push(entry.path.clone());
-                    }
-                }
-            }
-        }
-        if !kept.is_empty() {
-            let paths: Vec<SharedString> = kept.into_iter().map(SharedString::from).collect();
+            .map(|(_, paths)| paths.as_slice());
+        let current = ready
+            .current
+            .and_then(|at| ready.entries.get(at))
+            .map(|entry| entry.path.as_str());
+        let settled = places::settle_viewed(
+            &mut self.marks,
+            &self.unviewed,
+            &ready.entries,
+            &self.viewed,
+            &self.viewed_changed,
+            on_github,
+            current,
+            fresh,
+        );
+        self.viewed = settled.viewed;
+        self.viewed_changed = settled.changed;
+        if !settled.fold.is_empty() {
+            let paths: Vec<SharedString> =
+                settled.fold.into_iter().map(SharedString::from).collect();
             ready
                 .state
                 .update(cx, |state, cx| state.set_files_collapsed(paths, true, cx));
@@ -557,40 +551,28 @@ impl ReaderView {
     /// page up to the manifest's cap, each under its byte ceiling. Never a
     /// reason the code waits; a refusal leaves local marks only (1166).
     fn spawn_viewed_seed(&mut self, cx: &mut Context<Self>) {
-        use prmarmot_core::github::viewed_files::{
-            fetch_viewed, MAX_VIEWED_PAGES, MAX_VIEWED_RESPONSE_BYTES,
-        };
+        use prmarmot_core::github::viewed_files::{fetch_all_viewed, MAX_VIEWED_RESPONSE_BYTES};
         self.seed_refused = false;
         // A provider without marks of its own is never asked (1193 #7).
         if !self.provider.reads_viewed_marks() {
+            self.seeds.stop();
             self._viewed_seed = None;
             return;
         }
         let provider = self.provider.clone();
         let repo = self.target.repo.clone();
         let number = self.target.number;
+        // A newer read, a reload or leaving stops this one before its next
+        // request (Q2).
+        let cancel = self.seeds.start();
         self._viewed_seed = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
                     let graphql = |query: &str, vars: &[(&str, &str)]| {
                         provider.reader_graphql(query, vars, MAX_VIEWED_RESPONSE_BYTES)
                     };
-                    let (mut head, mut paths, mut after) = (None, Vec::new(), None::<String>);
-                    for _ in 0..MAX_VIEWED_PAGES {
-                        let page = fetch_viewed(&graphql, &repo, number, after.as_deref())?;
-                        // Pages from two heads are not one answer.
-                        if head.is_some() && page.head_oid != head {
-                            return Err(prmarmot_core::github::diff::ReaderError::Changed);
-                        }
-                        head = page.head_oid;
-                        paths.extend(page.viewed);
-                        paths.truncate(prmarmot_core::reader::admission::MAX_MANIFEST_FILES);
-                        after = page.next;
-                        if after.is_none() {
-                            break;
-                        }
-                    }
-                    Ok((head.unwrap_or_default(), paths))
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    fetch_all_viewed(&graphql, &repo, number, &cancelled)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -598,8 +580,11 @@ impl ReaderView {
                 match read {
                     Ok(seed) => {
                         this.github_viewed = Some(seed);
-                        this.apply_viewed(cx);
+                        this.apply_viewed(false, cx);
                     }
+                    // Stopped on purpose, or the head moved mid-read (the
+                    // reader offers the new head): not "unavailable" (N10).
+                    Err(ReaderError::Cancelled | ReaderError::Changed) => {}
                     Err(_) => this.seed_refused = true,
                 }
                 cx.notify();
@@ -1488,9 +1473,14 @@ impl ReaderView {
                                     this.thread_resumed = true;
                                 }
                                 let take_focus = this.focus_is_ours(window, cx);
+                                let head = opened.pull.head_oid.clone();
                                 let ready = this.ready(opened, take_focus, window, cx);
                                 this.body = Body::Ready(Box::new(ready));
                                 this.notice = this.stopped_notice();
+                                // The rebuilt code has every file open:
+                                // Viewed is settled as on an open (Q1).
+                                this.seed_for(&head, cx);
+                                this.apply_viewed(true, cx);
                                 // Threads are placed against the head being read:
                                 // a new head asks for them again.
                                 if moved {
@@ -1598,7 +1588,7 @@ impl ReaderView {
                 });
                 // Our own rebuild: the next layout sets a new rest.
                 own_scroll(ready);
-                self.apply_viewed(cx);
+                self.apply_viewed(false, cx);
                 None
             }
             // A newer head: keep the verified code and offer the new one.

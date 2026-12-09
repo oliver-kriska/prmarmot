@@ -67,6 +67,36 @@ pub fn fetch_viewed(
     parse_viewed(&body)
 }
 
+/// Every page for one head, at most [`MAX_VIEWED_PAGES`], up to
+/// [`MAX_MANIFEST_FILES`] paths. `cancelled` is asked before each request:
+/// a reader that closed sends nothing more (Q2). Pages from two heads are
+/// [`ReaderError::Changed`].
+pub fn fetch_all_viewed(
+    graphql: Graphql,
+    repo: &str,
+    number: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(String, Vec<String>), ReaderError> {
+    let (mut head, mut paths, mut after) = (None, Vec::new(), None::<String>);
+    for _ in 0..MAX_VIEWED_PAGES {
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        let page = fetch_viewed(graphql, repo, number, after.as_deref())?;
+        if head.is_some() && page.head_oid != head {
+            return Err(ReaderError::Changed);
+        }
+        head = page.head_oid;
+        paths.extend(page.viewed);
+        paths.truncate(MAX_MANIFEST_FILES);
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok((head.unwrap_or_default(), paths))
+}
+
 fn invalid(what: &str) -> ReaderError {
     ReaderError::Gh(GhError::Parse(format!("viewed files: {what}")))
 }
@@ -113,6 +143,58 @@ pub fn parse_viewed(body: &Value) -> Result<ViewedPage, ReaderError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn page(head: &str, path: &str, more: bool) -> Value {
+        json!({"data": {"repository": {"pullRequest": {
+            "headRefOid": head,
+            "files": {
+                "pageInfo": {"hasNextPage": more, "endCursor": "c"},
+                "nodes": [{"path": path, "viewerViewedState": "VIEWED"}]
+            }
+        }}}})
+    }
+
+    /// Q2: leaving the reader stops the read before its next request, not
+    /// after thirty.
+    #[test]
+    fn a_cancelled_read_sends_no_further_page() {
+        let sent = std::cell::Cell::new(0);
+        let graphql = |_: &str, _: &[(&str, &str)]| {
+            sent.set(sent.get() + 1);
+            Ok(Some(page("abc", "a.rs", true)))
+        };
+        let cancelled = || sent.get() >= 1;
+        let read = fetch_all_viewed(&graphql, "o/r", 1, &cancelled);
+        assert!(matches!(read, Err(ReaderError::Cancelled)));
+        assert_eq!(sent.get(), 1);
+    }
+
+    #[test]
+    fn every_page_of_one_head_is_read_up_to_the_cap() {
+        let sent = std::cell::Cell::new(0);
+        let graphql = |_: &str, _: &[(&str, &str)]| {
+            sent.set(sent.get() + 1);
+            Ok(Some(page("abc", &format!("f{}.rs", sent.get()), true)))
+        };
+        let (head, paths) = fetch_all_viewed(&graphql, "o/r", 1, &|| false).unwrap();
+        assert_eq!(head, "abc");
+        assert_eq!(sent.get(), MAX_VIEWED_PAGES);
+        assert_eq!(paths.len(), MAX_VIEWED_PAGES);
+        // Pages from two heads are not one answer.
+        let flip = std::cell::Cell::new(false);
+        let two_heads = |_: &str, _: &[(&str, &str)]| {
+            flip.set(!flip.get());
+            Ok(Some(page(
+                if flip.get() { "abc" } else { "def" },
+                "a.rs",
+                true,
+            )))
+        };
+        assert!(matches!(
+            fetch_all_viewed(&two_heads, "o/r", 1, &|| false),
+            Err(ReaderError::Changed)
+        ));
+    }
 
     #[test]
     fn only_viewed_files_seed_and_the_page_says_where_it_goes_on() {
