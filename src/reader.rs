@@ -245,6 +245,9 @@ pub struct ReaderView {
     viewed: HashSet<String>,
     /// Files whose saved mark was lost: their content may have changed.
     viewed_changed: HashSet<String>,
+    /// The viewed files only the forge's marks tick: never saved, so they
+    /// never take the room the reader's own marks need (S5).
+    seeded: HashSet<String>,
     /// The marks to save with the place (`digest.version`), including
     /// those for files on pages not fetched yet.
     marks: Vec<String>,
@@ -353,6 +356,7 @@ impl ReaderView {
             closed: false,
             held_return: None,
             viewed: HashSet::new(),
+            seeded: HashSet::new(),
             viewed_changed: HashSet::new(),
             marks: Vec::new(),
             unviewed: Vec::new(),
@@ -543,6 +547,7 @@ impl ReaderView {
         );
         self.viewed = settled.viewed;
         self.viewed_changed = settled.changed;
+        self.seeded = settled.seeded;
         if !settled.fold.is_empty() {
             let Body::Ready(ready) = &mut self.body else {
                 return;
@@ -616,6 +621,7 @@ impl ReaderView {
             &mut self.viewed,
             &mut self.marks,
             &mut self.unviewed,
+            &self.seeded,
             &entry,
         );
         let toggled = toggle != places::Toggle::Refused;

@@ -90,6 +90,7 @@ pub fn toggle_mark(
     viewed: &mut HashSet<String>,
     marks: &mut Vec<String>,
     unviewed: &mut Vec<String>,
+    seeded: &HashSet<String>,
     entry: &FileEntry,
 ) -> Toggle {
     let digest = viewed::digest(&entry.path);
@@ -113,7 +114,9 @@ pub fn toggle_mark(
         .filter(|m| !theirs(m))
         .count();
     let adds = usize::from(entry.version.is_some());
-    if viewed.len() >= viewed::MAX_VIEWED_FILES || saved + adds > viewed::MAX_VIEWED_FILES {
+    // The forge's marks are not the reader's and never take its room (S5).
+    let own = viewed.iter().filter(|path| !seeded.contains(*path)).count();
+    if own >= viewed::MAX_VIEWED_FILES || saved + adds > viewed::MAX_VIEWED_FILES {
         return Toggle::Refused;
     }
     viewed.insert(entry.path.clone());
@@ -159,6 +162,9 @@ pub struct Settled {
     pub changed: HashSet<String>,
     /// Files to fold now, in list order.
     pub fold: Vec<String>,
+    /// Viewed because the forge says so, with no decision of the reader's:
+    /// never saved (S5).
+    pub seeded: HashSet<String>,
 }
 
 /// One rule for every path that changes the files or the marks: an open, a
@@ -189,7 +195,9 @@ pub fn settle_viewed(
         .collect();
     changed.extend(newly_changed);
     // GitHub's marks seed files with no local decision; a seed is never a
-    // visit and never sent back (1166).
+    // visit, never sent back (1166) and never saved: the forge keeps it and
+    // it is read again on every open, so it never takes the room the
+    // reader's own marks need (S5).
     let mut seeded = HashSet::new();
     if let Some(on_github) = on_github {
         let files: Vec<(&str, Option<&str>)> = entries
@@ -200,10 +208,9 @@ pub fn settle_viewed(
             .into_iter()
             .collect();
         for entry in entries {
-            if let Some(mark) = viewed::mark(&entry.path, entry.version.as_deref())
-                .filter(|mark| chosen.contains(mark))
+            if viewed::mark(&entry.path, entry.version.as_deref())
+                .is_some_and(|mark| chosen.contains(&mark))
             {
-                marks.push(mark);
                 viewed.insert(entry.path.clone());
                 changed.remove(&entry.path);
                 seeded.insert(entry.path.clone());
@@ -229,6 +236,7 @@ pub fn settle_viewed(
         viewed,
         changed,
         fold,
+        seeded,
     }
 }
 
@@ -1040,7 +1048,7 @@ mod tests {
         let a_mark = viewed::mark("a.rs", Some("1111111")).unwrap();
         let mut toggle =
             |viewed: &mut HashSet<String>, marks: &mut Vec<String>, entry: &FileEntry| {
-                toggle_mark(viewed, marks, &mut unviewed, entry)
+                toggle_mark(viewed, marks, &mut unviewed, &HashSet::new(), entry)
             };
         assert_eq!(toggle(&mut viewed, &mut marks, &a), Toggle::Marked);
         assert!(viewed.contains("a.rs"));
@@ -1063,6 +1071,61 @@ mod tests {
         assert!(!viewed.contains("over.rs"));
     }
 
+    /// S5 (review 11fc2f9): the forge's marks never take the reader's
+    /// room. A hundred seeds are viewed and folded but not saved (the forge
+    /// keeps them, and they are read again on every open), so the reader's
+    /// own mark still fits; unchecking a seed is the reader's decision and
+    /// is saved.
+    #[test]
+    fn seeds_never_fill_the_room_the_readers_own_marks_need() {
+        let entries: Vec<FileEntry> = (0..viewed::MAX_VIEWED_FILES + 1)
+            .map(|n| listed(&format!("f{n}.rs"), Some("1111111")))
+            .collect();
+        let on_github: Vec<String> = entries[..viewed::MAX_VIEWED_FILES]
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let mut marks = Vec::new();
+        let mut unviewed = Vec::new();
+        let settled = settle_viewed(
+            &mut marks,
+            &unviewed,
+            &entries,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&on_github),
+            None,
+            true,
+        );
+        assert_eq!(settled.viewed.len(), viewed::MAX_VIEWED_FILES);
+        assert_eq!(settled.seeded, settled.viewed);
+        assert!(marks.is_empty(), "a seed is not saved");
+        let mut viewed = settled.viewed;
+        let last = &entries[viewed::MAX_VIEWED_FILES];
+        assert_eq!(
+            toggle_mark(
+                &mut viewed,
+                &mut marks,
+                &mut unviewed,
+                &settled.seeded,
+                last
+            ),
+            Toggle::Marked
+        );
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            toggle_mark(
+                &mut viewed,
+                &mut marks,
+                &mut unviewed,
+                &settled.seeded,
+                &entries[0]
+            ),
+            Toggle::Unmarked
+        );
+        assert_eq!(unviewed.len(), 1, "the reader's uncheck is saved");
+    }
+
     /// Q10: the cap is on what is saved, marks and unchecks together, so
     /// the save never drops one silently; saved marks for files not listed
     /// count too.
@@ -1078,24 +1141,39 @@ mod tests {
             .collect();
         let one = listed("one.rs", Some("3333333"));
         assert_eq!(
-            toggle_mark(&mut viewed, &mut marks, &mut unviewed, &one),
+            toggle_mark(
+                &mut viewed,
+                &mut marks,
+                &mut unviewed,
+                &HashSet::new(),
+                &one
+            ),
             Toggle::Refused
         );
         assert_eq!(marks.len() + unviewed.len(), viewed::MAX_VIEWED_FILES);
         // Checking a file unchecked before frees its uncheck: room.
         let again = listed("no0.rs", Some("2222222"));
         assert_eq!(
-            toggle_mark(&mut viewed, &mut marks, &mut unviewed, &again),
+            toggle_mark(
+                &mut viewed,
+                &mut marks,
+                &mut unviewed,
+                &HashSet::new(),
+                &again
+            ),
             Toggle::Marked
         );
-        // GitHub's seed fills only what is left.
-        assert!(viewed::seed(
-            &["x.rs".into()],
-            &[("x.rs", Some("4444444"))],
-            &marks,
-            &unviewed
-        )
-        .is_empty());
+        // GitHub's seed is not saved, so a full saved list never stops it.
+        assert_eq!(
+            viewed::seed(
+                &["x.rs".into()],
+                &[("x.rs", Some("4444444"))],
+                &marks,
+                &unviewed
+            )
+            .len(),
+            1
+        );
     }
 
     /// Q10: with every file listed, marks and unchecks for files that left
@@ -1122,11 +1200,11 @@ mod tests {
         let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
         let a = listed("a.rs", Some("1111111"));
         let a_mark = viewed::mark("a.rs", Some("1111111")).unwrap();
-        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &HashSet::new(), &a);
         assert!(unviewed.is_empty());
-        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &HashSet::new(), &a);
         assert_eq!(unviewed, vec![a_mark.clone()]);
-        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &HashSet::new(), &a);
         assert!(unviewed.is_empty() && marks == vec![a_mark]);
     }
 

@@ -120,8 +120,9 @@ pub fn merge(live: &[String], saved: &[String], listed: &HashSet<String>) -> Vec
 /// GitHub's own Viewed marks seed the reader's (hub 1166): a listed file
 /// with a known version, GitHub says VIEWED, and no local decision yet,
 /// meaning no mark of ours for it at any version and no local uncheck at
-/// this version. Returns the marks to add, within [`MAX_VIEWED_FILES`]
-/// together with `marks` and `unviewed`. Nothing is ever sent back.
+/// this version. Returns at most [`MAX_VIEWED_FILES`] marks to tick. They
+/// are not saved, so they never count against the saved marks and
+/// unchecks (review 11fc2f9 S5). Nothing is ever sent back.
 pub fn seed(
     on_github: &[String],
     files: &[(&str, Option<&str>)],
@@ -131,8 +132,6 @@ pub fn seed(
     let on_github: HashSet<&str> = on_github.iter().map(String::as_str).collect();
     let digest_of = |m: &String| m.split_once('.').map(|(d, _)| d.to_owned());
     let decided: HashSet<String> = marks.iter().filter_map(digest_of).collect();
-    // Within the cap on what is saved, unchecks included (Q10).
-    let room = MAX_VIEWED_FILES.saturating_sub(marks.len() + unviewed.len());
     files
         .iter()
         .filter(|(path, _)| on_github.contains(path))
@@ -141,7 +140,7 @@ pub fn seed(
             !unviewed.iter().any(|u| same_mark(u, m))
                 && digest_of(m).is_some_and(|d| !decided.contains(&d))
         })
-        .take(room)
+        .take(MAX_VIEWED_FILES)
         .collect()
 }
 
@@ -202,11 +201,20 @@ mod tests {
                 mark("d.rs", Some(new)).unwrap()
             ]
         );
-        // Within the cap together with the marks already held.
-        let full: Vec<String> = (0..MAX_VIEWED_FILES)
+        // Seeds are not saved (S5): a full saved list never stops them,
+        // and they keep their own bound.
+        let full: Vec<String> = (2..MAX_VIEWED_FILES - 1)
             .map(|ix| mark(&format!("x{ix}.rs"), Some(old)).unwrap())
+            .chain(marks.iter().cloned())
             .collect();
-        assert!(seed(&github, &files, &full, &[]).is_empty());
+        assert_eq!(full.len() + unviewed.len(), MAX_VIEWED_FILES);
+        assert_eq!(seed(&github, &files, &full, &unviewed), seeded);
+        let many: Vec<String> = (0..MAX_VIEWED_FILES + 5)
+            .map(|ix| format!("m{ix}.rs"))
+            .collect();
+        let listed: Vec<(&str, Option<&str>)> =
+            many.iter().map(|path| (path.as_str(), Some(new))).collect();
+        assert_eq!(seed(&many, &listed, &[], &[]).len(), MAX_VIEWED_FILES);
     }
 
     const BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
