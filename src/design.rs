@@ -553,11 +553,11 @@ pub(crate) const BUILT_IN: [(&str, &ColorSet); 3] = [
 /// The kit's default button border is `input`, which on Classic is 1.27:1
 /// (dark) and 1.49:1 (light) against the toolbar: too faint to read as a
 /// control. This one reaches 3:1 (WCAG 1.4.11) in every built-in palette;
-/// the reader draws it from the matching theme colour (`muted_foreground`);
-/// this names the choice for the contrast test.
-#[cfg(test)]
-pub(crate) fn way_out_border(p: &Palette) -> u32 {
-    p.muted_foreground
+/// the toolbar is the reader's own background, which Glacier leaves opaque;
+/// the reader draws it from here, so the contrast test reads the same
+/// colour (N8).
+pub(crate) fn way_out_border(t: &gpui_component::theme::ThemeColor) -> Hsla {
+    t.muted_foreground
 }
 
 /// Overwrite the active colours with one palette's tokens. Status hues are
@@ -565,9 +565,12 @@ pub(crate) fn way_out_border(p: &Palette) -> u32 {
 /// slabs); every text token meets WCAG AA (4.5:1) on every surface it is
 /// drawn on — asserted by the `contrast` test below.
 pub(crate) fn apply_palette(cx: &mut App, p: &Palette) {
-    let theme = Theme::global_mut(cx);
-    let t = &mut theme.colors;
+    paint(&mut Theme::global_mut(cx).colors, p);
+}
 
+/// One palette's tokens into theme colours: what [`apply_palette`] does,
+/// without the global, so tests read the colours the app draws.
+fn paint(t: &mut gpui_component::theme::ThemeColor, p: &Palette) {
     // Surfaces & text.
     t.background = c(p.background);
     t.foreground = c(p.foreground);
@@ -1426,9 +1429,18 @@ mod contrast {
 
     #[test]
     fn the_way_out_border_reaches_three_to_one_on_the_toolbar() {
+        let hex = |c: Hsla| {
+            let rgb = c.to_rgb();
+            let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+            (byte(rgb.r) << 16) | (byte(rgb.g) << 8) | byte(rgb.b)
+        };
         for (name, set) in BUILT_IN {
             for (mode, p) in [("dark", set.dark), ("light", set.light)] {
-                let r = ratio(way_out_border(p), p.background);
+                // The colours the app draws, and the reader's toolbar is its
+                // background (it paints none of its own).
+                let mut t = gpui_component::theme::ThemeColor::default();
+                paint(&mut t, p);
+                let r = ratio(hex(way_out_border(&t)), hex(t.background));
                 assert!(r >= 3.0, "{name} {mode}: {r:.2}:1");
             }
         }

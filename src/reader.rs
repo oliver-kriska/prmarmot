@@ -2021,8 +2021,8 @@ impl ReaderView {
                 Button::new("reader-back")
                     .small()
                     .icon(gpui_component::IconName::ChevronLeft)
-                    // design::way_out_border: 3:1 against the toolbar in every look.
-                    .border_color(cx.theme().muted_foreground)
+                    // 3:1 against the toolbar in every look.
+                    .border_color(crate::design::way_out_border(&cx.theme().colors))
                     .label("Back to board")
                     // Esc gets there too, after closing a menu, Find or a
                     // dialog first (Amp, hub 1169 #2).
@@ -2842,8 +2842,8 @@ impl ReaderView {
             Button::new("reader-failed-board")
                 .small()
                 .icon(gpui_component::IconName::ChevronLeft)
-                // design::way_out_border: 3:1 against the toolbar in every look.
-                .border_color(cx.theme().muted_foreground)
+                // 3:1 against the toolbar in every look.
+                .border_color(crate::design::way_out_border(&cx.theme().colors))
                 .label("Back to board")
                 .tooltip(copy::BACK_TOOLTIP)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back)))
