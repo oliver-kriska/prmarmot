@@ -159,6 +159,8 @@ pub const NO_UNRESOLVED: &str = "No unresolved review threads.";
 pub const NO_THREADS: &str = "No review threads.";
 pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
 pub const MORE_THREADS: &str = "More threads are available.";
+/// GitHub answered the last page only in part: the list is not all of them.
+pub const PARTIAL_THREADS: &str = "GitHub sent only some of the review threads.";
 pub const MORE_REPLIES: &str = "More replies are available.";
 pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// A suggested-change block's label, and its words when it removes lines

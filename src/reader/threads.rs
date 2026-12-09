@@ -167,7 +167,10 @@ impl Review {
                 if page.partial {
                     self.index.note_partial();
                 }
-                let last = page.next.is_none() && !page.partial;
+                // No cursor is the last page even when answered in part:
+                // `note_partial` keeps it incomplete, and a full one is
+                // not "the first 100" (review nit).
+                let last = page.next.is_none();
                 self.index.add_page(page.threads, last);
                 self.parse_bodies();
                 self.next = page.next.filter(|_| self.index.may_load_more());
@@ -294,6 +297,9 @@ impl Review {
         }
         if self.next.is_some() {
             return Some(copy::MORE_THREADS.into());
+        }
+        if !self.index.complete {
+            return Some(copy::PARTIAL_THREADS.into());
         }
         if held.is_empty() {
             return Some(copy::NO_THREADS.into());
@@ -1272,7 +1278,7 @@ pub(super) fn render_card(
 mod tests {
     use super::*;
     use prmarmot_core::github::GhError;
-    use prmarmot_core::reader::review::Subject;
+    use prmarmot_core::reader::review::{Subject, MAX_THREADS_PER_READER};
 
     fn thread(id: &str, path: &str, line: u32, resolved: bool) -> Thread {
         Thread {
@@ -1443,6 +1449,33 @@ mod tests {
             true,
         );
         assert!(whole.index.complete);
+    }
+
+    /// Review nit: a full last page GitHub answered only in part reads
+    /// as partial, not "first 100 shown"; an empty partial page never
+    /// claims there are no threads.
+    #[test]
+    fn a_partial_last_page_says_partial() {
+        let full: Vec<_> = (0..MAX_THREADS_PER_READER)
+            .map(|n| thread(&format!("t{n}"), "a.rs", n as u32 + 1, false))
+            .collect();
+        let mut review = Review::default();
+        let mut last = page(full, None, "h");
+        last.partial = true;
+        review.add_page(Ok(last), true);
+        assert!(!review.index.capped);
+        assert_eq!(
+            review.coverage_text().as_deref(),
+            Some(copy::PARTIAL_THREADS)
+        );
+        let mut empty = Review::default();
+        let mut last = page(Vec::new(), None, "h");
+        last.partial = true;
+        empty.add_page(Ok(last), true);
+        assert_eq!(
+            empty.coverage_text().as_deref(),
+            Some(copy::PARTIAL_THREADS)
+        );
     }
 
     #[test]
