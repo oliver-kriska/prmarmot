@@ -71,8 +71,9 @@ pub struct FileConfig {
     pub details_position: Option<String>,
     /// The diff reader's layout on this device: `unified` (the default) or
     /// `split`. Written when you choose one; changing width never does.
+    /// Read as any value, as `reader_syntax` (review b8ef629 #4).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader_layout: Option<String>,
+    pub reader_layout: Option<toml::Value>,
     /// `reader_syntax = false` draws the diff reader's code without syntax
     /// colouring; on is the default. Read as any value, so a wrong type
     /// falls back to the default and is named instead of losing the file
@@ -85,14 +86,15 @@ pub struct FileConfig {
     pub reader_resolved: Option<toml::Value>,
     /// How review comments start in the diff reader: `expanded` (the
     /// default), `collapsed` (one line each) or `hidden` (in the Threads
-    /// list only).
+    /// list only). Any value, as `reader_syntax`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader_comments: Option<String>,
+    pub reader_comments: Option<toml::Value>,
     /// The diff reader's code colours: `app` (the default: the chosen
     /// colour set's own) or `review` (a reader-only palette that follows
     /// light and dark). The board and theme files are never changed.
+    /// Any value, as `reader_syntax`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader_colors: Option<String>,
+    pub reader_colors: Option<toml::Value>,
     /// `colors`: `classic` (the default), `studio`, `mineral`, or the name
     /// of a theme in the `themes/` folder beside this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +358,7 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
         &file.reader_resolved,
     ));
     warnings.extend(reader_comments_warning(file));
+    warnings.extend(reader_layout_warning(file));
     warnings.extend(reader_colors_warning(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
@@ -402,9 +405,7 @@ impl DetailsPosition {
 /// `reader_layout = "split"`: whether the reader starts in Split. Anything
 /// else is Unified, the default (spec R6).
 pub fn reader_split(file: &FileConfig) -> bool {
-    file.reader_layout
-        .as_deref()
-        .is_some_and(|layout| layout.trim().eq_ignore_ascii_case("split"))
+    text(&file.reader_layout).is_some_and(|layout| layout.trim().eq_ignore_ascii_case("split"))
 }
 
 /// `reader_syntax`: syntax colouring in the diff reader, on unless off.
@@ -454,8 +455,7 @@ impl ReaderComments {
 /// Where the file says comments start; an unknown value is Expanded, and
 /// [`ignored_values`] names it.
 pub fn reader_comments(file: &FileConfig) -> ReaderComments {
-    file.reader_comments
-        .as_deref()
+    text(&file.reader_comments)
         .and_then(ReaderComments::from_key)
         .unwrap_or_default()
 }
@@ -503,17 +503,42 @@ impl ReaderColors {
 /// The reader's code colours; an unknown value is App, and
 /// [`ignored_values`] names it.
 pub fn reader_colors(file: &FileConfig) -> ReaderColors {
-    file.reader_colors
-        .as_deref()
+    text(&file.reader_colors)
         .and_then(ReaderColors::from_key)
         .unwrap_or_default()
 }
 
 fn reader_colors_warning(file: &FileConfig) -> Option<String> {
-    let value = file.reader_colors.as_deref()?;
-    ReaderColors::from_key(value)
-        .is_none()
-        .then(|| format!("ignoring reader_colors = {value:?}: use app, review or blue-orange"))
+    choice_warning(
+        "reader_colors",
+        &file.reader_colors,
+        |value| ReaderColors::from_key(value).is_some(),
+        "app, review or blue-orange",
+    )
+}
+
+/// A value read as any type: its text, when it is a string.
+fn text(value: &Option<toml::Value>) -> Option<&str> {
+    value.as_ref().and_then(toml::Value::as_str)
+}
+
+/// The ignored-config line for a word setting: a value that is not a
+/// string, or one `known` refuses. A wrong type no longer drops the file.
+fn choice_warning(
+    key: &str,
+    value: &Option<toml::Value>,
+    known: impl Fn(&str) -> bool,
+    choices: &str,
+) -> Option<String> {
+    let value = value.as_ref()?;
+    match value.as_str() {
+        Some(word) if known(word) => None,
+        Some(word) => Some(format!("ignoring {key} = {word:?}: use {choices}")),
+        None => Some(format!(
+            "ignoring {key} = {}: use {choices}",
+            one_line(value)
+        )),
+    }
 }
 
 fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
@@ -541,10 +566,23 @@ fn one_line(value: &toml::Value) -> String {
 }
 
 fn reader_comments_warning(file: &FileConfig) -> Option<String> {
-    let value = file.reader_comments.as_deref()?;
-    ReaderComments::from_key(value)
-        .is_none()
-        .then(|| format!("ignoring reader_comments = {value:?}: use expanded, collapsed or hidden"))
+    choice_warning(
+        "reader_comments",
+        &file.reader_comments,
+        |value| ReaderComments::from_key(value).is_some(),
+        "expanded, collapsed or hidden",
+    )
+}
+
+/// Any string is a layout (anything but `split` is Unified, R6); only a
+/// value of another type is named.
+fn reader_layout_warning(file: &FileConfig) -> Option<String> {
+    choice_warning(
+        "reader_layout",
+        &file.reader_layout,
+        |_| true,
+        "unified or split",
+    )
 }
 
 pub fn details_position(file: &FileConfig) -> DetailsPosition {
@@ -1302,6 +1340,38 @@ mod tests {
             ignored_values(&odd),
             ["ignoring reader_comments = \"folded\": use expanded, collapsed or hidden"]
         );
+    }
+
+    /// Review b8ef629 #4: a reader value of the wrong type is named and
+    /// falls back to its default; the rest of the file still applies.
+    #[test]
+    fn a_wrongly_typed_reader_value_keeps_the_rest_of_the_file() {
+        let file: FileConfig = toml::from_str(
+            "repo = \"o/r\"\nreader_colors = true\nreader_comments = 1\nreader_layout = [\"split\"]\n",
+        )
+        .expect("the file still parses");
+        assert_eq!(file.repo.as_deref(), Some("o/r"));
+        assert_eq!(reader_colors(&file), ReaderColors::App);
+        assert_eq!(reader_comments(&file), ReaderComments::Expanded);
+        assert!(!reader_split(&file));
+        let ignored = ignored_values(&file);
+        for key in ["reader_colors", "reader_comments", "reader_layout"] {
+            assert!(
+                ignored
+                    .iter()
+                    .any(|line| line.starts_with(&format!("ignoring {key} = "))),
+                "{key} named: {ignored:?}"
+            );
+        }
+        // Strings read as before.
+        let file: FileConfig = toml::from_str(
+            "reader_colors = \"Review\"\nreader_comments = \"hidden\"\nreader_layout = \"Split\"",
+        )
+        .unwrap();
+        assert_eq!(reader_colors(&file), ReaderColors::Review);
+        assert_eq!(reader_comments(&file), ReaderComments::Hidden);
+        assert!(reader_split(&file));
+        assert!(ignored_values(&file).is_empty());
     }
 
     #[test]
