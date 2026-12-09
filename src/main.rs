@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod attention_state;
+mod code_colors;
 mod config;
 mod design;
 mod notification_help;
@@ -354,6 +355,7 @@ fn main() {
     let update_paths = config::update_paths();
     let look_colors = prmarmot_local::config::colors(&file);
     let look_skin = prmarmot_local::config::skin(&file);
+    let look_code = prmarmot_local::config::reader_colors(&file);
     let launch = app::Launch {
         theme: crate::theme::ThemePref::resolve(file.theme.as_deref()),
         refresh: crate::state::refresh_interval(file.refresh_secs),
@@ -382,7 +384,7 @@ fn main() {
             gpui_component::init(cx);
             // The look (colours and skin) is read before the first window
             // applies its theme.
-            cx.set_global(crate::skin::Look::load(look_colors, look_skin));
+            cx.set_global(crate::skin::Look::load(look_colors, look_skin).with_code(look_code));
             cx.activate(true);
             install_app_menu(cx, noun);
 

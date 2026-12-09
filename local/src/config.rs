@@ -88,6 +88,11 @@ pub struct FileConfig {
     /// list only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader_comments: Option<String>,
+    /// The diff reader's code colours: `app` (the default: the chosen
+    /// colour set's own) or `review` (a reader-only palette that follows
+    /// light and dark). The board and theme files are never changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_colors: Option<String>,
     /// `colors`: `classic` (the default), `studio`, `mineral`, or the name
     /// of a theme in the `themes/` folder beside this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +158,7 @@ impl Default for FileConfig {
             reader_syntax: None,
             reader_resolved: None,
             reader_comments: None,
+            reader_colors: None,
             colors: None,
             skin: None,
             auth: None,
@@ -350,6 +356,7 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
         &file.reader_resolved,
     ));
     warnings.extend(reader_comments_warning(file));
+    warnings.extend(reader_colors_warning(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
     warnings
@@ -451,6 +458,50 @@ pub fn reader_comments(file: &FileConfig) -> ReaderComments {
         .as_deref()
         .and_then(ReaderComments::from_key)
         .unwrap_or_default()
+}
+
+/// The diff reader's code colours (`reader_colors`, hub 1219).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReaderColors {
+    /// The colour set's own syntax inks, exactly as before.
+    #[default]
+    App,
+    /// The reader's Review palette.
+    Review,
+}
+
+impl ReaderColors {
+    pub const ALL: [Self; 2] = [Self::App, Self::Review];
+
+    /// The `reader_colors` value.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Review => "review",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|colors| colors.key().eq_ignore_ascii_case(key.trim()))
+    }
+}
+
+/// The reader's code colours; an unknown value is App, and
+/// [`ignored_values`] names it.
+pub fn reader_colors(file: &FileConfig) -> ReaderColors {
+    file.reader_colors
+        .as_deref()
+        .and_then(ReaderColors::from_key)
+        .unwrap_or_default()
+}
+
+fn reader_colors_warning(file: &FileConfig) -> Option<String> {
+    let value = file.reader_colors.as_deref()?;
+    ReaderColors::from_key(value)
+        .is_none()
+        .then(|| format!("ignoring reader_colors = {value:?}: use app or review"))
 }
 
 fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
@@ -1238,6 +1289,20 @@ mod tests {
         assert_eq!(
             ignored_values(&odd),
             ["ignoring reader_comments = \"folded\": use expanded, collapsed or hidden"]
+        );
+    }
+
+    #[test]
+    fn reader_colors_are_the_apps_unless_review_is_chosen() {
+        assert_eq!(reader_colors(&FileConfig::default()), ReaderColors::App);
+        let review: FileConfig = toml::from_str("reader_colors = \"Review\"").unwrap();
+        assert_eq!(reader_colors(&review), ReaderColors::Review);
+        assert!(ignored_values(&review).is_empty());
+        let odd: FileConfig = toml::from_str("reader_colors = \"github\"").unwrap();
+        assert_eq!(reader_colors(&odd), ReaderColors::App);
+        assert_eq!(
+            ignored_values(&odd),
+            ["ignoring reader_colors = \"github\": use app or review"]
         );
     }
 

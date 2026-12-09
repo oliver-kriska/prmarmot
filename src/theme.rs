@@ -88,6 +88,7 @@ impl ThemePref {
             let user = look.user_theme(dark).map(|(_, config)| config.clone());
             (look.skin, user, crate::design::built_in(&look.colors))
         };
+        let code = crate::skin::look(cx).code;
         // A built-in set is solid colours; a theme file's config may carry
         // gradients, which `apply_config` resolved into the tokens.
         let from_file = user.is_some();
@@ -119,6 +120,7 @@ impl ThemePref {
         crate::design::apply_geometry(cx, skin);
         crate::design::apply_skin(cx, skin);
         crate::design::apply_syntax_inks(cx, file_syntax.as_ref());
+        crate::design::apply_code_colors(cx, code);
         // The table paints its body, header band and selection from the
         // theme's tokens, not its colours. A built-in set projects every
         // token from its palette (critique 2026-10-21: Classic kept the

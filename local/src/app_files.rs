@@ -74,6 +74,8 @@ pub struct SettingsUpdate {
     pub reader_syntax: Option<bool>,
     pub reader_resolved: Option<bool>,
     pub reader_comments: Option<crate::config::ReaderComments>,
+    /// `reader_colors`: removed for App, the default.
+    pub reader_colors: Option<crate::config::ReaderColors>,
 }
 
 /// Save editable settings while preserving comments and unrelated keys.
@@ -167,6 +169,13 @@ fn apply_settings(doc: &mut toml_edit::DocumentMut, update: &SettingsUpdate) -> 
             doc.remove("reader_comments");
         } else {
             doc["reader_comments"] = toml_edit::value(comments.key());
+        }
+    }
+    if let Some(colors) = update.reader_colors {
+        if colors == crate::config::ReaderColors::default() {
+            doc.remove("reader_colors");
+        } else {
+            doc["reader_colors"] = toml_edit::value(colors.key());
         }
     }
     if let Some(skin) = update.skin {
@@ -1171,7 +1180,7 @@ mod tests {
 
     #[test]
     fn the_reader_section_is_written_and_each_default_removes_its_key() {
-        use crate::config::{self, ReaderComments};
+        use crate::config::{self, ReaderColors, ReaderComments};
         let path = temp_config("reader-section");
         std::fs::write(&path, "# mine\nrefresh_secs = 120\n").unwrap();
         let save = |update: SettingsUpdate| {
@@ -1183,6 +1192,7 @@ mod tests {
             reader_syntax: Some(false),
             reader_resolved: Some(true),
             reader_comments: Some(ReaderComments::Hidden),
+            reader_colors: Some(ReaderColors::Review),
             ..Default::default()
         });
         let parsed: FileConfig = toml::from_str(&saved).unwrap();
@@ -1190,11 +1200,13 @@ mod tests {
         assert!(!config::reader_syntax(&parsed));
         assert!(config::reader_resolved(&parsed));
         assert_eq!(config::reader_comments(&parsed), ReaderComments::Hidden);
+        assert_eq!(config::reader_colors(&parsed), ReaderColors::Review);
         let back = save(SettingsUpdate {
             reader_split: Some(false),
             reader_syntax: Some(true),
             reader_resolved: Some(false),
             reader_comments: Some(ReaderComments::Expanded),
+            reader_colors: Some(ReaderColors::App),
             ..Default::default()
         });
         assert_eq!(back, "# mine\nrefresh_secs = 120\n");

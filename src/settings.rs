@@ -21,7 +21,7 @@ use crate::design::type_size;
 use crate::theme::ThemePref;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::IndexPath;
-use prmarmot_local::config::{Colors, DetailsPosition, ReaderComments, Skin};
+use prmarmot_local::config::{Colors, DetailsPosition, ReaderColors, ReaderComments, Skin};
 use std::rc::Rc;
 
 /// A path with the home directory written as `~`.
@@ -48,6 +48,7 @@ enum Row {
     ReaderSyntax,
     ReaderResolved,
     ReaderComments,
+    ReaderColors,
     SectionOrderReset,
     Notifications,
     NotificationSound,
@@ -575,6 +576,8 @@ impl SettingsView {
                 .then_some(self.reader.resolved),
             reader_comments: (self.reader.comments != self.saved_reader.comments)
                 .then_some(self.reader.comments),
+            reader_colors: (self.reader.colors != self.saved_reader.colors)
+                .then_some(self.reader.colors),
         };
         match config::save_settings(&update) {
             Ok(()) => {
@@ -1470,6 +1473,7 @@ struct ReaderSection {
     syntax: bool,
     resolved: bool,
     comments: ReaderComments,
+    colors: ReaderColors,
 }
 
 impl ReaderSection {
@@ -1479,6 +1483,7 @@ impl ReaderSection {
             syntax: prmarmot_local::config::reader_syntax(file),
             resolved: prmarmot_local::config::reader_resolved(file),
             comments: prmarmot_local::config::reader_comments(file),
+            colors: prmarmot_local::config::reader_colors(file),
         }
     }
 }
@@ -1594,8 +1599,47 @@ impl SettingsView {
             )
             .child(caption(
                 "How each visit starts. More in the reader changes it for that visit only.".into(),
+            ))
+            .child(
+                self.follow(
+                    Row::ReaderColors,
+                    h_flex().justify_between().child("Code colours").child(
+                        ButtonGroup::new("settings-reader-colors")
+                            .small()
+                            .compact()
+                            .children(ReaderColors::ALL.into_iter().enumerate().map(
+                                |(ix, colors)| {
+                                    segment(
+                                        Button::new(("settings-reader-colors", ix))
+                                            .label(code_colors_label(colors)),
+                                        reader.colors == colors,
+                                        cx,
+                                    )
+                                },
+                            ))
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if let Some(&ix) = selected.first() {
+                                    this.reader.colors = ReaderColors::ALL[ix];
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                ),
+            )
+            .child(caption(
+                "Review is a palette for code in the reader only, in light and dark. \
+                 The board and your colour set stay as they are."
+                    .into(),
             ));
         self.anchored(READING_SECTION, section)
+    }
+}
+
+/// A code colours choice as Settings names it.
+fn code_colors_label(colors: ReaderColors) -> &'static str {
+    match colors {
+        ReaderColors::App => "Use app colours",
+        ReaderColors::Review => "Review",
     }
 }
 

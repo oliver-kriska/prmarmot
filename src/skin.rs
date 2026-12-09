@@ -23,6 +23,8 @@ use prmarmot_local::themes::{ThemeListing, UserTheme};
 pub struct Look {
     pub colors: Colors,
     pub skin: Skin,
+    /// The diff reader's code colours (`reader_colors`, hub 1219 B).
+    pub code: prmarmot_local::config::ReaderColors,
     /// The theme files in the themes folder, read when the look was loaded.
     pub listing: ThemeListing,
     /// The parsed theme configs, one per listed theme, in listing order.
@@ -42,6 +44,13 @@ impl Look {
             prmarmot_local::config::colors(file),
             prmarmot_local::config::skin(file),
         )
+        .with_code(prmarmot_local::config::reader_colors(file))
+    }
+
+    /// The same look with the reader's code colours.
+    pub fn with_code(mut self, code: prmarmot_local::config::ReaderColors) -> Self {
+        self.code = code;
+        self
     }
 
     /// [`Self::from_file`] for a choice already read.
@@ -50,6 +59,7 @@ impl Look {
         let mut look = Look {
             colors: Colors::Classic,
             skin,
+            code: Default::default(),
             listing,
             configs: Vec::new(),
             warning: None,

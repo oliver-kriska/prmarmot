@@ -870,7 +870,7 @@ fn style_from(value: serde_json::Value) -> Option<gpui_component::highlighter::T
 }
 
 /// Whether `ink` at `alpha` reads 4.5:1 on every row, judged as drawn.
-fn reads_on_rows(ink: u32, alpha: f64, rows: &[u32; 3]) -> bool {
+pub(crate) fn reads_on_rows(ink: u32, alpha: f64, rows: &[u32; 3]) -> bool {
     use prmarmot_local::themes::{blend, contrast_ratio};
     rows.iter()
         .all(|row| contrast_ratio(blend(ink, *row, alpha), *row) >= 4.5)
@@ -879,7 +879,7 @@ fn reads_on_rows(ink: u32, alpha: f64, rows: &[u32; 3]) -> bool {
 /// The nearest opaque ink to `ink` on the way to `toward` that reads on
 /// every row, in 1 % steps. When even `toward` does not, black or white,
 /// whichever reads best (hub 1209 #1: the fallback is checked too).
-fn passing_ink(ink: u32, toward: u32, rows: &[u32; 3]) -> u32 {
+pub(crate) fn passing_ink(ink: u32, toward: u32, rows: &[u32; 3]) -> u32 {
     use prmarmot_local::themes::{blend, contrast_ratio};
     (0..=100)
         .map(|step| blend(toward, ink, f64::from(step) / 100.0))
@@ -989,6 +989,29 @@ pub(crate) fn apply_syntax_inks(
             *role = style;
         }
     }
+    theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
+/// The reader's code colours over the look (hub 1219 B). App colours
+/// change nothing; Review replaces every syntax role with its palette,
+/// each ink checked on this colour set's rows. Only the reader draws
+/// highlighted code, so the board is untouched.
+pub(crate) fn apply_code_colors(cx: &mut App, colors: prmarmot_local::config::ReaderColors) {
+    let theme = Theme::global_mut(cx);
+    let t = &theme.colors;
+    let look = [
+        t.background,
+        t.foreground,
+        t.muted_foreground,
+        t.success,
+        t.danger,
+    ]
+    .map(hex);
+    let Some(syntax) = crate::code_colors::code_syntax(colors, theme.mode.is_dark(), look) else {
+        return;
+    };
+    let mut highlight = (*theme.highlight_theme).clone();
+    highlight.style.syntax = syntax;
     theme.highlight_theme = std::sync::Arc::new(highlight);
 }
 
