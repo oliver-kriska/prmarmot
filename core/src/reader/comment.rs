@@ -65,6 +65,14 @@ pub enum Block {
     Rule,
 }
 
+#[cfg(test)]
+thread_local! {
+    // Bytes the bounded delimiter scans looked at, for the work tests.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The deepest inline nesting parsed, for the depth tests.
+    static DEEPEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Parse a comment body. `truncated` says the body was cut at the byte
 /// ceiling, so an open fence at its end is incomplete rather than closed by
 /// the end of the comment.
@@ -384,6 +392,8 @@ impl Parser<'_> {
     }
 
     fn inlines(&mut self, text: &str, depth: usize) -> Vec<Inline> {
+        #[cfg(test)]
+        DEEPEST.with(|d| d.set(d.get().max(depth)));
         let mut out: Vec<Inline> = Vec::new();
         let mut plain = String::new();
         let bytes = text.as_bytes();
@@ -429,9 +439,14 @@ impl Parser<'_> {
             if c == b'!' && bytes.get(i + 1) == Some(&b'[') {
                 if let Some((label, _url, end)) = self.link_parts(text, i + 1) {
                     flush(&mut plain, &mut out);
-                    out.push(Inline::Image {
-                        alt: plain_inlines(&self.inlines(label, depth + 1)),
-                    });
+                    // Past the depth cap the alt is the label as typed,
+                    // still never the address (P8).
+                    let alt = if depth < MAX_DEPTH {
+                        plain_inlines(&self.inlines(label, depth + 1))
+                    } else {
+                        label.to_owned()
+                    };
+                    out.push(Inline::Image { alt });
                     i = end;
                     continue;
                 }
@@ -460,8 +475,8 @@ impl Parser<'_> {
                 }
                 // An autolink is short: look no further than a link can be.
                 let window = (i + 2 + MAX_LINK_BYTES).min(bytes.len());
-                let found = bytes[i + 1..window].iter().position(|&b| b == b'>');
-                if let Some(close) = found.filter(|&n| self.spend(n)) {
+                let found = self.scan_for(&bytes[i + 1..window], b'>');
+                if let Some(close) = found {
                     let inner = &text[i + 1..i + 1 + close];
                     if !inner.contains(' ') {
                         if let Some(url) = safe_link(inner) {
@@ -515,11 +530,21 @@ impl Parser<'_> {
             return None;
         }
         let window = text.len().min(MAX_HTML_TAG_BYTES);
-        let close = text.as_bytes()[..window].iter().position(|&b| b == b'>')?;
-        if !self.spend(close) {
-            return None;
-        }
+        let close = self.scan_for(&text.as_bytes()[..window], b'>')?;
         Some((html_alt(&text[4..close]), close + 1))
+    }
+
+    /// Look for `byte` in `hay`: the bytes looked at are charged to the
+    /// scan budget whether or not it is there, and no further than the
+    /// budget reaches (P7).
+    fn scan_for(&mut self, hay: &[u8], byte: u8) -> Option<usize> {
+        let hay = &hay[..hay.len().min(*self.budget)];
+        let found = hay.iter().position(|&b| b == byte);
+        let looked = found.map_or(hay.len(), |at| at + 1);
+        #[cfg(test)]
+        SCANNED.with(|n| n.set(n.get() + looked));
+        *self.budget -= looked;
+        found
     }
 
     /// Take from the scan budget; false when it is spent.
@@ -619,10 +644,7 @@ impl Parser<'_> {
         let rest = &text[close + 2..];
         // A link target is short: look no further than a link can be.
         let window = rest.len().min(MAX_LINK_BYTES + 256);
-        let end = rest.as_bytes()[..window].iter().position(|&b| b == b')')?;
-        if !self.spend(end) {
-            return None;
-        }
+        let end = self.scan_for(&rest.as_bytes()[..window], b')')?;
         let target = rest[..end].trim();
         let url = target.split_whitespace().next().unwrap_or("");
         Some((&text[open + 1..close], url, close + 2 + end + 1))
@@ -1049,6 +1071,39 @@ mod tests {
                 "*not* ~~struck~~ <b>bold</b> | a | table |"
             )])]
         );
+    }
+
+    /// P8: image alt text nests no deeper than links and emphasis do.
+    #[test]
+    fn nested_images_stop_at_the_depth_cap() {
+        let body = format!("{}x{}", "![".repeat(200), "]()".repeat(200));
+        DEEPEST.with(|d| d.set(0));
+        let blocks = parse(&body, false);
+        assert!(DEEPEST.with(std::cell::Cell::get) <= MAX_DEPTH);
+        assert!(plain_text(&blocks).contains('x'));
+    }
+
+    /// P7: a delimiter scan that finds nothing still costs what it looked
+    /// at, so one comment's scans stay within its budget.
+    #[test]
+    fn unclosed_autolinks_and_link_targets_spend_the_scan_budget() {
+        let size = 256 * 1024;
+        for hostile in [
+            "<a".repeat(size / 2),
+            "[x](".repeat(size / 4),
+            "<img ".repeat(size / 5),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            let blocks = parse(&hostile, false);
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(
+                scanned <= MAX_INLINE_SCAN,
+                "{} scanned {scanned} bytes",
+                &hostile[..4]
+            );
+            let tail = &hostile.trim_end()[hostile.trim_end().len() - 64..];
+            assert!(plain_text(&blocks).ends_with(tail));
+        }
     }
 
     #[test]
