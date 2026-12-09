@@ -117,6 +117,12 @@ pub enum ReaderEvent {
 /// Below this width the file list becomes a picker. The window's own
 /// minimum is 900 pt, so the switch has to sit above it (proposal: 1100).
 const NARROW: f32 = 1100.;
+
+/// Below [`NARROW`] points wide, the toolbar folds Reload and Open in
+/// browser into More (Amp, hub 1169 #7a: 1099 is narrow, 1100 is not).
+fn is_narrow(width: f32) -> bool {
+    width < NARROW
+}
 const RAIL_WIDTH: f32 = 280.;
 
 enum Body {
@@ -1996,7 +2002,7 @@ impl ReaderView {
     }
 
     fn narrow(&self, window: &Window) -> bool {
-        window.viewport_size().width < px(NARROW)
+        is_narrow(f32::from(window.viewport_size().width))
     }
 
     fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2028,6 +2034,9 @@ impl ReaderView {
                     // design::way_out_border: 3:1 against the toolbar in every look.
                     .border_color(cx.theme().muted_foreground)
                     .label("Back to board")
+                    // Esc gets there too, after closing a menu, Find or a
+                    // dialog first (Amp, hub 1169 #2).
+                    .tooltip(copy::BACK_TOOLTIP)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
             )
             .child(div().text_color(theme.muted_foreground).child(reference))
@@ -2846,6 +2855,7 @@ impl ReaderView {
                 // design::way_out_border: 3:1 against the toolbar in every look.
                 .border_color(cx.theme().muted_foreground)
                 .label("Back to board")
+                .tooltip(copy::BACK_TOOLTIP)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back)))
         });
         v_flex()
@@ -3335,6 +3345,15 @@ mod emphasis_tests {
 
     /// Hub 1165 B1: the kit's fixed word fill takes syntax colour below AA,
     /// so changed words are emphasised only when colouring is off.
+    #[test]
+    fn the_toolbar_folds_below_eleven_hundred_points() {
+        assert!(is_narrow(900.));
+        assert!(is_narrow(1099.));
+        assert!(is_narrow(1099.9));
+        assert!(!is_narrow(1100.));
+        assert!(!is_narrow(1440.));
+    }
+
     #[test]
     fn changed_words_are_emphasised_only_without_colouring() {
         assert_eq!(inline_unit(true), None);

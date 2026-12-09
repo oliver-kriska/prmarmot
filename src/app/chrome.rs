@@ -831,7 +831,11 @@ impl RootView {
             ]
         } else {
             let reads = self.state.read(cx).transport.reads_changes();
-            single_row_hints(reads)
+            // A saved place reopens where you were (R37): the key says so.
+            let saved = self
+                .selected_row_id(cx)
+                .is_some_and(|id| self.state.read(cx).place(&id).is_some());
+            single_row_hints(reads, saved)
         };
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
@@ -1468,15 +1472,21 @@ pub(crate) fn recent_reads_menu(
 
 /// The footer's keys with one row (or none) selected. Where the provider
 /// reads changes, `d` stands beside Enter and Space: the reader is one key
-/// away, and Mod-Enter is its second key (Oliver, 2026-12-09).
-pub(crate) fn single_row_hints(reads_changes: bool) -> Vec<(String, String)> {
+/// away, and Mod-Enter is its second key (Oliver, 2026-12-09). On a row
+/// with a saved place it continues reading (Amp, hub 1169 #3).
+pub(crate) fn single_row_hints(reads_changes: bool, saved: bool) -> Vec<(String, String)> {
     let mut hints: Vec<(String, String)> = vec![
         ("↑↓".into(), "select".into()),
         ("⏎".into(), "open".into()),
         ("Space".into(), "details".into()),
     ];
     if reads_changes {
-        hints.push(("d".into(), "changes".into()));
+        let label = if saved {
+            "continue reading"
+        } else {
+            "read changes"
+        };
+        hints.push(("d".into(), label.into()));
     }
     hints.extend([
         ("w".into(), "watch".into()),

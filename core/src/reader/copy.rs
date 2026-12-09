@@ -315,6 +315,9 @@ pub const VIEWED: &str = "Viewed";
 /// A file whose content may have changed since it was marked lost its mark.
 pub const VIEWED_CHANGED: &str = "Changed since viewed.";
 
+/// The reader's way out, as its tooltip names it with its key.
+pub const BACK_TOOLTIP: &str = "Back to board (Esc)";
+
 /// The footer, quietly, when GitHub's own Viewed marks could not be read.
 pub const VIEWED_SEED_REFUSED: &str = "Viewed marks from GitHub unavailable";
 

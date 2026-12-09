@@ -3648,11 +3648,17 @@ mod tests {
     #[test]
     fn the_footer_and_the_sheet_teach_the_readers_keys() {
         use prmarmot_core::provider::RequestNoun;
-        let hints = chrome::single_row_hints(true);
+        let hints = chrome::single_row_hints(true, false);
         let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["↑↓", "⏎", "Space", "d", "w", "s", "r"]);
-        assert_eq!(hints[3].1, "changes");
-        assert!(!chrome::single_row_hints(false)
+        // Amp, hub 1169 #3: the key says what it does, and a saved place
+        // says it continues.
+        assert_eq!(hints[3].1, "read changes");
+        assert_eq!(
+            chrome::single_row_hints(true, true)[3].1,
+            "continue reading"
+        );
+        assert!(!chrome::single_row_hints(false, false)
             .iter()
             .any(|(k, _)| k == "d"));
 
