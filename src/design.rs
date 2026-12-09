@@ -777,6 +777,73 @@ pub(crate) fn tint(ink: Hsla, surface: Hsla, alpha: f32) -> Hsla {
     ))
 }
 
+/// The reader's Find fills and the ink drawn on them (hub 1165 B1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FindInks {
+    pub match_fill: Hsla,
+    pub match_ink: Hsla,
+    pub current_fill: Hsla,
+    pub current_ink: Hsla,
+}
+
+/// Every match: warning at the first of these alphas that keeps its ink at
+/// 4.5:1. The current one is stronger.
+const FIND_MATCH_ALPHAS: [f32; 4] = [0.28, 0.24, 0.2, 0.16];
+const FIND_CURRENT_ALPHAS: [f32; 6] = [0.7, 0.6, 0.5, 0.45, 0.4, 0.35];
+/// The diff's changed-row wash (gpui-component 0.13.0 `diff/mod.rs`).
+pub(crate) const DIFF_ROW_WASH: f64 = 0.12;
+
+/// Find's fills with an ink that keeps 4.5:1 on a plain, added or removed
+/// row. Any fill strong enough to see takes some syntax colour below AA, so
+/// a match is drawn in the text or page colour, whichever reads better; the
+/// current match is the strongest fill that still keeps that ink at 4.5:1.
+pub(crate) fn find_inks(
+    background: Hsla,
+    foreground: Hsla,
+    success: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+) -> FindInks {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    let bg = hex(background);
+    let rows = [
+        bg,
+        blend(hex(success), bg, DIFF_ROW_WASH),
+        blend(hex(danger), bg, DIFF_ROW_WASH),
+    ];
+    // The ink that reads best on this fill over every row, and its worst.
+    let best = |alpha: f32| {
+        [foreground, background]
+            .into_iter()
+            .map(|ink| {
+                let worst = rows
+                    .iter()
+                    .map(|row| {
+                        contrast_ratio(hex(ink), blend(hex(warning), *row, f64::from(alpha)))
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                (ink, worst)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((foreground, 0.0))
+    };
+    let strongest = |alphas: &[f32]| {
+        alphas
+            .iter()
+            .copied()
+            .find(|alpha| best(*alpha).1 >= 4.5)
+            .unwrap_or(alphas[alphas.len() - 1])
+    };
+    let match_alpha = strongest(&FIND_MATCH_ALPHAS);
+    let current_alpha = strongest(&FIND_CURRENT_ALPHAS);
+    FindInks {
+        match_fill: warning.opacity(match_alpha),
+        match_ink: best(match_alpha).0,
+        current_fill: warning.opacity(current_alpha),
+        current_ink: best(current_alpha).0,
+    }
+}
+
 /// A colour as `0xRRGGBB`, its own alpha dropped.
 fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
@@ -1124,6 +1191,237 @@ mod contrast {
                 }
             }
         }
+    }
+
+    /// The kit's default syntax inks (gpui-component 0.13.0
+    /// `default-theme.json`): the app never replaces the highlight theme.
+    pub(crate) const SYNTAX_LIGHT: [(&str, u32); 14] = [
+        ("attribute", 0x957931),
+        ("boolean/constant", 0xC5060B),
+        ("comment", 0x007FFF),
+        ("constructor/keyword/number/tag", 0x0433FF),
+        ("embedded/property/variable", 0x333333),
+        ("function/link", 0x0000A2),
+        ("link_uri", 0x6A7293),
+        ("string", 0x036A07),
+        ("string.special", 0xD21F07),
+        ("type/literal", 0x6F42C1),
+        ("plain", 0x000000),
+        ("variable.special", 0xC5060B),
+        ("title", 0x0433FF),
+        ("string.escape", 0x036A07),
+    ];
+    pub(crate) const SYNTAX_DARK: [(&str, u32); 14] = [
+        ("attribute/link_uri", 0x7FAEF9),
+        ("boolean/constant/number/title", 0xCC9E00),
+        ("comment", 0x9D9D9D),
+        ("constructor/type", 0xCBA6F7),
+        ("embedded/plain", 0xCACCCA),
+        ("function", 0xB3C5F3),
+        ("keyword", 0x87B1F6),
+        ("link_text/tag/variable.special", 0x419CFF),
+        ("string", 0xA3E09F),
+        ("string.escape", 0x68DC7C),
+        ("property", 0xBCC4E0),
+        ("text.literal", 0xA3E09F),
+        ("constructor", 0xCBA6F7),
+        ("string.special", 0xA3E09F),
+    ];
+
+    /// The surfaces the diff draws code on, by the kit's rules (0.13.0
+    /// `diff/mod.rs`): a changed row is its status at 0.12 over the page,
+    /// a changed word that at 0.3 over the row, Find's matches warning at
+    /// 0.28 (current 0.7, ours), selection the palette's tint; Find and
+    /// selection replace the word's fill.
+    pub(crate) fn diff_surfaces(p: &Palette, wash: f64) -> Vec<(String, u32)> {
+        let added = blend(p.success, p.background, wash);
+        let removed = blend(p.danger, p.background, wash);
+        let base = [
+            ("neutral".to_owned(), p.background),
+            ("added row".to_owned(), added),
+            ("removed row".to_owned(), removed),
+            ("added word".to_owned(), blend(p.success, added, 0.3)),
+            ("removed word".to_owned(), blend(p.danger, removed, 0.3)),
+        ];
+        let mut out = base.to_vec();
+        // A text run's later fill replaces an earlier one (gpui
+        // `HighlightStyle::highlight`), so selection and Find replace the
+        // word's fill and lie on the row.
+        for (name, surface) in base.into_iter().take(3) {
+            out.push((format!("{name} + find"), blend(p.warning, surface, 0.28)));
+            out.push((
+                format!("{name} + current find"),
+                blend(p.warning, surface, 0.7),
+            ));
+            out.push((format!("{name} + selection"), p.selection.over(surface)));
+        }
+        out
+    }
+
+    /// The measurement behind hub 1165 B1, printed rather than asserted:
+    /// `cargo test --bin prmarmot diff_contrast_table -- --ignored
+    /// --nocapture` (WASH=, ACTIVE=, SWEEP=1 vary it).
+    #[test]
+    #[ignore = "a measurement: prints the diff contrast table"]
+    fn diff_contrast_table() {
+        let wash: f64 = std::env::var("WASH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0.12);
+        let active: f64 = std::env::var("ACTIVE")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0.7);
+        for (name, set) in BUILT_IN {
+            for (mode, p, syntax) in [
+                ("dark", set.dark, SYNTAX_DARK),
+                ("light", set.light, SYNTAX_LIGHT),
+            ] {
+                println!("== {name} {mode}");
+                let inks: Vec<(&str, u32)> = syntax
+                    .iter()
+                    .copied()
+                    .chain([("foreground", p.foreground)])
+                    .collect();
+                let mut surfaces = diff_surfaces(p, wash);
+                for row in ["neutral", "added row", "removed row"] {
+                    let s = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                    let base = if row == "neutral" { p.background } else { s };
+                    surfaces.retain(|(n, _)| *n != format!("{row} + current find"));
+                    surfaces.push((
+                        format!("{row} + current find"),
+                        blend(p.warning, base, active),
+                    ));
+                }
+                for (surface_name, surface) in &surfaces {
+                    let (mut worst, mut worst_ink, mut fails) = (99.0, "", 0);
+                    for (ink, colour) in &inks {
+                        let r = ratio(*colour, *surface);
+                        if r < worst {
+                            worst = r;
+                            worst_ink = ink;
+                        }
+                        if r < 4.5 && ratio(*colour, p.background) >= 4.5 {
+                            fails += 1;
+                        }
+                    }
+                    println!("  {surface_name:28} worst {worst:5.2}:1 {worst_ink:32} newly failing {fails}/{}", inks.len());
+                }
+                if std::env::var("SWEEP").is_ok() {
+                    for s in [
+                        "added word",
+                        "removed word",
+                        "added row + selection",
+                        "neutral + selection",
+                    ] {
+                        let surface = surfaces.iter().find(|(n, _)| n == s).unwrap().1;
+                        println!(
+                            "  foreground on {s}: {:5.2}:1",
+                            ratio(p.foreground, surface)
+                        );
+                    }
+                    for alpha in [0.08, 0.12, 0.16, 0.2] {
+                        let fails: usize = ["neutral", "added row", "removed row"]
+                            .iter()
+                            .map(|row| {
+                                let base = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                                let fill = blend(p.warning, base, alpha);
+                                inks.iter()
+                                    .filter(|(_, c)| {
+                                        ratio(*c, fill) < 4.5 && ratio(*c, p.background) >= 4.5
+                                    })
+                                    .count()
+                            })
+                            .sum();
+                        println!("  find match at {alpha}: newly failing {fails}");
+                    }
+                    let inks = find_inks(
+                        c(p.background),
+                        c(p.foreground),
+                        c(p.success),
+                        c(p.danger),
+                        c(p.warning),
+                    );
+                    println!(
+                        "  chosen: match {:.2} in {}, current {:.2} in {}",
+                        inks.match_fill.a,
+                        if hex(inks.match_ink) == p.foreground {
+                            "text"
+                        } else {
+                            "page"
+                        },
+                        inks.current_fill.a,
+                        if hex(inks.current_ink) == p.foreground {
+                            "text"
+                        } else {
+                            "page"
+                        }
+                    );
+                    let fill = blend(p.warning, p.background, active);
+                    println!(
+                        "  current find fill: foreground {:5.2}:1, background ink {:5.2}:1",
+                        ratio(p.foreground, fill),
+                        ratio(p.background, fill)
+                    );
+                    for row in ["added row", "removed row"] {
+                        let base = surfaces.iter().find(|(n, _)| n == row).unwrap().1;
+                        let fill = blend(p.warning, base, active);
+                        println!(
+                            "  current find on {row}: foreground {:5.2}:1, background ink {:5.2}:1",
+                            ratio(p.foreground, fill),
+                            ratio(p.background, fill)
+                        );
+                    }
+                }
+                for (row, sign, base) in [
+                    ("added", p.success, blend(p.success, p.background, wash)),
+                    ("removed", p.danger, blend(p.danger, p.background, wash)),
+                ] {
+                    println!(
+                        "  sign on {row} row {:5.2}:1 (3:1 floor for a non-text cue)",
+                        ratio(sign, base)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hub 1165 B1: a Find match keeps its text at 4.5:1 on a plain, added
+    /// or removed row in every built-in look, and the current match is
+    /// drawn stronger than the rest.
+    #[test]
+    fn find_matches_keep_their_text_readable_on_every_row() {
+        let mut failures = Vec::new();
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                let inks = find_inks(
+                    c(p.background),
+                    c(p.foreground),
+                    c(p.success),
+                    c(p.danger),
+                    c(p.warning),
+                );
+                assert!(inks.current_fill.a > inks.match_fill.a, "{name} {mode}");
+                let rows = [
+                    ("plain", p.background),
+                    ("added", blend(p.success, p.background, DIFF_ROW_WASH)),
+                    ("removed", blend(p.danger, p.background, DIFF_ROW_WASH)),
+                ];
+                for (which, fill, ink) in [
+                    ("match", inks.match_fill, inks.match_ink),
+                    ("current", inks.current_fill, inks.current_ink),
+                ] {
+                    for (row, surface) in rows {
+                        let drawn = blend(hex(fill), surface, f64::from(fill.a));
+                        let r = ratio(hex(ink), drawn);
+                        if r < 4.5 {
+                            failures.push(format!("{name} {mode} {which} on {row}: {r:.2}:1"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

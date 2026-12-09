@@ -36,7 +36,8 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{
-    Diff, DiffEvent, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
+    Diff, DiffEvent, DiffFile, DiffInlineUnit, DiffLinePosition, DiffMode, DiffSide,
+    DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
@@ -663,7 +664,9 @@ impl ReaderView {
         let files = batch.files;
         let headers = header_only_paths(&batch.entries);
         let state = cx.new(|cx| {
-            let mut state = DiffState::new(files.clone(), cx).with_mode(mode);
+            let mut state = DiffState::new(files.clone(), cx)
+                .with_mode(mode)
+                .with_inline_unit(inline_unit(syntax));
             if !syntax {
                 state = state.with_syntax_highlighter(no_syntax);
             }
@@ -849,6 +852,7 @@ impl ReaderView {
                 } else {
                     state.set_syntax_highlighter(no_syntax, cx);
                 }
+                state.set_inline_unit(inline_unit(on), cx);
             });
         }
         cx.notify();
@@ -2393,17 +2397,29 @@ impl ReaderView {
         // and underlined (R18).
         let highlights = self.find.as_ref().map(|bar| {
             let theme = cx.theme();
-            let (match_fill, active_fill) =
-                (theme.warning.opacity(0.28), theme.warning.opacity(0.7));
+            // Fills and an ink that keep the matched text at 4.5:1 on every
+            // row (hub 1165 B1): syntax colour gives way inside a match.
+            let inks = crate::design::find_inks(
+                theme.background,
+                theme.foreground,
+                theme.success,
+                theme.danger,
+                theme.warning,
+            );
             bar.hits
                 .iter()
                 .enumerate()
                 .map(|(ix, (position, span))| {
                     let highlight = DiffSpanHighlight::new(position.clone(), span.clone());
                     if bar.current == Some(ix) {
-                        highlight.with_background(active_fill).with_underline()
+                        highlight
+                            .with_background(inks.current_fill)
+                            .with_foreground(inks.current_ink)
+                            .with_underline()
                     } else {
-                        highlight.with_background(match_fill)
+                        highlight
+                            .with_background(inks.match_fill)
+                            .with_foreground(inks.match_ink)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -2969,6 +2985,16 @@ fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl In
         .child(text)
 }
 
+/// Changed-word emphasis, by colouring (hub 1165 B1/B3). The kit draws a
+/// changed word at its status colour at 0.3 over the row's wash, a fixed
+/// alpha: with colouring on, 7 to 14 of the 15 syntax inks fall below
+/// 4.5:1 on it in every built-in look (dropping the row wash still leaves
+/// 3 to 10), while the plain text colour keeps 4.47:1 or more. So the word
+/// cue is dropped while colouring is on and kept, by word, when it is off.
+pub(crate) fn inline_unit(syntax: bool) -> Option<DiffInlineUnit> {
+    (!syntax).then_some(DiffInlineUnit::Word)
+}
+
 /// Colouring off: a highlighter that finds nothing, so the kit prepares
 /// no syntax and parses nothing for it.
 fn no_syntax(_: &str, _: &str) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
@@ -3271,5 +3297,18 @@ mod moved_tests {
         // A rebuild of ours clears the rest; its first layout is not a move.
         let mut rest = None;
         assert!(!left_rest(&mut rest, ("b.rs", 1)));
+    }
+}
+
+#[cfg(test)]
+mod emphasis_tests {
+    use super::*;
+
+    /// Hub 1165 B1: the kit's fixed word fill takes syntax colour below AA,
+    /// so changed words are emphasised only when colouring is off.
+    #[test]
+    fn changed_words_are_emphasised_only_without_colouring() {
+        assert_eq!(inline_unit(true), None);
+        assert_eq!(inline_unit(false), Some(DiffInlineUnit::Word));
     }
 }
