@@ -152,23 +152,33 @@ impl ReviewIndex {
 
     /// Add one page of replies to `thread_id`, oldest first. Replies already
     /// present are skipped; what does not fit the per-thread or per-reader
-    /// bound is refused and marks the index capped. `next` is GitHub's
+    /// bound is refused. Only a per-reader bound marks the index capped. `next` is GitHub's
     /// cursor when more replies exist.
     pub fn add_replies(&mut self, thread_id: &str, page: Vec<Comment>, next: Option<String>) {
         let room = self.reply_capacity(thread_id);
+        // Whether the reader's own comment bound is the one that binds; a
+        // conversation at its own cap caps only itself (P5).
+        let reader_room = MAX_COMMENTS_PER_READER.saturating_sub(self.comments);
         let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
             return;
         };
         let mut added = 0;
         let mut refused = false;
+        let mut reader_bound = false;
         for reply in page {
             let duplicate = thread.replies.iter().any(|r| r.id == reply.id)
                 || thread.root.as_ref().is_some_and(|r| r.id == reply.id);
             if duplicate {
                 continue;
             }
-            if added == room || self.bytes + reply.body.len() > MAX_REVIEW_BYTES {
+            if self.bytes + reply.body.len() > MAX_REVIEW_BYTES {
                 refused = true;
+                reader_bound = true;
+                break;
+            }
+            if added == room {
+                refused = true;
+                reader_bound = added == reader_room;
                 break;
             }
             self.bytes += reply.body.len();
@@ -176,7 +186,7 @@ impl ReviewIndex {
             added += 1;
         }
         self.comments += added;
-        if refused {
+        if reader_bound {
             self.capped = true;
         }
         thread.replies_complete = next.is_none() && !refused;
@@ -685,7 +695,8 @@ mod tests {
     #[test]
     fn replies_are_added_once_and_bounded() {
         let mut index = ReviewIndex::default();
-        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], true);
+        // More threads exist on GitHub.
+        index.add_page(vec![thread("a", "x.rs", 1, Side::New)], false);
         let page = |from: usize, to: usize| {
             (from..to)
                 .map(|n| comment(&format!("r{n}"), Some("kai"), Some(t(11 + (n % 12) as u32))))
@@ -702,10 +713,16 @@ mod tests {
         index.add_replies("a", page(10, 45), Some("c45".into()));
         let a = &index.threads()[0];
         assert_eq!(a.replies.len(), MAX_COMMENTS_PER_THREAD - 1);
-        assert!(index.capped);
         assert!(!a.replies_complete);
         assert_eq!(a.replies_cursor, None);
         assert_eq!(index.reply_capacity("a"), 0);
+        // One conversation at its own cap does not cap the reader (P5):
+        // its card says so, More threads stays offered and admits.
+        assert!(!index.capped);
+        assert!(index.may_load_more());
+        index.add_page(vec![thread("b", "y.rs", 2, Side::New)], true);
+        assert_eq!(index.threads().len(), 2);
+        assert!(index.complete);
         // An unknown thread changes nothing.
         index.add_replies("zz", page(0, 1), None);
     }
