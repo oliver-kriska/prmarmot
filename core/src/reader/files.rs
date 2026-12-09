@@ -5,6 +5,7 @@
 
 use super::admission::{Admission, Deferred, Withheld};
 use super::patch::ChangeKind;
+use std::collections::{HashMap, HashSet};
 
 /// Whether a file's code is in the reader, and if not, why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +219,11 @@ pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&'a str]) -> &'a str {
     group_labels(&unique)[0]
 }
 
-/// Labels for paths that share one file name, in order.
+/// Labels for paths that share one file name, in order. The paths are
+/// distinct (both callers drop repeats), so their folder lists are too.
+/// Near-linear in the group (review 0c5ed7a L3: 3,000 `package.json`
+/// took a second in a debug build): a path's closest rival is beside it
+/// in sorted order, and a label collides when the paths giving it differ.
 fn group_labels<'a>(group: &[&'a str]) -> Vec<&'a str> {
     let dirs: Vec<Option<&str>> = group
         .iter()
@@ -230,24 +235,14 @@ fn group_labels<'a>(group: &[&'a str]) -> Vec<&'a str> {
         .collect();
     // Each label is folders `from..=to`: `to` is where the path parts
     // from the rival it shares most with (its own last folder at most).
+    let shared = closest_rivals(&split);
     let mut spans: Vec<(usize, usize)> = split
         .iter()
-        .enumerate()
-        .map(|(i, mine)| {
+        .zip(shared)
+        .map(|(mine, shared)| {
             let last = mine.len().saturating_sub(1);
-            let parts_at = split
-                .iter()
-                .enumerate()
-                .filter(|(j, theirs)| *j != i && **theirs != *mine)
-                .map(|(_, theirs)| {
-                    mine.iter()
-                        .zip(theirs.iter().filter(|f| !f.is_empty()))
-                        .take_while(|(a, b)| *a == *b)
-                        .count()
-                })
-                .max()
-                .unwrap_or(last);
-            (parts_at.min(last), parts_at.min(last))
+            let parts_at = shared.unwrap_or(last).min(last);
+            (parts_at, parts_at)
         })
         .collect();
     let label = |i: usize, spans: &[(usize, usize)]| -> &'a str {
@@ -258,11 +253,23 @@ fn group_labels<'a>(group: &[&'a str]) -> Vec<&'a str> {
     let depth = split.iter().map(Vec::len).max().unwrap_or(0);
     for _ in 0..depth {
         let labels: Vec<&str> = (0..group.len()).map(|i| label(i, &spans)).collect();
+        // A label collides when two paths with different folders give it.
+        let mut first: HashMap<&str, usize> = HashMap::with_capacity(labels.len());
+        let mut collides: HashSet<&str> = HashSet::new();
+        for (i, text) in labels.iter().enumerate() {
+            match first.get(text) {
+                Some(&j) if split[j] != split[i] => {
+                    collides.insert(text);
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(text, i);
+                }
+            }
+        }
         let mut widened = false;
         for i in 0..group.len() {
-            let collides =
-                (0..group.len()).any(|j| j != i && labels[j] == labels[i] && split[j] != split[i]);
-            if collides && spans[i].0 > 0 {
+            if collides.contains(labels[i]) && spans[i].0 > 0 {
                 spans[i].0 -= 1;
                 widened = true;
             }
@@ -272,6 +279,27 @@ fn group_labels<'a>(group: &[&'a str]) -> Vec<&'a str> {
         }
     }
     (0..group.len()).map(|i| label(i, &spans)).collect()
+}
+
+/// For each folder list, the most leading folders it shares with any
+/// other, different list (`None` when there is none). Sorted, a list's
+/// longest shared start is with its nearest different neighbour.
+fn closest_rivals(split: &[Vec<&str>]) -> Vec<Option<usize>> {
+    let common = |a: &[&str], b: &[&str]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let mut order: Vec<usize> = (0..split.len()).collect();
+    order.sort_by(|&a, &b| split[a].cmp(&split[b]));
+    let mut out = vec![None; split.len()];
+    for (at, &i) in order.iter().enumerate() {
+        let mine = &split[i];
+        let before = order[..at].iter().rev().find(|&&j| split[j] != *mine);
+        let after = order[at + 1..].iter().find(|&&j| split[j] != *mine);
+        out[i] = before
+            .into_iter()
+            .chain(after)
+            .map(|&j| common(mine, &split[j]))
+            .max();
+    }
+    out
 }
 
 /// Folders `from..=to` of `dir`, as a slice of it.
@@ -292,31 +320,140 @@ fn folders(dir: &str, from: usize, to: usize) -> &str {
 /// listing costs one pass, not one pass per header.
 pub fn distinguishing_parents<'a>(paths: &[&'a str]) -> Vec<&'a str> {
     // Each name's distinct paths, in first-listed order.
-    let mut by_name: std::collections::HashMap<&str, Vec<&'a str>> =
-        std::collections::HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
+    let mut by_name: HashMap<&str, Vec<&'a str>> = HashMap::new();
     for path in paths {
-        let group = by_name.entry(short_name(path)).or_default();
-        if !group.contains(path) {
-            group.push(path);
+        if seen.insert(path) {
+            by_name.entry(short_name(path)).or_default().push(path);
         }
     }
-    let labels: std::collections::HashMap<&str, Vec<&'a str>> = by_name
-        .iter()
-        .map(|(name, group)| (*name, group_labels(group)))
-        .collect();
-    paths
-        .iter()
-        .map(|path| {
-            let name = short_name(path);
-            let at = by_name[name].iter().position(|p| p == path).unwrap_or(0);
-            labels[name][at]
-        })
-        .collect()
+    let mut label_of: HashMap<&str, &'a str> = HashMap::with_capacity(seen.len());
+    for group in by_name.values() {
+        label_of.extend(group.iter().copied().zip(group_labels(group)));
+    }
+    paths.iter().map(|path| label_of[path]).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quadratic rule before review 0c5ed7a L3, kept to check the
+    /// faster one gives exactly its labels.
+    fn group_labels_before<'a>(group: &[&'a str]) -> Vec<&'a str> {
+        let dirs: Vec<Option<&str>> = group
+            .iter()
+            .map(|path| path.rsplit_once('/').map(|(dir, _)| dir))
+            .collect();
+        let split: Vec<Vec<&str>> = dirs
+            .iter()
+            .map(|dir| dir.map_or_else(Vec::new, |dir| dir.split('/').collect()))
+            .collect();
+        // Each label is folders `from..=to`: `to` is where the path parts
+        // from the rival it shares most with (its own last folder at most).
+        let mut spans: Vec<(usize, usize)> = split
+            .iter()
+            .enumerate()
+            .map(|(i, mine)| {
+                let last = mine.len().saturating_sub(1);
+                let parts_at = split
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, theirs)| *j != i && **theirs != *mine)
+                    .map(|(_, theirs)| {
+                        mine.iter()
+                            .zip(theirs.iter().filter(|f| !f.is_empty()))
+                            .take_while(|(a, b)| *a == *b)
+                            .count()
+                    })
+                    .max()
+                    .unwrap_or(last);
+                (parts_at.min(last), parts_at.min(last))
+            })
+            .collect();
+        let label = |i: usize, spans: &[(usize, usize)]| -> &'a str {
+            dirs[i].map_or("", |dir| folders(dir, spans[i].0, spans[i].1))
+        };
+        // Widen colliding labels leftwards, one folder a round; bounded by the
+        // deepest path, so it always ends.
+        let depth = split.iter().map(Vec::len).max().unwrap_or(0);
+        for _ in 0..depth {
+            let labels: Vec<&str> = (0..group.len()).map(|i| label(i, &spans)).collect();
+            let mut widened = false;
+            for i in 0..group.len() {
+                let collides = (0..group.len())
+                    .any(|j| j != i && labels[j] == labels[i] && split[j] != split[i]);
+                if collides && spans[i].0 > 0 {
+                    spans[i].0 -= 1;
+                    widened = true;
+                }
+            }
+            if !widened {
+                break;
+            }
+        }
+        (0..group.len()).map(|i| label(i, &spans)).collect()
+    }
+
+    /// Review 0c5ed7a L3: the same labels as before, on groups with
+    /// shared starts, nested folders, a root file, and repeats of a
+    /// folder name at different depths.
+    #[test]
+    fn faster_labels_match_the_quadratic_rule() {
+        let mut groups: Vec<Vec<String>> = vec![
+            vec!["f.rs".into(), "lib/f.rs".into(), "lib/lib/f.rs".into()],
+            vec![
+                "a/b/c/f.rs".into(),
+                "a/b/d/f.rs".into(),
+                "x/b/c/f.rs".into(),
+            ],
+            vec![
+                "src/f.rs".into(),
+                "src/src/f.rs".into(),
+                "src/src/src/f.rs".into(),
+            ],
+        ];
+        let folders = ["a", "b", "src", "lib", "a-b", "B"];
+        let mut seed = 7u32;
+        for size in [2, 3, 5, 8, 13, 40] {
+            for _ in 0..30 {
+                let mut group = Vec::new();
+                while group.len() < size {
+                    let mut path = String::new();
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    for d in 0..(seed >> 16) % 5 {
+                        let pick = ((seed >> (d * 3)) as usize) % folders.len();
+                        path.push_str(folders[pick]);
+                        path.push('/');
+                    }
+                    path.push_str("package.json");
+                    if !group.contains(&path) {
+                        group.push(path);
+                    }
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                }
+                groups.push(group);
+            }
+        }
+        for group in &groups {
+            let paths: Vec<&str> = group.iter().map(String::as_str).collect();
+            assert_eq!(
+                group_labels(&paths),
+                group_labels_before(&paths),
+                "{paths:?}"
+            );
+        }
+        // Only a path with an empty folder name (never sent by the forge)
+        // reads differently: `/a/f.rs` is now `/a`, where the old rule
+        // gave it the root file's empty label.
+        assert_eq!(
+            group_labels(&["/a/f.rs", "a/f.rs", "a//f.rs", "/f.rs"]),
+            ["/a", "a", "a/", ""]
+        );
+        // The batch form keeps repeats and order.
+        let listed = ["a/f.rs", "b/f.rs", "a/f.rs", "g.rs"];
+        assert_eq!(distinguishing_parents(&listed), ["a", "b", "a", ""]);
+    }
 
     /// Review b8ef629 #6: a path whose folders begin a rival's no longer
     /// reads the same as it, and a rival that parts early no longer widens
