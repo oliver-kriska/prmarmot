@@ -161,7 +161,7 @@ pub const NO_THREADS: &str = "No review threads.";
 pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
 pub const MORE_THREADS: &str = "More threads are available.";
 /// GitHub answered the last page only in part: the list is not all of them.
-pub const PARTIAL_THREADS: &str = "GitHub sent only some of the review threads.";
+pub const PARTIAL_THREADS: &str = "Some review threads couldn\u{2019}t be loaded.";
 pub const MORE_REPLIES: &str = "More replies are available.";
 pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// A suggested-change block's label, and its words when it removes lines
@@ -243,6 +243,32 @@ pub fn thread_place(
         (Some(start), Some(end)) if start < end => format!("{side} {start}\u{2013}{end}"),
         (_, Some(end)) => format!("{side} {end}"),
         _ => "File".to_owned(),
+    }
+}
+
+/// Where an outdated thread was written (design 1169 #7f): "Earlier
+/// version · line 120 (new side)", "lines 12–14 (old side)"; unknown parts
+/// are left out.
+pub fn earlier_place(
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
+    use crate::reader::place::Side;
+    let side = match side {
+        Some(Side::Old) => Some("old side"),
+        Some(Side::New) => Some("new side"),
+        None => None,
+    };
+    let line = match (start, end) {
+        (Some(start), Some(end)) if start < end => Some(format!("lines {start}\u{2013}{end}")),
+        (_, Some(end)) => Some(format!("line {end}")),
+        _ => None,
+    };
+    match (line, side) {
+        (Some(line), Some(side)) => format!("Earlier version \u{b7} {line} ({side})"),
+        (Some(line), None) => format!("Earlier version \u{b7} {line}"),
+        (None, _) => "Earlier version".to_owned(),
     }
 }
 
@@ -365,6 +391,31 @@ mod tests {
     }
     use crate::github::diff::ReaderError;
     use crate::github::GhError;
+
+    #[test]
+    fn an_earlier_place_says_line_and_side_and_leaves_out_what_is_unknown() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            earlier_place(Some(Side::New), None, Some(120)),
+            "Earlier version \u{b7} line 120 (new side)"
+        );
+        assert_eq!(
+            earlier_place(Some(Side::Old), Some(12), Some(14)),
+            "Earlier version \u{b7} lines 12\u{2013}14 (old side)"
+        );
+        assert_eq!(
+            earlier_place(None, None, Some(7)),
+            "Earlier version \u{b7} line 7"
+        );
+        assert_eq!(
+            earlier_place(Some(Side::New), None, None),
+            "Earlier version"
+        );
+        assert_eq!(
+            PARTIAL_THREADS,
+            "Some review threads couldn\u{2019}t be loaded."
+        );
+    }
 
     #[test]
     fn a_thread_place_leaves_the_path_to_its_heading() {

@@ -2334,8 +2334,16 @@ fn file_row(
     let view = view.clone();
     let muted = entry.state != FileState::Shown;
     let path: SharedString = entry.path.clone().into();
+    // The check mark is a shape; the accessible name says it (1169 #5).
+    let name_text = if viewed {
+        format!("{}. {}", entry.path, copy::VIEWED)
+    } else {
+        entry.path.clone()
+    };
     h_flex()
         .id(("reader-file", at))
+        .role(gpui::Role::Button)
+        .aria_label(name_text)
         .w_full()
         .gap_2()
         .px_3()
@@ -2469,9 +2477,11 @@ fn header(
                         .map(|&(n, exact)| quiet(review::unresolved_label(n, exact)).flex_none()),
                 )
                 .child(div().flex_1())
-                .child(viewed_box)
+                // Load file and the browser link first; Viewed trails
+                // (1169 #5).
                 .children(load)
-                .children(browser),
+                .children(browser)
+                .child(viewed_box),
         )
         .children(former.map(quiet))
         .children(changed)

@@ -499,12 +499,12 @@ fn located(thread: &Thread, path: &str) -> String {
         return copy::thread_location(path, None, None, None);
     }
     if thread.outdated {
-        return copy::thread_location(
-            path,
-            thread.side.or(Some(Side::New)),
+        let place = copy::earlier_place(
+            thread.side,
             thread.original_start_line,
             thread.original_line,
         );
+        return format!("{path} \u{b7} {place}");
     }
     copy::thread_location(path, thread.side, thread.start_line, thread.line)
 }
@@ -515,8 +515,8 @@ pub fn place_text(thread: &Thread) -> String {
         return copy::thread_place(None, None, None);
     }
     if thread.outdated {
-        return copy::thread_place(
-            thread.side.or(Some(Side::New)),
+        return copy::earlier_place(
+            thread.side,
             thread.original_start_line,
             thread.original_line,
         );
