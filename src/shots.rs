@@ -222,8 +222,17 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         demo_config(scene.theme)
     ));
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
-    let (file, _) = crate::config::ConfigWarnings::load();
+    let diffs = home.join("prmarmot/themes/diffs");
+    std::fs::create_dir_all(&diffs).expect("diffs dir");
+    std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    assert!(warnings.values.is_empty(), "{:?}", warnings.values);
     let look = crate::skin::Look::from_file(&file);
+    assert_eq!(
+        look.code.key(),
+        scene.colors,
+        "the scheme is the one asked for"
+    );
     let mut cx = headless();
     cx.update(|cx| {
         gpui_component::init(cx);
@@ -500,6 +509,37 @@ fn hidden_threads() {
         });
     }
     for scene in scenes {
+        assert!(reader(scene, &fixture).exists());
+    }
+}
+
+/// The format example of hub 1223, light only.
+const SEA_GLASS: &str = r##"{ "name": "Sea glass", "inherits": "review",
+  "light": { "palette": {"foam":"#E2F5EF","sea":"#A8E2CF","sand":"#FFF1E5","clay":"#FFD8B5","ink":"#263A40"},
+             "highlight": { "diff.added.background":"$foam", "diff.added.word.background":"$sea",
+                            "diff.removed.background":"$sand", "diff.removed.word.background":"$clay",
+                            "diff.word.foreground":"$ink",
+                            "syntax": {"comment":{"color":"$ink","font_style":"italic"},"comment_doc":{"color":"$ink"}} } } }"##;
+
+/// Hub 1223: a user scheme from the diffs folder, light (its own) and dark
+/// (no dark variant: Review dark).
+#[test]
+fn user_scheme() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            colors: "user:sea-glass",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Nothing,
+            width: 1440.,
+            height: 1000.,
+            name: format!("user-sea-glass-unified-{theme}"),
+        };
         assert!(reader(scene, &fixture).exists());
     }
 }

@@ -360,6 +360,7 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
     warnings.extend(reader_comments_warning(file));
     warnings.extend(reader_layout_warning(file));
     warnings.extend(reader_colors_warning(file));
+    warnings.extend(diff_scheme_warnings(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
     warnings
@@ -532,6 +533,32 @@ fn reader_colors_warning(file: &FileConfig) -> Option<String> {
         |value| ReaderColors::from_key(value).is_some(),
         "app, review, blue-orange or user:<file name>",
     )
+}
+
+/// The diff colours folder's problems, and a chosen user scheme that is
+/// not there (the reader then uses app colours).
+fn diff_scheme_warnings(file: &FileConfig) -> Vec<String> {
+    let dir = crate::diff_schemes::schemes_dir();
+    diff_scheme_warnings_in(file, crate::diff_schemes::list_schemes_in(&dir), &dir)
+}
+
+/// [`diff_scheme_warnings`] over a listing already read from `dir`.
+fn diff_scheme_warnings_in(
+    file: &FileConfig,
+    listing: crate::diff_schemes::SchemeListing,
+    dir: &std::path::Path,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let ReaderColors::User(stem) = reader_colors(file) {
+        if listing.find(&stem).is_none() {
+            warnings.push(format!(
+                "ignoring reader_colors = \"user:{stem}\": no {stem}.json in {}; using app colours",
+                dir.display()
+            ));
+        }
+    }
+    warnings.extend(listing.problems);
+    warnings
 }
 
 /// A value read as any type: its text, when it is a string.
@@ -1399,13 +1426,25 @@ mod tests {
         let read = |value: &str| {
             let file: FileConfig =
                 toml::from_str(&format!("repo = \"o/r\"\nreader_colors = {value:?}")).unwrap();
-            (reader_colors(&file), ignored_values(&file), file.repo)
+            (
+                reader_colors(&file),
+                reader_colors_warning(&file),
+                file.repo,
+            )
         };
         let (colors, ignored, repo) = read("user:sea-glass");
         assert_eq!(colors, ReaderColors::User("sea-glass".into()));
         assert_eq!(colors.key(), "user:sea-glass");
-        assert!(ignored.is_empty(), "{ignored:?}");
+        assert!(ignored.is_none(), "{ignored:?}");
         assert_eq!(repo.as_deref(), Some("o/r"));
+        // A well-formed name whose file is not there: app colours, said once.
+        let file: FileConfig = toml::from_str("reader_colors = \"user:sea-glass\"").unwrap();
+        let dir = std::path::Path::new("/nowhere/diffs");
+        let missing = diff_scheme_warnings_in(&file, Default::default(), dir);
+        assert_eq!(
+            missing,
+            ["ignoring reader_colors = \"user:sea-glass\": no sea-glass.json in /nowhere/diffs; using app colours"]
+        );
         assert_eq!(
             read(" User:Sea Glass ").0,
             ReaderColors::User("Sea Glass".into())

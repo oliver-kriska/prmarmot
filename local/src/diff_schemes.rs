@@ -587,21 +587,26 @@ fn overrides(
                 }
                 if let Some(value) = style.get("font_style") {
                     match value.as_str() {
-                        Some(word @ ("normal" | "italic" | "oblique")) => {
+                        // The kit's own words; anything else would make it
+                        // refuse the whole syntax table.
+                        Some(word @ ("normal" | "italic" | "underline")) => {
                             parsed.font_style = Some(word.to_owned())
                         }
                         _ => say(
                             &format!("syntax {role}.font_style"),
-                            format!("{}: use normal, italic or oblique", one_line(value)),
+                            format!("{}: use normal, italic or underline", one_line(value)),
                         ),
                     }
                 }
                 if let Some(value) = style.get("font_weight") {
-                    match value.as_u64().filter(|w| (100..=900).contains(w)) {
+                    match value
+                        .as_u64()
+                        .filter(|w| (100..=900).contains(w) && w % 100 == 0)
+                    {
                         Some(weight) => parsed.font_weight = Some(weight as u16),
                         None => say(
                             &format!("syntax {role}.font_weight"),
-                            format!("{}: use a weight from 100 to 900", one_line(value)),
+                            format!("{}: use 100, 200 … 900", one_line(value)),
                         ),
                     }
                 }

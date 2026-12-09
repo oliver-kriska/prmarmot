@@ -2624,15 +2624,18 @@ impl ReaderView {
         // wash and the adaptive word fill, exactly as before.
         let theme = cx.theme();
         let code_look = crate::design::code_look(theme);
-        let scheme = crate::code_colors::line_fills(
-            &crate::skin::look(cx).code,
-            theme.mode.is_dark(),
-            code_look,
-        );
+        let resolved = crate::skin::look(cx).diff_scheme(theme.mode.is_dark());
+        let scheme = crate::code_colors::line_fills(resolved.as_ref(), code_look);
+        let chosen_ink = resolved.as_ref().and_then(|scheme| scheme.word_ink);
         let word_look = match scheme {
             Some(drawn) => {
-                let ink =
-                    |word| crate::design::opaque(crate::code_colors::word_ink(code_look[1], word));
+                let ink = |word| {
+                    crate::design::opaque(crate::code_colors::word_ink(
+                        code_look[1],
+                        chosen_ink,
+                        word,
+                    ))
+                };
                 [
                     crate::design::opaque(drawn.added_word),
                     ink(drawn.added_word),

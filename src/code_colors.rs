@@ -9,46 +9,53 @@
 //! and the adaptive word fill stay exactly as they were.
 
 use gpui_component::highlighter::SyntaxColors;
-use prmarmot_local::config::ReaderColors;
-use prmarmot_local::diff_schemes::{self, BuiltIn, Drawn, Role, KIT_ROLES};
+use prmarmot_local::diff_schemes::{self, Drawn, Resolved, Role, KIT_ROLES};
 
 /// A colour set as the reader sees it: `[background, foreground, muted,
 /// success, danger]`.
 pub(crate) type Look = [u32; 5];
 
 /// What a scheme draws on one colour set: its rows and word fills, opaque.
-pub(crate) fn drawn(scheme: &BuiltIn, dark: bool, look: Look) -> Drawn {
+pub(crate) fn drawn(scheme: &Resolved, look: Look) -> Drawn {
     let [background, _, _, success, danger] = look;
-    diff_schemes::drawn(scheme.fills(dark), background, success, danger)
+    diff_schemes::drawn(scheme.fills, background, success, danger)
 }
 
 /// The rows syntax inks are drawn on: the page and each changed row.
-fn rows(scheme: &BuiltIn, dark: bool, look: Look) -> [u32; 3] {
-    let drawn = drawn(scheme, dark, look);
+fn rows(scheme: &Resolved, look: Look) -> [u32; 3] {
+    let drawn = drawn(scheme, look);
     [look[0], drawn.added, drawn.removed]
+}
+
+/// An ink kept where it reads 4.5:1 on every row, moved toward the text
+/// ink just far enough where it does not. For display only: a user file
+/// is never rewritten (hub 1223).
+fn on_rows(ink: u32, look: Look, rows: &[u32; 3]) -> u32 {
+    if crate::design::reads_on_rows(ink, 1.0, rows) {
+        ink
+    } else {
+        crate::design::passing_ink(ink, look[1], rows)
+    }
 }
 
 /// Each role's ink: kept where it reads 4.5:1 on the page and on both
 /// changed rows, moved toward the text ink just far enough where it does
 /// not (the rule user colour sets follow, hub 1209 #1).
-pub(crate) fn readable(scheme: &BuiltIn, dark: bool, look: Look) -> [(Role, u32); 8] {
-    let rows = rows(scheme, dark, look);
-    scheme.inks(dark).map(|(role, ink)| {
-        let ink = if crate::design::reads_on_rows(ink, 1.0, &rows) {
-            ink
-        } else {
-            crate::design::passing_ink(ink, look[1], &rows)
-        };
-        (role, ink)
-    })
+pub(crate) fn readable(scheme: &Resolved, look: Look) -> [(Role, u32); 8] {
+    let rows = rows(scheme, look);
+    scheme
+        .inks
+        .map(|(role, ink)| (role, on_rows(ink, look, &rows)))
 }
 
 /// The kit's syntax colours with every role it themes set from
-/// [`readable`], upright. `None` if the kit no longer reads its own
-/// serialised form; a test fails at a bump instead.
-fn syntax(scheme: &BuiltIn, dark: bool, look: Look) -> Option<SyntaxColors> {
-    let inks = readable(scheme, dark, look);
-    let roles: serde_json::Map<String, serde_json::Value> = KIT_ROLES
+/// [`readable`], upright; then a user file's per-role styles over them,
+/// each colour held to the same rule. `None` if the kit no longer reads
+/// its own serialised form; a test fails at a bump instead.
+fn syntax(scheme: &Resolved, look: Look) -> Option<SyntaxColors> {
+    let rows = rows(scheme, look);
+    let inks = readable(scheme, look);
+    let mut roles: serde_json::Map<String, serde_json::Value> = KIT_ROLES
         .iter()
         .map(|(name, role)| {
             let ink = inks
@@ -61,32 +68,50 @@ fn syntax(scheme: &BuiltIn, dark: bool, look: Look) -> Option<SyntaxColors> {
             )
         })
         .collect();
+    for (name, style) in &scheme.syntax {
+        let Some(serde_json::Value::Object(entry)) = roles.get_mut(name) else {
+            continue;
+        };
+        if let Some(color) = style.color {
+            let ink = on_rows(color, look, &rows);
+            entry.insert("color".into(), format!("#{ink:06x}").into());
+        }
+        if let Some(font_style) = &style.font_style {
+            entry.insert("font_style".into(), font_style.as_str().into());
+        }
+        if let Some(weight) = style.font_weight {
+            entry.insert("font_weight".into(), weight.into());
+        }
+    }
     serde_json::from_value(serde_json::Value::Object(roles)).ok()
 }
 
-/// The syntax colours a diff colours choice lays over the look, or `None`
-/// to leave the colour set's own exactly as they are (App).
-pub(crate) fn code_syntax(colors: &ReaderColors, dark: bool, look: Look) -> Option<SyntaxColors> {
-    syntax(colors.built_in()?, dark, look)
+/// The syntax colours a diff scheme lays over the look, or `None` to leave
+/// the colour set's own exactly as they are (app colours).
+pub(crate) fn code_syntax(scheme: Option<&Resolved>, look: Look) -> Option<SyntaxColors> {
+    syntax(scheme?, look)
 }
 
-/// The ink of a changed word: the text ink where it reads 4.5:1 on the
-/// word's fill, else black or white, whichever reads better (hub 1223 #6).
-pub(crate) fn word_ink(foreground: u32, word: u32) -> u32 {
-    crate::design::passing_ink(foreground, foreground, &[word; 3])
+/// The ink of a changed word: the scheme's own (`diff.word.foreground`)
+/// or else the text ink, kept where it reads 4.5:1 on the word's fill,
+/// else black or white, whichever reads better (hub 1223 #6).
+pub(crate) fn word_ink(foreground: u32, chosen: Option<u32>, word: u32) -> u32 {
+    let ink = chosen.unwrap_or(foreground);
+    crate::design::passing_ink(ink, ink, &[word; 3])
 }
 
 /// The fills the reader draws itself, `None` for the app's own (the kit's
 /// change wash and the adaptive word fill, exactly as before).
-pub(crate) fn line_fills(colors: &ReaderColors, dark: bool, look: Look) -> Option<Drawn> {
-    Some(drawn(colors.built_in()?, dark, look))
+pub(crate) fn line_fills(scheme: Option<&Resolved>, look: Look) -> Option<Drawn> {
+    Some(drawn(scheme?, look))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::design::BUILT_IN;
-    use prmarmot_local::diff_schemes::{BLUE_ORANGE, BUILT_INS, REVIEW};
+    use prmarmot_local::config::ReaderColors;
+    use prmarmot_local::diff_schemes::{resolve_built_in, BLUE_ORANGE, BUILT_INS, REVIEW};
     use prmarmot_local::themes::contrast_ratio;
 
     fn look(p: &crate::design::Palette) -> Look {
@@ -110,8 +135,11 @@ mod tests {
     /// removed row); a misspelt name would be dropped silently.
     #[test]
     fn review_sets_every_role_the_kit_themes() {
-        let syntax = syntax(&REVIEW, false, look(crate::design::CLASSIC.light))
-            .expect("the kit reads its own form");
+        let syntax = syntax(
+            &resolve_built_in(&REVIEW, false),
+            look(crate::design::CLASSIC.light),
+        )
+        .expect("the kit reads its own form");
         let value = serde_json::to_value(&syntax).unwrap();
         let set = value
             .as_object()
@@ -142,9 +170,10 @@ mod tests {
                     let look = look(set.palette(dark));
                     let mode = if dark { "dark" } else { "light" };
                     let given = scheme.fills(dark);
-                    let drawn = drawn(scheme, dark, look);
+                    let resolved = resolve_built_in(scheme, dark);
+                    let drawn = drawn(&resolved, look);
                     let rows = [look[0], drawn.added, drawn.removed];
-                    let syntax = readable(scheme, dark, look)
+                    let syntax = readable(&resolved, look)
                         .iter()
                         .map(|(role, ink)| {
                             if name == "classic" {
@@ -159,7 +188,7 @@ mod tests {
                     let minus = contrast_ratio(look[4], drawn.removed);
                     let numbers = worst(look[2], &rows[1..]);
                     let words = [drawn.added_word, drawn.removed_word]
-                        .map(|word| contrast_ratio(word_ink(look[1], word), word));
+                        .map(|word| contrast_ratio(word_ink(look[1], None, word), word));
                     println!(
                         "{:12} {name:8} {mode:5} rows +#{:06X}{} -#{:06X}{} words #{:06X} #{:06X} | syntax {syntax:.2} + {plus:.2} - {minus:.2} words {:.2}/{:.2} numbers {numbers:.2}",
                         scheme.name,
@@ -192,37 +221,91 @@ mod tests {
     /// or white where it does not.
     #[test]
     fn a_changed_word_keeps_the_text_ink_unless_it_cannot_read() {
-        assert_eq!(word_ink(0x1F2328, 0xACEEBB), 0x1F2328);
-        assert_eq!(word_ink(0x777777, 0x777777), 0x000000);
-        assert_eq!(word_ink(0x888888, 0x202020), 0x888888);
-        assert_eq!(word_ink(0x505050, 0x303030), 0xFFFFFF);
+        assert_eq!(word_ink(0x1F2328, None, 0xACEEBB), 0x1F2328);
+        assert_eq!(word_ink(0x777777, None, 0x777777), 0x000000);
+        assert_eq!(word_ink(0x888888, None, 0x202020), 0x888888);
+        assert_eq!(word_ink(0x505050, None, 0x303030), 0xFFFFFF);
+        // A scheme's own word ink wins where it reads, and gives way where
+        // it does not, for display only.
+        assert_eq!(word_ink(0x1F2328, Some(0x263A40), 0xA8E2CF), 0x263A40);
+        assert_eq!(word_ink(0x1F2328, Some(0xA8E2CF), 0xA8E2CF), 0x000000);
     }
 
     /// "Use app colours" is today's rendering: nothing is laid over the
     /// colour set's own inks and the reader draws no fills of its own.
     #[test]
     fn app_colours_lay_nothing_over_the_look() {
+        let scheme = |colors: &ReaderColors, dark| {
+            colors
+                .built_in()
+                .map(|scheme| resolve_built_in(scheme, dark))
+        };
         for (_, set) in BUILT_IN {
             for dark in [false, true] {
                 let look = look(set.palette(dark));
-                assert!(code_syntax(&ReaderColors::App, dark, look).is_none());
-                assert!(line_fills(&ReaderColors::App, dark, look).is_none());
+                assert!(code_syntax(scheme(&ReaderColors::App, dark).as_ref(), look).is_none());
+                assert!(line_fills(scheme(&ReaderColors::App, dark).as_ref(), look).is_none());
                 for colors in [ReaderColors::Review, ReaderColors::BlueOrange] {
-                    assert!(code_syntax(&colors, dark, look).is_some());
-                    assert!(line_fills(&colors, dark, look).is_some());
+                    assert!(code_syntax(scheme(&colors, dark).as_ref(), look).is_some());
+                    assert!(line_fills(scheme(&colors, dark).as_ref(), look).is_some());
                 }
             }
         }
+        let classic = look(crate::design::CLASSIC.light);
         assert_ne!(
+            line_fills(scheme(&ReaderColors::Review, false).as_ref(), classic),
+            line_fills(scheme(&ReaderColors::BlueOrange, false).as_ref(), classic)
+        );
+    }
+
+    /// Hub 1223: a user file's fills, word ink and per-role styles reach
+    /// what the reader draws; a colour that cannot read is moved for
+    /// display only, and a style the kit reads (italic, a weight) is kept.
+    #[test]
+    fn a_user_scheme_draws_what_it_supplies() {
+        let text = r##"{ "name": "Sea glass",
+            "light": { "palette": {"foam":"#E2F5EF","sea":"#A8E2CF","ink":"#263A40"},
+                       "highlight": { "diff.added.background":"$foam",
+                                      "diff.added.word.background":"$sea",
+                                      "diff.word.foreground":"$ink",
+                                      "syntax": {"comment":{"color":"#FFFFFF","font_style":"italic","font_weight":700},
+                                                 "keyword":{"color":"$ink"}} } } }"##;
+        let scheme = diff_schemes::parse_scheme("sea-glass", "sea-glass.json", text)
+            .expect("parses")
+            .0;
+        let classic = look(crate::design::CLASSIC.light);
+        let resolved = scheme.resolve(false);
+        let drawn = line_fills(Some(&resolved), classic).unwrap();
+        // The file's row, given way just enough for Classic's + to keep
+        // 4.5:1 (hub 1229 #3 applies to user files too).
+        assert_eq!(
+            drawn.added,
+            diff_schemes::row_under_sign(0xE2F5EFFF, classic[0], classic[3])
+        );
+        assert!(contrast_ratio(classic[3], drawn.added) >= 4.5);
+        assert_eq!(drawn.added_word, 0xA8E2CF);
+        assert_eq!(
+            word_ink(classic[1], resolved.word_ink, drawn.added_word),
+            0x263A40
+        );
+        let value = serde_json::to_value(code_syntax(Some(&resolved), classic).unwrap()).unwrap();
+        assert_eq!(value["keyword"]["color"], "#263a40ff");
+        assert_eq!(value["comment"]["font_style"], "italic");
+        assert_eq!(value["comment"]["font_weight"], 700);
+        let comment = value["comment"]["color"].as_str().unwrap().to_owned();
+        assert_ne!(
+            comment, "#ffffffff",
+            "white on a light page is moved for display"
+        );
+        // The dark side has no variant: Review dark, as it ships.
+        assert_eq!(
             line_fills(
-                &ReaderColors::Review,
-                false,
-                look(crate::design::CLASSIC.light)
+                Some(&scheme.resolve(true)),
+                look(crate::design::CLASSIC.dark)
             ),
             line_fills(
-                &ReaderColors::BlueOrange,
-                false,
-                look(crate::design::CLASSIC.light)
+                Some(&resolve_built_in(&REVIEW, true)),
+                look(crate::design::CLASSIC.dark)
             )
         );
     }
