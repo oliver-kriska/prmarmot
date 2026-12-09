@@ -235,6 +235,13 @@ impl Visit {
     }
 }
 
+/// Load file on the file a resumed place points into, held on reopen,
+/// goes on to the saved line while the visit has not replaced the place
+/// (R41: "load to return" keeps its word).
+pub fn returns_to_place(held: Option<&str>, loaded: &str, visit: &Visit) -> bool {
+    held == Some(loaded) && !visit.replaces_saved()
+}
+
 /// GitHub says the pull request is closed or merged: its place goes, and
 /// this visit saves none (R44). Missing, inaccessible or unknown is not
 /// closed.
@@ -388,6 +395,23 @@ mod tests {
             visit_place(Some(&saved), entry.replaces_saved(), Some(cutoff), || None).unwrap();
         assert_eq!(kept.anchor, saved.anchor);
         assert_eq!(kept.threads_visit_cutoff, Some(cutoff));
+    }
+
+    /// R41 (review nit): a place saved in a file held on reopen returns to
+    /// its line when that file is loaded, unless the visit has already
+    /// replaced the saved place.
+    #[test]
+    fn load_file_returns_to_a_held_place_only_before_a_move() {
+        let unmoved = Visit::default();
+        assert!(returns_to_place(Some("big.lock"), "big.lock", &unmoved));
+        assert!(!returns_to_place(Some("big.lock"), "other.rs", &unmoved));
+        assert!(!returns_to_place(None, "big.lock", &unmoved));
+        let mut moved = Visit::default();
+        moved.moved_in_code();
+        assert!(!returns_to_place(Some("big.lock"), "big.lock", &moved));
+        let mut chose = Visit::default();
+        chose.open_thread("t1", ThreadOpen::Chosen, true);
+        assert!(!returns_to_place(Some("big.lock"), "big.lock", &chose));
     }
 
     /// R44 (P12): only GitHub's own word that the pull request is closed

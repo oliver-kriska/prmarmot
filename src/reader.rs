@@ -210,6 +210,9 @@ pub struct ReaderView {
     /// GitHub said this pull request is closed or merged: its place is
     /// forgotten and none is saved on exit; the code stays (R44).
     closed: bool,
+    /// The file a resumed place points into, held on reopen: its Load file
+    /// returns to the saved line (R41).
+    held_return: Option<String>,
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
@@ -298,6 +301,7 @@ impl ReaderView {
             _load: None,
             reloading: false,
             closed: false,
+            held_return: None,
             _refresh: None,
             _filter_events: filter_events,
             _keys: keys,
@@ -762,6 +766,10 @@ impl ReaderView {
             noun: self.noun,
         };
         let outcome = resume::resume(&place, current, &facts);
+        self.held_return = match &outcome.pending {
+            resume::Pending::File { path } => Some(path.clone()),
+            _ => None,
+        };
         drop(facts);
         drop(shown);
         let landing = outcome.landing.clone();
@@ -1032,7 +1040,7 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn load_file(&mut self, at: usize, cx: &mut Context<Self>) {
+    fn load_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self._refresh.is_some() {
             return;
         }
@@ -1067,10 +1075,25 @@ impl ReaderView {
             }
             Err(state) => entries[at].state = state,
         }
+        let shown = entries[at].state == FileState::Shown;
         ready.entries = Rc::new(entries);
         ready.current = Some(at);
-        self.visit.moved_in_code();
-        self.schedule_checkpoint(cx);
+        if shown && places::returns_to_place(self.held_return.as_deref(), &entry.path, &self.visit)
+        {
+            // The saved line is in now: go on to it, as resume said; still
+            // not a move, so the saved place stands (R41, R42).
+            self.held_return = None;
+            self.resumed = false;
+            // The "load to return" sentence gives way to where it landed; a
+            // paging notice keeps its action.
+            if self.notice.as_ref().is_some_and(|n| n.action.is_none()) {
+                self.notice = None;
+            }
+            self.apply_resume(window, cx);
+        } else {
+            self.visit.moved_in_code();
+            self.schedule_checkpoint(cx);
+        }
         // The file's lines are searchable now.
         self.run_find(false, cx);
         cx.notify();
@@ -2223,8 +2246,8 @@ fn header(
             .xsmall()
             .label("Load file")
             .disabled(paging)
-            .on_click(move |_, _, cx| {
-                let _ = view.update(cx, |this, cx| this.load_file(at, cx));
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.load_file(at, window, cx));
             })
     });
     let browser = (entry.state != FileState::Shown).then(|| {
