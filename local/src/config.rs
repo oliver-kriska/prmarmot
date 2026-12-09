@@ -74,13 +74,15 @@ pub struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader_layout: Option<String>,
     /// `reader_syntax = false` draws the diff reader's code without syntax
-    /// colouring; on is the default.
+    /// colouring; on is the default. Read as any value, so a wrong type
+    /// falls back to the default and is named instead of losing the file
+    /// (Q7).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader_syntax: Option<bool>,
+    pub reader_syntax: Option<toml::Value>,
     /// `reader_resolved = true` lists resolved review threads when a
-    /// reader opens; off is the default.
+    /// reader opens; off is the default. Any value, as `reader_syntax`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader_resolved: Option<bool>,
+    pub reader_resolved: Option<toml::Value>,
     /// How review comments start in the diff reader: `expanded` (the
     /// default), `collapsed` (one line each) or `hidden` (in the Threads
     /// list only).
@@ -342,6 +344,11 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
     collapsed_section_warnings(file, &mut warnings);
     sort_warnings(file, &mut warnings);
     warnings.extend(details_position_warning(file));
+    warnings.extend(reader_bool_warning("reader_syntax", &file.reader_syntax));
+    warnings.extend(reader_bool_warning(
+        "reader_resolved",
+        &file.reader_resolved,
+    ));
     warnings.extend(reader_comments_warning(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
@@ -395,12 +402,18 @@ pub fn reader_split(file: &FileConfig) -> bool {
 
 /// `reader_syntax`: syntax colouring in the diff reader, on unless off.
 pub fn reader_syntax(file: &FileConfig) -> bool {
-    file.reader_syntax.unwrap_or(true)
+    file.reader_syntax
+        .as_ref()
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
 }
 
 /// `reader_resolved`: whether a reader opens listing resolved threads.
 pub fn reader_resolved(file: &FileConfig) -> bool {
-    file.reader_resolved.unwrap_or(false)
+    file.reader_resolved
+        .as_ref()
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// How review comments start in each diff reader visit (`reader_comments`).
@@ -438,6 +451,11 @@ pub fn reader_comments(file: &FileConfig) -> ReaderComments {
         .as_deref()
         .and_then(ReaderComments::from_key)
         .unwrap_or_default()
+}
+
+fn reader_bool_warning(key: &str, value: &Option<toml::Value>) -> Option<String> {
+    let value = value.as_ref().filter(|v| !v.is_bool())?;
+    Some(format!("ignoring {key} = {value}: use true or false"))
 }
 
 fn reader_comments_warning(file: &FileConfig) -> Option<String> {
@@ -1143,6 +1161,25 @@ mod tests {
         assert_eq!(
             ignored_values(&side),
             ["ignoring details_position = \"side\": use auto, bottom or right"]
+        );
+    }
+
+    /// Q7: a wrongly typed reader key falls back to its default and the
+    /// banner names it; the rest of the file is kept.
+    #[test]
+    fn a_wrongly_typed_reader_key_keeps_the_rest_of_the_file() {
+        let odd: FileConfig =
+            toml::from_str("repo = \"tools/demo\"\nreader_syntax = \"off\"\nreader_resolved = 1\n")
+                .unwrap();
+        assert_eq!(odd.repo.as_deref(), Some("tools/demo"));
+        assert!(reader_syntax(&odd), "default: on");
+        assert!(!reader_resolved(&odd), "default: off");
+        assert_eq!(
+            ignored_values(&odd),
+            [
+                "ignoring reader_syntax = \"off\": use true or false",
+                "ignoring reader_resolved = 1: use true or false",
+            ]
         );
     }
 
