@@ -20,6 +20,79 @@ pub struct ChangedRange {
     pub end: u32,
 }
 
+/// Unchanged runs one file keeps at most; like changed runs, enough for
+/// any admitted file.
+pub const MAX_CONTEXT_RUNS: usize = MAX_FILE_LINES / 2 + 1;
+
+/// A run of unchanged lines: Unified draws each as one row carrying both
+/// numbers, `old + i` beside `new + i` for `i < len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextRun {
+    pub old: u32,
+    pub new: u32,
+    pub len: u32,
+}
+
+/// The unchanged runs of one file's patch text, in patch order (both
+/// sides' numbers grow along it).
+pub fn context_runs(patch: &str) -> Vec<ContextRun> {
+    let mut runs: Vec<ContextRun> = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    let mut in_hunk = false;
+    // Whether the last run is still growing: no change or hunk since.
+    let mut open = false;
+    for raw in patch.lines() {
+        if let Some(rest) = raw.strip_prefix("@@") {
+            open = false;
+            match crate::reader::words::hunk_starts(rest) {
+                Some((o, n)) => (old, new, in_hunk) = (o, n, true),
+                None => in_hunk = false,
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        match line.as_bytes().first() {
+            Some(b'-') => {
+                open = false;
+                old += 1;
+            }
+            Some(b'+') => {
+                open = false;
+                new += 1;
+            }
+            Some(b'\\') => {}
+            Some(b' ') | None => {
+                if let Some(run) = runs.last_mut().filter(|_| open) {
+                    run.len += 1;
+                } else if runs.len() < MAX_CONTEXT_RUNS {
+                    runs.push(ContextRun { old, new, len: 1 });
+                    open = true;
+                } else {
+                    break;
+                }
+                old += 1;
+                new += 1;
+            }
+            Some(_) => {
+                open = false;
+                in_hunk = false;
+            }
+        }
+    }
+    runs
+}
+
+/// The new-side number of the Unified row old line `old` sits on, when
+/// that line is unchanged; `None` for a removed line or one not shown.
+pub fn new_line_of(runs: &[ContextRun], old: u32) -> Option<u32> {
+    let at = runs.partition_point(|run| run.old + run.len <= old);
+    let run = runs.get(at)?;
+    (run.old <= old).then(|| run.new + (old - run.old))
+}
+
 /// The changed runs of one file's patch text, in patch order.
 pub fn changed_ranges(patch: &str) -> Vec<ChangedRange> {
     let mut runs: Vec<ChangedRange> = Vec::new();
@@ -152,6 +225,40 @@ mod tests {
         assert!(changed_ranges("@@ broken @@\n+x\n").is_empty());
     }
 
+    #[test]
+    fn unchanged_runs_pair_both_numbers_across_hunks() {
+        let patch = "@@ -1,4 +1,5 @@\n a\n-b\n+B\n+C\n c\n d\n@@ -20,2 +21,2 @@\n x\r\n-y\n+Y\n";
+        let runs = context_runs(patch);
+        assert_eq!(
+            runs,
+            [
+                ContextRun {
+                    old: 1,
+                    new: 1,
+                    len: 1
+                },
+                ContextRun {
+                    old: 3,
+                    new: 4,
+                    len: 2
+                },
+                ContextRun {
+                    old: 20,
+                    new: 21,
+                    len: 1
+                },
+            ]
+        );
+        assert_eq!(new_line_of(&runs, 1), Some(1));
+        assert_eq!(new_line_of(&runs, 4), Some(5));
+        assert_eq!(new_line_of(&runs, 20), Some(21));
+        assert_eq!(new_line_of(&runs, 2), None, "removed");
+        assert_eq!(new_line_of(&runs, 21), None, "removed");
+        assert_eq!(new_line_of(&runs, 9), None, "not shown");
+        assert_eq!(new_line_of(&[], 1), None);
+        assert!(context_runs("no hunk\n a\n").is_empty());
+    }
+
     /// A file at the admission bound, alternating changed and unchanged
     /// lines: every run is kept.
     #[test]
@@ -170,5 +277,7 @@ mod tests {
             beyond.push_str("+x\n y\n");
         }
         assert_eq!(changed_ranges(&beyond).len(), MAX_CHANGED_RANGES);
+        assert_eq!(context_runs(&patch).len(), MAX_FILE_LINES / 2);
+        assert_eq!(context_runs(&beyond).len(), MAX_CONTEXT_RUNS);
     }
 }

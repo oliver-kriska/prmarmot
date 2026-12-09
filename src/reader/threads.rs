@@ -248,9 +248,19 @@ fn marker_key(path: &str, side: Side, line: u32) -> String {
     format!("hidden:{side:?}:{line}:{path}")
 }
 
-/// The markers for threads hidden by hand; none under Hide all, which has
-/// its one control instead.
-pub fn hidden_markers(threads: &[Hideable], folds: &CardFolds) -> Vec<HiddenMarker> {
+/// Where the diff draws a line, as `(side, line)`: Unified draws an
+/// unchanged old line on its new line's row (the kit keeps one marker per
+/// row, review b8ef629 #2); Split gives each side its own cell.
+pub type RowOf<'a> = &'a dyn Fn(&str, Side, u32) -> (Side, u32);
+
+/// Every line on a row of its own: Split, and the tests' default.
+pub fn own_row(_: &str, side: Side, line: u32) -> (Side, u32) {
+    (side, line)
+}
+
+/// The markers for threads hidden by hand, one per row they are drawn on
+/// (`row`); none under Hide all, which has its one control instead.
+pub fn hidden_markers(threads: &[Hideable], folds: &CardFolds, row: RowOf) -> Vec<HiddenMarker> {
     let mut markers: Vec<HiddenMarker> = Vec::new();
     if folds.mode == Comments::Hidden {
         return markers;
@@ -259,6 +269,7 @@ pub fn hidden_markers(threads: &[Hideable], folds: &CardFolds) -> Vec<HiddenMark
         let Placement::Line { side, line } = thread.placement else {
             continue;
         };
+        let (side, line) = row(&thread.path, side, line);
         match markers
             .iter_mut()
             .find(|m| m.path == thread.path && m.side == side && m.line == line)
@@ -317,12 +328,15 @@ pub enum FocusAfter {
 
 /// After Hide thread: the marker that now stands for it, the header's Show
 /// for a file-level card, the code under Hide all.
-pub fn after_hide(hidden: &Hideable, folds: &CardFolds) -> FocusAfter {
+pub fn after_hide(hidden: &Hideable, folds: &CardFolds, row: RowOf) -> FocusAfter {
     if folds.mode == Comments::Hidden {
         return FocusAfter::Code;
     }
     match hidden.placement {
-        Placement::Line { side, line } => FocusAfter::Marker(marker_key(&hidden.path, side, line)),
+        Placement::Line { side, line } => {
+            let (side, line) = row(&hidden.path, side, line);
+            FocusAfter::Marker(marker_key(&hidden.path, side, line))
+        }
         _ if hidden.under_header => FocusAfter::Header(hidden.path.clone()),
         _ => FocusAfter::Code,
     }
@@ -1986,28 +2000,64 @@ mod tests {
     fn a_thread_hidden_by_hand_has_a_marker_and_others_have_none() {
         let threads = [on_line("a", "x.rs", 10), on_line("b", "x.rs", 20)];
         let mut folds = CardFolds::default();
-        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         hidden(&mut folds, &["a"]);
-        let markers = hidden_markers(&threads, &folds);
+        let markers = hidden_markers(&threads, &folds, &own_row);
         assert_eq!(markers.len(), 1);
         assert_eq!((markers[0].path.as_str(), markers[0].line), ("x.rs", 10));
         assert_eq!(markers[0].ids, ["a"]);
         assert_eq!(markers[0].name(), "Show hidden thread at new line 10");
         // Chosen in Threads: shown again, so no marker.
         folds.reveal("a");
-        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         // Shown from its marker: back, no marker.
         folds.hide("a");
         folds.show("a");
         assert!(!folds.hidden_by_hand("a"));
-        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         // No line to stand on: no marker, never a guessed one.
         let earlier = Hideable {
             placement: Placement::Earlier,
             ..on_line("c", "x.rs", 30)
         };
         folds.hide("c");
-        assert!(hidden_markers(&[earlier], &folds).is_empty());
+        assert!(hidden_markers(&[earlier], &folds, &own_row).is_empty());
+    }
+
+    /// Review b8ef629 #2: Unified draws old line 10 and new line 12 of an
+    /// unchanged line as one row, where the kit keeps one marker: threads
+    /// hidden on both sides share it, with their count, and focus after
+    /// Hide goes to that drawn marker. Split keeps a marker per side.
+    #[test]
+    fn hidden_threads_on_both_sides_of_one_unified_row_share_its_marker() {
+        let old = Hideable {
+            placement: Placement::Line {
+                side: Side::Old,
+                line: 10,
+            },
+            ..on_line("a", "x.rs", 10)
+        };
+        let new = on_line("b", "x.rs", 12);
+        let unified = |_: &str, side: Side, line: u32| match (side, line) {
+            (Side::Old, 10) => (Side::New, 12),
+            other => other,
+        };
+        let mut folds = CardFolds::default();
+        hidden(&mut folds, &["a", "b"]);
+        let markers = hidden_markers(&[old.clone(), new.clone()], &folds, &unified);
+        assert_eq!(markers.len(), 1, "one row, one marker, none dropped");
+        assert_eq!(markers[0].ids, ["a", "b"]);
+        assert_eq!((markers[0].side, markers[0].line), (Side::New, 12));
+        assert_eq!(markers[0].name(), "Show 2 hidden threads at new line 12");
+        assert_eq!(
+            after_hide(&old, &folds, &unified),
+            FocusAfter::Marker(markers[0].key())
+        );
+        assert_eq!(
+            hidden_markers(&[old, new], &folds, &own_row).len(),
+            2,
+            "Split: a cell per side"
+        );
     }
 
     #[test]
@@ -2019,7 +2069,7 @@ mod tests {
         ];
         let mut folds = CardFolds::default();
         hidden(&mut folds, &["a", "b", "c"]);
-        let markers = hidden_markers(&threads, &folds);
+        let markers = hidden_markers(&threads, &folds, &own_row);
         assert_eq!(markers.len(), 2, "one per line, none dropped");
         assert_eq!(markers[0].ids, ["a", "b"]);
         assert_eq!(markers[0].name(), "Show 2 hidden threads at new line 10");
@@ -2066,7 +2116,7 @@ mod tests {
         let threads = [held, earlier];
         let mut folds = CardFolds::default();
         hidden(&mut folds, &["h", "e"]);
-        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         let show = header_show("big.rs", &threads, &folds).unwrap();
         assert_eq!(show.first, ShowAt::Threads);
         assert_eq!(show.ids, ["h", "e"]);
@@ -2080,7 +2130,7 @@ mod tests {
         hidden(&mut folds, &["a"]);
         folds.set_mode(Comments::Hidden);
         // No gutter full of marks and no header Show: the footer's control.
-        assert!(hidden_markers(&threads, &folds).is_empty());
+        assert!(hidden_markers(&threads, &folds, &own_row).is_empty());
         assert_eq!(header_show("x.rs", &threads, &folds), None);
         assert!(!folds.shown("b"));
         folds.show_all();
@@ -2090,7 +2140,7 @@ mod tests {
             folds.hidden_by_hand("a"),
             "the hand-hidden one stays hidden"
         );
-        assert_eq!(hidden_markers(&threads, &folds).len(), 1);
+        assert_eq!(hidden_markers(&threads, &folds, &own_row).len(), 1);
         // Hide all twice still returns to the mode before the first.
         folds.set_mode(Comments::Hidden);
         folds.set_mode(Comments::Hidden);
@@ -2108,19 +2158,22 @@ mod tests {
         };
         let mut folds = CardFolds::default();
         folds.hide("a");
-        let markers = hidden_markers(std::slice::from_ref(&line), &folds);
+        let markers = hidden_markers(std::slice::from_ref(&line), &folds, &own_row);
         assert_eq!(
-            after_hide(&line, &folds),
+            after_hide(&line, &folds, &own_row),
             FocusAfter::Marker(markers[0].key())
         );
-        assert_eq!(after_hide(&file, &folds), FocusAfter::Header("x.rs".into()));
+        assert_eq!(
+            after_hide(&file, &folds, &own_row),
+            FocusAfter::Header("x.rs".into())
+        );
         assert_eq!(
             after_show(&["a".into(), "b".into()]),
             FocusAfter::Card("a".into())
         );
         assert_eq!(after_show(&[]), FocusAfter::Code);
         folds.set_mode(Comments::Hidden);
-        assert_eq!(after_hide(&line, &folds), FocusAfter::Code);
+        assert_eq!(after_hide(&line, &folds, &own_row), FocusAfter::Code);
     }
 
     /// A Reload, a later page of threads and a folded file keep which

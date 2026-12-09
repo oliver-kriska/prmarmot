@@ -18,7 +18,7 @@ use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
 use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
 use prmarmot_core::reader::files::{placeholder_diff, FileEntry, FileState};
 use prmarmot_core::reader::patch::{self, FilePatch};
-use prmarmot_core::reader::rows::{self, ChangedRange};
+use prmarmot_core::reader::rows::{self, ChangedRange, ContextRun};
 use prmarmot_core::reader::words::{self, Span};
 
 /// Files appended to the reader in one go: the first open, or the pages a
@@ -35,6 +35,9 @@ pub struct Batch {
     /// Changed line runs of each admitted file (hub 1223 #5), for a diff
     /// colour scheme that fills rows itself.
     pub runs: HashMap<String, Vec<ChangedRange>>,
+    /// Unchanged runs of each admitted file: which old and new lines
+    /// Unified draws as one row (review b8ef629 #2).
+    pub contexts: HashMap<String, Vec<ContextRun>>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
 }
@@ -210,6 +213,7 @@ fn admit<S: AsRef<str>>(
         deferred: HashMap::new(),
         words: HashMap::new(),
         runs: HashMap::new(),
+        contexts: HashMap::new(),
         stopped,
         evidence,
     };
@@ -243,6 +247,10 @@ fn admit<S: AsRef<str>>(
                     let runs = rows::changed_ranges(text);
                     if !runs.is_empty() {
                         batch.runs.insert(entry.path.clone(), runs);
+                    }
+                    let context = rows::context_runs(text);
+                    if !context.is_empty() {
+                        batch.contexts.insert(entry.path.clone(), context);
                     }
                     batch.entries.push(entry);
                     batch

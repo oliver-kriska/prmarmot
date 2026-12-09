@@ -776,7 +776,7 @@ impl ReaderView {
             files,
             deferred: batch.deferred,
             words: word_marks::WordMarks::of(batch.words),
-            fills: line_fills::LineFills::of(batch.runs),
+            fills: line_fills::LineFills::of(batch.runs, batch.contexts),
             used,
             stopped: batch.stopped,
             evidence: batch.evidence,
@@ -935,15 +935,33 @@ impl ReaderView {
     pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_owned();
         self.hold_line(cx, |this| this.review.folds.hide(&id));
+        let row = |path: &str, side, line| self.drawn_row(path, side, line);
         let after = self
             .hideables(cx)
             .into_iter()
             .find(|thread| thread.id == id)
             .map_or(threads::FocusAfter::Code, |thread| {
-                threads::after_hide(&thread, &self.review.folds)
+                threads::after_hide(&thread, &self.review.folds, &row)
             });
         self.focus_to(after, window, cx);
         cx.notify();
+    }
+
+    /// The row the diff draws a line on in the current layout: Unified
+    /// draws an unchanged old line on its new line's row, Split gives each
+    /// side its own cell (review b8ef629 #2).
+    fn drawn_row(
+        &self,
+        path: &str,
+        side: prmarmot_core::reader::place::Side,
+        line: u32,
+    ) -> (prmarmot_core::reader::place::Side, u32) {
+        match &self.body {
+            Body::Ready(ready) if self.mode == DiffMode::Unified => {
+                ready.fills.unified_row(path, side, line)
+            }
+            _ => (side, line),
+        }
     }
 
     /// Move keyboard focus to what [`threads::FocusAfter`] names; the
@@ -1506,10 +1524,7 @@ impl ReaderView {
                 {
                     *slot = file;
                 }
-                ready.fills.insert(
-                    entry.path.clone(),
-                    prmarmot_core::reader::rows::changed_ranges(&text),
-                );
+                ready.fills.insert(entry.path.clone(), &text);
                 let files = ready.files.clone();
                 let path = entry.path.clone();
                 ready.state.update(cx, |state, cx| {
@@ -1697,7 +1712,7 @@ impl ReaderView {
                 ready.files.extend(batch.files);
                 ready.deferred.extend(batch.deferred);
                 ready.words.extend(batch.words);
-                ready.fills.extend(batch.runs);
+                ready.fills.extend(batch.runs, batch.contexts);
                 ready.used.bytes += charged.bytes;
                 ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
@@ -2656,7 +2671,8 @@ impl ReaderView {
         // Hidden threads (hub 1219 A): a marker where each line's hidden
         // threads are anchored, and the header's Show for each file.
         let hideables = self.hideables(cx);
-        let markers = threads::hidden_markers(&hideables, &self.review.folds);
+        let row = |path: &str, side, line| self.drawn_row(path, side, line);
+        let markers = threads::hidden_markers(&hideables, &self.review.folds, &row);
         let focus_after = self.focus_after.clone();
         let card_focus = match &focus_after {
             Some(threads::FocusAfter::Card(id)) => Some((id.clone(), self.card_focus.clone())),

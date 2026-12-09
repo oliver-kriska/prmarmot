@@ -16,7 +16,7 @@ use gpui::{Hsla, SharedString};
 use gpui_component::diff::{DiffDecoration, DiffLineRange, DiffSide};
 use prmarmot_core::reader::files::FileEntry;
 use prmarmot_core::reader::place::Side;
-use prmarmot_core::reader::rows::ChangedRange;
+use prmarmot_core::reader::rows::{self, ChangedRange, ContextRun};
 
 /// Runs kept above the top line in its file, for a scroll up.
 pub const FILL_RUNS_BEFORE: usize = 100;
@@ -38,6 +38,8 @@ pub struct Top {
 #[derive(Default)]
 pub(super) struct LineFills {
     runs: HashMap<String, Vec<ChangedRange>>,
+    /// Each file's unchanged runs: the rows Unified draws with both numbers.
+    context: HashMap<String, Vec<ContextRun>>,
     /// The window last handed out: the top file and its run range there.
     window: Cell<Option<(usize, Range<usize>)>>,
     /// The last frame was drawn before the view had a top line.
@@ -45,20 +47,43 @@ pub(super) struct LineFills {
 }
 
 impl LineFills {
-    pub(super) fn of(batch: HashMap<String, Vec<ChangedRange>>) -> Self {
+    pub(super) fn of(
+        runs: HashMap<String, Vec<ChangedRange>>,
+        context: HashMap<String, Vec<ContextRun>>,
+    ) -> Self {
         let mut fills = Self::default();
-        fills.extend(batch);
+        fills.extend(runs, context);
         fills
     }
 
-    pub(super) fn extend(&mut self, batch: HashMap<String, Vec<ChangedRange>>) {
-        self.runs.extend(batch);
+    pub(super) fn extend(
+        &mut self,
+        runs: HashMap<String, Vec<ChangedRange>>,
+        context: HashMap<String, Vec<ContextRun>>,
+    ) {
+        self.runs.extend(runs);
+        self.context.extend(context);
         self.window.set(None);
     }
 
-    pub(super) fn insert(&mut self, path: String, runs: Vec<ChangedRange>) {
-        self.runs.insert(path, runs);
+    /// A file loaded on request: its runs from its patch text.
+    pub(super) fn insert(&mut self, path: String, patch: &str) {
+        self.runs.insert(path.clone(), rows::changed_ranges(patch));
+        self.context.insert(path, rows::context_runs(patch));
         self.window.set(None);
+    }
+
+    /// The row Unified draws a line on: an unchanged old line sits on its
+    /// new line's row.
+    pub(super) fn unified_row(&self, path: &str, side: Side, line: u32) -> (Side, u32) {
+        match side {
+            Side::Old => self
+                .context
+                .get(path)
+                .and_then(|runs| rows::new_line_of(runs, line))
+                .map_or((side, line), |new| (Side::New, new)),
+            Side::New => (side, line),
+        }
     }
 
     /// The decorations for one frame in `added` and `removed`.
