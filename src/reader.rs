@@ -18,7 +18,7 @@ pub mod more;
 pub mod places;
 mod threads;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -213,6 +213,14 @@ pub struct ReaderView {
     /// The file a resumed place points into, held on reopen: its Load file
     /// returns to the saved line (R41).
     held_return: Option<String>,
+    /// Files marked viewed in this visit, by path: folded, ticked in the
+    /// rail, counted in the footer (local marks, never sent anywhere).
+    viewed: HashSet<String>,
+    /// Files whose saved mark was lost: their content may have changed.
+    viewed_changed: HashSet<String>,
+    /// The marks to save with the place (`digest.version`), including
+    /// those for files on pages not fetched yet.
+    marks: Vec<String>,
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
@@ -302,6 +310,9 @@ impl ReaderView {
             reloading: false,
             closed: false,
             held_return: None,
+            viewed: HashSet::new(),
+            viewed_changed: HashSet::new(),
+            marks: Vec::new(),
             _refresh: None,
             _filter_events: filter_events,
             _keys: keys,
@@ -316,6 +327,12 @@ impl ReaderView {
             .resume
             .as_ref()
             .and_then(|place| place.threads_visit_cutoff);
+        this.marks = this
+            .target
+            .resume
+            .as_ref()
+            .map(|place| place.viewed.clone())
+            .unwrap_or_default();
         if this.target.threads {
             // A named thread entry overrides the landing, not the record
             // (R39): the saved place is kept, never landed on (P4).
@@ -399,6 +416,7 @@ impl ReaderView {
                     {
                         self.target.resume = None;
                         self.review.prior_cutoff = None;
+                        self.marks.clear();
                     }
                     Body::Ready(Box::new(self.ready(opened, take_focus, window, cx)))
                 }
@@ -416,8 +434,70 @@ impl ReaderView {
                 self.restart_review(window, cx);
             }
         }
+        self.apply_viewed(cx);
         self.apply_resume(window, cx);
         self.enter_threads(window, cx);
+        cx.notify();
+    }
+
+    /// Fold the files whose saved mark still matches; a mark whose file may
+    /// have changed is lost and its header says so (like GitHub's Viewed).
+    fn apply_viewed(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let (kept, changed) =
+            places::reconcile_marks(&mut self.marks, &ready.entries, &self.viewed);
+        self.viewed = kept.iter().cloned().collect();
+        self.viewed_changed.extend(changed);
+        if !kept.is_empty() {
+            let paths: Vec<SharedString> = kept.into_iter().map(SharedString::from).collect();
+            ready
+                .state
+                .update(cx, |state, cx| state.set_files_collapsed(paths, true, cx));
+        }
+    }
+
+    /// The header's Viewed checkbox or `v` on the current file: mark it and
+    /// fold it, or unmark it and unfold it. Saved with the place.
+    fn toggle_viewed(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at).cloned() else {
+            return;
+        };
+        let path: SharedString = entry.path.clone().into();
+        match places::toggle_mark(&mut self.viewed, &mut self.marks, &entry) {
+            places::Toggle::Refused => {
+                self.notice = Some(Notice {
+                    text: copy::viewed_limit(prmarmot_core::reader::viewed::MAX_VIEWED_FILES)
+                        .into(),
+                    action: None,
+                });
+            }
+            places::Toggle::Marked => {
+                self.viewed_changed.remove(&entry.path);
+                let current = ready.current == Some(at);
+                ready.state.update(cx, |state, cx| {
+                    state.set_file_collapsed(&path, true, cx);
+                    // Folding the file being read keeps its header in view,
+                    // with the next file under it.
+                    if current {
+                        state.scroll_to_file(&path, cx);
+                    }
+                });
+                own_scroll(ready);
+            }
+            places::Toggle::Unmarked => {
+                if entry.note().is_none() {
+                    ready
+                        .state
+                        .update(cx, |state, cx| state.set_file_collapsed(&path, false, cx));
+                }
+            }
+        }
+        self.schedule_checkpoint(cx);
         cx.notify();
     }
 
@@ -633,6 +713,11 @@ impl ReaderView {
             cutoff,
             || self.place_here(ready, cutoff, now, cx),
         )
+        .map(|mut place| {
+            place.viewed =
+                prmarmot_core::reader::viewed::merge(&self.marks, &[], &Default::default());
+            place
+        })
     }
 
     /// The place the reader is at: the line at the top once moved, or the
@@ -1260,6 +1345,7 @@ impl ReaderView {
                 });
                 // Our own rebuild: the next layout sets a new rest.
                 own_scroll(ready);
+                self.apply_viewed(cx);
                 None
             }
             // A newer head: keep the verified code and offer the new one.
@@ -1612,6 +1698,15 @@ impl ReaderView {
                 self.open_filter(window, cx);
                 true
             }
+            // Mark the current file viewed, or unmark it.
+            "v" => {
+                if let Body::Ready(ready) = &self.body {
+                    if let Some(at) = ready.current {
+                        self.toggle_viewed(at, cx);
+                    }
+                }
+                true
+            }
             // Previous / next layer, or parent / child (spec §4, R47-R48).
             "p" | "n" if self.target.layers.is_some() => {
                 self.step_layer(keystroke.key == "n", window, cx);
@@ -1854,6 +1949,9 @@ impl ReaderView {
         if ready.paged {
             text.push_str(&format!(" · {}", copy::files_loaded(ready.entries.len())));
         }
+        if !self.viewed.is_empty() {
+            text.push_str(&format!(" · {}", copy::viewed_count(self.viewed.len(), of)));
+        }
         let last = ready.entries.len().saturating_sub(1);
         Some(
             h_flex()
@@ -1930,6 +2028,7 @@ impl ReaderView {
         let view = cx.entity().downgrade();
         let count = rows.len();
         let counts = Rc::new(self.review.counts());
+        let rail_viewed = Rc::new(self.viewed.clone());
         let list = if count == 0 {
             div()
                 .p_3()
@@ -1951,6 +2050,7 @@ impl ReaderView {
                                 at,
                                 current == Some(at),
                                 unresolved,
+                                rail_viewed.contains(&entries[at].path),
                                 &view,
                                 cx,
                             ))
@@ -2094,6 +2194,7 @@ impl ReaderView {
                 .collect::<Vec<_>>()
         });
         let counts = Rc::new(self.review.counts());
+        let viewed = Rc::new((self.viewed.clone(), self.viewed_changed.clone()));
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
         Diff::new(&ready.state)
@@ -2103,7 +2204,7 @@ impl ReaderView {
             .sticky_header(true)
             .render_header(move |file, _window, cx| {
                 header(
-                    file, &entries, &index, &kept, paging, &counts, &view, &url, cx,
+                    file, &entries, &index, &kept, paging, &counts, &viewed, &view, &url, cx,
                 )
             })
             .annotations(annotations)
@@ -2167,6 +2268,7 @@ fn file_row(
     at: usize,
     current: bool,
     unresolved: Option<usize>,
+    viewed: bool,
     view: &WeakEntity<ReaderView>,
     cx: &App,
 ) -> AnyElement {
@@ -2220,6 +2322,14 @@ fn file_row(
                 .text_color(theme.muted_foreground)
                 .child(format!("({n})"))
         }))
+        // Viewed: a check mark, a shape rather than a colour.
+        .when(viewed, |row| {
+            row.child(
+                gpui_component::Icon::new(gpui_component::IconName::Check)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
+        })
         .into_any_element()
 }
 
@@ -2234,6 +2344,7 @@ fn header(
     kept: &[bool],
     paging: bool,
     counts: &HashMap<String, (usize, bool)>,
+    viewed: &(HashSet<String>, HashSet<String>),
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
     cx: &App,
@@ -2271,6 +2382,19 @@ fn header(
             .text_color(theme.muted_foreground)
             .child(text)
     };
+    let is_viewed = viewed.0.contains(&entry.path);
+    let changed = (!is_viewed && viewed.1.contains(&entry.path))
+        .then(|| quiet(copy::VIEWED_CHANGED.to_owned()));
+    let viewed_box = {
+        let view = view.clone();
+        gpui_component::checkbox::Checkbox::new(("reader-viewed", at))
+            .label(copy::VIEWED)
+            .checked(is_viewed)
+            .small()
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| this.toggle_viewed(at, cx));
+            })
+    };
     v_flex()
         .w_full()
         .min_w_0()
@@ -2294,10 +2418,12 @@ fn header(
                         .map(|&(n, exact)| quiet(review::unresolved_label(n, exact)).flex_none()),
                 )
                 .child(div().flex_1())
+                .child(viewed_box)
                 .children(load)
                 .children(browser),
         )
         .children(former.map(quiet))
+        .children(changed)
         .children(note.map(quiet))
         .into_any_element()
 }

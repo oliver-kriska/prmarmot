@@ -2,10 +2,14 @@
 //! saves and what the resume policy is given. The policy itself is core's
 //! (`prmarmot_core::reader::resume`); storage is `prmarmot_local`'s.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use gpui_component::diff::{DiffFile, DiffSide};
 use prmarmot_core::reader::comparison::PullIdentity;
+use prmarmot_core::reader::files::FileEntry;
 use prmarmot_core::reader::place::{Anchor, AnchorKind, Place, Side};
+use prmarmot_core::reader::viewed;
 
 pub fn side(side: DiffSide) -> Side {
     match side {
@@ -70,6 +74,68 @@ pub fn header_blobs(file: &DiffFile) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// What marking a file viewed did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toggle {
+    Marked,
+    Unmarked,
+    /// Over [`viewed::MAX_VIEWED_FILES`]: nothing changed; the reader says
+    /// why.
+    Refused,
+}
+
+/// Mark or unmark one file. A file without a known blob is viewed for this
+/// visit only: there is nothing to tell its next version apart by.
+pub fn toggle_mark(
+    viewed: &mut HashSet<String>,
+    marks: &mut Vec<String>,
+    entry: &FileEntry,
+) -> Toggle {
+    let digest = viewed::digest(&entry.path);
+    let unmark = |marks: &mut Vec<String>| {
+        marks.retain(|m| m.split_once('.').is_none_or(|(d, _)| d != digest));
+    };
+    if viewed.remove(&entry.path) {
+        unmark(marks);
+        return Toggle::Unmarked;
+    }
+    if viewed.len() >= viewed::MAX_VIEWED_FILES {
+        return Toggle::Refused;
+    }
+    viewed.insert(entry.path.clone());
+    unmark(marks);
+    marks.extend(viewed::mark(&entry.path, entry.version.as_deref()));
+    Toggle::Marked
+}
+
+/// Saved marks against the files now listed: the paths that stay viewed
+/// and the paths whose mark was lost because the file may have changed
+/// (their marks are removed). A visit-only mark on a file still without a
+/// blob carries on.
+pub fn reconcile_marks(
+    marks: &mut Vec<String>,
+    entries: &[FileEntry],
+    session: &HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut changed = Vec::new();
+    for entry in entries {
+        match viewed::reconcile(marks, &entry.path, entry.version.as_deref()) {
+            Some(viewed::Saved::Viewed) => kept.push(entry.path.clone()),
+            Some(viewed::Saved::Changed) => {
+                let digest = viewed::digest(&entry.path);
+                marks.retain(|m| m.split_once('.').is_none_or(|(d, _)| d != digest));
+                changed.push(entry.path.clone());
+            }
+            None if entry.version.is_none() && session.contains(&entry.path) => {
+                kept.push(entry.path.clone())
+            }
+            None => {}
+        }
+    }
+    (kept, changed)
+}
+
 /// What a deliberate visit saves: the comparison's identity and where the
 /// reader is. Never source, comment text, title, URL or a scroll offset.
 pub fn checkpoint(
@@ -89,6 +155,7 @@ pub fn checkpoint(
         head_oid: (!pull.head_oid.is_empty()).then(|| pull.head_oid.clone()),
         anchor,
         threads_visit_cutoff: cutoff,
+        viewed: Vec::new(),
     }
 }
 
@@ -541,6 +608,73 @@ mod tests {
         assert_eq!(
             recent_label(&place, "2d ago"),
             "tools/demo #42 \u{b7} src/a.rs \u{b7} 2d ago"
+        );
+    }
+
+    fn listed(path: &str, version: Option<&str>) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: prmarmot_core::reader::patch::ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: prmarmot_core::reader::files::FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn marking_viewed_saves_a_mark_unmarking_removes_it_and_the_cap_refuses() {
+        let mut viewed = HashSet::new();
+        let mut marks = Vec::new();
+        let a = listed("a.rs", Some("1111111"));
+        assert_eq!(toggle_mark(&mut viewed, &mut marks, &a), Toggle::Marked);
+        assert!(viewed.contains("a.rs"));
+        assert_eq!(marks, vec![viewed::mark("a.rs", Some("1111111")).unwrap()]);
+        assert_eq!(toggle_mark(&mut viewed, &mut marks, &a), Toggle::Unmarked);
+        assert!(viewed.is_empty() && marks.is_empty());
+        // No blob: viewed for this visit, nothing saved.
+        let b = listed("b.rs", None);
+        assert_eq!(toggle_mark(&mut viewed, &mut marks, &b), Toggle::Marked);
+        assert!(viewed.contains("b.rs") && marks.is_empty());
+        for n in 1..viewed::MAX_VIEWED_FILES {
+            toggle_mark(
+                &mut viewed,
+                &mut marks,
+                &listed(&format!("f{n}"), Some("2222222")),
+            );
+        }
+        let over = listed("over.rs", Some("3333333"));
+        assert_eq!(toggle_mark(&mut viewed, &mut marks, &over), Toggle::Refused);
+        assert!(!viewed.contains("over.rs"));
+    }
+
+    #[test]
+    fn a_saved_mark_folds_its_file_until_the_blob_changes() {
+        let mut marks = vec![
+            viewed::mark("same.rs", Some("1111111")).unwrap(),
+            viewed::mark("edited.rs", Some("2222222")).unwrap(),
+            viewed::mark("elsewhere.rs", Some("3333333")).unwrap(),
+        ];
+        let entries = [
+            listed("same.rs", Some("1111111aaaa")),
+            listed("edited.rs", Some("9999999")),
+            listed("session.rs", None),
+            listed("plain.rs", Some("4444444")),
+        ];
+        let session: HashSet<String> = ["session.rs".to_owned()].into();
+        let (kept, changed) = reconcile_marks(&mut marks, &entries, &session);
+        assert_eq!(kept, ["same.rs", "session.rs"]);
+        assert_eq!(changed, ["edited.rs"]);
+        // The lost mark is gone; a mark for a file not listed stays.
+        assert_eq!(
+            marks,
+            [
+                viewed::mark("same.rs", Some("1111111")).unwrap(),
+                viewed::mark("elsewhere.rs", Some("3333333")).unwrap(),
+            ]
         );
     }
 }

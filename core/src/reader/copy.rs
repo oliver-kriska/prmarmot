@@ -273,6 +273,21 @@ pub const CONTINUE_READING: &str = "Continue reading";
 /// Recent reads when the reading file can't be written (§6).
 pub const SESSION_ONLY: &str = "Places are kept until you quit: they could not be saved";
 
+/// The file header's Viewed checkbox (local marks, never sent to GitHub).
+pub const VIEWED: &str = "Viewed";
+/// A file whose content may have changed since it was marked lost its mark.
+pub const VIEWED_CHANGED: &str = "Changed since you marked it viewed.";
+
+/// Marking one more file than a pull request keeps.
+pub fn viewed_limit(max: usize) -> String {
+    format!("Viewed marks are kept for up to {max} files.")
+}
+
+/// The footer's progress: "3 of 93 viewed".
+pub fn viewed_count(viewed: usize, total: usize) -> String {
+    format!("{viewed} of {total} viewed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

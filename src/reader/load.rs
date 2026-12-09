@@ -151,6 +151,8 @@ fn admit_manifest(
                 // The manifest's counts are GitHub's own; keep them.
                 scanned.additions = file.additions;
                 scanned.deletions = file.deletions;
+                // The one-file diff has no `index` line: GitHub's `sha` is.
+                scanned.version = file.blob.clone();
                 Some((scanned, text))
             }
             _ => {
@@ -172,6 +174,7 @@ fn admit_manifest(
             state: FileState::Withheld(file.held_back.unwrap_or(admission::Withheld::NoPatch)),
             metadata_only: false,
             mode_changed: false,
+            version: file.blob.clone(),
         };
         push_placeholder(&mut batch, entry);
     }
@@ -214,6 +217,7 @@ fn admit<S: AsRef<str>>(
             state: decision.into(),
             metadata_only: file.is_metadata_only(),
             mode_changed: file.mode_changed,
+            version: file.version.clone(),
         };
         match decision {
             Admission::Admit => match DiffFile::parse_with(text, options()) {
@@ -334,6 +338,7 @@ mod tests {
             state: FileState::Withheld(admission::Withheld::Binary),
             metadata_only: false,
             mode_changed: false,
+            version: None,
         }
     }
 
@@ -355,6 +360,54 @@ mod tests {
 
     /// N2: a Try again result reports only its own charge, so the reader
     /// adds it to whatever a Load file charged meanwhile.
+    /// Viewed marks need each file's blob: from the whole diff's `index`
+    /// line, or GitHub's `sha` in the paged list, patch or not.
+    #[test]
+    fn every_entry_carries_its_blob_from_either_source() {
+        let diff = "diff --git a/a.rs b/a.rs\nindex 1111111..2222222 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
+        let scanned = patch::scan(diff);
+        let items = scanned.iter().map(|f| (f.clone(), &diff[f.range.clone()]));
+        let mut used = Used::default();
+        let batch = admit(
+            items,
+            &Budget::DEFAULT,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(batch.entries[0].version.as_deref(), Some("2222222"));
+
+        let listed = |path: &str, patch: Option<&str>| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: Some(format!("{path}0000000abc").replace('.', "")),
+            patch: patch.map(str::to_owned),
+            held_back: None,
+        };
+        let files = [
+            listed("b", Some("@@ -1 +1 @@\n-x\n+y\n")),
+            listed("c", None),
+        ];
+        let (batch, _) = admit_more(
+            &files,
+            &Budget::DEFAULT,
+            Used::default(),
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let versions: Vec<_> = batch.entries.iter().map(|e| e.version.as_deref()).collect();
+        assert_eq!(versions, [Some("b0000000abc"), Some("c0000000abc")]);
+    }
+
     #[test]
     fn a_later_page_reports_only_what_it_charged() {
         let file = ManifestFile {

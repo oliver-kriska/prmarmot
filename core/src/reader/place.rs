@@ -88,6 +88,9 @@ pub struct Place {
     /// The start of the previous complete Threads visit (spec R31).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "epoch_opt")]
     pub threads_visit_cutoff: Option<DateTime<Utc>>,
+    /// Files marked viewed (local only): see [`super::viewed`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewed: Vec<String>,
 }
 
 impl Place {
@@ -123,6 +126,8 @@ impl Place {
             .thread_id
             .take()
             .filter(|v| fits(v, MAX_ID_BYTES));
+        // Unfit marks are dropped, duplicates kept once, the rest capped.
+        self.viewed = super::viewed::merge(&self.viewed, &[], &Default::default());
         if self.anchor.kind == AnchorKind::Thread && self.anchor.thread_id.is_none() {
             self.anchor.kind = if self.anchor.line.is_some() {
                 AnchorKind::Line
@@ -381,6 +386,7 @@ mod tests {
                 thread_id: None,
             },
             threads_visit_cutoff: None,
+            viewed: Vec::new(),
         }
     }
 
@@ -465,6 +471,20 @@ mod tests {
         let order: Vec<_> = places.recent(at(3)).iter().map(|p| p.number).collect();
         assert_eq!(order, vec![1, 2]);
         assert_eq!(places.last(at(3)).unwrap().number, 1);
+    }
+
+    #[test]
+    fn viewed_marks_are_checked_deduplicated_and_capped() {
+        use super::super::viewed::{mark, MAX_VIEWED_FILES};
+        let blob = "0123456789abcdef";
+        let good = mark("a.rs", Some(blob)).unwrap();
+        let mut p = place(1);
+        p.viewed = vec![good.clone(), "not a mark".into(), good.clone()];
+        assert_eq!(p.clone().validated().unwrap().viewed, vec![good]);
+        p.viewed = (0..MAX_VIEWED_FILES + 3)
+            .map(|n| mark(&format!("f{n}"), Some(blob)).unwrap())
+            .collect();
+        assert_eq!(p.validated().unwrap().viewed.len(), MAX_VIEWED_FILES);
     }
 
     #[test]

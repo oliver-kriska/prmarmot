@@ -83,6 +83,7 @@ pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
         ("Previous file / Next file", ", / ."),
         ("Previous thread / Next thread", "⇧P / ⇧N"),
         ("Previous layer / Next layer", "P / N"),
+        ("Mark the current file viewed, or unmark it", "V"),
         ("Find file by path", "/"),
         ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl F" }),
         ("Next match / Previous match", "Enter / ⇧Enter"),
@@ -274,5 +275,7 @@ mod tests {
         // Stack layers and branch-tree steps (`p` / `n`) are built: taught
         // (R56, matrix finding).
         assert!(mac.contains(&("Previous layer / Next layer", "P / N")));
+        // Viewed marks (Oliver, 2026-12-09).
+        assert!(mac.contains(&("Mark the current file viewed, or unmark it", "V")));
     }
 }

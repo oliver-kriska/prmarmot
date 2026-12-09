@@ -37,6 +37,8 @@ pub struct FilePatch {
     /// Only a mode change: no hunks and no binary marker.
     pub mode_changed: bool,
     pub has_hunks: bool,
+    /// The file's blob for Viewed marks, from its `index` line.
+    pub version: Option<String>,
 }
 
 impl FilePatch {
@@ -97,6 +99,7 @@ struct Builder {
     longest_line: usize,
     binary: bool,
     has_hunks: bool,
+    index: Option<String>,
 }
 
 impl Builder {
@@ -120,6 +123,7 @@ impl Builder {
             longest_line: 0,
             binary: false,
             has_hunks: false,
+            index: None,
         }
     }
 
@@ -164,6 +168,8 @@ impl Builder {
             self.deleted_file = true;
         } else if text.starts_with("old mode") || text.starts_with("new mode") {
             self.mode_change = true;
+        } else if let Some(pair) = text.strip_prefix("index ") {
+            self.index = Some(pair.to_owned());
         } else if text.starts_with("Binary files ") || text == "GIT binary patch" {
             self.binary = true;
         }
@@ -215,6 +221,9 @@ impl Builder {
             binary: self.binary,
             mode_changed: self.mode_change && !self.has_hunks && !self.binary,
             has_hunks: self.has_hunks,
+            version: self.index.as_deref().and_then(|pair| {
+                super::viewed::version_from_index(pair, kind == ChangeKind::Removed)
+            }),
         }
     }
 }
@@ -374,6 +383,20 @@ index 0000000..6666666
 @@ -0,0 +1 @@
 +fn main() {}
 ";
+
+    #[test]
+    fn each_file_carries_its_blob_for_viewed_marks() {
+        let versions: Vec<_> = scan(DIFF).into_iter().map(|f| f.version).collect();
+        let want = [
+            Some("2222222"),
+            None,
+            Some("4444444"),
+            Some("5555555"),
+            None,
+            Some("6666666"),
+        ];
+        assert_eq!(versions, want.map(|v| v.map(str::to_owned)));
+    }
 
     #[test]
     fn every_file_is_found_with_its_kind_and_counts() {

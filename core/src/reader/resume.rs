@@ -265,6 +265,7 @@ mod tests {
                 thread_id: None,
             },
             threads_visit_cutoff: None,
+            viewed: Vec::new(),
         }
     }
 

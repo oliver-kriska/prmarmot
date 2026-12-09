@@ -42,6 +42,8 @@ pub struct FileEntry {
     pub metadata_only: bool,
     /// Only the file's mode changed.
     pub mode_changed: bool,
+    /// Its blob, for Viewed marks ([`super::viewed`]); `None` when unknown.
+    pub version: Option<String>,
 }
 
 impl FileEntry {
@@ -208,6 +210,7 @@ mod tests {
             state: FileState::Shown,
             metadata_only: false,
             mode_changed: false,
+            version: None,
         }
     }
 

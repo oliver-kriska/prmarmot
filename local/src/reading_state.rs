@@ -328,6 +328,7 @@ mod tests {
                 thread_id: None,
             },
             threads_visit_cutoff: None,
+            viewed: Vec::new(),
         }
     }
 
@@ -397,6 +398,13 @@ mod tests {
             p.head_oid = Some("c".repeat(64));
             p.anchor.blob = Some("d".repeat(64));
             p.threads_visit_cutoff = Some(now());
+            // Every place with its full set of viewed marks, longest form.
+            p.viewed = (0..prmarmot_core::reader::viewed::MAX_VIEWED_FILES)
+                .map(|f| {
+                    let path = format!("{n}/{f}");
+                    prmarmot_core::reader::viewed::mark(&path, Some(&"e".repeat(40))).unwrap()
+                })
+                .collect();
             state.places.save(p, now());
         }
         assert_eq!(state.places.len(), MAX_READING_PLACES);
@@ -405,6 +413,8 @@ mod tests {
         assert_eq!(state.places.len(), MAX_READING_PLACES, "nothing evicted");
         let back = ReadingState::from_bytes(ns("me"), &bytes, now()).unwrap();
         assert_eq!(back.places.len(), MAX_READING_PLACES);
+        let marks = prmarmot_core::reader::viewed::MAX_VIEWED_FILES;
+        assert!(back.places.iter().all(|p| p.viewed.len() == marks));
     }
 
     #[test]
