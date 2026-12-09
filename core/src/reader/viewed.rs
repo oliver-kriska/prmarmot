@@ -79,12 +79,26 @@ pub fn reconcile(saved: &[String], path: &str, version: Option<&str>) -> Option<
         .iter()
         .find_map(|m| m.split_once('.').filter(|(d, _)| *d == wanted))?
         .1;
-    let same = version.and_then(blob).is_some_and(|now| {
-        let now = now.to_ascii_lowercase();
-        let n = now.len().min(stored.len());
-        now[..n] == stored[..n]
-    });
+    let same = version
+        .and_then(blob)
+        .is_some_and(|now| same_version(stored, now));
     Some(if same { Saved::Viewed } else { Saved::Changed })
+}
+
+/// Two abbreviations of one blob: equal over the shorter (git writes 7+
+/// hex, a paged list's sha is cut to 16), case aside.
+fn same_version(a: &str, b: &str) -> bool {
+    let n = a.len().min(b.len());
+    a[..n].eq_ignore_ascii_case(&b[..n])
+}
+
+/// Two marks for one file at one version, whatever length each version was
+/// written at (Q5).
+fn same_mark(a: &str, b: &str) -> bool {
+    match (a.split_once('.'), b.split_once('.')) {
+        (Some((da, va)), Some((db, vb))) => da == db && same_version(va, vb),
+        _ => false,
+    }
 }
 
 /// The marks to save: the live ones, then saved marks for files this
@@ -117,7 +131,6 @@ pub fn seed(
     let on_github: HashSet<&str> = on_github.iter().map(String::as_str).collect();
     let digest_of = |m: &String| m.split_once('.').map(|(d, _)| d.to_owned());
     let decided: HashSet<String> = marks.iter().filter_map(digest_of).collect();
-    let unchecked: HashSet<&str> = unviewed.iter().map(String::as_str).collect();
     // Within the cap on what is saved, unchecks included (Q10).
     let room = MAX_VIEWED_FILES.saturating_sub(marks.len() + unviewed.len());
     files
@@ -125,7 +138,8 @@ pub fn seed(
         .filter(|(path, _)| on_github.contains(path))
         .filter_map(|(path, version)| mark(path, *version))
         .filter(|m| {
-            !unchecked.contains(m.as_str()) && digest_of(m).is_some_and(|d| !decided.contains(&d))
+            !unviewed.iter().any(|u| same_mark(u, m))
+                && digest_of(m).is_some_and(|d| !decided.contains(&d))
         })
         .take(room)
         .collect()
@@ -134,6 +148,27 @@ pub fn seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q5: an uncheck saved from the whole diff (git's 7-hex abbreviation)
+    /// still holds against GitHub's mark when the pull request later opens
+    /// paged (its sha cut to 16 hex), and the other way round.
+    #[test]
+    fn an_uncheck_holds_whatever_length_the_version_was_written_at() {
+        let full = "abcdef0123456789abcdef0123456789abcdef01";
+        for (then, now) in [(&full[..7], full), (full, &full[..7])] {
+            let unviewed = [mark("a.rs", Some(then)).unwrap()];
+            assert!(
+                seed(&["a.rs".into()], &[("a.rs", Some(now))], &[], &unviewed).is_empty(),
+                "{then} then, {now} now"
+            );
+        }
+        // A different blob is a new version: GitHub's mark seeds it.
+        let unviewed = [mark("a.rs", Some("1234567")).unwrap()];
+        assert_eq!(
+            seed(&["a.rs".into()], &[("a.rs", Some(full))], &[], &unviewed).len(),
+            1
+        );
+    }
 
     #[test]
     fn github_seeds_only_files_without_a_local_decision() {
