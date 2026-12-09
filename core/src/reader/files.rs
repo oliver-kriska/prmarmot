@@ -193,6 +193,76 @@ pub fn short_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Stem characters kept before the extension when a name is cut in the
+/// middle (hub 1302): enough to tell `packed.rs` from `packed.stderr`, and
+/// `ice.rs` from `ice.stderr`, with the name's end in view.
+pub const NAME_TAIL_STEM_CHARS: usize = 4;
+/// The longest tail a cut keeps: a long extension keeps only its end.
+pub const MAX_NAME_TAIL_CHARS: usize = 16;
+
+/// A file name split where a narrow list may cut it (hub 1302, Amp): the
+/// front is cut at its end by drawn width; the tail (the extension and the
+/// last few characters of the stem) is always drawn whole, so two names
+/// that differ only at their end stay apart. A name too short to need a
+/// cut, or with no extension, is all front. A leading dot is not an
+/// extension (`.gitignore`).
+pub fn name_cut(name: &str) -> (&str, &str) {
+    let chars = name.chars().count();
+    let ext_start = name
+        .char_indices()
+        .rev()
+        .find(|(_, c)| *c == '.')
+        .map(|(ix, _)| ix)
+        .filter(|ix| *ix > 0);
+    let Some(ext_start) = ext_start else {
+        return (name, "");
+    };
+    let ext_chars = name[ext_start..].chars().count();
+    let tail_chars = (ext_chars + NAME_TAIL_STEM_CHARS).min(MAX_NAME_TAIL_CHARS);
+    // The front keeps at least one character, or nothing is cut.
+    if chars <= tail_chars + 1 {
+        return (name, "");
+    }
+    let split = name
+        .char_indices()
+        .nth(chars - tail_chars)
+        .map_or(name.len(), |(ix, _)| ix);
+    (&name[..split], &name[split..])
+}
+
+/// The ellipsis a cut name shows where its middle was.
+pub const NAME_ELLIPSIS: &str = "\u{2026}";
+
+/// A file name as drawn in `budget` (hub 1302): whole when it fits;
+/// otherwise the front of `name_cut` cut short, an ellipsis, and the tail
+/// whole. `width` measures drawn text, so the cut follows the font, not a
+/// character count. A name with no tail is cut at its end. When not even
+/// the ellipsis and the tail fit, they are drawn anyway (the cell clips).
+pub fn fit_name(name: &str, budget: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(name) <= budget {
+        return name.to_owned();
+    }
+    let (front, tail) = name_cut(name);
+    let with = |n: usize| -> String {
+        let end = front
+            .char_indices()
+            .nth(n)
+            .map_or(front.len(), |(ix, _)| ix);
+        format!("{}{NAME_ELLIPSIS}{tail}", &front[..end])
+    };
+    // The longest prefix of the front that fits: widths grow with it.
+    let (mut lo, mut hi) = (0usize, front.chars().count());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&with(mid)) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    with(lo)
+}
+
 /// The folders the rail and the header both show beside a file's name
 /// (hub 1215, Amp's rule): for a name listed more than once, the folder
 /// where this path parts from the rival it shares most with, extended to
@@ -336,6 +406,76 @@ pub fn distinguishing_parents<'a>(paths: &[&'a str]) -> Vec<&'a str> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Hub 1302: a name is cut to its drawn width, keeping its tail whole;
+    /// wide glyphs leave room for fewer; a fitting name is left alone.
+    #[test]
+    fn a_name_is_cut_by_drawn_width() {
+        let mono = |s: &str| s.chars().count() as f32 * 7.;
+        let rs = "proc_macro_generated_packed.rs";
+        let stderr = "proc_macro_generated_packed.stderr";
+        assert_eq!(fit_name(rs, 300., mono), rs);
+        // 20 glyphs of room: the tail (7) and the ellipsis (1) leave 12.
+        assert_eq!(fit_name(rs, 140., mono), "proc_macro_g\u{2026}cked.rs");
+        assert_eq!(fit_name(stderr, 140., mono), "proc_mac\u{2026}cked.stderr");
+        assert_ne!(fit_name(rs, 140., mono), fit_name(stderr, 140., mono));
+        // A wider font fits fewer front glyphs, never fewer tail ones.
+        let wide_m = |s: &str| {
+            s.chars()
+                .map(|c| if c == 'm' { 14. } else { 7. })
+                .sum::<f32>()
+        };
+        let cut = fit_name(rs, 140., wide_m);
+        assert!(cut.ends_with("\u{2026}cked.rs"), "{cut}");
+        assert!(wide_m(&cut) <= 140.);
+        assert!(cut.len() < fit_name(rs, 140., mono).len());
+        // No tail: cut at the end.
+        assert_eq!(
+            fit_name("Makefile_of_some_length", 70., mono),
+            "Makefile_\u{2026}"
+        );
+        // Too narrow even for the tail: ellipsis and tail, clipped by the cell.
+        assert_eq!(fit_name(rs, 21., mono), "\u{2026}cked.rs");
+    }
+
+    /// Hub 1302: the two names Amp saw cut alike keep their different ends;
+    /// the cut is by characters, never inside one; short names, dotfiles and
+    /// names without an extension are not split; a long extension keeps its
+    /// end only.
+    #[test]
+    fn a_cut_name_keeps_its_end() {
+        assert_eq!(
+            name_cut("proc_macro_generated_packed.rs"),
+            ("proc_macro_generated_pa", "cked.rs")
+        );
+        assert_eq!(
+            name_cut("proc_macro_generated_packed.stderr"),
+            ("proc_macro_generated_pa", "cked.stderr")
+        );
+        assert_eq!(name_cut("lib.rs"), ("lib.rs", ""));
+        assert_eq!(name_cut("main.rs"), ("main.rs", ""));
+        assert_eq!(name_cut("driver.rs"), ("dr", "iver.rs"));
+        assert_eq!(name_cut(".gitignore"), (".gitignore", ""));
+        assert_eq!(name_cut("Makefile"), ("Makefile", ""));
+        assert_eq!(
+            name_cut("naïve_ünïcode_näme.rs"),
+            ("naïve_ünïcode_", "näme.rs")
+        );
+        assert_eq!(
+            name_cut("x.averyveryverylongextension"),
+            ("x.averyveryv", "erylongextension")
+        );
+        for name in [
+            "proc_macro_generated_packed.rs",
+            "naïve_ünïcode_näme.rs",
+            "a.b",
+            "ab.cd",
+        ] {
+            let (front, tail) = name_cut(name);
+            assert_eq!(format!("{front}{tail}"), name);
+            assert!(tail.chars().count() <= MAX_NAME_TAIL_CHARS);
+        }
+    }
     use super::*;
 
     /// The quadratic rule before review 0c5ed7a L3, kept to check the

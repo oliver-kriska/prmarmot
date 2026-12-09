@@ -890,6 +890,35 @@ fn files_tree_kinds() {
     }
 }
 
+/// Hub 1302: long names cut in the middle keep their ends at the rail's
+/// width (rust-lang/rust#167106, `tests/ui/resolve`: `…packed.rs` and
+/// `…packed.stderr`), from the fixture named by `PRMARMOT_SHOTS_NAMES`;
+/// light and dark.
+#[test]
+fn files_tree_long_names() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_NAMES").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_NAMES unset; long names skipped");
+        return;
+    };
+    for theme in ["light", "dark"] {
+        reader(
+            Reader {
+                theme,
+                colors: "app",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Tree(&[TreeOp::Jump(
+                    "tests/ui/resolve/proc_macro_generated_packed.rs",
+                )]),
+                width: 1200.,
+                height: 640.,
+                name: format!("tree-long-names-{theme}"),
+            },
+            &fixture,
+        );
+    }
+}
+
 /// Hub 1238: above 200 files only the way to the entry file opens.
 #[test]
 fn files_tree_compact() {

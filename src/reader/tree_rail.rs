@@ -4,7 +4,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    canvas, div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
 };
 use gpui::{StatefulInteractiveElement, Styled, WeakEntity};
 use gpui_component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -162,14 +162,7 @@ pub(super) fn leaf_row(
         .child(slot)
         .child(indent(leaf.depth, cx))
         .child(div().w(px(DISCLOSURE)).flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(quiet, |name| name.text_color(theme.muted_foreground))
-                .child(name),
-        )
+        .child(name_cell(&name, quiet, cx))
         // "(1)": known unresolved threads on this file (R29).
         .children(unresolved.filter(|n| *n > 0).map(|n| {
             div()
@@ -189,6 +182,59 @@ pub(super) fn leaf_row(
                 .child(tree::kind_letter(entry.kind)),
         )
         .into_any_element()
+}
+
+/// A leaf's name, cut in the middle by drawn width (hub 1302, Amp): core's
+/// `fit_name` keeps the extension and the stem's last characters whole and
+/// gives way at the front, measured here with the row's own font at the
+/// width the cell gets at layout (the rail, or the full-width picker). So
+/// `proc_macro_generated_packed.rs` and `.stderr` stay apart in a narrow
+/// rail. The row's spoken name and its tooltip keep the whole path; the
+/// filter matches the path, never this text.
+fn name_cell(name: &str, quiet: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let name = SharedString::from(name.to_owned());
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .when(quiet, |cell| cell.text_color(theme.muted_foreground))
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let size = style.font_size.to_pixels(window.rem_size());
+                    let height = style.line_height_in_pixels(window.rem_size());
+                    let shape = |text: &str| {
+                        window.text_system().shape_line(
+                            SharedString::from(text.to_owned()),
+                            size,
+                            &[style.to_run(text.len())],
+                            None,
+                        )
+                    };
+                    let text = prmarmot_core::reader::files::fit_name(
+                        &name,
+                        f32::from(bounds.size.width),
+                        |text| f32::from(shape(text).width),
+                    );
+                    (shape(&text), height)
+                },
+                |bounds, (line, height), window, cx| {
+                    let top = bounds.origin.y + (bounds.size.height - height) / 2.;
+                    let _ = line.paint(
+                        gpui::point(bounds.origin.x, top),
+                        height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// A folder: empty slot, guides, chevron, quiet name; its count when
