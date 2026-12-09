@@ -1302,6 +1302,7 @@ impl ReaderView {
         if left {
             self.moved_to_code(cx);
         }
+        self.visit.settled();
         self.note_top(cx);
         let Body::Ready(ready) = &mut self.body else {
             return;

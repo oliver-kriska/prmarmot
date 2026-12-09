@@ -498,6 +498,10 @@ pub struct Visit {
     /// The line deliberately reached before a fold reflowed the code: the
     /// place's line until the next deliberate move (hub 1209 #2).
     pub held: Option<Anchor>,
+    /// A deliberate move the view has not taken in yet: a fold seen before
+    /// it settles is the move's own (it unfolded its target), not one to
+    /// hold the earlier line across (review b8ef629 #1).
+    jumping: bool,
 }
 
 impl Visit {
@@ -507,16 +511,24 @@ impl Visit {
         self.qualified = true;
         self.thread = None;
         self.held = None;
+        self.jumping = true;
     }
 
     /// A fold (one file's, or Collapse/Expand all) reflowed the code: what
     /// is visible changed, not where reading stopped. The line reached
     /// before it, `before`, stays the place's line; nothing else changes
     /// (hub 1209 #2). Before any deliberate move there is nothing to hold.
+    /// A fold the last deliberate move made itself holds nothing.
     pub fn reflowed(&mut self, before: Option<Anchor>) {
-        if self.moved && self.held.is_none() {
+        if self.moved && self.held.is_none() && !self.jumping {
             self.held = before;
         }
+    }
+
+    /// The view has taken in what the last deliberate move did: the
+    /// reader calls this once per viewport change, after the fold check.
+    pub fn settled(&mut self) {
+        self.jumping = false;
     }
 
     /// The line and thread a moved visit saves: the line held across a
@@ -536,6 +548,7 @@ impl Visit {
                 self.qualified = true;
                 self.moved |= lands_in_code;
                 self.held = None;
+                self.jumping = true;
             }
         }
     }
@@ -717,6 +730,8 @@ mod tests {
         let risen = header_anchor("src/z.rs");
         let mut visit = Visit::default();
         visit.open_thread("PRRT_t", ThreadOpen::Chosen, true);
+        // The view takes the jump in before the next command.
+        visit.settled();
         bulk_fold(&mut visit, Some(reached.clone()));
         assert_eq!(visit.thread.as_deref(), Some("PRRT_t"));
         assert!(visit.chose_thread);
@@ -743,13 +758,46 @@ mod tests {
         let later = line_anchor("src/b.rs", Side::New, 7, None);
         let mut visit = Visit::default();
         visit.moved_in_code();
-        // One file's fold, before any checkpoint.
+        // The view settles at the line reached; then one file's fold,
+        // before any checkpoint.
+        visit.settled();
         visit.reflowed(Some(reached.clone()));
         visit.reflowed(Some(header_anchor("src/c.rs")));
         assert_eq!(visit.moved_place(None), Some((reached, None)));
         bulk_fold(&mut visit, Some(header_anchor("src/d.rs")));
         visit.moved_in_code();
         assert_eq!(visit.moved_place(Some(later.clone())), Some((later, None)));
+    }
+
+    /// Review b8ef629 #1: a jump that unfolds its target (a thread in a
+    /// Viewed-folded file, Load file on a held one) reaches the observer
+    /// as a fold, after the jump, with the line from before it. That fold
+    /// is the jump's own: nothing is held, the place is where it landed.
+    #[test]
+    fn a_fold_made_by_a_jump_holds_nothing() {
+        let before = line_anchor("src/a.rs", Side::New, 40, None);
+        let landed = line_anchor("src/b.rs", Side::New, 12, None);
+        // Load file, or any deliberate move.
+        let mut visit = Visit::default();
+        visit.moved_in_code();
+        visit.reflowed(Some(before.clone()));
+        visit.settled();
+        assert_eq!(
+            visit.moved_place(Some(landed.clone())),
+            Some((landed.clone(), None))
+        );
+        // A thread opened in a folded file.
+        let mut visit = Visit::default();
+        visit.open_thread("t1", ThreadOpen::Chosen, true);
+        visit.reflowed(Some(before.clone()));
+        visit.settled();
+        assert_eq!(
+            visit.moved_place(Some(landed.clone())),
+            Some((landed, Some("t1")))
+        );
+        // Once settled, a fold of the reader's own holds the line again.
+        visit.reflowed(Some(before.clone()));
+        assert_eq!(visit.moved_place(None), Some((before, Some("t1"))));
     }
 
     #[test]
