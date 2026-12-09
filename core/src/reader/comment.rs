@@ -23,6 +23,8 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_INLINE_SCAN: usize = 1 << 20;
 /// Longest link kept as a link.
 pub const MAX_LINK_BYTES: usize = 2_048;
+/// The longest HTML image tag looked for.
+pub const MAX_HTML_TAG_BYTES: usize = 2_048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
@@ -448,6 +450,14 @@ impl Parser<'_> {
                 }
             }
             if c == b'<' {
+                // An HTML image is drawn like a Markdown one: its alt text,
+                // never its address (R27).
+                if let Some((alt, len)) = self.html_image(&text[i..]) {
+                    flush(&mut plain, &mut out);
+                    out.push(Inline::Image { alt });
+                    i += len;
+                    continue;
+                }
                 // An autolink is short: look no further than a link can be.
                 let window = (i + 2 + MAX_LINK_BYTES).min(bytes.len());
                 let found = bytes[i + 1..window].iter().position(|&b| b == b'>');
@@ -494,6 +504,22 @@ impl Parser<'_> {
         }
         flush(&mut plain, &mut out);
         out
+    }
+
+    /// `<img ...>` at the start of `text`: its alt text and the tag's
+    /// length. The tag is looked for no further than `MAX_HTML_TAG_BYTES`.
+    fn html_image(&mut self, text: &str) -> Option<(String, usize)> {
+        let head = text.get(..4)?;
+        let after = text.as_bytes().get(4).copied()?;
+        if !head.eq_ignore_ascii_case("<img") || !(after.is_ascii_whitespace() || after == b'/') {
+            return None;
+        }
+        let window = text.len().min(MAX_HTML_TAG_BYTES);
+        let close = text.as_bytes()[..window].iter().position(|&b| b == b'>')?;
+        if !self.spend(close) {
+            return None;
+        }
+        Some((html_alt(&text[4..close]), close + 1))
     }
 
     /// Take from the scan budget; false when it is spent.
@@ -610,6 +636,36 @@ fn starts_block(line: &str) -> bool {
         || quote(line).is_some()
         || rule(line)
         || list_marker(line).is_some_and(|(_, column)| column < line.len())
+}
+
+/// The `alt` attribute of an HTML tag's attribute text, quoted or bare;
+/// empty when there is none.
+fn html_alt(attributes: &str) -> String {
+    let lower = attributes.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("alt") {
+        let at = from + found;
+        from = at + 3;
+        let starts_word = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = attributes[at + 3..].trim_start();
+        let Some(value) = rest.strip_prefix('=').filter(|_| starts_word) else {
+            continue;
+        };
+        let value = value.trim_start();
+        return match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..]
+                .split(quote)
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            _ => value
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+    }
+    String::new()
 }
 
 fn flush(plain: &mut String, out: &mut Vec<Inline>) {
@@ -772,13 +828,37 @@ mod tests {
             ])]
         );
         assert!(!format!("{blocks:?}").contains("tracker"));
-        // HTML images stay literal, inert text.
+        // HTML images read like Markdown ones: alt text, no address.
         assert_eq!(
             parse("<img src=\"https://t.example/x.gif\">", false),
-            vec![Block::Paragraph(vec![text(
-                "<img src=\"https://t.example/x.gif\">"
-            )])]
+            vec![Block::Paragraph(vec![Inline::Image { alt: String::new() }])]
         );
+        assert_eq!(
+            parse(
+                "a <IMG alt='build log' src=https://t.example/y.png/> b <img\talt=plain src=z>",
+                false
+            ),
+            vec![Block::Paragraph(vec![
+                text("a "),
+                Inline::Image {
+                    alt: "build log".into()
+                },
+                text(" b "),
+                Inline::Image {
+                    alt: "plain".into()
+                },
+            ])]
+        );
+        // Not an image tag, or one with no end in reach: literal text.
+        assert_eq!(
+            parse("<imgx> and <img src=x", false),
+            vec![Block::Paragraph(vec![text("<imgx> and <img src=x")])]
+        );
+        let long = format!("<img alt=x {}>", "a".repeat(MAX_HTML_TAG_BYTES));
+        assert!(!matches!(
+            parse(&long, false).as_slice(),
+            [Block::Paragraph(inlines)] if matches!(inlines.as_slice(), [Inline::Image { .. }])
+        ));
     }
 
     #[test]

@@ -212,6 +212,23 @@ mod tests {
         }
     }
 
+    /// The board marks a row by the place's id; Continue and Recent reads
+    /// name it by the place's number. Both come from the one identity
+    /// GitHub returned for the opened PR, so they name the same PR (the
+    /// demo serves one fixture for every row, which is why a demo capture
+    /// can show #166785 beside a book on #409).
+    #[test]
+    fn the_marked_row_and_the_continue_label_name_the_same_pr() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let place = checkpoint(&pull(), header_anchor("src/a.rs"), None, now);
+        assert_eq!((place.pr_id.as_str(), place.number), ("PR_1", 42));
+        assert_eq!(place.repo, "tools/demo");
+        assert!(recent_label(&place, "now").starts_with("tools/demo #42 "));
+        let mut places = prmarmot_core::reader::place::Places::default();
+        places.save(place, now);
+        assert_eq!(places.marked(), ["PR_1"]);
+    }
+
     #[test]
     fn only_a_deliberate_move_replaces_a_saved_place() {
         let then = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
