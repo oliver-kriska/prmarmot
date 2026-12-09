@@ -855,13 +855,18 @@ fn light_syntax_inks(p: &Palette) -> (u32, u32) {
 }
 
 /// An upright syntax style in one ink. The kit's style keeps its fields to
-/// itself; its serialised form is public.
-pub(crate) fn syntax_style(ink: u32) -> gpui_component::highlighter::ThemeStyle {
-    serde_json::from_value(serde_json::json!({
+/// itself; its serialised form is public. `None` if a kit no longer reads
+/// that form: the kit's own ink stays, and the app still starts (S6);
+/// `a_syntax_style_is_upright_in_the_ink_given` fails at the bump instead.
+pub(crate) fn syntax_style(ink: u32) -> Option<gpui_component::highlighter::ThemeStyle> {
+    style_from(serde_json::json!({
         "color": format!("#{ink:06x}"),
         "font_style": "normal",
     }))
-    .expect("a colour and a font style make a theme style")
+}
+
+fn style_from(value: serde_json::Value) -> Option<gpui_component::highlighter::ThemeStyle> {
+    serde_json::from_value(value).ok()
 }
 
 /// Code's comment and attribute inks for the look (hub 1198 #2). Light:
@@ -882,10 +887,14 @@ pub(crate) fn apply_syntax_inks(cx: &mut App) {
     let (comment, attribute) = code_inks(theme.mode.is_dark(), look);
     let mut highlight = (*theme.highlight_theme).clone();
     let syntax = &mut highlight.style.syntax;
-    syntax.comment = Some(syntax_style(comment));
-    syntax.comment_doc = Some(syntax_style(comment));
+    if let Some(style) = syntax_style(comment) {
+        syntax.comment = Some(style);
+        syntax.comment_doc = Some(style);
+    }
     if let Some(attribute) = attribute {
-        syntax.attribute = Some(syntax_style(attribute));
+        if let Some(style) = syntax_style(attribute) {
+            syntax.attribute = Some(style);
+        }
     }
     theme.highlight_theme = std::sync::Arc::new(highlight);
 }
@@ -1388,9 +1397,21 @@ mod contrast {
         assert!(ratio(faint, 0xFFFFFF) >= 4.5 && faint != 0x000000);
     }
 
+    /// S6 (review 11fc2f9): a kit whose style no longer reads this shape
+    /// must not stop the app at launch; the kit's own ink stays.
+    #[test]
+    fn a_style_the_kit_cannot_read_is_skipped_not_a_crash() {
+        assert!(
+            std::panic::catch_unwind(|| style_from(serde_json::json!({"color": 5})))
+                .is_ok_and(|style| style.is_none())
+        );
+    }
+
     #[test]
     fn a_syntax_style_is_upright_in_the_ink_given() {
-        let style: gpui::HighlightStyle = syntax_style(0x765A24).into();
+        let style: gpui::HighlightStyle = syntax_style(0x765A24)
+            .expect("this kit reads a colour and a font style")
+            .into();
         assert_eq!(style.font_style, Some(gpui::FontStyle::Normal));
         assert_eq!(style.color.map(hex), Some(0x765A24));
     }
