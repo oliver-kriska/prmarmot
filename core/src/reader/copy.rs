@@ -363,6 +363,13 @@ pub const COMMENTS_HIDDEN: &str = "Comments hidden from the code. The Threads li
 pub const COLLAPSE_THREAD: &str = "Collapse thread";
 pub const EXPAND_THREAD: &str = "Expand thread";
 pub const HIDE_THREAD: &str = "Hide thread";
+/// The card's menu: Hide thread and the comments' links (hub 1198 #6).
+pub const THREAD_MENU: &str = "Thread actions";
+
+/// The replies toggle with how many there are: "Show replies (3)".
+pub fn show_replies(count: usize) -> String {
+    format!("Show replies ({count})")
+}
 /// A collapsed card's state, for its accessible name.
 pub const COLLAPSED: &str = "Collapsed";
 

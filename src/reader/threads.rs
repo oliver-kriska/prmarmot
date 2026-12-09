@@ -1235,6 +1235,41 @@ fn diff_side(side: Side) -> DiffSide {
 }
 
 /// One thread's card, on the code or inside the Threads list (R27, R34).
+/// The disclosure chevron's name, for its label and tooltip.
+pub(super) fn fold_label(folded: bool) -> &'static str {
+    if folded {
+        copy::EXPAND_THREAD
+    } else {
+        copy::COLLAPSE_THREAD
+    }
+}
+
+/// The replies toggle, with the count when it shows them.
+pub(super) fn toggle_label(toggle: &str, replies: usize) -> String {
+    if toggle == "Show replies" && replies > 0 {
+        copy::show_replies(replies)
+    } else {
+        toggle.to_owned()
+    }
+}
+
+/// One entry of a card's thread menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MenuEntry {
+    Hide,
+    Link { label: String, url: String },
+}
+
+/// The thread menu: Hide thread, then each link in the comments.
+pub(super) fn thread_menu(links: &[prmarmot_core::reader::comment::LinkRef]) -> Vec<MenuEntry> {
+    std::iter::once(MenuEntry::Hide)
+        .chain(links.iter().map(|link| MenuEntry::Link {
+            label: prmarmot_core::reader::comment::link_label(link),
+            url: link.url.clone(),
+        }))
+        .collect()
+}
+
 pub(super) fn render_card(
     card: &Card,
     view: &WeakEntity<super::ReaderView>,
@@ -1257,6 +1292,8 @@ pub(super) fn render_card(
     let id = card.id.clone();
     let fold_view = view.clone();
     let fold_id = id.clone();
+    // A disclosure chevron, named for what it does (hub 1198 #6): a
+    // button, so Tab reaches it and Space or Return works it.
     let fold = Button::new(SharedString::from(format!("thread-fold-{id}")))
         .xsmall()
         .ghost()
@@ -1265,22 +1302,11 @@ pub(super) fn render_card(
         } else {
             gpui_component::IconName::ChevronDown
         })
-        .label(if card.folded {
-            copy::EXPAND_THREAD
-        } else {
-            copy::COLLAPSE_THREAD
-        })
+        .accessibility_label(fold_label(card.folded))
+        .tooltip(fold_label(card.folded))
+        .aria_expanded(!card.folded)
         .on_click(move |_, _, cx| {
             let _ = fold_view.update(cx, |this, cx| this.toggle_card(&fold_id, cx));
-        });
-    let hide_view = view.clone();
-    let hide_id = id.clone();
-    let hide = Button::new(SharedString::from(format!("thread-hide-{id}")))
-        .xsmall()
-        .ghost()
-        .label(copy::HIDE_THREAD)
-        .on_click(move |_, window, cx| {
-            let _ = hide_view.update(cx, |this, cx| this.hide_card(&hide_id, window, cx));
         });
     if card.folded {
         // One line: state, author, the first words, how many replies.
@@ -1349,7 +1375,7 @@ pub(super) fn render_card(
         Button::new(SharedString::from(format!("thread-toggle-{id}")))
             .xsmall()
             .ghost()
-            .label(label)
+            .label(toggle_label(label, card.reply_count))
             .on_click(move |_, window, cx| {
                 let _ = toggle_view.update(cx, |this, cx| this.toggle_thread(&id, window, cx));
             })
@@ -1363,8 +1389,8 @@ pub(super) fn render_card(
                 crate::open::open_web_url(cx, &link);
             })
     });
-    // The comments' links, for the keyboard: a menu next to the card's
-    // other exits; a click on a link in the text opens it as well.
+    // The comments' links, for the keyboard, in the thread menu with Hide
+    // thread; a click on a link in the text opens it as well.
     let card_links = if card.expanded {
         prmarmot_core::reader::comment::links(
             std::iter::once(card.body.blocks.as_slice()).chain(
@@ -1376,26 +1402,46 @@ pub(super) fn render_card(
     } else {
         Vec::new()
     };
-    let links = (!card_links.is_empty()).then(|| {
+    let entries = thread_menu(&card_links);
+    let menu_view = view.clone();
+    let menu_id = id.clone();
+    let menu = {
         use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-        Button::new(SharedString::from(format!("thread-links-{id}")))
+        Button::new(SharedString::from(format!("thread-menu-{id}")))
             .xsmall()
             .ghost()
-            .label(format!("Links ({})", card_links.len()))
-            .dropdown_caret(true)
+            .icon(gpui_component::IconName::Ellipsis)
+            .accessibility_label(copy::THREAD_MENU)
+            .tooltip(copy::THREAD_MENU)
             .dropdown_menu(move |mut menu, _, _| {
-                for link in &card_links {
-                    let url = link.url.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(prmarmot_core::reader::comment::link_label(link))
-                            .on_click(move |_, _, cx| {
-                                crate::open::open_web_url(cx, &url);
-                            }),
-                    );
+                for (n, entry) in entries.iter().enumerate() {
+                    if n == 1 {
+                        menu = menu.separator();
+                    }
+                    menu = match entry {
+                        MenuEntry::Hide => {
+                            let view = menu_view.clone();
+                            let id = menu_id.clone();
+                            menu.item(PopupMenuItem::new(copy::HIDE_THREAD).on_click(
+                                move |_, window, cx| {
+                                    let _ =
+                                        view.update(cx, |this, cx| this.hide_card(&id, window, cx));
+                                },
+                            ))
+                        }
+                        MenuEntry::Link { label, url } => {
+                            let url = url.clone();
+                            menu.item(PopupMenuItem::new(label.clone()).on_click(
+                                move |_, _, cx| {
+                                    crate::open::open_web_url(cx, &url);
+                                },
+                            ))
+                        }
+                    };
                 }
                 menu
             })
-    });
+    };
     let replies_view = view.clone();
     let more = (card.expanded && card.more_replies).then(|| {
         let id = id.clone();
@@ -1533,9 +1579,8 @@ pub(super) fn render_card(
                 .child(fold)
                 .children(toggle)
                 .children(more)
-                .children(links)
                 .children(browser)
-                .child(hide),
+                .child(menu),
         )
         .into_any_element()
 }
@@ -1651,6 +1696,33 @@ mod tests {
         replied.total_comments = Some(3);
         assert_eq!(card(&replied, false), Some("Show replies"));
         assert_eq!(card(&replied, true), Some("Hide replies"));
+    }
+
+    /// Hub 1198 #6: the card keeps a labelled chevron, the replies toggle
+    /// with its count and the browser exit in line; Hide thread and the
+    /// comments' links sit in one labelled thread menu, Hide first.
+    #[test]
+    fn a_card_keeps_its_exits_in_line_and_the_rest_in_its_menu() {
+        assert_eq!(fold_label(false), copy::COLLAPSE_THREAD);
+        assert_eq!(fold_label(true), copy::EXPAND_THREAD);
+        assert_eq!(toggle_label("Show replies", 3), "Show replies (3)");
+        assert_eq!(toggle_label("Show replies", 0), "Show replies");
+        assert_eq!(toggle_label("Hide replies", 3), "Hide replies");
+        assert_eq!(copy::THREAD_MENU, "Thread actions");
+        let links = vec![prmarmot_core::reader::comment::LinkRef {
+            label: "the issue".into(),
+            url: "https://example.com/issues/7".into(),
+        }];
+        let menu = thread_menu(&links);
+        assert_eq!(menu[0], MenuEntry::Hide);
+        assert_eq!(
+            menu[1],
+            MenuEntry::Link {
+                label: prmarmot_core::reader::comment::link_label(&links[0]),
+                url: "https://example.com/issues/7".into(),
+            }
+        );
+        assert_eq!(thread_menu(&[]), [MenuEntry::Hide]);
     }
 
     fn page(threads: Vec<Thread>, next: Option<&str>, head: &str) -> ThreadPage {
