@@ -340,13 +340,13 @@ pub fn placement(
 }
 
 /// Whether a thread's card belongs under its file's header in the code: a
-/// file subject, or a line thread whose file is listed but holds no code
-/// to place it in (held, or without a patch). Its conversation then sits
+/// file subject or a line thread whose file is listed but holds no code to
+/// place it in (held, or without a patch); a file not listed has no header
+/// to sit under (Q13). Its conversation then sits
 /// where the file is, not below the Threads list (design review, 1162).
 pub fn under_header(placement: Placement, listed: bool) -> bool {
     match placement {
-        Placement::File => true,
-        Placement::Unplaced(Unplaced::NotLoaded | Unplaced::NoPatch) => listed,
+        Placement::File | Placement::Unplaced(Unplaced::NotLoaded | Unplaced::NoPatch) => listed,
         _ => false,
     }
 }
@@ -533,11 +533,13 @@ mod tests {
         assert!(under_header(Placement::File, true));
         assert!(under_header(Placement::Unplaced(Unplaced::NotLoaded), true));
         assert!(under_header(Placement::Unplaced(Unplaced::NoPatch), true));
-        // Not listed: nowhere in the code to put it.
+        // Not listed: nowhere in the code to put it, a file subject
+        // included (Q13).
         assert!(!under_header(
             Placement::Unplaced(Unplaced::NotLoaded),
             false
         ));
+        assert!(!under_header(Placement::File, false));
         for other in [
             Placement::Earlier,
             Placement::Line {
