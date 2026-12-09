@@ -343,6 +343,30 @@ pub fn after_hide(hidden: &Hideable, folds: &CardFolds, row: RowOf) -> FocusAfte
     }
 }
 
+/// Where the header's Show takes the view (review b8ef629 #3): never a
+/// move and never a load, wherever the first thread sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShowRoute {
+    /// Stay where the reader is (a marker's Show: the card is there).
+    Stay,
+    /// Our own scroll to its line or header (P10: not a move).
+    Code,
+    /// Its entry selected in Threads, as it is, nothing loaded.
+    ThreadsEntry(String),
+}
+
+/// The route for Show: from a marker the view stays; from the header it
+/// goes to the first thread shown.
+pub fn show_route(first: Option<&Hideable>, go: bool) -> ShowRoute {
+    match first {
+        Some(thread) if go => match thread.at() {
+            ShowAt::Code => ShowRoute::Code,
+            ShowAt::Threads => ShowRoute::ThreadsEntry(thread.id.clone()),
+        },
+        _ => ShowRoute::Stay,
+    }
+}
+
 /// After Show: the first restored card.
 pub fn after_show(ids: &[String]) -> FocusAfter {
     ids.first()
@@ -1225,21 +1249,19 @@ impl super::ReaderView {
         let first = ids
             .first()
             .and_then(|id| self.hideables(cx).into_iter().find(|t| &t.id == id));
-        if go {
-            match first {
-                Some(thread) if thread.at() == ShowAt::Threads => {
-                    self.go_to_thread(
-                        &thread.id,
-                        thread.placement,
-                        places::ThreadOpen::Chosen,
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-                Some(thread) => self.scroll_to_hideable(&thread, cx),
-                None => {}
+        match (show_route(first.as_ref(), go), first) {
+            (ShowRoute::Code, Some(thread)) => self.scroll_to_hideable(&thread, cx),
+            (ShowRoute::ThreadsEntry(id), _) => {
+                // Its entry in Threads, as it is: no replies are loaded and
+                // the visit is untouched (not a choice, not a move).
+                self.review.current = Some(id);
+                let visited = self.visit.threads_visited;
+                self.show_list(Nav::Threads, window);
+                self.visit.threads_visited = visited;
+                cx.notify();
+                return;
             }
+            _ => {}
         }
         self.focus_to(after_show(&ids), window, cx);
         cx.notify();
@@ -2059,6 +2081,25 @@ mod tests {
             2,
             "Split: a cell per side"
         );
+    }
+
+    /// Review b8ef629 #3: the header's Show goes to the first thread as
+    /// our own scroll when it has a place on the code, else to its entry
+    /// in Threads; neither branch is a move or loads replies.
+    #[test]
+    fn show_from_the_header_is_never_a_move_or_a_load() {
+        let line = on_line("a", "x.rs", 10);
+        let unplaced = Hideable {
+            placement: Placement::Earlier,
+            ..on_line("b", "x.rs", 30)
+        };
+        assert_eq!(show_route(Some(&line), false), ShowRoute::Stay);
+        assert_eq!(show_route(Some(&line), true), ShowRoute::Code);
+        assert_eq!(
+            show_route(Some(&unplaced), true),
+            ShowRoute::ThreadsEntry("b".into())
+        );
+        assert_eq!(show_route(None, true), ShowRoute::Stay);
     }
 
     #[test]
