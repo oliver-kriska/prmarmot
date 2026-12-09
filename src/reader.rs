@@ -1266,7 +1266,7 @@ impl ReaderView {
         let Some(top) = top else {
             return;
         };
-        let Some(&at) = ready.index.get(top.path()) else {
+        let Some(at) = rail_follows(&ready.index, Some(top.path().as_ref()), ready.current) else {
             return;
         };
         #[cfg(feature = "perf")]
@@ -1278,11 +1278,9 @@ impl ReaderView {
                 ""
             }
         ));
-        if ready.current != Some(at) {
-            ready.current = Some(at);
-            self.reveal_in_rail(at);
-            cx.notify();
-        }
+        ready.current = Some(at);
+        self.reveal_in_rail(at);
+        cx.notify();
     }
 
     /// Remember the line at the top, and its anchor when it changed.
@@ -2578,6 +2576,18 @@ impl ReaderView {
     }
 }
 
+/// The file the rail marks once the view settles on `top`'s file (R13):
+/// `None` while a header-only stretch is at the top, for a path the list
+/// does not hold, or when the mark is already there.
+fn rail_follows(
+    index: &HashMap<SharedString, usize>,
+    top: Option<&str>,
+    current: Option<usize>,
+) -> Option<usize> {
+    let at = *index.get(top?)?;
+    (current != Some(at)).then_some(at)
+}
+
 /// `owner/name#12`, the title, and `head → target`.
 fn identity(pull: &PullIdentity) -> (String, String, Option<String>) {
     (
@@ -3561,6 +3571,20 @@ mod moved_tests {
 #[cfg(test)]
 mod emphasis_tests {
     use super::*;
+
+    /// R13: the rail marks the file at the top of the view, keeps its mark
+    /// over a header-only stretch, and ignores a path the list lacks.
+    #[test]
+    fn the_rail_follows_the_file_at_the_top_and_keeps_its_mark_between() {
+        let index: HashMap<SharedString, usize> = [("src/a.rs".into(), 0), ("src/b.rs".into(), 1)]
+            .into_iter()
+            .collect();
+        assert_eq!(rail_follows(&index, Some("src/b.rs"), Some(0)), Some(1));
+        assert_eq!(rail_follows(&index, Some("src/b.rs"), Some(1)), None);
+        assert_eq!(rail_follows(&index, None, Some(1)), None);
+        assert_eq!(rail_follows(&index, Some("src/gone.rs"), Some(1)), None);
+        assert_eq!(rail_follows(&index, Some("src/a.rs"), None), Some(0));
+    }
 
     #[test]
     fn the_toolbar_folds_below_eleven_hundred_points() {

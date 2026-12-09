@@ -308,6 +308,18 @@ mod tests {
         assert_eq!(reading.places.marked(now()), ["PR_3"]);
     }
 
+    /// R5: the same `owner/name#12` on two hosts never shares a place. A
+    /// session reads from one host, and a file written for another host is
+    /// refused on load.
+    #[test]
+    fn a_file_for_another_host_does_not_load() {
+        let bytes =
+            br#"{"schema_version":1,"namespace":{"host":"github.com","account":"ana"},"places":[]}"#;
+        assert!(ReadingState::from_bytes(ns("ana"), bytes, now()).is_ok());
+        let other = SnapshotNamespace::new("ghe.example", "ana");
+        assert!(ReadingState::from_bytes(other, bytes, now()).is_err());
+    }
+
     fn place(n: u64, path_len: usize) -> Place {
         Place {
             pr_id: format!("PR_{n}"),

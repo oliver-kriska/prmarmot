@@ -3359,6 +3359,18 @@ mod tests {
         }
     }
 
+    /// R1: a section heading is no pull request, so Read changes and `d`
+    /// on one open nothing; the row under it does.
+    #[test]
+    fn a_heading_row_names_no_pull_request_to_read() {
+        let pr = action_row(vec![Blocker::MergeConflict], "merge conflict");
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows(vec![pr]);
+        assert!(d.is_header(0));
+        assert!(crate::app::reader_target(d.row(0), true, None).is_none());
+        assert!(crate::app::reader_target(d.row(1), true, None).is_some());
+    }
+
     #[test]
     fn cells_are_named_for_screen_readers_and_headers_are_not() {
         let mut pr = action_row(vec![Blocker::MergeConflict], "merge conflict");

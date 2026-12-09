@@ -445,6 +445,20 @@ mod tests {
         assert!(second.load(Ordering::Relaxed));
     }
 
+    /// R4: A, then B, then A again. The first A's late work stays stopped:
+    /// opening A again starts a fresh generation instead of reviving the
+    /// old one, so nothing A started before B is installed after it.
+    #[test]
+    fn reopening_a_pull_request_never_revives_its_earlier_load() {
+        let mut stream = Generations::default();
+        let a = stream.start();
+        let b = stream.start();
+        let a_again = stream.start();
+        assert!(a.load(Ordering::Relaxed) && b.load(Ordering::Relaxed));
+        assert!(!a_again.load(Ordering::Relaxed));
+        assert!(!Arc::ptr_eq(&a, &a_again));
+    }
+
     /// Viewed marks need each file's blob: from the whole diff's `index`
     /// line, or GitHub's `sha` in the paged list, patch or not.
     #[test]
