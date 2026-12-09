@@ -497,8 +497,15 @@ impl Parser<'_> {
             }
             if c == b'[' && depth < MAX_DEPTH {
                 if let Some((label, url, end)) = self.link_parts(text, i) {
-                    flush(&mut plain, &mut out);
                     let label = self.inlines(label, depth + 1);
+                    if holds_link(&label) {
+                        // A link never holds a link: the inner one wins and
+                        // this bracket is text (CommonMark; review nit).
+                        plain.push('[');
+                        i += 1;
+                        continue;
+                    }
+                    flush(&mut plain, &mut out);
                     match safe_link(url) {
                         Some(url) => out.push(Inline::Link { label, url }),
                         // A refused link keeps its words, not its target.
@@ -693,6 +700,15 @@ impl Parser<'_> {
         let url = target.split_whitespace().next().unwrap_or("");
         Some((&text[open + 1..close], url, close + 2 + end + 1))
     }
+}
+
+/// Whether any of these inlines is, or holds, a link.
+fn holds_link(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Link { .. } => true,
+        Inline::Emphasis(inner) | Inline::Strong(inner) => holds_link(inner),
+        _ => false,
+    })
 }
 
 /// A line that starts a block of its own, ending a paragraph.
@@ -985,6 +1001,23 @@ mod tests {
             "7. does not interrupt"
         );
         assert_eq!(parse("steps:\n1. one", false).len(), 2, "1. does");
+    }
+
+    /// Review nit: a link never holds a link. The inner one wins and the
+    /// outer brackets read as text, so no two click ranges overlap.
+    #[test]
+    fn a_link_inside_a_link_leaves_the_outer_as_text() {
+        assert_eq!(
+            parse("[a [b](https://one.example)](https://two.example)", false),
+            vec![Block::Paragraph(vec![
+                text("[a "),
+                Inline::Link {
+                    label: vec![text("b")],
+                    url: "https://one.example".into(),
+                },
+                text("](https://two.example)"),
+            ])]
+        );
     }
 
     #[test]
