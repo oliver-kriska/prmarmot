@@ -1305,6 +1305,9 @@ impl super::ReaderView {
                 let visited = self.visit.threads_visited;
                 self.show_list(Nav::Threads, window);
                 self.visit.threads_visited = visited;
+                // The Show control stops drawing: focus goes to the entry
+                // it brought up, never left on nothing (review 0c5ed7a L4).
+                self.thread_entry_focus.focus(window, cx);
                 cx.notify();
                 return;
             }
@@ -1371,6 +1374,7 @@ impl super::ReaderView {
         let theme = cx.theme().clone();
         let view = cx.entity().downgrade();
         let items = self.thread_items(cx);
+        let entry_focus = self.thread_entry_focus.clone();
         let include = self.review.include_resolved;
         let mut list = v_flex().gap_0p5();
         let mut earlier_heading = false;
@@ -1462,7 +1466,9 @@ impl super::ReaderView {
                             .py_1()
                             .rounded(theme.radius)
                             .cursor_pointer()
-                            .when(card.current, |row| row.bg(theme.list_active))
+                            .when(card.current, |row| {
+                                row.bg(theme.list_active).track_focus(&entry_focus)
+                            })
                             .hover(|row| row.bg(theme.list_hover))
                             // Under its file's heading: the place, a short
                             // preview, then whose turn (the preview gives way).

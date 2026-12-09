@@ -253,6 +253,9 @@ pub struct ReaderView {
     marker_focus: FocusHandle,
     header_focus: FocusHandle,
     card_focus: FocusHandle,
+    /// The current entry in Threads: where a header's Show sends focus for
+    /// a thread with no place on the code (review 0c5ed7a L4).
+    thread_entry_focus: FocusHandle,
     /// Review threads, loaded beside the code and never before it (R24).
     review: threads::Review,
     nav: threads::Nav,
@@ -436,10 +439,23 @@ impl ReaderView {
         if self.card_focus.is_focused(window) {
             return "chevron";
         }
+        if self.thread_entry_focus.is_focused(window) {
+            return "thread entry";
+        }
         match &self.body {
             Body::Ready(ready) if ready.state.focus_handle(cx).is_focused(window) => "code",
             _ => "elsewhere",
         }
+    }
+
+    /// A header's Show for these hidden threads, as clicking it does.
+    pub(crate) fn shots_show_hidden(
+        &mut self,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_hidden(ids, true, window, cx);
     }
 
     /// Find `query`, as typing it in the find bar does.
@@ -545,6 +561,7 @@ impl ReaderView {
             marker_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
             card_focus: cx.focus_handle(),
+            thread_entry_focus: cx.focus_handle(),
             review: threads::Review::default(),
             nav: threads::Nav::Files,
             visit: places::Visit::default(),

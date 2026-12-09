@@ -341,6 +341,9 @@ enum Act {
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
     CollapseThenHide(&'static str),
+    /// Review 0c5ed7a L4: hide this thread, then its header's Show; for a
+    /// thread with no place on the code, focus lands on its Threads entry.
+    HideThenShow(&'static str),
 }
 
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
@@ -553,6 +556,36 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             })
             .expect("hide all");
             assert_eq!(step(&mut cx, "Hide all"), "code");
+        }
+        Act::HideThenShow(id) => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..3 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.hide_card(id, window, cx));
+            })
+            .expect("hide");
+            draw(&mut cx);
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_show_hidden(&[id.to_owned()], window, cx)
+                });
+            })
+            .expect("show");
+            draw(&mut cx);
+            let at = cx
+                .update_window(any, |_, window, cx| view.read(cx).shots_focus(window, cx))
+                .expect("focus");
+            println!("shots: after the header's Show, focus on {at}");
+            assert_eq!(at, "thread entry");
         }
         Act::Hide(ids) => {
             cx.update_window(any, |_, window, cx| {
@@ -878,6 +911,33 @@ fn comments_all_at_once_keep_focus_on_what_still_draws() {
 /// code; Hide all leaves the footer's "Comments hidden · Show".
 #[test]
 fn hidden_threads() {
+    hidden_threads_scenes();
+}
+
+/// Review 0c5ed7a L4: Show on a header for an outdated thread brings up
+/// its Threads entry, and focus with it.
+#[test]
+fn show_for_an_unplaced_thread_focuses_its_entry() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HideThenShow("PRRT_g"),
+            width: 1440.,
+            height: 1000.,
+            name: "show-unplaced-thread-entry-light".into(),
+        },
+        &fixture,
+    );
+}
+
+fn hidden_threads_scenes() {
     let Some(fixture) = reader_fixture() else {
         eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
         return;
