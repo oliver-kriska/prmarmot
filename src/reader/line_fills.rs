@@ -218,6 +218,29 @@ mod tests {
     use super::*;
 
     /// `n` one-line added runs with a context line between each.
+    /// Review 0c5ed7a L2 does not hold: the reader puts one side's number
+    /// in for the other only when that side has no line in this file at or
+    /// above the view (the kit gives the last line above otherwise). Then
+    /// no run of that side comes before the top, so skewed numbers on it
+    /// cannot move the window: 400 additions at new 1..800, then removals
+    /// at old 1..100 below them; the top on new 601 finds run 300.
+    #[test]
+    fn a_side_put_in_for_the_other_finds_the_run_under_the_top() {
+        let mut file = runs(400);
+        file.extend((0..50).map(|i| ChangedRange {
+            side: Side::Old,
+            start: 2 * i + 1,
+            end: 2 * i + 1,
+        }));
+        let at = Top {
+            file: 0,
+            old: 601,
+            new: 601,
+        };
+        assert_eq!(first_at(&file, at), 300);
+        assert!(window(&file, at).contains(&300));
+    }
+
     fn frame_of(files: &[&[ChangedRange]], top: Option<Top>) -> Vec<(usize, Range<usize>)> {
         frame(files.len(), top, |file| files[file])
     }
