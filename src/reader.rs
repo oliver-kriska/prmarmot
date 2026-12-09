@@ -1740,11 +1740,28 @@ impl ReaderView {
         let tab =
             |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
                 // Selected draws the state; toggled is its accessible value.
+                // The unselected tab is muted: the kit's selected pill keeps
+                // the same ink on a grey fill, which read weaker than the
+                // unselected tab on white (6.97 vs 9.44 : 1).
+                let on = self.nav == nav;
+                let theme = cx.theme();
+                let quiet = gpui_component::button::ButtonCustomVariant::new(cx)
+                    .color(gpui::transparent_black())
+                    .foreground(theme.muted_foreground)
+                    .hover_foreground(theme.foreground)
+                    .hover(theme.secondary_hover)
+                    .active(theme.secondary_active);
                 Button::new(id)
                     .xsmall()
-                    .ghost()
-                    .selected(self.nav == nav)
-                    .toggled(self.nav == nav)
+                    .map(|button| {
+                        if on {
+                            button.ghost()
+                        } else {
+                            button.custom(quiet)
+                        }
+                    })
+                    .selected(on)
+                    .toggled(on)
                     .label(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.nav = nav;
