@@ -277,9 +277,11 @@ pub struct ReaderView {
     held_return: Option<String>,
     /// Files marked viewed in this visit, by path: folded, ticked in the
     /// rail, counted in the footer (local marks, never sent anywhere).
-    viewed: HashSet<String>,
+    /// Shared with the headers a render draws, copied only when a mark
+    /// changes while a drawn frame still holds it (hub 1260).
+    viewed: Rc<HashSet<String>>,
     /// Files whose saved mark was lost: their content may have changed.
-    viewed_changed: HashSet<String>,
+    viewed_changed: Rc<HashSet<String>>,
     /// The viewed files only the forge's marks tick: never saved, so they
     /// never take the room the reader's own marks need (S5).
     seeded: HashSet<String>,
@@ -389,8 +391,8 @@ impl ReaderView {
             }
             TreeOp::Rerender => {}
             TreeOp::Changed(path) => {
-                self.viewed.remove(path);
-                self.viewed_changed.insert(path.to_owned());
+                Rc::make_mut(&mut self.viewed).remove(path);
+                Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
                 self.viewed_gen += 1;
             }
             TreeOp::Jump(path) => {
@@ -559,9 +561,9 @@ impl ReaderView {
             reloading: false,
             closed: false,
             held_return: None,
-            viewed: HashSet::new(),
+            viewed: Rc::default(),
             seeded: HashSet::new(),
-            viewed_changed: HashSet::new(),
+            viewed_changed: Rc::default(),
             marks: Vec::new(),
             unviewed: Vec::new(),
             github_viewed: None,
@@ -992,8 +994,8 @@ impl ReaderView {
             current,
             fresh,
         );
-        self.viewed = settled.viewed;
-        self.viewed_changed = settled.changed;
+        self.viewed = Rc::new(settled.viewed);
+        self.viewed_changed = Rc::new(settled.changed);
         self.viewed_gen += 1;
         self.seeded = settled.seeded;
         if !settled.fold.is_empty() {
@@ -1066,7 +1068,7 @@ impl ReaderView {
         };
         let path: SharedString = entry.path.clone().into();
         let toggle = places::toggle_mark(
-            &mut self.viewed,
+            Rc::make_mut(&mut self.viewed),
             &mut self.marks,
             &mut self.unviewed,
             &self.seeded,
@@ -1085,7 +1087,7 @@ impl ReaderView {
                 });
             }
             places::Toggle::Marked => {
-                self.viewed_changed.remove(&entry.path);
+                Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
                 let current = ready.current == Some(at);
                 ready.state.update(cx, |state, cx| {
                     state.set_file_collapsed(&path, true, cx);
@@ -3133,6 +3135,18 @@ impl ReaderView {
         )
     }
 
+    /// The Viewed and changed-since-viewed sets every file header reads:
+    /// the reader's own, shared, never copied per render (hub 1260).
+    fn viewed_for_headers(&self) -> Rc<ViewedSets> {
+        Rc::new((self.viewed.clone(), self.viewed_changed.clone()))
+    }
+
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_viewed_shared(&self) -> bool {
+        let drawn = self.viewed_for_headers();
+        Rc::ptr_eq(&drawn.0, &self.viewed) && Rc::ptr_eq(&drawn.1, &self.viewed_changed)
+    }
+
     fn render_diff(&self, ready: &Ready, cx: &mut Context<Self>) -> AnyElement {
         let split = self.mode == DiffMode::Split;
         let entries = ready.entries.clone();
@@ -3234,7 +3248,7 @@ impl ReaderView {
                 .collect::<Vec<_>>()
         });
         let counts = Rc::new(self.review.counts());
-        let viewed = Rc::new((self.viewed.clone(), self.viewed_changed.clone()));
+        let viewed = self.viewed_for_headers();
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
         // Hidden threads (hub 1219 A): a marker where each line's hidden
@@ -3504,6 +3518,10 @@ fn fill_top(ready: &Ready, cx: &App) -> Option<line_fills::Top> {
     })
 }
 
+/// What a file header reads of the Viewed marks: the viewed files, then
+/// the ones whose saved mark was lost.
+type ViewedSets = (Rc<HashSet<String>>, Rc<HashSet<String>>);
+
 fn index_of(entries: &[FileEntry]) -> HashMap<SharedString, usize> {
     entries
         .iter()
@@ -3533,7 +3551,7 @@ fn header(
     paging: bool,
     narrow: bool,
     counts: &HashMap<String, (usize, bool)>,
-    viewed: &(HashSet<String>, HashSet<String>),
+    viewed: &ViewedSets,
     shows: &HeaderShows,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,

@@ -447,6 +447,11 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 cx.advance_clock(Duration::from_millis(500));
                 cx.run_until_parked();
             }
+            // Hub 1260: the headers share the reader's Viewed sets.
+            let shared = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_viewed_shared())
+                .expect("viewed");
+            assert!(shared, "a render copied the Viewed sets");
         }
         Act::TreeAudit => {
             use prmarmot_core::reader::tree::Key;
