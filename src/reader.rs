@@ -102,8 +102,9 @@ pub enum ReaderEvent {
     ResolvedChanged,
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
-    /// Settings, scrolled to Reading changes (hub 1198 #5).
-    ReadingSettings,
+    /// Settings, scrolled to Reading changes (hub 1198 #5), with the More
+    /// button that asked, where focus returns when Settings closes (1203 C).
+    ReadingSettings(FocusHandle),
     /// Check sign-in after a denial: the window opens Settings, which shows
     /// the account this sign-in reads with.
     CheckSignIn,
@@ -207,6 +208,8 @@ pub struct ReaderView {
     body: Body,
     mode: DiffMode,
     focus: FocusHandle,
+    /// The More button: Reading settings returns focus here on close.
+    more_focus: FocusHandle,
     noun: &'static str,
     filter: Entity<InputState>,
     filter_text: String,
@@ -326,6 +329,7 @@ impl ReaderView {
             body: Body::Loading,
             mode,
             focus,
+            more_focus: cx.focus_handle(),
             noun,
             filter,
             filter_text: String::new(),
@@ -2138,6 +2142,7 @@ impl ReaderView {
                     .clone()
                     .filter(|recent| narrow && (recent.any)(cx));
                 Button::new("reader-more")
+                    .track_focus(&self.more_focus)
                     .small()
                     .ghost()
                     .label("More")

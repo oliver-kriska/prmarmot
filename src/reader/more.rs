@@ -256,7 +256,9 @@ impl ReaderView {
             MoreItem::OpenInBrowser => {
                 crate::open::open_web_url(cx, &self.target.url);
             }
-            MoreItem::ReadingSettings => cx.emit(ReaderEvent::ReadingSettings),
+            MoreItem::ReadingSettings => {
+                cx.emit(ReaderEvent::ReadingSettings(self.more_focus.clone()))
+            }
             MoreItem::Shortcuts => cx.emit(ReaderEvent::ShowShortcuts),
         }
     }

@@ -27,6 +27,56 @@ use std::rc::Rc;
 /// A path with the home directory written as `~`.
 /// A segment or an On/Off toggle: `skin::segment`, with its on state said by
 /// the toggled role too.
+/// Rows Tab can land in, each with a focus handle that is no Tab stop of
+/// its own (hub 1203 C): the fixed rows, then one per board section.
+const MAX_FOLLOW_ROWS: usize = 48;
+/// Where the Section order rows start among them.
+const FOLLOW_SECTION_ROWS: usize = 24;
+/// Room kept for a focus ring outside its control.
+const RING_MARGIN: f32 = 4.;
+
+/// The rows the four text fields sit in.
+fn field_row(label: &str) -> usize {
+    match label {
+        "Reviewer suggestions" => 19,
+        "Refresh interval" => 20,
+        "Issue ID regular expression" => 21,
+        _ => 22,
+    }
+}
+
+/// The form's visible stretch, between the dialog's header and footer, and
+/// how far it can scroll (GPUI scroll offsets run from 0 down to -max).
+#[derive(Clone, Copy)]
+struct Viewport {
+    top: f32,
+    bottom: f32,
+    max: f32,
+}
+
+/// The scroll offset that shows a control from `top` to `bottom` (where it
+/// is drawn now, at `offset`) with room for its ring, moving no further
+/// than that; `None` when it is in view already. A control taller than the
+/// view shows its top.
+fn reveal(view: Viewport, top: f32, bottom: f32, offset: f32) -> Option<f32> {
+    let (top, bottom) = (top - RING_MARGIN, bottom + RING_MARGIN);
+    let shift = if top < view.top || bottom - top > view.bottom - view.top {
+        view.top - top
+    } else if bottom > view.bottom {
+        view.bottom - bottom
+    } else {
+        return None;
+    };
+    let next = (offset + shift).clamp(-view.max, 0.);
+    (next != offset).then_some(next)
+}
+
+/// Reveal a row only when focus has moved since the last look: a manual
+/// scroll leaves focus where it was, so it never moves anything back.
+fn focus_moved<T: PartialEq>(focused: Option<&T>, last: Option<&T>) -> bool {
+    focused.is_some() && focused != last
+}
+
 fn segment(button: Button, selected: bool, cx: &App) -> Button {
     crate::skin::segment(button.toggled(selected), selected, cx)
 }
@@ -228,6 +278,11 @@ pub struct SettingsView {
     /// The first control under Reading changes: where More > Reading
     /// settings lands (hub 1198 #5).
     reader_first: FocusHandle,
+    /// Focus-follow (hub 1203 C): a handle per row and the focus last
+    /// revealed.
+    follow: Vec<FocusHandle>,
+    followed: Rc<std::cell::RefCell<Option<FocusHandle>>>,
+    me: gpui::WeakEntity<Self>,
     env: EnvOverrides,
     path: String,
     /// The GitHub host and token store this install is configured for.
@@ -360,6 +415,9 @@ impl SettingsView {
             path_copied: false,
             scroll: ScrollHandle::new(),
             reader_first: cx.focus_handle(),
+            follow: (0..MAX_FOLLOW_ROWS).map(|_| cx.focus_handle()).collect(),
+            followed: Rc::default(),
+            me: cx.entity().downgrade(),
             env,
             path: config::config_path().display().to_string(),
             auth,
@@ -605,6 +663,62 @@ impl SettingsView {
         self.show_error(error, cx);
     }
 
+    /// One row of the form that keeps the control focused in it in view:
+    /// when Tab moves focus into the row, the form scrolls just enough to
+    /// show it and its ring (hub 1203 C).
+    fn follow(&self, ix: usize, row: impl IntoElement) -> gpui::AnyElement {
+        let Some(handle) = self.follow.get(ix).cloned() else {
+            return row.into_any_element();
+        };
+        let tracked = handle.clone();
+        let scroll = self.scroll.clone();
+        let followed = self.followed.clone();
+        let me = self.me.clone();
+        let probe = gpui::canvas(
+            move |bounds, window, cx| {
+                if !handle.contains_focused(window, cx) {
+                    return;
+                }
+                let focused = window.focused(cx);
+                if !focus_moved(focused.as_ref(), followed.borrow().as_ref()) {
+                    return;
+                }
+                *followed.borrow_mut() = focused;
+                let area = scroll.bounds();
+                let view = Viewport {
+                    top: f32::from(area.top()),
+                    bottom: f32::from(area.bottom()),
+                    max: f32::from(scroll.max_offset().y),
+                };
+                let offset = scroll.offset();
+                let reveal = reveal(
+                    view,
+                    f32::from(bounds.top()),
+                    f32::from(bounds.bottom()),
+                    f32::from(offset.y),
+                );
+                if let Some(y) = reveal {
+                    scroll.set_offset(gpui::point(offset.x, px(y)));
+                    // The form keeps its last frame until told (GPUI Fast).
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .relative()
+            .track_focus(&tracked)
+            .child(row)
+            .child(probe)
+            .into_any_element()
+    }
+
     /// Open at Reading changes: its heading at the top of the form, focus
     /// on its first control (More > Reading settings, hub 1198 #5).
     pub fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -654,10 +768,13 @@ impl SettingsView {
             )
             .when(self.account.is_some(), |block| {
                 block.child(
-                    crate::skin::quiet(Button::new("settings-disconnect"), cx)
-                        .small()
-                        .label("Disconnect")
-                        .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
+                    self.follow(
+                        0,
+                        crate::skin::quiet(Button::new("settings-disconnect"), cx)
+                            .small()
+                            .label("Disconnect")
+                            .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
+                    ),
                 )
             })
             .when_some(self.account_message.clone(), |block, message| {
@@ -719,15 +836,18 @@ impl SettingsView {
                     .items_end()
                     .child(heading("Section order"))
                     .child(
-                        Button::new("settings-section-order-reset")
-                            .small()
-                            .ghost()
-                            .label("Reset to default")
-                            .disabled(self.section_order.is_default())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.section_order = SectionOrder::default();
-                                cx.notify();
-                            })),
+                        self.follow(
+                            11,
+                            Button::new("settings-section-order-reset")
+                                .small()
+                                .ghost()
+                                .label("Reset to default")
+                                .disabled(self.section_order.is_default())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.section_order = SectionOrder::default();
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .child(div().text_size(type_size::SMALL).text_color(muted).child(
@@ -742,48 +862,53 @@ impl SettingsView {
                     .enumerate()
                     .map(|(ix, kind)| {
                         let name = section_name(kind);
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(14.))
-                                    .text_color(muted)
-                                    .child((ix + 1).to_string()),
-                            )
-                            .child(div().child(name))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(type_size::CAPTION)
-                                    .text_color(muted)
-                                    .child(noun.section_views(kind)),
-                            )
-                            .child(
-                                Button::new(("settings-section-up", ix))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::ArrowUp)
-                                    .accessibility_label(format!("Move {name} up"))
-                                    .tooltip(format!("Move {name} up"))
-                                    .disabled(ix == 0)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.section_order = this.section_order.moved(kind, true);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(("settings-section-down", ix))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::ArrowDown)
-                                    .accessibility_label(format!("Move {name} down"))
-                                    .tooltip(format!("Move {name} down"))
-                                    .disabled(ix == last)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.section_order = this.section_order.moved(kind, false);
-                                        cx.notify();
-                                    })),
-                            )
+                        self.follow(
+                            FOLLOW_SECTION_ROWS + ix,
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .text_color(muted)
+                                        .child((ix + 1).to_string()),
+                                )
+                                .child(div().child(name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(type_size::CAPTION)
+                                        .text_color(muted)
+                                        .child(noun.section_views(kind)),
+                                )
+                                .child(
+                                    Button::new(("settings-section-up", ix))
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::ArrowUp)
+                                        .accessibility_label(format!("Move {name} up"))
+                                        .tooltip(format!("Move {name} up"))
+                                        .disabled(ix == 0)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.section_order =
+                                                this.section_order.moved(kind, true);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("settings-section-down", ix))
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::ArrowDown)
+                                        .accessibility_label(format!("Move {name} down"))
+                                        .tooltip(format!("Move {name} down"))
+                                        .disabled(ix == last)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.section_order =
+                                                this.section_order.moved(kind, false);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                     }),
             )
     }
@@ -795,50 +920,53 @@ impl SettingsView {
         env_name: Option<&'static str>,
         cx: &App,
     ) -> impl IntoElement {
-        v_flex()
-            .gap_1()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label)
-                    .when_some(env_name, |row, name| {
-                        row.child(
-                            div()
-                                .text_size(type_size::CAPTION)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("Controlled by {name}")),
-                        )
-                    }),
-            )
-            .child(
-                Input::new(input)
-                    .small()
-                    .aria_label(label)
-                    .when(label == "Refresh interval", |input| {
-                        input.suffix(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("seconds"),
-                        )
-                    })
-                    .disabled(env_name.is_some()),
-            )
-            .when(label == "Refresh interval", |field| {
-                field.child(
-                    div()
-                        .text_size(type_size::SMALL)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Minimum 30 seconds. Default 300 (5 minutes)."),
+        self.follow(
+            field_row(label),
+            v_flex()
+                .gap_1()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(label)
+                        .when_some(env_name, |row, name| {
+                            row.child(
+                                div()
+                                    .text_size(type_size::CAPTION)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Controlled by {name}")),
+                            )
+                        }),
                 )
-            })
-            .when(self.error_field == Some(label), |field| {
-                field.child(
-                    div()
-                        .text_size(type_size::SMALL)
-                        .text_color(cx.theme().danger)
-                        .child(self.error.clone().unwrap_or_default()),
+                .child(
+                    Input::new(input)
+                        .small()
+                        .aria_label(label)
+                        .when(label == "Refresh interval", |input| {
+                            input.suffix(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("seconds"),
+                            )
+                        })
+                        .disabled(env_name.is_some()),
                 )
-            })
+                .when(label == "Refresh interval", |field| {
+                    field.child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Minimum 30 seconds. Default 300 (5 minutes)."),
+                    )
+                })
+                .when(self.error_field == Some(label), |field| {
+                    field.child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(cx.theme().danger)
+                            .child(self.error.clone().unwrap_or_default()),
+                    )
+                }),
+        )
     }
 }
 
@@ -859,6 +987,13 @@ impl Render for SettingsView {
         let scrolls = self.scroll.max_offset().y > px(0.);
         v_flex()
             .track_focus(&self.focus_handle)
+            // Tab moves focus after this; the next frame's probes see where
+            // it went (GPUI Fast keeps this view's frame until notified).
+            .capture_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "tab" {
+                    cx.notify();
+                }
+            }))
             .max_h((window.viewport_size().height - px(190.)).min(px(500.)))
             .text_size(type_size::BODY)
             .child(
@@ -882,7 +1017,7 @@ impl Render for SettingsView {
                         v_flex()
                             .gap_2()
                             .when(!self.previewing && self.can_preview, |section| section.child(
-                                h_flex().justify_between().child(heading("Look")).child(
+                                self.follow(1, h_flex().justify_between().child(heading("Look")).child(
                                     Button::new("settings-preview").small().ghost()
                                         .label("Preview on board")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -891,10 +1026,10 @@ impl Render for SettingsView {
                                             cx.emit(SettingsEvent::Preview);
                                             cx.notify();
                                         })),
-                                ),
+                                )),
                             ))
                             .child(
-                                h_flex()
+                                self.follow(2, h_flex()
                                     .justify_between()
                                     .items_center()
                                     .child(
@@ -942,17 +1077,17 @@ impl Render for SettingsView {
                                                     cx.notify();
                                                 },
                                             )),
-                                    ),
+                                    )),
                             )
                             .child(
                                 v_flex()
                                     .gap_2()
                                     .child("Skin")
-                                    .child(h_flex().gap_3().children(
+                                    .child(self.follow(3, h_flex().gap_3().children(
                                         Skin::ALL.into_iter().enumerate().map(|(ix, skin)| {
                                             self.skin_choice(ix, skin, cx)
                                         }),
-                                    ))
+                                    )))
                                     // A caption reads as one paragraph under
                                     // its row, from the label column across
                                     // the dialog (a long themes path wrapped
@@ -968,7 +1103,7 @@ impl Render for SettingsView {
                                 v_flex()
                                     .gap_1()
                                     .child(
-                                        h_flex()
+                                        self.follow(4, h_flex()
                                             .justify_between()
                                             .items_center()
                                             .child("Colours")
@@ -976,7 +1111,7 @@ impl Render for SettingsView {
                                                 div()
                                                     .w(px(220.))
                                                     .child(Select::new(&self.colors_select).small().accessibility_label("Colours")),
-                                            ),
+                                            )),
                                     )
                                     // The themes folder is a button, not a
                                     // path in prose (critique 2026-10-21:
@@ -994,7 +1129,7 @@ impl Render for SettingsView {
                                                     .child("Classic, Studio and Mineral are built in. A theme file saved in the themes folder is listed here by its name."),
                                             )
                                             .child(
-                                                Button::new("show-themes-folder")
+                                                self.follow(5, Button::new("show-themes-folder")
                                                     .xsmall()
                                                     .ghost()
                                                     .flex_shrink_0()
@@ -1002,7 +1137,7 @@ impl Render for SettingsView {
                                                     .tooltip(home_relative(&prmarmot_local::themes::themes_dir()))
                                                     .on_click(|_, _, cx| {
                                                         crate::open::open_folder(cx, &prmarmot_local::themes::themes_dir());
-                                                    }),
+                                                    })),
                                             ),
                                     ),
                             )
@@ -1037,7 +1172,7 @@ impl Render for SettingsView {
                             .gap_1()
                             .child(heading("Details position"))
                             .child(
-                                ButtonGroup::new("settings-details-position")
+                                self.follow(6, ButtonGroup::new("settings-details-position")
                                     .small()
                                     .compact()
                                     .children(DetailsPosition::ALL.into_iter().enumerate().map(|(ix, position)| {
@@ -1056,7 +1191,7 @@ impl Render for SettingsView {
                                             this.details_position = DetailsPosition::ALL[ix];
                                             cx.notify();
                                         }
-                                    })),
+                                    }))),
                             )
                             .child(
                                 div()
@@ -1068,7 +1203,7 @@ impl Render for SettingsView {
                     .child(self.render_reader(cx))
                     .child(self.render_section_order(cx))
                     .child(
-                        h_flex()
+                        self.follow(12, h_flex()
                             .justify_between()
                             .child("Desktop notifications")
                             .child(
@@ -1080,10 +1215,10 @@ impl Render for SettingsView {
                                         this.notifications = !this.notifications;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
-                        h_flex()
+                        self.follow(13, h_flex()
                             .justify_between()
                             .child("Notification sound")
                             .child(
@@ -1096,10 +1231,10 @@ impl Render for SettingsView {
                                         this.notification_sound = !this.notification_sound;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
-                        h_flex()
+                        self.follow(14, h_flex()
                             .justify_between()
                             .child("Dock attention badge")
                             .child(
@@ -1111,10 +1246,10 @@ impl Render for SettingsView {
                                         this.dock_badge = !this.dock_badge;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
-                        h_flex()
+                        self.follow(15, h_flex()
                             .justify_between()
                             .child("Check for updates automatically")
                             .child(
@@ -1127,10 +1262,10 @@ impl Render for SettingsView {
                                             !this.automatic_update_checks;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
-                        h_flex().child(Button::new("settings-advanced")
+                        self.follow(16, h_flex().child(Button::new("settings-advanced")
                             .small()
                             .ghost()
                             .icon(if self.advanced {
@@ -1142,11 +1277,11 @@ impl Render for SettingsView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.advanced = !this.advanced;
                                 cx.notify();
-                            }))),
+                            })))),
                     )
                     .when(self.advanced, |form| {
                         form.child(
-                            h_flex()
+                            self.follow(17, h_flex()
                                 .justify_between()
                                 .child(noun.choose("Notify for every PR entering Needs action", "Notify for every MR entering Needs action"))
                                 .child(
@@ -1162,7 +1297,7 @@ impl Render for SettingsView {
                                                 !this.notify_all_needs_action;
                                             cx.notify();
                                         })),
-                                ),
+                                )),
                         )
                                 .child(div().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
                                     .child("Off by default. Watches remain independent."))
@@ -1191,7 +1326,7 @@ impl Render for SettingsView {
                                                 .child(self.path.clone()),
                                         )
                                         .child(
-                                            h_flex().child(crate::skin::quiet(Button::new("settings-copy-path"), cx)
+                                            self.follow(18, h_flex().child(crate::skin::quiet(Button::new("settings-copy-path"), cx)
                                                 .small()
                                                 .label(if self.path_copied { "Copied" } else { "Copy path" })
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1200,7 +1335,7 @@ impl Render for SettingsView {
                                                     );
                                                     this.path_copied = true;
                                                     cx.notify();
-                                                }))),
+                                                })))),
                                         ),
                                 )
                     })),
@@ -1280,71 +1415,79 @@ impl SettingsView {
             .gap_2()
             .child(heading("Reading changes"))
             .child(
-                h_flex().justify_between().child("Layout").child(
-                    ButtonGroup::new("settings-reader-layout")
-                        .small()
-                        .compact()
-                        .child(segment(
-                            Button::new("settings-reader-unified")
-                                .label("Unified")
-                                .track_focus(&self.reader_first),
-                            !reader.split,
-                            cx,
-                        ))
-                        .child(segment(
-                            Button::new("settings-reader-split").label("Split"),
-                            reader.split,
-                            cx,
-                        ))
-                        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                            if let Some(&ix) = selected.first() {
-                                this.reader.split = ix == 1;
-                                cx.notify();
-                            }
-                        })),
+                self.follow(
+                    7,
+                    h_flex().justify_between().child("Layout").child(
+                        ButtonGroup::new("settings-reader-layout")
+                            .small()
+                            .compact()
+                            .child(segment(
+                                Button::new("settings-reader-unified")
+                                    .label("Unified")
+                                    .track_focus(&self.reader_first),
+                                !reader.split,
+                                cx,
+                            ))
+                            .child(segment(
+                                Button::new("settings-reader-split").label("Split"),
+                                reader.split,
+                                cx,
+                            ))
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if let Some(&ix) = selected.first() {
+                                    this.reader.split = ix == 1;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
                 ),
             )
             .child(caption(
                 "Where a reader starts. Switching layout in the reader changes this too.".into(),
             ))
             .child(
-                h_flex().justify_between().child("Syntax colouring").child(
-                    segment(Button::new("settings-reader-syntax"), reader.syntax, cx)
-                        .small()
-                        .accessibility_label("Syntax colouring")
-                        .label(if reader.syntax { "On" } else { "Off" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reader.syntax = !this.reader.syntax;
-                            cx.notify();
-                        })),
+                self.follow(
+                    8,
+                    h_flex().justify_between().child("Syntax colouring").child(
+                        segment(Button::new("settings-reader-syntax"), reader.syntax, cx)
+                            .small()
+                            .accessibility_label("Syntax colouring")
+                            .label(if reader.syntax { "On" } else { "Off" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reader.syntax = !this.reader.syntax;
+                                cx.notify();
+                            })),
+                    ),
                 ),
             )
             .child(caption(prmarmot_core::reader::copy::syntax_bound().into()))
             .child(
-                h_flex()
-                    .justify_between()
-                    .child("Include resolved threads")
-                    .child(
-                        segment(Button::new("settings-reader-resolved"), reader.resolved, cx)
-                            .small()
-                            .accessibility_label("Include resolved threads")
-                            .label(if reader.resolved { "On" } else { "Off" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reader.resolved = !this.reader.resolved;
-                                cx.notify();
-                            })),
-                    ),
+                self.follow(
+                    9,
+                    h_flex()
+                        .justify_between()
+                        .child("Include resolved threads")
+                        .child(
+                            segment(Button::new("settings-reader-resolved"), reader.resolved, cx)
+                                .small()
+                                .accessibility_label("Include resolved threads")
+                                .label(if reader.resolved { "On" } else { "Off" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reader.resolved = !this.reader.resolved;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             )
             .child(
-                h_flex().justify_between().child("Comments").child(
-                    ButtonGroup::new("settings-reader-comments")
-                        .small()
-                        .compact()
-                        .children(
-                            ReaderComments::ALL
-                                .into_iter()
-                                .enumerate()
-                                .map(|(ix, mode)| {
+                self.follow(
+                    10,
+                    h_flex().justify_between().child("Comments").child(
+                        ButtonGroup::new("settings-reader-comments")
+                            .small()
+                            .compact()
+                            .children(ReaderComments::ALL.into_iter().enumerate().map(
+                                |(ix, mode)| {
                                     segment(
                                         Button::new(("settings-reader-comments", ix)).label(
                                             match mode {
@@ -1356,14 +1499,15 @@ impl SettingsView {
                                         reader.comments == mode,
                                         cx,
                                     )
-                                }),
-                        )
-                        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                            if let Some(&ix) = selected.first() {
-                                this.reader.comments = ReaderComments::ALL[ix];
-                                cx.notify();
-                            }
-                        })),
+                                },
+                            ))
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if let Some(&ix) = selected.first() {
+                                    this.reader.comments = ReaderComments::ALL[ix];
+                                    cx.notify();
+                                }
+                            })),
+                    ),
                 ),
             )
             .child(caption(
@@ -1437,6 +1581,82 @@ fn validate_issue_link(pattern: &str, url: &str) -> Result<Option<(String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hub 1203 C: Tab scrolls just enough to show the focused control and
+    /// its ring inside the form; a control already in view never moves.
+    #[test]
+    fn focus_follow_scrolls_only_as_far_as_the_control_needs() {
+        // A viewport from 100 to 400, scrolled 0 of a possible 600.
+        let view = Viewport {
+            top: 100.,
+            bottom: 400.,
+            max: 600.,
+        };
+        // In view, ring included: nothing moves (no recentring).
+        assert_eq!(reveal(view, 150., 180., 0.), None);
+        // Below: just far enough that its bottom and ring clear the edge.
+        assert_eq!(
+            reveal(view, 420., 450., 0.),
+            Some(-(450. + RING_MARGIN - 400.))
+        );
+        // Above, while scrolled down 200: up just to its top and ring.
+        assert_eq!(
+            reveal(view, 60., 90., -200.),
+            Some(-200. + (100. - (60. - RING_MARGIN)))
+        );
+        // Never past either end.
+        assert_eq!(reveal(view, 980., 1010., 0.), Some(-600.));
+        assert_eq!(reveal(view, 98., 130., -1.), Some(0.));
+        // Taller than the viewport: its top shows.
+        assert_eq!(
+            reveal(view, 500., 900., 0.),
+            Some(-(500. - RING_MARGIN - 100.))
+        );
+        // Touching the ring's edge counts as in view.
+        assert_eq!(
+            reveal(view, 100. + RING_MARGIN, 400. - RING_MARGIN, 0.),
+            None
+        );
+    }
+
+    /// A manual scroll leaves focus where it was, so nothing is revealed and
+    /// nothing scrolls back; a new focus is revealed once.
+    #[test]
+    fn only_a_focus_move_reveals_a_row() {
+        assert!(focus_moved(Some(&1), None));
+        assert!(focus_moved(Some(&2), Some(&1)));
+        assert!(!focus_moved(Some(&1), Some(&1)));
+        assert!(!focus_moved::<i32>(None, Some(&1)));
+    }
+
+    /// Every row the form wraps has a handle, the section rows included.
+    #[test]
+    fn every_followed_row_has_its_own_handle() {
+        let fixed = [
+            "Reviewer suggestions",
+            "Refresh interval",
+            "Issue ID regular expression",
+            "Issue URL template",
+        ]
+        .map(field_row);
+        assert!(fixed.iter().all(|&ix| ix < FOLLOW_SECTION_ROWS));
+        let mut seen = fixed.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 4);
+        let sections = prmarmot_core::layout::SectionOrder::default().kinds().len();
+        assert!(FOLLOW_SECTION_ROWS + sections <= MAX_FOLLOW_ROWS);
+        let source: String = include_str!("settings.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for ix in 0..19 {
+            assert!(
+                source.contains(&format!("self.follow({ix},")),
+                "row {ix} unused"
+            );
+        }
+    }
 
     #[test]
     fn settings_opens_with_the_token_it_connected_with_without_asking_the_keychain() {

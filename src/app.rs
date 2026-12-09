@@ -2429,10 +2429,13 @@ impl RootView {
                         this.show_shortcuts(window, cx);
                     }
                 }
-                crate::reader::ReaderEvent::ReadingSettings => {
+                crate::reader::ReaderEvent::ReadingSettings(invoker) => {
                     if !window.has_active_dialog(cx) {
                         this.show_config(window, cx);
-                        if let Some(session) = &this.settings {
+                        if let Some(session) = &mut this.settings {
+                            // Back to More on close, wherever the menu left
+                            // focus while it shut (hub 1203 C).
+                            session.return_focus = Some(invoker.clone());
                             session
                                 .view
                                 .update(cx, |settings, cx| settings.show_reading(window, cx));
