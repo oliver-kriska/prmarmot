@@ -288,6 +288,8 @@ pub struct AppState {
     /// One write of places at a time; a change meanwhile writes once more
     /// after it, so an older snapshot never lands last.
     reading_writing: bool,
+    /// Orders this account's places writes, the quit's included (P15).
+    reading_gate: prmarmot_local::reading_state::WriteGate,
     reading_dirty: bool,
     platform: Platform,
     process_baselines: BoundedIds<MAX_PROCESS_BASELINES>,
@@ -515,6 +517,7 @@ impl AppState {
             reading: None,
             reading_session_only: false,
             reading_writing: false,
+            reading_gate: prmarmot_local::reading_state::WriteGate::default(),
             reading_dirty: false,
             attention_preferences,
             platform: Platform::new(),
@@ -730,6 +733,7 @@ impl AppState {
                         state.attention = Some(Arc::new(attention));
                         state.reading_session_only = reading.storage_error().is_some();
                         state.reading = Some(reading);
+                        state.reading_gate = Default::default();
                         state.transport = connection.transport;
                         state.me = Some(connection.login);
                         state.signed_in_via = Some(connection.via);
@@ -900,6 +904,7 @@ impl AppState {
                             state.attention = Some(Arc::new(attention));
                             state.reading_session_only = reading.storage_error().is_some();
                             state.reading = Some(reading);
+                            state.reading_gate = Default::default();
                         }
                         state.me = Some(login);
                         state.cache.clear();
@@ -2119,7 +2124,12 @@ impl AppState {
         if !reading.save_for(account, place, chrono::Utc::now()) {
             return;
         }
-        if let Err(error) = reading.save() {
+        // After any write still in flight, never before it (P15).
+        let gate = &self.reading_gate;
+        let written = reading
+            .snapshot()
+            .and_then(|(path, bytes)| gate.write(gate.next(), &path, &bytes).map(|_| ()));
+        if let Err(error) = written {
             reading.mark_session_only(error);
             self.reading_session_only = true;
         }
@@ -2211,12 +2221,14 @@ impl AppState {
             }
         };
         let namespace = reading.namespace().clone();
+        let gate = self.reading_gate.clone();
+        let seq = gate.next();
         self.reading_writing = true;
         self.reading_dirty = false;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { prmarmot_local::reading_state::write(&path, &bytes) })
+                .spawn(async move { gate.write(seq, &path, &bytes).map(|_| ()) })
                 .await;
             let _ = this.update(cx, |state, cx| {
                 state.reading_writing = false;

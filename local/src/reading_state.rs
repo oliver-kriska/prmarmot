@@ -145,9 +145,6 @@ impl ReadingState {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The file and the bytes to write, so the write itself can run off
-    /// the UI thread ([`write`]); a session-only state refuses with its
-    /// reason.
     /// Save a place read under `account`; refused, and false, when that is
     /// not this file's account (R46: a reader outlives a sign-in change).
     pub fn save_for(
@@ -163,6 +160,9 @@ impl ReadingState {
         true
     }
 
+    /// The file and the bytes to write, so the write itself can run off
+    /// the UI thread ([`write`]); a session-only state refuses with its
+    /// reason.
     pub fn snapshot(&mut self) -> Result<(PathBuf, Vec<u8>), String> {
         if !self.writable {
             return Err(self
@@ -187,6 +187,39 @@ impl ReadingState {
 
     pub fn namespace(&self) -> &SnapshotNamespace {
         &self.namespace
+    }
+}
+
+/// Orders the writes of one places file: each snapshot takes a number
+/// when it is taken, and a write whose number is older than the last one
+/// written is dropped. The lock is held across the write and its rename,
+/// so the quit's synchronous write and an in-flight background write
+/// cannot land out of order (P15).
+#[derive(Clone, Default)]
+pub struct WriteGate {
+    taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    written: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+impl WriteGate {
+    /// The number for a snapshot taken now.
+    pub fn next(&self) -> u64 {
+        self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Write `bytes` taken as snapshot `seq`: false, and nothing written,
+    /// when a later snapshot is already on disk.
+    pub fn write(&self, seq: u64, path: &Path, bytes: &[u8]) -> Result<bool, String> {
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seq <= *written {
+            return Ok(false);
+        }
+        write(path, bytes)?;
+        *written = seq;
+        Ok(true)
     }
 }
 
@@ -240,6 +273,23 @@ mod tests {
 
     fn ns(account: &str) -> SnapshotNamespace {
         SnapshotNamespace::new("github.com", account)
+    }
+
+    /// P15: the quit write and a background write race to rename the same
+    /// file; an older snapshot landing last must not replace a newer one.
+    #[test]
+    fn an_older_write_never_replaces_a_newer_one() {
+        let dir = scratch();
+        let path = dir.join("reading.json");
+        let gate = WriteGate::default();
+        let quit = gate.next();
+        let background = gate.next();
+        // The later snapshot (the quit's own, taken last) lands first...
+        assert_eq!(gate.write(background, &path, b"newer"), Ok(true));
+        // ...and the older one, finishing after, is dropped.
+        assert_eq!(gate.write(quit, &path, b"older"), Ok(false));
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// R46: a reader opened under one account and saved after a switch to
