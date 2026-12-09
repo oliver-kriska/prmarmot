@@ -15,8 +15,13 @@ pub const UNSUPPORTED_PATCH: &str = "This file’s changes can’t be displayed 
 pub const CHANGED_WHILE_LOADING: &str = "The comparison changed while loading.";
 /// Not in the spec (§5): files paged by number whose head couldn’t be re-read.
 pub const UNVERIFIED_REVISION: &str = "Couldn’t confirm these files are from one revision.";
+/// Change stepping wrapped forward past the last change (R16).
 pub const FIRST_CHANGE: &str = "First change";
+/// Change stepping wrapped back past the first change (R16).
 pub const LAST_CHANGE: &str = "Last change";
+/// Not in the spec (§5): a change step that could not move, with one
+/// change in view or none.
+pub const NO_OTHER_CHANGE: &str = "No other change";
 pub const NO_MATCHES: &str = "No matches in loaded changes.";
 /// Not in the spec (§5): a query past `MAX_FIND_QUERY_BYTES`.
 pub const QUERY_TOO_LONG: &str = "This search is too long.";

@@ -344,6 +344,9 @@ enum Act {
     /// Review 0c5ed7a L4: hide this thread, then its header's Show; for a
     /// thread with no place on the code, focus lands on its Threads entry.
     HideThenShow(&'static str),
+    /// R16 (hub 1296): change steps, `true` forward, each with the notice
+    /// it must leave (`None`: an ordinary step says nothing).
+    StepChanges(&'static [(bool, Option<&'static str>)]),
 }
 
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
@@ -556,6 +559,41 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             })
             .expect("hide all");
             assert_eq!(step(&mut cx, "Hide all"), "code");
+        }
+        Act::StepChanges(steps) => {
+            for (n, (forward, want)) in steps.iter().enumerate() {
+                let top = cx
+                    .update_window(any, |_, window, cx| {
+                        view.update(cx, |reader, cx| {
+                            reader.shots_step_change(*forward, window, cx)
+                        })
+                    })
+                    .expect("step");
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+                let (drawn, said) = cx
+                    .update_window(any, |_, _, cx| {
+                        view.update(cx, |reader, cx| {
+                            (
+                                reader.shots_top_line(cx),
+                                reader.shots_settle_change_step(cx),
+                            )
+                        })
+                    })
+                    .expect("settle");
+                println!(
+                    "shots: step {n} {} said {said:?}; top straight after the step {top:?}, once drawn {drawn:?}",
+                    if *forward { "forward" } else { "back" }
+                );
+                assert_eq!(said.as_deref(), *want, "step {n}");
+            }
         }
         Act::HideThenShow(id) => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -912,6 +950,37 @@ fn comments_all_at_once_keep_focus_on_what_still_draws() {
 #[test]
 fn hidden_threads() {
     hidden_threads_scenes();
+}
+
+/// R16 (hub 1296): back from the first change wraps to the last and says
+/// "Last change"; forward from there wraps to the first and says "First
+/// change"; ordinary steps say nothing.
+#[test]
+fn change_steps_name_their_wraps() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    use prmarmot_core::reader::copy::{FIRST_CHANGE, LAST_CHANGE};
+    reader(
+        Reader {
+            theme: "light",
+            colors: "review",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::StepChanges(&[
+                (true, None),
+                (false, Some(LAST_CHANGE)),
+                (true, Some(FIRST_CHANGE)),
+                (true, None),
+                (false, None),
+            ]),
+            width: 1440.,
+            height: 1000.,
+            name: "change-steps-light".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Review 0c5ed7a L4: Show on a header for an outdated thread brings up
