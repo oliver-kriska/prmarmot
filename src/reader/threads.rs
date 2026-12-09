@@ -415,16 +415,6 @@ pub fn location(thread: &Thread) -> String {
     located(thread, &thread.path)
 }
 
-/// A Threads-list row: the file name and place first, then the folder, so
-/// rows in one deep folder stay apart when the rail cuts them.
-pub fn row_label(thread: &Thread) -> (String, String) {
-    let (dir, name) = match thread.path.rsplit_once('/') {
-        Some((dir, name)) => (dir.to_owned(), name),
-        None => (String::new(), thread.path.as_str()),
-    };
-    (located(thread, name), dir)
-}
-
 fn located(thread: &Thread, path: &str) -> String {
     if thread.subject == review::Subject::File {
         return copy::thread_location(path, None, None, None);
@@ -438,6 +428,31 @@ fn located(thread: &Thread, path: &str) -> String {
         );
     }
     copy::thread_location(path, thread.side, thread.start_line, thread.line)
+}
+
+/// A Threads row's place under its file's heading: "New 86", "File".
+pub fn place_text(thread: &Thread) -> String {
+    if thread.subject == review::Subject::File {
+        return copy::thread_place(None, None, None);
+    }
+    if thread.outdated {
+        return copy::thread_place(
+            thread.side.or(Some(Side::New)),
+            thread.original_start_line,
+            thread.original_line,
+        );
+    }
+    copy::thread_place(thread.side, thread.start_line, thread.line)
+}
+
+/// Where the Threads list starts a file heading: at each row whose file
+/// (or section) differs from the row above, so one file's threads sit
+/// under one heading instead of repeating its name on every row.
+pub fn heading_starts(keys: &[&str]) -> Vec<bool> {
+    keys.iter()
+        .enumerate()
+        .map(|(ix, key)| ix == 0 || keys[ix - 1] != *key)
+        .collect()
 }
 
 /// The cap sentence under a conversation, when one applies (spec §5).
@@ -472,8 +487,8 @@ pub struct Card {
     /// New since the previous Threads visit, on evidence only (R31).
     pub activity: Option<&'static str>,
     pub location: String,
-    /// The Threads-list row: file name and place, then the folder.
-    pub row: (String, String),
+    /// The place alone ("New 86"), for a row under its file's heading.
+    pub place: String,
     /// Why it is not on a line, or that it is on an earlier version.
     pub reason: Option<&'static str>,
     pub author: String,
@@ -536,7 +551,7 @@ impl Card {
             turn,
             activity: review::activity(thread, review.prior_cutoff).map(|a| a.text()),
             location: location(thread),
-            row: row_label(thread),
+            place: place_text(thread),
             reason,
             author: root
                 .map(author_text)
@@ -691,6 +706,14 @@ impl super::ReaderView {
     }
 
     /// Where each held thread goes in the code being read.
+    /// Whether `path` has a header in the code.
+    pub(super) fn listed(&self, path: &str) -> bool {
+        match &self.body {
+            Body::Ready(ready) => ready.index.contains_key(path),
+            _ => false,
+        }
+    }
+
     fn placement_of(&self, thread: &Thread, cx: &App) -> Placement {
         let Body::Ready(ready) = &self.body else {
             return Placement::Unplaced(review::Unplaced::NotLoaded);
@@ -739,8 +762,11 @@ impl super::ReaderView {
     ) {
         self.review.current = Some(id.to_owned());
         let path = self.review.thread(id).map(|t| t.path.clone());
+        let under_header = path
+            .as_deref()
+            .is_some_and(|path| review::under_header(placement, self.listed(path)));
         let in_code =
-            path.is_some() && matches!(placement, Placement::Line { .. } | Placement::File);
+            path.is_some() && (matches!(placement, Placement::Line { .. }) || under_header);
         if self.review.thread(id).is_some() {
             self.review.expanded.insert(id.to_owned());
             self.first_replies(id, window, cx);
@@ -765,7 +791,7 @@ impl super::ReaderView {
                 ready.state.focus_handle(cx).focus(window, cx);
                 self.picker_open = false;
             }
-            (Placement::File, Some(path)) => {
+            (_, Some(path)) if under_header => {
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_file(&path, cx));
@@ -858,7 +884,9 @@ impl super::ReaderView {
                     ElementId::Name(id.clone()),
                     DiffLinePosition::new(thread.path.clone(), diff_side(side), line as usize),
                 ),
-                Placement::File => {
+                // A file subject, or a thread whose file holds no code to
+                // place it in: under that file's header (1162).
+                other if review::under_header(other, self.listed(&thread.path)) => {
                     DiffAnnotation::file(ElementId::Name(id.clone()), thread.path.clone())
                 }
                 _ => continue,
@@ -881,7 +909,24 @@ impl super::ReaderView {
         let include = self.review.include_resolved;
         let mut list = v_flex().gap_0p5();
         let mut earlier_heading = false;
-        for item in &items {
+        // One heading per file (per section for Earlier versions).
+        let keys: Vec<String> = items
+            .iter()
+            .map(|item| {
+                let path = self
+                    .review
+                    .thread(&item.id)
+                    .map(|t| t.path.as_str())
+                    .unwrap_or("");
+                if item.placement == Placement::Earlier {
+                    format!("earlier:{path}")
+                } else {
+                    path.to_owned()
+                }
+            })
+            .collect();
+        let starts = heading_starts(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        for (ix, item) in items.iter().enumerate() {
             let Some(thread) = self.review.thread(&item.id) else {
                 continue;
             };
@@ -913,10 +958,34 @@ impl super::ReaderView {
                     .collect();
                 (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
             };
+            if starts.get(ix).copied().unwrap_or(false) {
+                let (dir, name) = match thread.path.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+                    None => (String::new(), thread.path.clone()),
+                };
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .px_3()
+                        .pt_1p5()
+                        .child(div().flex_none().text_sm().font_semibold().child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(dir),
+                        ),
+                );
+            }
             let placement = item.placement;
             let id = item.id.clone();
             let row_view = view.clone();
-            let in_code = matches!(placement, Placement::Line { .. } | Placement::File);
+            let in_code = matches!(placement, Placement::Line { .. })
+                || review::under_header(placement, self.listed(&thread.path));
             list = list.child(
                 v_flex()
                     .child(
@@ -930,7 +999,9 @@ impl super::ReaderView {
                             .cursor_pointer()
                             .when(card.current, |row| row.bg(theme.list_active))
                             .hover(|row| row.bg(theme.list_hover))
-                            .child(div().flex_none().text_sm().child(card.row.0.clone()))
+                            // Under its file's heading: the place, a short
+                            // preview, then whose turn (the preview gives way).
+                            .child(div().flex_none().pl_2().text_xs().child(card.place.clone()))
                             .child(
                                 div()
                                     .flex_1()
@@ -938,7 +1009,7 @@ impl super::ReaderView {
                                     .truncate()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(card.row.1.clone()),
+                                    .child(card.body.first.clone()),
                             )
                             .children(label.map(|label| {
                                 div()
@@ -1195,13 +1266,19 @@ pub(super) fn render_card(
         .child(quiet(heading.join(" \u{b7} ")))
         .children(card.reason.map(|reason| quiet(reason.to_owned())))
         .children(card.reason.map(|_| quiet(card.location.clone())))
+        // GitHub's quoted lines, labelled as such: not the file now.
         .children(card.excerpt.clone().map(|excerpt| {
-            div()
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .text_color(muted)
-                .whitespace_normal()
-                .child(excerpt)
+            v_flex()
+                .gap_0p5()
+                .child(quiet(copy::QUOTED_CONTEXT.to_owned()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(muted)
+                        .whitespace_normal()
+                        .child(excerpt),
+                )
         }))
         .child(
             h_flex()
@@ -1278,6 +1355,15 @@ pub(super) fn render_card(
 mod tests {
     use super::*;
     use prmarmot_core::github::GhError;
+
+    #[test]
+    fn the_threads_list_names_each_file_once() {
+        assert_eq!(
+            heading_starts(&["a.rs", "a.rs", "b.rs", "a.rs", "earlier:a.rs"]),
+            [true, false, true, true, true]
+        );
+        assert!(heading_starts(&[]).is_empty());
+    }
     use prmarmot_core::reader::review::{Subject, MAX_THREADS_PER_READER};
 
     fn thread(id: &str, path: &str, line: u32, resolved: bool) -> Thread {
@@ -1610,20 +1696,13 @@ mod tests {
     }
 
     #[test]
-    fn rows_in_one_deep_folder_lead_with_their_own_file_and_line() {
+    fn rows_under_a_file_heading_lead_with_their_place() {
         let dir = "src/tools/rust-analyzer/crates/hir-def/src";
         let a = thread("a", &format!("{dir}/attrs.rs"), 262, false);
-        let b = thread("b", &format!("{dir}/lib.rs"), 12, false);
         let top = thread("c", "Cargo.toml", 3, false);
-        assert_eq!(
-            row_label(&a),
-            ("attrs.rs \u{b7} New 262".into(), dir.into())
-        );
-        assert_eq!(row_label(&b).0, "lib.rs \u{b7} New 12");
-        assert_eq!(
-            row_label(&top),
-            ("Cargo.toml \u{b7} New 3".into(), String::new())
-        );
+        // The heading names the file once; each row says where in it.
+        assert_eq!(place_text(&a), "New 262");
+        assert_eq!(place_text(&top), "New 3");
         // The card itself keeps the whole path.
         assert_eq!(location(&a), format!("{dir}/attrs.rs \u{b7} New 262"));
     }

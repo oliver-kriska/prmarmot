@@ -339,6 +339,18 @@ pub fn placement(
     }
 }
 
+/// Whether a thread's card belongs under its file's header in the code: a
+/// file subject, or a line thread whose file is listed but holds no code
+/// to place it in (held, or without a patch). Its conversation then sits
+/// where the file is, not below the Threads list (design review, 1162).
+pub fn under_header(placement: Placement, listed: bool) -> bool {
+    match placement {
+        Placement::File => true,
+        Placement::Unplaced(Unplaced::NotLoaded | Unplaced::NoPatch) => listed,
+        _ => false,
+    }
+}
+
 /// What one thread holds in text: root, replies and the supplied excerpt.
 fn thread_bytes(thread: &Thread) -> usize {
     thread.root.as_ref().map_or(0, |c| c.body.len())
@@ -516,6 +528,30 @@ pub fn activity(thread: &Thread, cutoff: Option<DateTime<Utc>>) -> Option<Activi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_or_patchless_files_thread_sits_under_its_header() {
+        assert!(under_header(Placement::File, true));
+        assert!(under_header(Placement::Unplaced(Unplaced::NotLoaded), true));
+        assert!(under_header(Placement::Unplaced(Unplaced::NoPatch), true));
+        // Not listed: nowhere in the code to put it.
+        assert!(!under_header(
+            Placement::Unplaced(Unplaced::NotLoaded),
+            false
+        ));
+        for other in [
+            Placement::Earlier,
+            Placement::Line {
+                side: Side::New,
+                line: 3,
+            },
+            Placement::Unplaced(Unplaced::OtherRevision),
+            Placement::Unplaced(Unplaced::NoAnchor),
+            Placement::Unplaced(Unplaced::LineNotInChanges),
+        ] {
+            assert!(!under_header(other, true), "{other:?}");
+        }
+    }
+
     use super::*;
     use chrono::TimeZone;
 

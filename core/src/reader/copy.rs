@@ -223,20 +223,31 @@ pub fn thread_location(
     start: Option<u32>,
     end: Option<u32>,
 ) -> String {
+    format!("{path} \u{b7} {}", thread_place(side, start, end))
+}
+
+/// The place alone, for a Threads row under its file's heading: "New 86",
+/// "Old 12–14", "File".
+pub fn thread_place(
+    side: Option<crate::reader::place::Side>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> String {
     use crate::reader::place::Side;
     let side = match side {
         Some(Side::Old) => "Old",
         Some(Side::New) => "New",
-        None => return format!("{path} \u{b7} File"),
+        None => return "File".to_owned(),
     };
     match (start, end) {
-        (Some(start), Some(end)) if start < end => {
-            format!("{path} \u{b7} {side} {start}\u{2013}{end}")
-        }
-        (_, Some(end)) => format!("{path} \u{b7} {side} {end}"),
-        _ => format!("{path} \u{b7} File"),
+        (Some(start), Some(end)) if start < end => format!("{side} {start}\u{2013}{end}"),
+        (_, Some(end)) => format!("{side} {end}"),
+        _ => "File".to_owned(),
     }
 }
+
+/// Above a thread's excerpt: GitHub's quoted lines, not the file now.
+pub const QUOTED_CONTEXT: &str = "Quoted context";
 
 /// The Threads state sentence for a refused review request: a denial
 /// offers Check sign-in, anything else Try again (spec §5).
@@ -329,6 +340,18 @@ mod tests {
     }
     use crate::github::diff::ReaderError;
     use crate::github::GhError;
+
+    #[test]
+    fn a_thread_place_leaves_the_path_to_its_heading() {
+        use crate::reader::place::Side;
+        assert_eq!(thread_place(Some(Side::New), None, Some(86)), "New 86");
+        assert_eq!(
+            thread_place(Some(Side::Old), Some(12), Some(14)),
+            "Old 12\u{2013}14"
+        );
+        assert_eq!(thread_place(None, None, Some(3)), "File");
+        assert_eq!(thread_place(Some(Side::New), None, None), "File");
+    }
 
     #[test]
     fn a_thread_location_names_side_and_range() {
