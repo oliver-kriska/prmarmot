@@ -400,6 +400,9 @@ pub fn config_warning_line(warning: &str) -> String {
 /// rest and its tooltip lists them, so a long `[repo_reviewers]` table can't
 /// push the board down the window.
 pub const MAX_WARNING_LINES: usize = 4;
+/// Lines the banner's "…and N more" tooltip lists at most; the count says
+/// the rest (review 0c5ed7a M4).
+pub const MAX_TOOLTIP_LINES: usize = 20;
 
 /// What the settings ignored, for the banner: the whole file, or single
 /// values from it or from the environment.
@@ -445,11 +448,15 @@ impl ConfigWarnings {
             .collect();
         if lines.len() > MAX_WARNING_LINES {
             let rest = lines.split_off(MAX_WARNING_LINES - 1);
-            let tooltip = rest
+            let mut tooltip = rest
                 .iter()
+                .take(MAX_TOOLTIP_LINES)
                 .map(|(_, whole)| first_line(whole))
                 .collect::<Vec<_>>()
                 .join("\n");
+            if rest.len() > MAX_TOOLTIP_LINES {
+                tooltip.push_str(&format!("\n…and {} more", rest.len() - MAX_TOOLTIP_LINES));
+            }
             lines.push((format!("…and {} more", rest.len()), tooltip));
         }
         lines
@@ -902,6 +909,20 @@ mod tests {
             lines[3].1,
             "ignoring key 4\nignoring key 5\nignoring key 6\nignoring key 7"
         );
+    }
+
+    #[test]
+    fn the_overflow_tooltip_is_capped_too() {
+        let warnings = ConfigWarnings {
+            file: None,
+            values: (1..=500).map(|n| format!("ignoring key {n}")).collect(),
+        };
+        let lines = warnings.banner_lines();
+        assert_eq!(lines[3].0, "…and 497 more");
+        let tooltip: Vec<&str> = lines[3].1.lines().collect();
+        assert_eq!(tooltip.len(), MAX_TOOLTIP_LINES + 1);
+        assert_eq!(tooltip[0], "ignoring key 4");
+        assert_eq!(tooltip[MAX_TOOLTIP_LINES], "…and 477 more");
     }
 
     #[test]

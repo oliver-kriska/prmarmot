@@ -225,6 +225,13 @@ pub const MAX_SCHEME_BYTES: u64 = 64 * 1024;
 pub const MAX_PALETTE_ENTRIES: usize = 64;
 /// A scheme's name, a palette name or a `user:` file name, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
+/// Problem lines one file gives at most, the last saying how many more.
+pub const MAX_PROBLEMS_PER_FILE: usize = 16;
+/// A problem line's length at most, in characters; a key it echoes is cut
+/// first (review 0c5ed7a M4).
+pub const MAX_PROBLEM_CHARS: usize = 160;
+/// An echoed key's length at most, in characters.
+const MAX_KEY_CHARS: usize = 40;
 
 /// Why a file stem can't be a `user:` choice, or `None` when it can. One
 /// rule for the folder's listing and the config (review 0c5ed7a M2): a
@@ -486,6 +493,11 @@ pub fn parse_scheme(
     if light.is_none() && dark.is_none() {
         return Err("neither \"light\" nor \"dark\"".into());
     }
+    if problems.len() > MAX_PROBLEMS_PER_FILE {
+        let more = problems.len() - (MAX_PROBLEMS_PER_FILE - 1);
+        problems.truncate(MAX_PROBLEMS_PER_FILE - 1);
+        problems.push(format!("{file}: …and {more} more"));
+    }
     let scheme = UserScheme {
         stem: stem.to_owned(),
         name: name.to_owned(),
@@ -511,7 +523,12 @@ fn overrides(
         problems.push(format!("{file}: {mode}: not a JSON object"));
         return out;
     };
-    let mut say = |key: &str, why: String| problems.push(format!("{file}: {mode} {key}: {why}"));
+    let mut say = |key: &str, why: String| {
+        problems.push(cut(
+            &format!("{file}: {mode} {}: {why}", cut(key, MAX_KEY_CHARS)),
+            MAX_PROBLEM_CHARS,
+        ))
+    };
     // The palette: literal colours only, local to this variant.
     let mut palette: Vec<(&str, u32)> = Vec::new();
     if let Some(entries) = variant.get("palette").and_then(Value::as_object) {
@@ -664,6 +681,14 @@ pub fn parse_rgba(text: &str) -> Option<u32> {
             .map(|rgb| (rgb << 8) | 0xFF),
         8 => u32::from_str_radix(digits, 16).ok(),
         _ => None,
+    }
+}
+
+/// `text` cut to `max` characters, the cut shown by "…".
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max.saturating_sub(1)) {
+        Some((at, _)) if text.chars().count() > max => format!("{}…", &text[..at]),
+        _ => text.to_owned(),
     }
 }
 
@@ -989,6 +1014,34 @@ mod tests {
         }
         assert_eq!(listing.problems.len(), 5, "{said}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review 0c5ed7a M4: a file full of unsupported keys, one of them
+    /// huge, gives a bounded number of short lines.
+    #[test]
+    fn a_file_of_bad_keys_gives_few_short_lines() {
+        let mut keys: Vec<String> = (0..300)
+            .map(|n| format!("\"band.{n}\": \"#000000\""))
+            .collect();
+        keys.push(format!("\"{}\": \"#000000\"", "k".repeat(30_000)));
+        let text = format!(
+            r#"{{"name": "Noisy", "light": {{"highlight": {{{}}}}}}}"#,
+            keys.join(",")
+        );
+        assert!(text.len() as u64 <= MAX_SCHEME_BYTES);
+        let (_, problems) = parse_scheme("noisy", "noisy.json", &text).unwrap();
+        assert_eq!(problems.len(), MAX_PROBLEMS_PER_FILE, "{problems:?}");
+        assert!(
+            problems
+                .last()
+                .unwrap()
+                .ends_with(&format!("…and {} more", 301 - (MAX_PROBLEMS_PER_FILE - 1))),
+            "{:?}",
+            problems.last()
+        );
+        for line in &problems {
+            assert!(line.chars().count() <= MAX_PROBLEM_CHARS, "{line}");
+        }
     }
 
     #[test]
