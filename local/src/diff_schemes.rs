@@ -406,11 +406,7 @@ pub fn list_schemes_in(dir: &Path) -> SchemeListing {
 }
 
 fn read_scheme(path: &Path) -> Result<String, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_SCHEME_BYTES {
-        return Err(format!("{size} bytes is larger than {MAX_SCHEME_BYTES}"));
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = crate::bounded_read::read_regular(path, MAX_SCHEME_BYTES)?;
     String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned())
 }
 
@@ -857,6 +853,16 @@ mod tests {
         std::fs::write(dir.join("d-deep.json"), "[".repeat(60_000)).unwrap();
         std::fs::write(dir.join("e-twin.json"), SEA.replace("light", "dark")).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a scheme").unwrap();
+        std::fs::create_dir_all(dir.join("f-folder.json")).unwrap();
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.join("g-pipe.json"))
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            std::os::unix::fs::symlink("/dev/zero", dir.join("h-zero.json")).unwrap();
+        }
         let listing = list_schemes_in(&dir);
         assert_eq!(listing.schemes.len(), 1, "{:?}", listing.problems);
         assert_eq!(
@@ -870,6 +876,11 @@ mod tests {
             "c-huge.json",
             "d-deep.json",
             "e-twin.json: \"Sea glass\" is already loaded",
+            "f-folder.json: not a regular file",
+            #[cfg(unix)]
+            "g-pipe.json: not a regular file",
+            #[cfg(unix)]
+            "h-zero.json: not a regular file",
         ] {
             assert!(said.contains(part), "missing {part:?} in\n{said}");
         }
