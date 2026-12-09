@@ -1174,6 +1174,8 @@ impl ReaderView {
         };
         let pull = ready.pull.clone();
         let used = ready.used;
+        // The text Load file already keeps counts against this page (P11).
+        let kept: usize = ready.deferred.values().map(String::len).sum();
         let provider = self.provider.clone();
         let cancel = self.loads.start();
         let budget = budget();
@@ -1185,7 +1187,15 @@ impl ReaderView {
             let more = cx
                 .background_spawn(async move {
                     let cancelled = || cancel.load(Ordering::Relaxed);
-                    load::more(provider.as_ref(), &pull, page, &budget, used, &cancelled)
+                    load::more(
+                        provider.as_ref(),
+                        &pull,
+                        page,
+                        &budget,
+                        used,
+                        kept,
+                        &cancelled,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |this, _, cx| {

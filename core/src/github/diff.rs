@@ -218,7 +218,7 @@ fn parse_manifest_file(item: &Value) -> Result<ManifestFile, ReaderError> {
         deletions: count("deletions"),
         blob: item.get("sha").and_then(Value::as_str).map(str::to_owned),
         patch: item.get("patch").and_then(Value::as_str).map(str::to_owned),
-        held_back: false,
+        held_back: None,
         path,
     })
 }
@@ -327,16 +327,22 @@ pub fn fetch_more(
 /// that does not fit, and every one after it, is dropped and the file marked
 /// held back, so the files held are always the first ones (N15).
 fn hold_patches(files: &mut [ManifestFile], held: &mut usize, cap: usize) {
+    use crate::reader::admission::{Withheld, MAX_FILE_BYTES};
     for file in files {
         let Some(len) = file.patch.as_ref().map(String::len) else {
             continue;
         };
-        if *held < cap && *held + len <= cap {
+        if len > MAX_FILE_BYTES {
+            // Admission would withhold it anyway: drop it as too large
+            // without filling the hold for the files after it (P11).
+            file.patch = None;
+            file.held_back = Some(Withheld::TooLarge);
+        } else if *held < cap && *held + len <= cap {
             *held += len;
         } else {
             *held = cap;
             file.patch = None;
-            file.held_back = true;
+            file.held_back = Some(Withheld::OverReaderLimit);
         }
     }
 }
@@ -610,20 +616,47 @@ mod tests {
             deletions: 1,
             blob: None,
             patch: patch.map(str::to_owned),
-            held_back: false,
+            held_back: None,
         };
         let ten = "0123456789";
         let mut page = vec![file("a", Some(ten)), file("b", None), file("c", Some(ten))];
         let mut held = 0;
         hold_patches(&mut page, &mut held, 25);
         assert_eq!(held, 20);
-        assert!(page.iter().all(|f| !f.held_back));
+        assert!(page.iter().all(|f| f.held_back.is_none()));
         // The next page goes on from the running total.
         let mut next = vec![file("d", Some(ten)), file("e", Some("x"))];
         hold_patches(&mut next, &mut held, 25);
-        assert!(next[0].held_back && next[0].patch.is_none());
+        assert!(next[0].held_back.is_some() && next[0].patch.is_none());
         // Once the total is reached, every later patch is held back too.
-        assert!(next[1].held_back && next[1].patch.is_none());
+        assert!(next[1].held_back.is_some() && next[1].patch.is_none());
+    }
+
+    /// P11: a patch over the per-file ceiling is dropped as too large
+    /// and does not fill the hold, so the files after it keep theirs.
+    #[test]
+    fn an_oversized_patch_does_not_hold_back_the_files_after_it() {
+        use crate::reader::admission::{Withheld, MAX_FILE_BYTES};
+        let file = |path: &str, patch: String| ManifestFile {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: Some(patch),
+            held_back: None,
+        };
+        let mut page = vec![
+            file("big", "x".repeat(MAX_FILE_BYTES + 1)),
+            file("small", "0123456789".into()),
+        ];
+        let mut held = 0;
+        hold_patches(&mut page, &mut held, 25);
+        assert_eq!(page[0].held_back, Some(Withheld::TooLarge));
+        assert_eq!(page[0].patch, None);
+        assert_eq!(page[1].held_back, None);
+        assert_eq!(held, 10);
     }
 
     #[test]

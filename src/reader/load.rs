@@ -59,7 +59,15 @@ pub fn open(
             let items = scanned
                 .iter()
                 .map(|file| (file.clone(), &text[file.range.clone()]));
-            let batch = admit(items, budget, &mut used, Evidence::Pinned, None, cancelled)?;
+            let batch = admit(
+                items,
+                budget,
+                &mut used,
+                0,
+                Evidence::Pinned,
+                None,
+                cancelled,
+            )?;
             Ok(Opened {
                 pull,
                 batch,
@@ -73,7 +81,7 @@ pub fn open(
             evidence,
             stopped,
         } => {
-            let batch = admit_manifest(&files, budget, &mut used, evidence, stopped, cancelled)?;
+            let batch = admit_manifest(&files, budget, &mut used, 0, evidence, stopped, cancelled)?;
             Ok(Opened {
                 pull,
                 batch,
@@ -91,13 +99,14 @@ pub fn more(
     page: usize,
     budget: &Budget,
     used: Used,
+    kept: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Batch, Used), ReaderError> {
     let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
         provider.get_text(path, query, accept, max)
     };
     let (files, stopped, evidence) = diff::fetch_more(&get, pull, page, cancelled)?;
-    admit_more(&files, budget, used, evidence, stopped, cancelled)
+    admit_more(&files, budget, used, kept, evidence, stopped, cancelled)
 }
 
 /// Admit a later page's files against the reader's usage when the request
@@ -106,12 +115,13 @@ fn admit_more(
     files: &[ManifestFile],
     budget: &Budget,
     mut used: Used,
+    kept: usize,
     evidence: Evidence,
     stopped: Option<Stopped>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Batch, Used), ReaderError> {
     let start = used;
-    let batch = admit_manifest(files, budget, &mut used, evidence, stopped, cancelled)?;
+    let batch = admit_manifest(files, budget, &mut used, kept, evidence, stopped, cancelled)?;
     let charged = Used {
         bytes: used.bytes - start.bytes,
         lines: used.lines - start.lines,
@@ -119,10 +129,13 @@ fn admit_more(
     Ok((batch, charged))
 }
 
+/// `kept`: deferred text this reader already keeps from earlier batches,
+/// so the bound on kept text is the reader's, not one request's (P11).
 fn admit_manifest(
     list: &[ManifestFile],
     budget: &Budget,
     used: &mut Used,
+    kept: usize,
     evidence: Evidence,
     stopped: Option<Stopped>,
     cancelled: &dyn Fn() -> bool,
@@ -146,7 +159,7 @@ fn admit_manifest(
             }
         }
     });
-    let mut batch = admit(items, budget, used, evidence, stopped, cancelled)?;
+    let mut batch = admit(items, budget, used, kept, evidence, stopped, cancelled)?;
     // GitHub listed these without a patch: a header that says so (R23).
     for file in absent {
         let entry = FileEntry {
@@ -156,11 +169,7 @@ fn admit_manifest(
             additions: file.additions,
             deletions: file.deletions,
             // Held back while paging: over what this reader holds (N15).
-            state: FileState::Withheld(if file.held_back {
-                admission::Withheld::OverReaderLimit
-            } else {
-                admission::Withheld::NoPatch
-            }),
+            state: FileState::Withheld(file.held_back.unwrap_or(admission::Withheld::NoPatch)),
             metadata_only: false,
             mode_changed: false,
         };
@@ -175,6 +184,7 @@ fn admit<S: AsRef<str>>(
     items: impl Iterator<Item = (FilePatch, S)>,
     budget: &Budget,
     used: &mut Used,
+    kept: usize,
     evidence: Evidence,
     stopped: Option<Stopped>,
     cancelled: &dyn Fn() -> bool,
@@ -188,7 +198,7 @@ fn admit<S: AsRef<str>>(
     };
     // Deferred text is kept only while it could still be admitted on
     // request: never more than the reader's hard total.
-    let mut retained = 0usize;
+    let mut retained = kept;
     for (file, text) in items {
         let text = text.as_ref();
         if cancelled() {
@@ -311,6 +321,7 @@ impl Generations {
 mod tests {
     use super::*;
 
+    use prmarmot_core::reader::admission::Withheld;
     use prmarmot_core::reader::patch::ChangeKind;
 
     fn entry(path: &str, kind: ChangeKind, former: Option<&str>) -> FileEntry {
@@ -354,7 +365,7 @@ mod tests {
             deletions: 1,
             blob: None,
             patch: Some("@@ -1 +1 @@\n-x\n+y\n".into()),
-            held_back: false,
+            held_back: None,
         };
         let before = Used {
             bytes: 5_000,
@@ -364,6 +375,7 @@ mod tests {
             &[file],
             &Budget::DEFAULT,
             before,
+            0,
             Evidence::Pinned,
             None,
             &|| false,
@@ -379,7 +391,7 @@ mod tests {
     /// offers a Load file that could not load anything.
     #[test]
     fn a_file_without_kept_text_offers_no_load() {
-        let file = |path: &str, patch: Option<String>, held_back: bool| ManifestFile {
+        let file = |path: &str, patch: Option<String>, held_back: Option<Withheld>| ManifestFile {
             path: path.into(),
             former_path: None,
             kind: ChangeKind::Modified,
@@ -394,9 +406,9 @@ mod tests {
             big.push_str("-old line of text\n+new line of text\n");
         }
         let list = vec![
-            file("a.rs", Some(big.clone()), false),
-            file("b.rs", Some(big.clone()), false),
-            file("c.rs", None, true),
+            file("a.rs", Some(big.clone()), None),
+            file("b.rs", Some(big.clone()), None),
+            file("c.rs", None, Some(Withheld::OverReaderLimit)),
         ];
         // Room to admit nothing and to keep one deferred file's text.
         let budget = Budget {
@@ -405,8 +417,16 @@ mod tests {
             ..Budget::DEFAULT
         };
         let mut used = Used::default();
-        let batch =
-            admit_manifest(&list, &budget, &mut used, Evidence::Pinned, None, &|| false).unwrap();
+        let batch = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
         let state = |path: &str| {
             let entry = batch.entries.iter().find(|e| e.path == path).unwrap();
             (entry.state, entry.loadable())
@@ -416,6 +436,60 @@ mod tests {
         let over = FileState::Withheld(admission::Withheld::OverReaderLimit);
         assert_eq!(state("b.rs"), (over, false), "not kept");
         assert_eq!(state("c.rs"), (over, false), "held back while paging");
+    }
+
+    /// P11: text kept for Load file is bounded per reader: a Try again
+    /// starts from what earlier batches already keep.
+    #[test]
+    fn kept_text_is_bounded_per_reader_not_per_request() {
+        let mut big = String::from("@@ -1,200 +1,200 @@\n");
+        while big.len() < 4_000 {
+            big.push_str("-old line of text\n+new line of text\n");
+        }
+        let list = vec![ManifestFile {
+            path: "a.rs".into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            blob: None,
+            patch: Some(big),
+            held_back: None,
+        }];
+        let budget = Budget {
+            auto_total_bytes: 100,
+            max_total_bytes: 6_000,
+            ..Budget::DEFAULT
+        };
+        // Alone it would be kept; after 5,000 bytes kept already, not.
+        let mut used = Used::default();
+        let fresh = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(fresh.deferred.contains_key("a.rs"));
+        let mut used = Used::default();
+        let later = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            5_000,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert!(later.deferred.is_empty());
+        assert_eq!(
+            later.entries[0].state,
+            FileState::Withheld(admission::Withheld::OverReaderLimit)
+        );
     }
 
     /// N15: a paged open converts and admits one file at a time, so the
@@ -436,7 +510,7 @@ mod tests {
                 deletions: 1,
                 blob: None,
                 patch: Some(hunk.clone()),
-                held_back: false,
+                held_back: None,
             })
             .collect();
         let budget = Budget {
@@ -446,8 +520,16 @@ mod tests {
         };
         let start = alloc_probe::reset();
         let mut used = Used::default();
-        let batch =
-            admit_manifest(&list, &budget, &mut used, Evidence::Pinned, None, &|| false).unwrap();
+        let batch = admit_manifest(
+            &list,
+            &budget,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
         let peak = alloc_probe::peak() - start;
         assert_eq!(batch.entries.len(), 300);
         // The patches alone are 9.4 MiB; one copy of them all is the bug.
@@ -497,6 +579,7 @@ Binary files a/pic.png and b/pic.png differ
             items,
             &Budget::DEFAULT,
             &mut used,
+            0,
             Evidence::Pinned,
             None,
             &|| false,
@@ -525,6 +608,7 @@ Binary files a/pic.png and b/pic.png differ
             items,
             &Budget::DEFAULT,
             &mut Used::default(),
+            0,
             Evidence::Pinned,
             None,
             &|| true,

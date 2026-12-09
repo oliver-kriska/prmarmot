@@ -78,10 +78,11 @@ pub struct ManifestFile {
     pub blob: Option<String>,
     /// Hunks only, without file headers; absent for files GitHub held back.
     pub patch: Option<String>,
-    /// The patch was dropped while paging because the pages already held
+    /// Why the patch was dropped while paging: the pages already held
     /// [`PAGED_PATCH_HOLD_BYTES`](super::admission::PAGED_PATCH_HOLD_BYTES)
-    /// of patch text (N15).
-    pub held_back: bool,
+    /// of patch text (N15, over what this reader holds), or the patch alone
+    /// is over the per-file ceiling (P11, too large).
+    pub held_back: Option<super::admission::Withheld>,
 }
 
 impl ManifestFile {
@@ -94,7 +95,7 @@ impl ManifestFile {
             && self.former_path.is_some()
             && self.additions == 0
             && self.deletions == 0
-            && !self.held_back;
+            && self.held_back.is_none();
         let patch = match self.patch.as_deref() {
             Some(patch) => patch,
             None if moved => "",
@@ -201,7 +202,7 @@ mod tests {
             deletions: 1,
             blob: None,
             patch: patch.map(str::to_owned),
-            held_back: false,
+            held_back: None,
         }
     }
 
