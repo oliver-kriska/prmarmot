@@ -286,6 +286,8 @@ pub struct Overrides {
 pub struct UserScheme {
     /// The file name without `.json`: what `reader_colors = "user:…"` names.
     pub stem: String,
+    /// The file name, for problem lines.
+    pub file: String,
     pub name: String,
     pub parent: &'static BuiltIn,
     pub light: Option<Overrides>,
@@ -369,6 +371,27 @@ impl SchemeListing {
     pub fn find(&self, stem: &str) -> Option<&UserScheme> {
         self.schemes.iter().find(|scheme| scheme.stem == stem)
     }
+
+    /// Drop the schemes whose name is one the caller already shows (a
+    /// front end's own choice, "Use app colours" say), each with a problem
+    /// line naming its file: two choices must never read the same.
+    pub fn reserve(&mut self, names: &[&str]) {
+        let problems = &mut self.problems;
+        self.schemes.retain(|scheme| {
+            let taken = names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&scheme.name));
+            if taken {
+                problems.push(name_taken(&scheme.file, &scheme.name));
+            }
+            !taken
+        });
+    }
+}
+
+/// A scheme named like a choice Settings already lists.
+fn name_taken(file: &str, name: &str) -> String {
+    format!("ignoring diff colours {file}: {name:?} is the name of a built-in choice")
 }
 
 /// The schemes in [`schemes_dir`]; a missing folder is an empty listing.
@@ -424,7 +447,12 @@ pub fn list_schemes_in(dir: &Path) -> SchemeListing {
         match read_scheme(&path).and_then(|text| parse_scheme(&stem, &file, &text)) {
             Ok((scheme, problems)) => {
                 listing.problems.extend(problems);
-                if listing
+                if BUILT_INS
+                    .iter()
+                    .any(|built_in| built_in.name.eq_ignore_ascii_case(&scheme.name))
+                {
+                    listing.problems.push(name_taken(&file, &scheme.name));
+                } else if listing
                     .schemes
                     .iter()
                     .any(|known| known.name.eq_ignore_ascii_case(&scheme.name))
@@ -502,6 +530,7 @@ pub fn parse_scheme(
     }
     let scheme = UserScheme {
         stem: stem.to_owned(),
+        file: file.to_owned(),
         name: name.to_owned(),
         parent,
         light,
@@ -893,6 +922,46 @@ mod tests {
                 .any(|p| p.contains(&format!("past the first {MAX_PALETTE_ENTRIES}"))),
             "{problems:?}"
         );
+    }
+
+    /// Hub 1260 (review 0c5ed7a nit): a scheme named like a built-in, or
+    /// like a choice the front end shows itself, is named and left out,
+    /// rather than silently missing from the picker.
+    #[test]
+    fn a_scheme_named_like_a_built_in_choice_is_named() {
+        let dir =
+            std::env::temp_dir().join(format!("prmarmot-schemes-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a-review.json"),
+            SEA.replace("Sea glass", "review"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b-app.json"),
+            SEA.replace("Sea glass", "Use App Colours"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("c-sea.json"), SEA).unwrap();
+        let mut listing = list_schemes_in(&dir);
+        assert!(listing.find("a-review").is_none());
+        assert!(listing.problems.contains(
+            &"ignoring diff colours a-review.json: \"review\" is the name of a built-in choice"
+                .to_owned()
+        ));
+        assert!(
+            listing.find("b-app").is_some(),
+            "local does not know the app's own label"
+        );
+        listing.reserve(&["Use app colours"]);
+        assert!(listing.find("b-app").is_none());
+        assert!(listing.problems.contains(
+            &"ignoring diff colours b-app.json: \"Use App Colours\" is the name of a built-in choice"
+                .to_owned()
+        ));
+        assert!(listing.find("c-sea").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Hub 1223 #9: user data never panics the app. Non-UTF-8, a huge

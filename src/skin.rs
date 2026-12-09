@@ -53,7 +53,10 @@ impl Look {
     /// folder read again. A user scheme that is not there is app colours
     /// (the config warning says so).
     pub fn with_code(mut self, code: prmarmot_local::config::ReaderColors) -> Self {
-        let schemes = prmarmot_local::diff_schemes::list_schemes();
+        let mut schemes = prmarmot_local::diff_schemes::list_schemes();
+        // Local refuses the built-in schemes' names; the app's own choice
+        // is passed down (review 0c5ed7a nit).
+        schemes.reserve(&[crate::settings::APP_COLOURS]);
         self.code = match code {
             ReaderColors::User(stem) if schemes.find(&stem).is_none() => ReaderColors::App,
             code => code,

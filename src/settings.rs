@@ -1750,12 +1750,14 @@ impl SettingsView {
 }
 
 /// A built-in diff colours choice as Settings names it.
+/// The Diff colours choice that draws in the colour set's own inks; no
+/// user scheme may take its name (`SchemeListing::reserve`).
+pub(crate) const APP_COLOURS: &str = "Use app colours";
+
 fn code_colors_label(colors: &ReaderColors) -> &'static str {
     match colors {
-        ReaderColors::App => "Use app colours",
-        scheme => scheme
-            .built_in()
-            .map_or("Use app colours", |scheme| scheme.name),
+        ReaderColors::App => APP_COLOURS,
+        scheme => scheme.built_in().map_or(APP_COLOURS, |scheme| scheme.name),
     }
 }
 
@@ -1769,6 +1771,8 @@ fn diff_choices(look: &crate::skin::Look) -> Vec<(String, ReaderColors)> {
     for scheme in &look.diff_schemes.schemes {
         let label = scheme.label();
         // One choice per label: the picker's Confirm finds a label's first.
+        // The listing already left out names taken by a built-in choice
+        // (with a line saying so); a one-sided label can still match.
         if choices
             .iter()
             .any(|(each, _)| each.eq_ignore_ascii_case(&label))
