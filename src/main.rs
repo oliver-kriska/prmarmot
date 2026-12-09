@@ -80,12 +80,12 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
             app::RefreshBoard,
             None,
         ),
-        // The board's second key for Read changes (`d` stays); plain Enter
-        // still opens the row in the browser.
+        // The board's second key for Read changes (`d` stays), only with a
+        // row focused; plain Enter still opens the row in the browser.
         KeyBinding::new(
             if macos { "cmd-enter" } else { "ctrl-enter" },
             app::ReadChanges,
-            None,
+            Some(app::READ_CHANGES_KEY_CONTEXT),
         ),
     ]);
     if macos {

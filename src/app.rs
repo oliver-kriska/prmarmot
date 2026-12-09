@@ -3530,6 +3530,11 @@ type MenuKey = (
 /// changes: the board's second key for `d` (Oliver, 2026-12-09). Only on
 /// the board, not while typing; several selected rows keep Enter's open-all
 /// and this does nothing. Plain Enter still opens the row in the browser.
+/// The key context Mod-Enter is bound in: the board's table, so the key
+/// reads changes only with a row focused, while View → Read Changes works
+/// from anywhere on the board (Q12).
+pub(crate) const READ_CHANGES_KEY_CONTEXT: &str = "DataTable";
+
 pub(crate) fn mod_enter_reads_changes(on_board: bool, typing: bool, multi: bool) -> bool {
     on_board && !typing && !multi
 }
@@ -3639,8 +3644,24 @@ mod tests {
         assert!(!reader_target(Some(&evidence), true, None).unwrap().threads);
     }
 
+    /// Q12: the key is bound in the table's own context, so focus in
+    /// Details or on a toolbar control never reaches it.
     #[test]
-    fn mod_enter_reads_one_row_on_the_board_and_nothing_else() {
+    fn mod_enter_is_bound_only_in_the_boards_table() {
+        let source = include_str!("main.rs");
+        let binding = source
+            .split("app::ReadChanges,")
+            .nth(1)
+            .and_then(|rest| rest.lines().nth(1))
+            .unwrap_or_default();
+        assert!(
+            binding.contains("READ_CHANGES_KEY_CONTEXT"),
+            "the cmd-enter binding names the table context: {binding:?}"
+        );
+    }
+
+    #[test]
+    fn read_changes_needs_the_board_untyped_and_one_row() {
         assert!(mod_enter_reads_changes(true, false, false));
         assert!(!mod_enter_reads_changes(true, false, true), "several rows");
         assert!(!mod_enter_reads_changes(true, true, false), "typing");
