@@ -101,6 +101,9 @@ pub enum ReaderEvent {
     /// Check sign-in after a denial: the window opens Settings, which shows
     /// the account this sign-in reads with.
     CheckSignIn,
+    /// GitHub said this pull request (its node ID) is closed or merged:
+    /// the window forgets its place (R44).
+    Closed(String),
     /// Deliberate navigation settled: the window saves [`ReaderView::place`]
     /// (R38).
     Checkpoint,
@@ -204,6 +207,9 @@ pub struct ReaderView {
     /// The load in `_load` is a reload from a failed or empty page, so the
     /// threads it finds stale are asked for again (N14); never on first open.
     reloading: bool,
+    /// GitHub said this pull request is closed or merged: its place is
+    /// forgotten and none is saved on exit; the code stays (R44).
+    closed: bool,
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
@@ -291,6 +297,7 @@ impl ReaderView {
             loads: load::Generations::default(),
             _load: None,
             reloading: false,
+            closed: false,
             _refresh: None,
             _filter_events: filter_events,
             _keys: keys,
@@ -370,10 +377,14 @@ impl ReaderView {
                 copy::about_sign_in(&error),
             ),
             Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
-                Outcome::Empty => Body::Empty(opened.pull),
+                Outcome::Empty => {
+                    self.note_state(&opened.pull, cx);
+                    Body::Empty(opened.pull)
+                }
                 Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
                 Outcome::Ready => {
                     head = Some(opened.pull.head_oid.clone());
+                    self.note_state(&opened.pull, cx);
                     // The saved place's route now names another pull
                     // request: open without it, and leave its record alone.
                     if self
@@ -568,6 +579,15 @@ impl ReaderView {
         }));
     }
 
+    /// GitHub's own answer about this pull request: closed or merged
+    /// removes its place, once, with no request of its own (R44).
+    fn note_state(&mut self, pull: &PullIdentity, cx: &mut Context<Self>) {
+        if !self.closed && places::confirmed_closed(pull) {
+            self.closed = true;
+            cx.emit(ReaderEvent::Closed(pull.node_id.clone()));
+        }
+    }
+
     /// Recent reads in the toolbar (wide) or More (narrow).
     pub fn set_recent(&mut self, recent: RecentReads) {
         self.recent = Some(recent);
@@ -595,6 +615,9 @@ impl ReaderView {
     /// changes) and a fresh open saves the first file; moved, the line at
     /// the top, or the thread opened last with that line as its fallback.
     pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
+        if self.closed {
+            return None;
+        }
         let Body::Ready(ready) = &self.body else {
             return None;
         };
@@ -1089,6 +1112,7 @@ impl ReaderView {
                     Ok(opened) => {
                         match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
                             Outcome::Ready => {
+                                this.note_state(&opened.pull, cx);
                                 let moved = this.review.answered_head.as_deref()
                                     != Some(opened.pull.head_oid.as_str());
                                 // The rebuilt code lands at its top: keep
@@ -1114,6 +1138,7 @@ impl ReaderView {
                             }
                             // GitHub now counts no files: say so, as an open would.
                             Outcome::Empty => {
+                                this.note_state(&opened.pull, cx);
                                 this.body = Body::Empty(opened.pull);
                                 this.notice = None;
                             }

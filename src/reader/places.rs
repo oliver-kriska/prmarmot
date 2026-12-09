@@ -235,6 +235,17 @@ impl Visit {
     }
 }
 
+/// GitHub says the pull request is closed or merged: its place goes, and
+/// this visit saves none (R44). Missing, inaccessible or unknown is not
+/// closed.
+pub fn confirmed_closed(pull: &PullIdentity) -> bool {
+    matches!(
+        pull.state,
+        prmarmot_core::reader::comparison::PullState::Closed
+            | prmarmot_core::reader::comparison::PullState::Merged
+    )
+}
+
 /// Whether `place` was saved for this pull request (§6: verify identity
 /// after the route lookup, P13). A provider without stable IDs is taken at
 /// its route.
@@ -377,6 +388,21 @@ mod tests {
             visit_place(Some(&saved), entry.replaces_saved(), Some(cutoff), || None).unwrap();
         assert_eq!(kept.anchor, saved.anchor);
         assert_eq!(kept.threads_visit_cutoff, Some(cutoff));
+    }
+
+    /// R44 (P12): only GitHub's own word that the pull request is closed
+    /// or merged removes its place.
+    #[test]
+    fn only_a_confirmed_close_or_merge_removes_a_place() {
+        use prmarmot_core::reader::comparison::PullState;
+        for (state, removes) in [
+            (PullState::Open, false),
+            (PullState::Closed, true),
+            (PullState::Merged, true),
+        ] {
+            let pull = PullIdentity { state, ..pull() };
+            assert_eq!(confirmed_closed(&pull), removes, "{state:?}");
+        }
     }
 
     /// P13: a place resumes only the pull request it was saved for; the

@@ -2358,6 +2358,11 @@ impl RootView {
                 }
                 crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
                 crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
+                crate::reader::ReaderEvent::Closed(pr_id) => {
+                    let pr_id = pr_id.clone();
+                    this.state
+                        .update(cx, |state, cx| state.forget_place(&pr_id, cx));
+                }
                 crate::reader::ReaderEvent::OpenLayer(number) => {
                     this.open_layer(*number, window, cx)
                 }
