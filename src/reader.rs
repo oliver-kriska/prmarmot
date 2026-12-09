@@ -17,6 +17,7 @@ mod markdown;
 pub mod more;
 pub mod places;
 mod threads;
+mod word_marks;
 
 pub use threads::Comments;
 
@@ -49,9 +50,8 @@ use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
-use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy, words};
+use prmarmot_core::reader::{anchor, copy};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -148,7 +148,7 @@ struct Ready {
     deferred: HashMap<String, String>,
     /// Changed words by path (hub 1203 A), from the batch that admitted
     /// the file or the background task after Load file.
-    words: HashMap<String, Vec<words::Span>>,
+    words: word_marks::WordMarks,
     used: Used,
     stopped: Option<Stopped>,
     /// How the loaded files are known to be one revision (manifest only).
@@ -742,7 +742,7 @@ impl ReaderView {
             state,
             files,
             deferred: batch.deferred,
-            words: batch.words,
+            words: word_marks::WordMarks::of(batch.words),
             used,
             stopped: batch.stopped,
             evidence: batch.evidence,
@@ -2479,7 +2479,9 @@ impl ReaderView {
         let card_view = view.clone();
         Diff::new(&ready.state)
             .span_highlights(layered(
-                word_highlights(&ready.words, cx.theme()),
+                ready
+                    .words
+                    .highlights(&ready.entries, ready.current, cx.theme()),
                 highlights.unwrap_or_default(),
             ))
             .syntax_highlight(self.syntax)
@@ -3085,32 +3087,6 @@ fn fold_fingerprint(files: &[DiffFile], state: &DiffState) -> u64 {
 /// Changed words come from `prmarmot_core::reader::words` instead, drawn
 /// as span highlights (`word_highlights`).
 pub(crate) const KIT_INLINE_UNIT: Option<DiffInlineUnit> = None;
-
-/// Changed words as span highlights: a fill behind the word on both sides
-/// and one readable ink on it (design::word_ink); syntax colour elsewhere.
-fn word_highlights(
-    words: &HashMap<String, Vec<words::Span>>,
-    theme: &gpui_component::Theme,
-) -> Vec<DiffSpanHighlight> {
-    let added = crate::design::word_fill(theme.background, theme.foreground, theme.success);
-    let removed = crate::design::word_fill(theme.background, theme.foreground, theme.danger);
-    words
-        .iter()
-        .flat_map(|(path, spans)| {
-            let path = SharedString::from(path.clone());
-            spans.iter().map(move |span| {
-                let (side, (fill, ink)) = match span.side {
-                    Side::Old => (DiffSide::Original, removed),
-                    Side::New => (DiffSide::Modified, added),
-                };
-                let position = DiffLinePosition::new(path.clone(), side, span.line as usize);
-                DiffSpanHighlight::new(position, span.range.clone())
-                    .with_background(fill)
-                    .with_foreground(ink)
-            })
-        })
-        .collect()
-}
 
 /// The order spans reach the kit, which lets a later span win on the
 /// characters two share (row < word < Find < current Find; a live

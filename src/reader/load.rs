@@ -231,7 +231,7 @@ fn admit<S: AsRef<str>>(
         match decision {
             Admission::Admit => match DiffFile::parse_with(text, options()) {
                 Ok(mut parsed) if parsed.len() == 1 => {
-                    let marked = words_within_bound(text, &Measure::of(&file));
+                    let marked = words_within_bound(text, &Measure::of(&file), cancelled);
                     if !marked.is_empty() {
                         batch.words.insert(entry.path.clone(), marked);
                     }
@@ -289,9 +289,9 @@ fn plain_if_large(file: DiffFile, measure: &Measure) -> DiffFile {
 
 /// Changed words of one file's patch, or none past the colouring bound:
 /// there the file stays row-only, the same bound that keeps it plain.
-fn words_within_bound(text: &str, measure: &Measure) -> Vec<Span> {
+fn words_within_bound(text: &str, measure: &Measure, cancelled: &dyn Fn() -> bool) -> Vec<Span> {
     if admission::coloured(measure) {
-        words::changed_words(text)
+        words::changed_words_within(text, words::MAX_WORD_CELLS, cancelled)
     } else {
         Vec::new()
     }
@@ -302,7 +302,7 @@ fn words_within_bound(text: &str, measure: &Measure) -> Vec<Span> {
 pub fn words_of_loaded(text: &str) -> Vec<Span> {
     patch::scan(text)
         .first()
-        .map(|file| words_within_bound(text, &Measure::of(file)))
+        .map(|file| words_within_bound(text, &Measure::of(file), &|| false))
         .unwrap_or_default()
 }
 
@@ -405,10 +405,13 @@ mod tests {
             binary: false,
             patch_present: true,
         };
-        assert_eq!(words_within_bound(text, &measure(2)).len(), 2);
-        assert!(
-            words_within_bound(text, &measure(admission::MAX_SYNTAX_FILE_LINES + 1)).is_empty()
-        );
+        assert_eq!(words_within_bound(text, &measure(2), &|| false).len(), 2);
+        assert!(words_within_bound(
+            text,
+            &measure(admission::MAX_SYNTAX_FILE_LINES + 1),
+            &|| false
+        )
+        .is_empty());
         assert_eq!(words_of_loaded(text).len(), 2);
     }
 
