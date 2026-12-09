@@ -21,7 +21,7 @@ mod word_marks;
 
 pub use threads::Comments;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -145,6 +145,9 @@ struct Ready {
     files: Vec<DiffFile>,
     /// Widget path → entry index, for headers and the rail.
     index: Rc<HashMap<SharedString, usize>>,
+    /// Each listed file's distinguishing parent, in list order: built when
+    /// the listing changes, never per header.
+    parents: Rc<Vec<String>>,
     deferred: HashMap<String, String>,
     /// Changed words by path (hub 1203 A), from the batch that admitted
     /// the file or the background task after Load file.
@@ -277,6 +280,9 @@ pub struct ReaderView {
     thread_resumed: bool,
     /// The debounced checkpoint after deliberate navigation.
     _checkpoint: Option<Task<()>>,
+    /// The word passes over files loaded one by one: dropped with the
+    /// reader, and a file's newer load replaces its older pass (nit).
+    _word_tasks: VecDeque<(String, Task<()>)>,
     /// Recent reads, drawn by the window that owns the places (R36).
     recent: Option<RecentReads>,
     #[cfg_attr(not(feature = "perf"), allow(dead_code))]
@@ -346,6 +352,7 @@ impl ReaderView {
             resumed: false,
             thread_resumed: false,
             _checkpoint: None,
+            _word_tasks: VecDeque::new(),
             recent: None,
             _review: None,
             _replies: None,
@@ -746,6 +753,7 @@ impl ReaderView {
         let entries = batch.entries;
         Ready {
             index: Rc::new(index_of(&entries)),
+            parents: Rc::new(parents_of(&entries)),
             entries: Rc::new(entries),
             pull,
             state,
@@ -1600,6 +1608,7 @@ impl ReaderView {
                 ready.stopped = batch.stopped;
                 ready.evidence = batch.evidence;
                 ready.index = Rc::new(index_of(&entries));
+                ready.parents = Rc::new(parents_of(&entries));
                 ready.entries = Rc::new(entries);
                 let files = ready.files.clone();
                 let moved = self.visit.moved;
@@ -1686,7 +1695,8 @@ impl ReaderView {
             return;
         };
         let state = ready.state.downgrade();
-        cx.spawn(async move |this, cx| {
+        let key = path.clone();
+        let task = cx.spawn(async move |this, cx| {
             let marked = cx
                 .background_spawn(async move { load::words_of_loaded(&text) })
                 .await;
@@ -1703,8 +1713,8 @@ impl ReaderView {
                 ready.words.insert(path, marked);
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        keep_task(&mut self._word_tasks, key, task);
     }
 
     /// Searches the code the widget holds for the bar's query. Synchronous
@@ -2441,6 +2451,7 @@ impl ReaderView {
         let split = self.mode == DiffMode::Split;
         let entries = ready.entries.clone();
         let index = ready.index.clone();
+        let parents = ready.parents.clone();
         let view = cx.entity().downgrade();
         let url: SharedString = self.target.url.clone().into();
         // While a reload or a later page is on its way, Load file waits: that
@@ -2500,8 +2511,8 @@ impl ReaderView {
             .render_header(move |file, window, cx| {
                 let narrow = is_narrow(f32::from(window.viewport_size().width));
                 header(
-                    file, &entries, &index, &kept, paging, narrow, &counts, &viewed, &view, &url,
-                    cx,
+                    file, &entries, &index, &parents, &kept, paging, narrow, &counts, &viewed,
+                    &view, &url, cx,
                 )
             })
             .annotations(annotations)
@@ -2549,6 +2560,26 @@ fn header_only_paths(entries: &[FileEntry]) -> Vec<SharedString> {
         .iter()
         .filter(|entry| entry.note().is_some())
         .map(|entry| SharedString::from(entry.path.clone()))
+        .collect()
+}
+
+/// Word passes kept at once; the oldest is dropped (and so stopped) past it.
+const MAX_WORD_TASKS: usize = 4;
+
+/// Keep `task` for `path`: one per path, at most [`MAX_WORD_TASKS`], FIFO.
+fn keep_task<T>(tasks: &mut VecDeque<(String, T)>, path: String, task: T) {
+    tasks.retain(|(kept, _)| *kept != path);
+    while tasks.len() >= MAX_WORD_TASKS {
+        tasks.pop_front();
+    }
+    tasks.push_back((path, task));
+}
+
+fn parents_of(entries: &[FileEntry]) -> Vec<String> {
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    files::distinguishing_parents(&paths)
+        .into_iter()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -2646,6 +2677,7 @@ fn header(
     file: &DiffFile,
     entries: &[FileEntry],
     index: &HashMap<SharedString, usize>,
+    parents: &[String],
     kept: &[bool],
     paging: bool,
     narrow: bool,
@@ -2714,8 +2746,7 @@ fn header(
                 // sets the status apart, and narrow drops the kind, which the
                 // counts already say.
                 .child({
-                    let listed: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-                    let parent = files::distinguishing_parent(&entry.path, &listed).to_owned();
+                    let parent = parents.get(at).cloned().unwrap_or_default();
                     let full: SharedString = entry.path.clone().into();
                     h_flex()
                         .id(("reader-header-path", at))
@@ -2725,9 +2756,12 @@ fn header(
                         .tooltip(move |window, cx| {
                             gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
                         })
+                        // The parent gives way first: the name keeps its
+                        // width and truncates only at the row's (nit).
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .max_w_full()
                                 .truncate()
                                 .font_family(theme.mono_font_family.clone())
                                 .child(files::short_name(&entry.path).to_owned()),
@@ -3245,6 +3279,25 @@ mod reload_tests {
         assert!(listing_complete(None, 3, 3));
         assert!(!listing_complete(None, 2, 3));
         assert!(!listing_complete(Some(&Stopped::SourceCap), 3, 3));
+    }
+
+    /// Review nit (11fc2f9): word passes over loaded files are kept, one
+    /// per file and a handful at most, oldest out first, instead of
+    /// detached; dropping one stops it.
+    #[test]
+    fn word_passes_are_kept_one_per_file_and_bounded() {
+        let mut tasks = VecDeque::new();
+        keep_task(&mut tasks, "a".into(), 1);
+        keep_task(&mut tasks, "a".into(), 2);
+        assert_eq!(tasks, [("a".to_string(), 2)]);
+        for n in 0..MAX_WORD_TASKS + 2 {
+            keep_task(&mut tasks, format!("f{n}"), n + 10);
+        }
+        assert_eq!(tasks.len(), MAX_WORD_TASKS);
+        assert_eq!(
+            tasks.back(),
+            Some(&(format!("f{}", MAX_WORD_TASKS + 1), MAX_WORD_TASKS + 11))
+        );
     }
 
     /// Q1 (review 11fc2f9): a Reload the reader asks for reads the forge's

@@ -193,9 +193,10 @@ pub fn short_name(path: &str) -> &str {
 }
 
 /// The parent folders a header shows beside a file's name (hub 1165 B4,
-/// a trial): the fewest trailing folders that tell this path apart from
-/// every other listed path with the same name, and at least its own folder.
-/// Empty at the root. The full path stays reachable from the header.
+/// adopted in hub 1198 #4): the fewest trailing folders that tell this path
+/// apart from every other listed path with the same name, and at least its
+/// own folder. Empty at the root. The full path stays reachable from the
+/// header.
 pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&str]) -> &'a str {
     let Some((parent, name)) = path.rsplit_once('/') else {
         return "";
@@ -231,9 +232,42 @@ pub fn distinguishing_parent<'a>(path: &'a str, listed: &[&str]) -> &'a str {
     parent
 }
 
+/// [`distinguishing_parent`] for every listed path at once, in order:
+/// each path is compared only with the paths sharing its name, so a
+/// listing costs one pass, not one pass per header.
+pub fn distinguishing_parents<'a>(paths: &[&'a str]) -> Vec<&'a str> {
+    let mut by_name: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for path in paths {
+        by_name.entry(short_name(path)).or_default().push(path);
+    }
+    paths
+        .iter()
+        .map(|path| distinguishing_parent(path, &by_name[short_name(path)]))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review nit (11fc2f9): the headers' parents come from one pass over
+    /// the listing, and say what the per-path rule says.
+    #[test]
+    fn every_parent_at_once_matches_each_alone() {
+        let listed = [
+            "src/a/mod.rs",
+            "src/b/mod.rs",
+            "lib/x/b/mod.rs",
+            "README.md",
+            "docs/README.md",
+            "src/one.rs",
+        ];
+        let each: Vec<&str> = listed
+            .iter()
+            .map(|p| distinguishing_parent(p, &listed))
+            .collect();
+        assert_eq!(distinguishing_parents(&listed), each);
+    }
 
     #[test]
     fn a_header_shows_the_fewest_parents_that_tell_a_file_apart() {
