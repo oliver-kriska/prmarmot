@@ -49,8 +49,9 @@ use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
+use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy};
+use prmarmot_core::reader::{anchor, copy, words};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -144,6 +145,9 @@ struct Ready {
     /// Widget path → entry index, for headers and the rail.
     index: Rc<HashMap<SharedString, usize>>,
     deferred: HashMap<String, String>,
+    /// Changed words by path (hub 1203 A), from the batch that admitted
+    /// the file or the background task after Load file.
+    words: HashMap<String, Vec<words::Span>>,
     used: Used,
     stopped: Option<Stopped>,
     /// How the loaded files are known to be one revision (manifest only).
@@ -667,7 +671,7 @@ impl ReaderView {
         let state = cx.new(|cx| {
             let mut state = DiffState::new(files.clone(), cx)
                 .with_mode(mode)
-                .with_inline_unit(inline_unit(syntax));
+                .with_inline_unit(KIT_INLINE_UNIT);
             if !syntax {
                 state = state.with_syntax_highlighter(no_syntax);
             }
@@ -729,6 +733,7 @@ impl ReaderView {
             state,
             files,
             deferred: batch.deferred,
+            words: batch.words,
             used,
             stopped: batch.stopped,
             evidence: batch.evidence,
@@ -853,7 +858,6 @@ impl ReaderView {
                 } else {
                     state.set_syntax_highlighter(no_syntax, cx);
                 }
-                state.set_inline_unit(inline_unit(on), cx);
             });
         }
         cx.notify();
@@ -1413,6 +1417,9 @@ impl ReaderView {
             self.visit.moved_in_code();
             self.schedule_checkpoint(cx);
         }
+        if shown {
+            self.mark_loaded_words(entry.path.clone(), text, cx);
+        }
         // The file's lines are searchable now.
         self.run_find(false, cx);
         cx.notify();
@@ -1567,6 +1574,7 @@ impl ReaderView {
                 entries.extend(batch.entries);
                 ready.files.extend(batch.files);
                 ready.deferred.extend(batch.deferred);
+                ready.words.extend(batch.words);
                 ready.used.bytes += charged.bytes;
                 ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
@@ -1648,6 +1656,35 @@ impl ReaderView {
             InputEvent::PressEnter { shift, .. } => self.step_match(!shift, cx),
             _ => {}
         }
+    }
+
+    /// A file loaded on request gets its changed words from a background
+    /// task (hub 1203 A); they apply only if the same comparison and file
+    /// are still shown.
+    fn mark_loaded_words(&mut self, path: String, text: String, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let state = ready.state.downgrade();
+        cx.spawn(async move |this, cx| {
+            let marked = cx
+                .background_spawn(async move { load::words_of_loaded(&text) })
+                .await;
+            if marked.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let Body::Ready(ready) = &mut this.body else {
+                    return;
+                };
+                if ready.state.downgrade() != state {
+                    return;
+                }
+                ready.words.insert(path, marked);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Searches the code the widget holds for the bar's query. Synchronous
@@ -2430,7 +2467,10 @@ impl ReaderView {
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
         Diff::new(&ready.state)
-            .span_highlights(highlights.unwrap_or_default())
+            .span_highlights(layered(
+                word_highlights(&ready.words, cx.theme()),
+                highlights.unwrap_or_default(),
+            ))
             .syntax_highlight(self.syntax)
             .soft_wrap(split)
             .sticky_header(true)
@@ -3015,14 +3055,46 @@ fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl In
         .child(text)
 }
 
-/// Changed-word emphasis, by colouring (hub 1165 B1/B3). The kit draws a
-/// changed word at its status colour at 0.3 over the row's wash, a fixed
-/// alpha: with colouring on, 7 to 14 of the 15 syntax inks fall below
-/// 4.5:1 on it in every built-in look (dropping the row wash still leaves
-/// 3 to 10), while the plain text colour keeps 4.47:1 or more. So the word
-/// cue is dropped while colouring is on and kept, by word, when it is off.
-pub(crate) fn inline_unit(syntax: bool) -> Option<DiffInlineUnit> {
-    (!syntax).then_some(DiffInlineUnit::Word)
+/// The kit's own changed-word emphasis stays off, colouring on or off (hub
+/// 1203 A): it paints its status colour at a fixed 0.3 under syntax inks
+/// that fall below 4.5:1 there, and the application cannot set its ink.
+/// Changed words come from `prmarmot_core::reader::words` instead, drawn
+/// as span highlights (`word_highlights`).
+pub(crate) const KIT_INLINE_UNIT: Option<DiffInlineUnit> = None;
+
+/// Changed words as span highlights: a fill behind the word on both sides
+/// and one readable ink on it (design::word_ink); syntax colour elsewhere.
+fn word_highlights(
+    words: &HashMap<String, Vec<words::Span>>,
+    theme: &gpui_component::Theme,
+) -> Vec<DiffSpanHighlight> {
+    let added = crate::design::word_fill(theme.background, theme.foreground, theme.success);
+    let removed = crate::design::word_fill(theme.background, theme.foreground, theme.danger);
+    words
+        .iter()
+        .flat_map(|(path, spans)| {
+            let path = SharedString::from(path.clone());
+            spans.iter().map(move |span| {
+                let (side, (fill, ink)) = match span.side {
+                    Side::Old => (DiffSide::Original, removed),
+                    Side::New => (DiffSide::Modified, added),
+                };
+                let position = DiffLinePosition::new(path.clone(), side, span.line as usize);
+                DiffSpanHighlight::new(position, span.range.clone())
+                    .with_background(fill)
+                    .with_foreground(ink)
+            })
+        })
+        .collect()
+}
+
+/// The order spans reach the kit, which lets a later span win on the
+/// characters two share (row < word < Find < current Find; a live
+/// selection is drawn over all of them by the kit).
+fn layered<T>(words: Vec<T>, find: Vec<T>) -> Vec<T> {
+    let mut all = words;
+    all.extend(find);
+    all
 }
 
 /// Colouring off: a highlighter that finds nothing, so the kit prepares
@@ -3344,8 +3416,45 @@ mod emphasis_tests {
     }
 
     #[test]
-    fn changed_words_are_emphasised_only_without_colouring() {
-        assert_eq!(inline_unit(true), None);
-        assert_eq!(inline_unit(false), Some(DiffInlineUnit::Word));
+    fn the_kits_own_word_emphasis_is_off_with_colouring_on_or_off() {
+        assert_eq!(KIT_INLINE_UNIT, None);
+        let source = include_str!("reader.rs");
+        assert!(!source.contains(concat!("set_inline_unit", "(")));
+    }
+
+    /// Hub 1203 A: a Find match inside a changed word takes only the
+    /// characters it covers; the rest of the word keeps the word's fill.
+    #[test]
+    fn a_find_match_inside_a_changed_word_wins_only_its_own_characters() {
+        let order = layered(
+            vec![("word", 2..8)],
+            vec![("find", 4..6), ("current", 9..11)],
+        );
+        // The kit lets the later span win where two overlap.
+        let at = |ch: usize| {
+            order
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains(&ch))
+                .map(|(n, _)| *n)
+        };
+        let drawn: Vec<_> = (0..12).map(at).collect();
+        assert_eq!(
+            drawn,
+            [
+                None,
+                None,
+                Some("word"),
+                Some("word"),
+                Some("find"),
+                Some("find"),
+                Some("word"),
+                Some("word"),
+                None,
+                Some("current"),
+                Some("current"),
+                None
+            ]
+        );
     }
 }

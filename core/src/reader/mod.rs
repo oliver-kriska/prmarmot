@@ -16,3 +16,4 @@ pub mod place;
 pub mod resume;
 pub mod review;
 pub mod viewed;
+pub mod words;

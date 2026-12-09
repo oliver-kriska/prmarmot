@@ -890,6 +890,50 @@ pub(crate) fn apply_syntax_inks(cx: &mut App) {
     theme.highlight_theme = std::sync::Arc::new(highlight);
 }
 
+/// Fills a changed word may take over its row, strongest first (hub 1203
+/// A): the familiar 0.30, backing off no further than 0.18 so the cue
+/// never fades away.
+pub(crate) const WORD_ALPHAS: [f32; 5] = [0.30, 0.27, 0.24, 0.21, 0.18];
+
+/// A changed word's fill strength and its one text ink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WordInk {
+    pub alpha: f32,
+    pub ink: u32,
+}
+
+/// The strongest fill whose surface keeps the text ink at 4.5:1; failing
+/// all, black or white (whichever reads better) on the full 0.30 fill.
+pub(crate) fn word_ink(background: u32, foreground: u32, status: u32) -> WordInk {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    let row = blend(status, background, DIFF_ROW_WASH);
+    let surface = |alpha: f32| blend(status, row, f64::from(alpha));
+    if let Some(&alpha) = WORD_ALPHAS
+        .iter()
+        .find(|&&alpha| contrast_ratio(foreground, surface(alpha)) >= 4.5)
+    {
+        return WordInk {
+            alpha,
+            ink: foreground,
+        };
+    }
+    let alpha = WORD_ALPHAS[0];
+    let ink = [0x000000, 0xFFFFFF]
+        .into_iter()
+        .max_by(|a, b| {
+            contrast_ratio(*a, surface(alpha)).total_cmp(&contrast_ratio(*b, surface(alpha)))
+        })
+        .unwrap_or(foreground);
+    WordInk { alpha, ink }
+}
+
+/// A changed word's fill (status colour at `word_ink`'s strength, laid over
+/// the row) and its ink, as the reader draws them.
+pub(crate) fn word_fill(background: Hsla, foreground: Hsla, status: Hsla) -> (Hsla, Hsla) {
+    let word = word_ink(hex(background), hex(foreground), hex(status));
+    (status.opacity(word.alpha), c(word.ink))
+}
+
 /// Find's fills with an ink that keeps 4.5:1 on a plain, added or removed
 /// row. Any fill strong enough to see takes some syntax colour below AA, so
 /// a match is drawn in the text or page colour, whichever reads better; the
@@ -1269,6 +1313,30 @@ mod contrast {
         }
         failures.extend(gaps);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Hub 1203 A: a changed word's fill starts at the familiar 0.30 over
+    /// the 0.12 row and backs off no further than 0.18 while the text ink
+    /// keeps 4.5:1; else black or white at full strength. Every look, both
+    /// modes, added and removed, colouring on or off (one ink either way).
+    #[test]
+    fn a_changed_word_reads_at_four_and_a_half_to_one_in_every_look() {
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                for (side, status) in [("added", p.success), ("removed", p.danger)] {
+                    let word = word_ink(p.background, p.foreground, status);
+                    let row = blend(status, p.background, DIFF_ROW_WASH);
+                    let surface = blend(status, row, f64::from(word.alpha));
+                    let r = ratio(word.ink, surface);
+                    assert!(r >= 4.5, "{name} {mode} {side}: {r:.2}:1 at {}", word.alpha);
+                    assert!(word.alpha >= WORD_ALPHAS[WORD_ALPHAS.len() - 1]);
+                }
+            }
+        }
+        // Where the text ink passes at 0.30, that is the fill.
+        let classic = BUILT_IN[0].1.light;
+        let w = word_ink(classic.background, classic.foreground, classic.success);
+        assert_eq!((w.alpha, w.ink), (0.30, classic.foreground));
     }
 
     /// Hub 1198 #2: in every light look comments take the look's muted ink

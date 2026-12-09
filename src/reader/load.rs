@@ -18,6 +18,7 @@ use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
 use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
 use prmarmot_core::reader::files::{placeholder_diff, FileEntry, FileState};
 use prmarmot_core::reader::patch::{self, FilePatch};
+use prmarmot_core::reader::words::{self, Span};
 
 /// Files appended to the reader in one go: the first open, or the pages a
 /// Try again fetched.
@@ -27,6 +28,9 @@ pub struct Batch {
     pub files: Vec<DiffFile>,
     /// Text kept for deferred files, so Load file needs no request.
     pub deferred: HashMap<String, String>,
+    /// Changed words of each admitted file inside the colouring bound
+    /// (hub 1203 A), worked out here, off the main thread, once per batch.
+    pub words: HashMap<String, Vec<Span>>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
 }
@@ -200,6 +204,7 @@ fn admit<S: AsRef<str>>(
         entries: Vec::new(),
         files: Vec::new(),
         deferred: HashMap::new(),
+        words: HashMap::new(),
         stopped,
         evidence,
     };
@@ -226,6 +231,10 @@ fn admit<S: AsRef<str>>(
         match decision {
             Admission::Admit => match DiffFile::parse_with(text, options()) {
                 Ok(mut parsed) if parsed.len() == 1 => {
+                    let marked = words_within_bound(text, &Measure::of(&file));
+                    if !marked.is_empty() {
+                        batch.words.insert(entry.path.clone(), marked);
+                    }
                     batch.entries.push(entry);
                     batch
                         .files
@@ -276,6 +285,25 @@ fn plain_if_large(file: DiffFile, measure: &Measure) -> DiffFile {
     } else {
         file.with_language("text")
     }
+}
+
+/// Changed words of one file's patch, or none past the colouring bound:
+/// there the file stays row-only, the same bound that keeps it plain.
+fn words_within_bound(text: &str, measure: &Measure) -> Vec<Span> {
+    if admission::coloured(measure) {
+        words::changed_words(text)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The changed words of a file loaded on request, for a background task:
+/// Load file parses on the main thread, the words come after.
+pub fn words_of_loaded(text: &str) -> Vec<Span> {
+    patch::scan(text)
+        .first()
+        .map(|file| words_within_bound(text, &Measure::of(file)))
+        .unwrap_or_default()
 }
 
 /// Load file: admit the kept text on request (hard ceilings still apply)
@@ -362,6 +390,26 @@ mod tests {
         assert_ne!(small.language().as_ref(), "text");
         let large = plain_if_large(parse(), &measure(admission::MAX_SYNTAX_FILE_LINES + 1));
         assert_eq!(large.language().as_ref(), "text");
+    }
+
+    /// Hub 1203 A: changed words are worked out inside the colouring bound
+    /// only; past it the file stays row-only.
+    #[test]
+    fn changed_words_stop_at_the_colouring_bound() {
+        let text = "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-version = \"0.28.5\"\n+version = \"0.28.6\"\n";
+        let measure = |lines| Measure {
+            path: "Cargo.lock",
+            bytes: text.len(),
+            lines,
+            longest_line: 20,
+            binary: false,
+            patch_present: true,
+        };
+        assert_eq!(words_within_bound(text, &measure(2)).len(), 2);
+        assert!(
+            words_within_bound(text, &measure(admission::MAX_SYNTAX_FILE_LINES + 1)).is_empty()
+        );
+        assert_eq!(words_of_loaded(text).len(), 2);
     }
 
     fn entry(path: &str, kind: ChangeKind, former: Option<&str>) -> FileEntry {
