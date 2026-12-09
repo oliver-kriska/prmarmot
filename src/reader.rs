@@ -305,6 +305,14 @@ pub struct ReaderView {
 
 impl EventEmitter<ReaderEvent> for ReaderView {}
 
+/// For the windowless screenshots: the changes are on screen.
+#[cfg(all(test, feature = "shots"))]
+impl ReaderView {
+    pub(crate) fn shown(&self) -> bool {
+        matches!(self.body, Body::Ready(_))
+    }
+}
+
 impl Focusable for ReaderView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()

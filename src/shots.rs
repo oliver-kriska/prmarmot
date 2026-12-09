@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{px, size, AnyWindowHandle, HeadlessAppContext};
+use gpui::{px, size, AnyWindowHandle, AppContext as _, HeadlessAppContext};
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
@@ -172,6 +172,119 @@ fn board(theme: &str) -> PathBuf {
     let path = shoot(&mut cx, window.into(), &format!("board-classic-{theme}"));
     let _ = std::fs::remove_dir_all(home);
     path
+}
+
+/// The fixture directory for the reader scenes (`pull.json`,
+/// `compare.diff`, `threads.json`, captured from a real pull request);
+/// `PRMARMOT_SHOTS_READER` names it. Unset, the reader scenes are skipped.
+fn reader_fixture() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("PRMARMOT_SHOTS_READER")?);
+    assert!(
+        dir.join("pull.json").exists(),
+        "no pull.json in {}",
+        dir.display()
+    );
+    Some(dir)
+}
+
+/// One reader scene: the reader alone in a window, loaded from the
+/// fixture through the real provider and the offline demo `gh`.
+struct Reader {
+    theme: &'static str,
+    split: bool,
+    width: f32,
+    height: f32,
+    name: String,
+}
+
+fn reader(scene: Reader, fixture: &Path) -> PathBuf {
+    let home = isolate(&demo_config(scene.theme));
+    std::env::set_var("PRMARMOT_DEMO_READER", fixture);
+    let (file, _) = crate::config::ConfigWarnings::load();
+    let look = crate::skin::Look::from_file(&file);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(look);
+    });
+    let pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    let target = crate::reader::ReaderTarget {
+        repo: pull["base"]["repo"]["full_name"]
+            .as_str()
+            .unwrap_or("demo-labs/atlas")
+            .to_owned(),
+        number: pull["number"].as_u64().unwrap_or(1),
+        title: pull["title"].as_str().unwrap_or("").to_owned(),
+        url: pull["html_url"].as_str().unwrap_or("").to_owned(),
+        me: Some("demo-user".into()),
+        author: pull["user"]["login"].as_str().map(str::to_owned),
+        threads: false,
+        resume: None,
+        layers: None,
+        came_from: None,
+    };
+    let defaults = crate::reader::Defaults {
+        mode: if scene.split {
+            gpui_component::diff::DiffMode::Split
+        } else {
+            gpui_component::diff::DiffMode::Unified
+        },
+        syntax: true,
+        resolved: false,
+        comments: crate::reader::Comments::Expanded,
+    };
+    let theme = crate::theme::ThemePref::resolve(Some(scene.theme));
+    let mut view = None;
+    let window = cx
+        .open_window(size(px(scene.width), px(scene.height)), |window, cx| {
+            theme.apply(window, cx);
+            let provider: Arc<dyn prmarmot_core::provider::Provider> = Arc::new(
+                prmarmot_core::github::provider::GithubProvider::for_cli("github.com"),
+            );
+            let reader =
+                cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
+            view = Some(reader.clone());
+            cx.new(|cx| gpui_component::Root::new(reader, window, cx))
+        })
+        .expect("headless window");
+    let view = view.expect("reader");
+    settle(&mut cx, Duration::from_secs(60), |cx| view.read(cx).shown());
+    assert!(
+        cx.update(|cx| view.read(cx).shown()),
+        "the reader did not load the fixture"
+    );
+    // Debounced follow-ups (word marks, settled places) run on timers.
+    for _ in 0..4 {
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+    let path = shoot(&mut cx, window.into(), &scene.name);
+    std::env::remove_var("PRMARMOT_DEMO_READER");
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn reader_unified_light_and_dark() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; reader scenes skipped");
+        return;
+    };
+    let id = fixture
+        .file_name()
+        .map_or("fixture".into(), |n| n.to_string_lossy().into_owned());
+    for theme in ["light", "dark"] {
+        let scene = Reader {
+            theme,
+            split: false,
+            width: 1440.,
+            height: 1000.,
+            name: format!("reader-{id}-unified-{theme}"),
+        };
+        assert!(reader(scene, &fixture).exists());
+    }
 }
 
 #[test]

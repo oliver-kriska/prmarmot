@@ -81,7 +81,7 @@ capture: build ## Screenshot every demo scene, light and dark -> target/captures
 	scripts/capture.sh
 
 shots: ## Windowless PNGs of the real views (no window, no focus) -> $$PRMARMOT_SHOTS_DIR or $$TMPDIR/prmarmot-shots
-	cargo test -p prmarmot --features shots shots:: -- --test-threads=1 --nocapture
+	cargo test -p prmarmot --features shots shots:: -- --test-threads=1 --nocapture  # PRMARMOT_SHOTS_READER=<fixture dir> adds the reader scenes
 
 install: ## Release-build and install /Applications/prmarmot.app (where the cask puts it) + link ~/.local/bin/prmarmot-cli (refuses if running)
 	@pgrep -f 'prmarmot.app/Contents/MacOS/prmarmot( |$$)' >/dev/null \
