@@ -82,6 +82,11 @@ notify-rust = "=4.19.0"
 [patch.crates-io]
 block = { path = "vendor/block" }
 
+[[example]]
+# Measurement only: what colouring one extreme file costs (hub 1193).
+name = "syntax_bound"
+required-features = ["reader-syntax"]
+
 [profile.release]
 opt-level = 3
 lto = true
