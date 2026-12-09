@@ -890,7 +890,8 @@ impl ReaderView {
     /// read stays where it is while the cards change height.
     pub fn set_comments(&mut self, mode: Comments, window: &mut Window, cx: &mut Context<Self>) {
         self.hold_line(cx, |this| this.review.folds.set_mode(mode));
-        // Focus on a card that Hide all took away goes to the code (Q11).
+        // Focus on a card control that Hide all or Collapse all took away
+        // goes to the code (Q11, S8).
         if let Body::Ready(ready) = &self.body {
             let code = ready.state.focus_handle(cx);
             if focus_left_with_cards(
@@ -2953,11 +2954,11 @@ fn code_key_action(name: &str) -> bool {
     name.starts_with("diff::")
 }
 
-/// Our own scroll or rebuild of the code: where it settles is the new rest.
-/// Whether hiding comments takes focus away from a control inside the code
-/// (a card's button; the header's checkbox goes back to the code too).
+/// Whether hiding or collapsing every card takes focus away from a control
+/// inside the code (a card's button, which a collapsed card no longer
+/// draws; the header's checkbox goes back to the code too) (Q11, S8).
 fn focus_left_with_cards(mode: Comments, in_code: bool, on_code: bool) -> bool {
-    mode == Comments::Hidden && in_code && !on_code
+    mode != Comments::Expanded && in_code && !on_code
 }
 
 /// The file `v` marks: the current file, and only with focus in the code
@@ -2966,6 +2967,7 @@ fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
     current.filter(|_| in_code)
 }
 
+/// Our own scroll or rebuild of the code: where it settles is the new rest.
 fn own_scroll(ready: &mut Ready) {
     ready.motion.own_scroll();
 }
@@ -3399,17 +3401,18 @@ mod find_work_tests {
 mod moved_tests {
     use super::*;
 
-    /// N6: the first layout after one of our own rebuilds sets where the
-    /// reader rests; any later top line that differs is the reader moving,
-    /// by keyboard, scrollbar or wheel alike.
-    /// P3: the code's keys end our own scroll's settling; the reader's
-    /// own commands (which scroll for themselves) do not.
+    /// Q11, S8 (review 11fc2f9): hiding or collapsing every card takes
+    /// focus off a card control it no longer draws (a collapsed card keeps
+    /// only its header) and gives it to the code; focus already on the
+    /// code, or outside it, stays where it is.
     #[test]
-    fn hiding_comments_moves_focus_from_a_card_to_the_code() {
-        assert!(focus_left_with_cards(Comments::Hidden, true, false));
-        assert!(!focus_left_with_cards(Comments::Hidden, true, true));
-        assert!(!focus_left_with_cards(Comments::Hidden, false, false));
-        assert!(!focus_left_with_cards(Comments::Collapsed, true, false));
+    fn hiding_or_collapsing_comments_moves_focus_from_a_card_to_the_code() {
+        for mode in [Comments::Hidden, Comments::Collapsed] {
+            assert!(focus_left_with_cards(mode, true, false));
+            assert!(!focus_left_with_cards(mode, true, true));
+            assert!(!focus_left_with_cards(mode, false, false));
+        }
+        assert!(!focus_left_with_cards(Comments::Expanded, true, false));
     }
 
     #[test]
