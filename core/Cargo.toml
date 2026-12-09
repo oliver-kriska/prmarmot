@@ -54,3 +54,7 @@ required-features = ["http"]
 [[example]]
 name = "review_probe"
 required-features = ["http"]
+
+[[example]]
+name = "viewed_probe"
+required-features = ["http"]

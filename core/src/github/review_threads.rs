@@ -108,7 +108,7 @@ fn invalid(what: &str) -> ReaderError {
 
 /// With no data where it should be, GitHub's own `errors` say why (a
 /// denial, a missing object); only an answer without them is a bad shape.
-fn missing(body: &Value, what: &str) -> ReaderError {
+pub(crate) fn missing(body: &Value, what: &str) -> ReaderError {
     // GitHub's FORBIDDEN is a denial whatever its words (an organization's
     // OAuth App restrictions, SAML): read like an HTTP 403 (P14).
     let forbidden = body

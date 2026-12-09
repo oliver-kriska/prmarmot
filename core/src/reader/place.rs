@@ -91,6 +91,11 @@ pub struct Place {
     /// Files marked viewed (local only): see [`super::viewed`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub viewed: Vec<String>,
+    /// Files unchecked here at a version GitHub may still call viewed: a
+    /// GitHub seed never re-checks them (hub 1166). Same form as `viewed`,
+    /// and counted inside the same cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unviewed: Vec<String>,
 }
 
 impl Place {
@@ -128,6 +133,9 @@ impl Place {
             .filter(|v| fits(v, MAX_ID_BYTES));
         // Unfit marks are dropped, duplicates kept once, the rest capped.
         self.viewed = super::viewed::merge(&self.viewed, &[], &Default::default());
+        self.unviewed = super::viewed::merge(&self.unviewed, &[], &Default::default());
+        self.unviewed
+            .truncate(super::viewed::MAX_VIEWED_FILES.saturating_sub(self.viewed.len()));
         if self.anchor.kind == AnchorKind::Thread && self.anchor.thread_id.is_none() {
             self.anchor.kind = if self.anchor.line.is_some() {
                 AnchorKind::Line
@@ -387,6 +395,7 @@ mod tests {
             },
             threads_visit_cutoff: None,
             viewed: Vec::new(),
+            unviewed: Vec::new(),
         }
     }
 
@@ -485,6 +494,24 @@ mod tests {
             .map(|n| mark(&format!("f{n}"), Some(blob)).unwrap())
             .collect();
         assert_eq!(p.validated().unwrap().viewed.len(), MAX_VIEWED_FILES);
+    }
+
+    #[test]
+    fn unchecks_are_checked_too_and_share_the_cap_with_marks() {
+        use super::super::viewed::{mark, MAX_VIEWED_FILES};
+        let blob = "0123456789abcdef";
+        let mut p = place(1);
+        p.viewed = (0..60)
+            .map(|n| mark(&format!("v{n}"), Some(blob)).unwrap())
+            .collect();
+        p.unviewed = (0..60)
+            .map(|n| mark(&format!("u{n}"), Some(blob)).unwrap())
+            .chain(["junk".to_owned()])
+            .collect();
+        let p = p.validated().unwrap();
+        assert_eq!(p.viewed.len(), 60);
+        assert_eq!(p.unviewed.len(), MAX_VIEWED_FILES - 60);
+        assert!(!p.unviewed.contains(&"junk".to_owned()));
     }
 
     #[test]

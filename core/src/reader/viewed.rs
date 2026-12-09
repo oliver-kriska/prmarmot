@@ -103,9 +103,75 @@ pub fn merge(live: &[String], saved: &[String], listed: &HashSet<String>) -> Vec
         .collect()
 }
 
+/// GitHub's own Viewed marks seed the reader's (hub 1166): a listed file
+/// with a known version, GitHub says VIEWED, and no local decision yet,
+/// meaning no mark of ours for it at any version and no local uncheck at
+/// this version. Returns the marks to add, within [`MAX_VIEWED_FILES`]
+/// together with `marks`. Nothing is ever sent back.
+pub fn seed(
+    on_github: &[String],
+    files: &[(&str, Option<&str>)],
+    marks: &[String],
+    unviewed: &[String],
+) -> Vec<String> {
+    let on_github: HashSet<&str> = on_github.iter().map(String::as_str).collect();
+    let digest_of = |m: &String| m.split_once('.').map(|(d, _)| d.to_owned());
+    let decided: HashSet<String> = marks.iter().filter_map(digest_of).collect();
+    let unchecked: HashSet<&str> = unviewed.iter().map(String::as_str).collect();
+    let room = MAX_VIEWED_FILES.saturating_sub(marks.len());
+    files
+        .iter()
+        .filter(|(path, _)| on_github.contains(path))
+        .filter_map(|(path, version)| mark(path, *version))
+        .filter(|m| {
+            !unchecked.contains(m.as_str()) && digest_of(m).is_some_and(|d| !decided.contains(&d))
+        })
+        .take(room)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_seeds_only_files_without_a_local_decision() {
+        let new = "1111111111111111111111111111111111111111";
+        let old = "2222222222222222222222222222222222222222";
+        let github: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "gone.rs"]
+            .map(String::from)
+            .into();
+        let files = [
+            ("a.rs", Some(new)),
+            ("b.rs", Some(new)),
+            ("c.rs", Some(new)),
+            ("d.rs", Some(new)),
+            ("e.rs", None),
+            ("f.rs", Some(new)),
+        ];
+        let marks = vec![mark("b.rs", Some(old)).unwrap()];
+        let unviewed = vec![
+            mark("c.rs", Some(new)).unwrap(),
+            mark("d.rs", Some(old)).unwrap(),
+        ];
+        let seeded = seed(&github, &files, &marks, &unviewed);
+        // a: no decision. b: our own mark wins (reconcile judges it).
+        // c: unchecked at this version. d: unchecked at an older one, so
+        // GitHub's newer VIEWED seeds. e: no version. f: not viewed on
+        // GitHub. gone: not listed.
+        assert_eq!(
+            seeded,
+            [
+                mark("a.rs", Some(new)).unwrap(),
+                mark("d.rs", Some(new)).unwrap()
+            ]
+        );
+        // Within the cap together with the marks already held.
+        let full: Vec<String> = (0..MAX_VIEWED_FILES)
+            .map(|ix| mark(&format!("x{ix}.rs"), Some(old)).unwrap())
+            .collect();
+        assert!(seed(&github, &files, &full, &[]).is_empty());
+    }
 
     const BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
 

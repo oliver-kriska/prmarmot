@@ -49,7 +49,7 @@ use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy};
+use prmarmot_core::reader::{anchor, copy, viewed};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -235,6 +235,16 @@ pub struct ReaderView {
     /// The marks to save with the place (`digest.version`), including
     /// those for files on pages not fetched yet.
     marks: Vec<String>,
+    /// Files unchecked here (`digest.version`): GitHub's mark never
+    /// re-checks them at that version (hub 1166).
+    unviewed: Vec<String>,
+    /// GitHub's own Viewed marks for the viewer and the head they belong
+    /// to, once read; bounded by the manifest's file cap.
+    github_viewed: Option<(String, Vec<String>)>,
+    /// GitHub would not give its marks: the footer says so, quietly.
+    seed_refused: bool,
+    /// The read of GitHub's marks; dropped with the reader or on Reload.
+    _viewed_seed: Option<Task<()>>,
     /// A reload or Try again in flight; the code in view stays meanwhile.
     _refresh: Option<Task<()>>,
     _filter_events: Subscription,
@@ -329,6 +339,10 @@ impl ReaderView {
             viewed: HashSet::new(),
             viewed_changed: HashSet::new(),
             marks: Vec::new(),
+            unviewed: Vec::new(),
+            github_viewed: None,
+            seed_refused: false,
+            _viewed_seed: None,
             _refresh: None,
             _filter_events: filter_events,
             _keys: keys,
@@ -353,6 +367,12 @@ impl ReaderView {
             .as_ref()
             .map(|place| place.viewed.clone())
             .unwrap_or_default();
+        this.unviewed = this
+            .target
+            .resume
+            .as_ref()
+            .map(|place| place.unviewed.clone())
+            .unwrap_or_default();
         if this.target.threads {
             // A named thread entry overrides the landing, not the record
             // (R39): the saved place is kept, never landed on (P4).
@@ -361,6 +381,7 @@ impl ReaderView {
         }
         this._load = Some(this.spawn_open(window, cx));
         this.spawn_review(None, window, cx);
+        this.spawn_viewed_seed(cx);
         this
     }
 
@@ -437,6 +458,7 @@ impl ReaderView {
                         self.target.resume = None;
                         self.review.prior_cutoff = None;
                         self.marks.clear();
+                        self.unviewed.clear();
                     }
                     Body::Ready(Box::new(self.ready(opened, take_focus, window, cx)))
                 }
@@ -452,6 +474,10 @@ impl ReaderView {
             let answered = self.review.answered_head.as_deref();
             if review_stale(&self.review.status, answered, &head) {
                 self.restart_review(window, cx);
+            }
+            // GitHub's marks belong to one head: read them again for this.
+            if self.github_viewed.as_ref().is_none_or(|(h, _)| h != &head) {
+                self.spawn_viewed_seed(cx);
             }
         }
         self.apply_viewed(cx);
@@ -470,12 +496,97 @@ impl ReaderView {
             places::reconcile_marks(&mut self.marks, &ready.entries, &self.viewed);
         self.viewed = kept.iter().cloned().collect();
         self.viewed_changed.extend(changed);
+        // GitHub's own marks for this head seed files with no local
+        // decision; a seed is never a visit and never sent back (1166).
+        let mut kept = kept;
+        if let Some((head, on_github)) = self
+            .github_viewed
+            .as_ref()
+            .filter(|(head, _)| *head == ready.pull.head_oid)
+        {
+            let _ = head;
+            let files: Vec<(&str, Option<&str>)> = ready
+                .entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.version.as_deref()))
+                .collect();
+            let seeded: HashSet<String> =
+                viewed::seed(on_github, &files, &self.marks, &self.unviewed)
+                    .into_iter()
+                    .collect();
+            for entry in ready.entries.iter() {
+                if let Some(mark) = viewed::mark(&entry.path, entry.version.as_deref())
+                    .filter(|mark| seeded.contains(mark))
+                {
+                    self.marks.push(mark);
+                    self.viewed.insert(entry.path.clone());
+                    // A seed arriving late never folds the file being
+                    // read: its mark shows, its code stays put.
+                    let reading = ready
+                        .current
+                        .and_then(|at| ready.entries.get(at))
+                        .is_some_and(|current| current.path == entry.path);
+                    if !reading {
+                        kept.push(entry.path.clone());
+                    }
+                }
+            }
+        }
         if !kept.is_empty() {
             let paths: Vec<SharedString> = kept.into_iter().map(SharedString::from).collect();
             ready
                 .state
                 .update(cx, |state, cx| state.set_files_collapsed(paths, true, cx));
         }
+    }
+
+    /// Read the viewer's Viewed marks from GitHub beside the diff, every
+    /// page up to the manifest's cap, each under its byte ceiling. Never a
+    /// reason the code waits; a refusal leaves local marks only (1166).
+    fn spawn_viewed_seed(&mut self, cx: &mut Context<Self>) {
+        use prmarmot_core::github::viewed_files::{
+            fetch_viewed, MAX_VIEWED_PAGES, MAX_VIEWED_RESPONSE_BYTES,
+        };
+        let provider = self.provider.clone();
+        let repo = self.target.repo.clone();
+        let number = self.target.number;
+        self.seed_refused = false;
+        self._viewed_seed = Some(cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    let graphql = |query: &str, vars: &[(&str, &str)]| {
+                        provider.reader_graphql(query, vars, MAX_VIEWED_RESPONSE_BYTES)
+                    };
+                    let (mut head, mut paths, mut after) = (None, Vec::new(), None::<String>);
+                    for _ in 0..MAX_VIEWED_PAGES {
+                        let page = fetch_viewed(&graphql, &repo, number, after.as_deref())?;
+                        // Pages from two heads are not one answer.
+                        if head.is_some() && page.head_oid != head {
+                            return Err(prmarmot_core::github::diff::ReaderError::Changed);
+                        }
+                        head = page.head_oid;
+                        paths.extend(page.viewed);
+                        paths.truncate(prmarmot_core::reader::admission::MAX_MANIFEST_FILES);
+                        after = page.next;
+                        if after.is_none() {
+                            break;
+                        }
+                    }
+                    Ok((head.unwrap_or_default(), paths))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this._viewed_seed = None;
+                match read {
+                    Ok(seed) => {
+                        this.github_viewed = Some(seed);
+                        this.apply_viewed(cx);
+                    }
+                    Err(_) => this.seed_refused = true,
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// The header's Viewed checkbox or `v` on the current file: mark it and
@@ -488,7 +599,12 @@ impl ReaderView {
             return;
         };
         let path: SharedString = entry.path.clone().into();
-        let toggle = places::toggle_mark(&mut self.viewed, &mut self.marks, &entry);
+        let toggle = places::toggle_mark(
+            &mut self.viewed,
+            &mut self.marks,
+            &mut self.unviewed,
+            &entry,
+        );
         let toggled = toggle != places::Toggle::Refused;
         match toggle {
             places::Toggle::Refused => {
@@ -824,6 +940,8 @@ impl ReaderView {
         .map(|mut place| {
             place.viewed =
                 prmarmot_core::reader::viewed::merge(&self.marks, &[], &Default::default());
+            place.unviewed =
+                prmarmot_core::reader::viewed::merge(&self.unviewed, &[], &Default::default());
             place
         })
     }
@@ -2075,7 +2193,12 @@ impl ReaderView {
             listed: if ready.paged { ready.entries.len() } else { of },
             viewed: self.viewed.len(),
         };
-        let text = more::footer_text(footer, narrow);
+        let mut text = more::footer_text(footer, narrow);
+        // GitHub's marks could not be read: local marks only (1166).
+        if self.seed_refused {
+            text.push_str(" \u{b7} ");
+            text.push_str(copy::VIEWED_SEED_REFUSED);
+        }
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.

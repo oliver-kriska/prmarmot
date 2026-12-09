@@ -266,6 +266,7 @@ mod tests {
             },
             threads_visit_cutoff: None,
             viewed: Vec::new(),
+            unviewed: Vec::new(),
         }
     }
 

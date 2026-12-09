@@ -89,6 +89,7 @@ pub enum Toggle {
 pub fn toggle_mark(
     viewed: &mut HashSet<String>,
     marks: &mut Vec<String>,
+    unviewed: &mut Vec<String>,
     entry: &FileEntry,
 ) -> Toggle {
     let digest = viewed::digest(&entry.path);
@@ -97,6 +98,9 @@ pub fn toggle_mark(
     };
     if viewed.remove(&entry.path) {
         unmark(marks);
+        // Remembered at this version, so GitHub's mark never re-checks it.
+        unmark(unviewed);
+        unviewed.extend(viewed::mark(&entry.path, entry.version.as_deref()));
         return Toggle::Unmarked;
     }
     if viewed.len() >= viewed::MAX_VIEWED_FILES {
@@ -104,6 +108,7 @@ pub fn toggle_mark(
     }
     viewed.insert(entry.path.clone());
     unmark(marks);
+    unmark(unviewed);
     marks.extend(viewed::mark(&entry.path, entry.version.as_deref()));
     Toggle::Marked
 }
@@ -156,6 +161,7 @@ pub fn checkpoint(
         anchor,
         threads_visit_cutoff: cutoff,
         viewed: Vec::new(),
+        unviewed: Vec::new(),
     }
 }
 
@@ -716,26 +722,47 @@ mod tests {
     fn marking_viewed_saves_a_mark_unmarking_removes_it_and_the_cap_refuses() {
         let mut viewed = HashSet::new();
         let mut marks = Vec::new();
+        let mut unviewed = Vec::new();
         let a = listed("a.rs", Some("1111111"));
-        assert_eq!(toggle_mark(&mut viewed, &mut marks, &a), Toggle::Marked);
+        let a_mark = viewed::mark("a.rs", Some("1111111")).unwrap();
+        let mut toggle =
+            |viewed: &mut HashSet<String>, marks: &mut Vec<String>, entry: &FileEntry| {
+                toggle_mark(viewed, marks, &mut unviewed, entry)
+            };
+        assert_eq!(toggle(&mut viewed, &mut marks, &a), Toggle::Marked);
         assert!(viewed.contains("a.rs"));
-        assert_eq!(marks, vec![viewed::mark("a.rs", Some("1111111")).unwrap()]);
-        assert_eq!(toggle_mark(&mut viewed, &mut marks, &a), Toggle::Unmarked);
+        assert_eq!(marks, vec![a_mark.clone()]);
+        assert_eq!(toggle(&mut viewed, &mut marks, &a), Toggle::Unmarked);
         assert!(viewed.is_empty() && marks.is_empty());
         // No blob: viewed for this visit, nothing saved.
         let b = listed("b.rs", None);
-        assert_eq!(toggle_mark(&mut viewed, &mut marks, &b), Toggle::Marked);
+        assert_eq!(toggle(&mut viewed, &mut marks, &b), Toggle::Marked);
         assert!(viewed.contains("b.rs") && marks.is_empty());
         for n in 1..viewed::MAX_VIEWED_FILES {
-            toggle_mark(
+            toggle(
                 &mut viewed,
                 &mut marks,
                 &listed(&format!("f{n}"), Some("2222222")),
             );
         }
         let over = listed("over.rs", Some("3333333"));
-        assert_eq!(toggle_mark(&mut viewed, &mut marks, &over), Toggle::Refused);
+        assert_eq!(toggle(&mut viewed, &mut marks, &over), Toggle::Refused);
         assert!(!viewed.contains("over.rs"));
+    }
+
+    /// Hub 1166: an uncheck is remembered at its version, so GitHub's mark
+    /// never re-checks it; checking again forgets the uncheck.
+    #[test]
+    fn unchecking_is_remembered_at_its_version_and_checking_forgets_it() {
+        let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
+        let a = listed("a.rs", Some("1111111"));
+        let a_mark = viewed::mark("a.rs", Some("1111111")).unwrap();
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        assert!(unviewed.is_empty());
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        assert_eq!(unviewed, vec![a_mark.clone()]);
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &a);
+        assert!(unviewed.is_empty() && marks == vec![a_mark]);
     }
 
     #[test]

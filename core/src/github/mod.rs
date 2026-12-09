@@ -14,6 +14,7 @@ pub mod rate_limit;
 pub mod response;
 pub mod review_threads;
 pub mod states;
+pub mod viewed_files;
 
 use std::fmt;
 
