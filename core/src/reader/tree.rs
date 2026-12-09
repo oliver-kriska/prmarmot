@@ -936,6 +936,87 @@ mod tests {
         assert_eq!(outline(&closed), ["x/ +3"]);
     }
 
+    /// Review 0c5ed7a, weak tests: a fold made during a search lasts as
+    /// long as the search; the folds from before it come back after.
+    #[test]
+    fn folds_made_during_a_search_end_with_it() {
+        let mut folds = Folds::new(Shape::Open, None);
+        folds.set("b", false, false);
+        let items = |query: &str| -> Vec<Item<'static>> {
+            ["a/x.rs", "a/y.rs", "b/x.rs"]
+                .iter()
+                .map(|path| Item {
+                    path,
+                    shown: query.is_empty() || path.ends_with(query),
+                })
+                .collect()
+        };
+        // The search opens the way to its matches, `b` included.
+        let found = rows(&items("x.rs"), &folds, true, None);
+        assert_eq!(outline(&found), ["a/", "  x.rs", "b/", "  x.rs"]);
+        // A fold during the search holds for it.
+        let Row::Folder(a) = &found[0] else {
+            panic!("a folder row")
+        };
+        folds.open_row(a, false, true);
+        let folded = rows(&items("x.rs"), &folds, true, None);
+        assert_eq!(outline(&folded), ["a/ +1", "b/", "  x.rs"]);
+        // Cleared: `a` is open again, `b` closed as before the search.
+        folds.end_search();
+        let after = rows(&items(""), &folds, false, None);
+        assert_eq!(outline(&after), ["a/", "  x.rs", "  y.rs", "b/ +1"]);
+    }
+
+    /// A file the filter hides is found at the nearest row that shows
+    /// its way: its folder, or the chain row holding it.
+    #[test]
+    fn a_hidden_file_is_found_at_its_nearest_shown_folder() {
+        let folds = Folds::new(Shape::Open, None);
+        let mut folded = Folds::new(Shape::Open, None);
+        folded.set("a", false, false);
+        let shown = rows(&all(&["a/b/x.rs", "a/y.rs"]), &folded, false, None);
+        assert_eq!(outline(&shown), ["a/ +2"]);
+        assert_eq!(locate(&shown, "a/b/x.rs"), Some(0));
+        let chain = rows(&all(&["a/b/c/x.rs"]), &folds, false, None);
+        assert_eq!(outline(&chain), ["a/b/c/", "  x.rs"]);
+        assert_eq!(locate(&chain, "a/b/c/x.rs"), Some(1));
+        assert_eq!(locate(&chain, "a/b/c/gone.rs"), Some(0));
+        assert_eq!(locate(&chain, "z/elsewhere.rs"), None);
+    }
+
+    /// `sort_by` may panic on a comparator that is not a total order
+    /// (Rust 1.81+): `natural` is antisymmetric and transitive over every
+    /// short mix of cases, digits and separators.
+    #[test]
+    fn natural_order_is_total() {
+        let alphabet = ["", "a", "A", "b", "0", "1", "9", "10", "01", ".", "-", "_"];
+        let mut names: Vec<String> = Vec::new();
+        for x in alphabet {
+            for y in alphabet {
+                names.push(format!("{x}{y}"));
+            }
+        }
+        names.sort();
+        names.dedup();
+        for a in &names {
+            assert_eq!(natural(a, a), std::cmp::Ordering::Equal, "{a:?}");
+            for b in &names {
+                let ab = natural(a, b);
+                assert_eq!(ab, natural(b, a).reverse(), "{a:?} {b:?}");
+                if ab == std::cmp::Ordering::Equal {
+                    assert_eq!(a, b, "only the same name is equal");
+                }
+                for c in &names {
+                    if ab.is_le() && natural(b, c).is_le() {
+                        assert!(natural(a, c).is_le(), "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, b| natural(a, b));
+    }
+
     #[test]
     fn names_sort_naturally_and_ignore_case() {
         let mut names = ["f10.rs", "F2.rs", "f1.rs", "a.rs", "B.rs"];

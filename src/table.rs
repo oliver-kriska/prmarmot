@@ -145,6 +145,15 @@ const ELIDE_SAFETY: f32 = 4.0;
 const BOOK_SIZE: f32 = 13.0;
 /// The inline Diff/Resume action's side padding (hub 1241).
 const READ_PAD_X: f32 = 6.0;
+
+/// The title's room left once the row's Diff/Resume button (`label_w`
+/// wide, plus its padding, edge and gap) takes its place, or `None` when
+/// the title would keep less than [`READ_MIN_TITLE`]: then the title stays
+/// and the button is not drawn (hub 1241).
+fn read_fits(avail: Pixels, label_w: Pixels) -> Option<Pixels> {
+    let left = avail - label_w - px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
+    (left >= px(READ_MIN_TITLE)).then_some(left)
+}
 /// Under this much title, a narrowed Title column drops the inline action
 /// rather than squeeze the title to nothing (hub 1241 #1).
 const READ_MIN_TITLE: f32 = 28.0;
@@ -2159,12 +2168,9 @@ impl BoardTableDelegate {
             .read_action_at(row_ix)
             .then(|| prmarmot_core::reader::entry::row_action(reading))
             .and_then(|label| {
-                let width = measure_width_weighted(window, label, None)
-                    + px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
-                (avail - width >= px(READ_MIN_TITLE)).then(|| {
-                    avail -= width;
-                    label
-                })
+                let left = read_fits(avail, measure_width_weighted(window, label, None))?;
+                avail = left;
+                Some(label)
             });
         let read_edge = if crate::skin::colour_set(cx) {
             theme.border
@@ -3428,6 +3434,18 @@ mod tests {
     /// Hub 1241 #1: the inline reader action is on the hovered row and on
     /// a single selected row only: never at rest, never under a
     /// multi-selection, never without a reader or a handler.
+    /// Review 0c5ed7a, weak tests: the button never squeezes the title
+    /// below its minimum; at the edge it fits, a point less it does not.
+    #[test]
+    fn the_row_button_gives_way_to_a_title_too_narrow_for_both() {
+        let label = px(24.);
+        let button = label + px(2.0 * (READ_PAD_X + 1.0) + GAP_1);
+        let edge = px(READ_MIN_TITLE) + button;
+        assert_eq!(read_fits(edge, label), Some(px(READ_MIN_TITLE)));
+        assert_eq!(read_fits(edge - px(1.), label), None);
+        assert_eq!(read_fits(px(400.), label), Some(px(400.) - button));
+    }
+
     #[test]
     fn the_inline_reader_action_shows_on_the_active_row_only() {
         let mut a = action_row(vec![Blocker::MergeConflict], "merge conflict");
