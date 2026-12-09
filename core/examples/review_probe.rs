@@ -41,13 +41,29 @@ fn main() {
             ))
         }
     };
+    // Each request's points, wall time and answer size (the parsed answer
+    // serialized again: within a few bytes of what GitHub sent).
     let graphql = |q: &str, v: &[(&str, &str)]| {
-        provider.reader_graphql(
+        let t = Instant::now();
+        let answer = provider.reader_graphql(
             q,
             v,
             prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES,
-        )
+        );
+        let ms = t.elapsed().as_millis();
+        if let Ok(Some(value)) = &answer {
+            let cost = value
+                .pointer("/data/rateLimit/cost")
+                .or_else(|| value.pointer("/rateLimit/cost"))
+                .and_then(|c| c.as_u64());
+            let bytes = serde_json::to_string(value).map_or(0, |t| t.len());
+            println!("  request: {cost:?} points, {ms} ms, {bytes} bytes");
+        } else {
+            println!("  request: {ms} ms, {:?}", answer.as_ref().err());
+        }
+        answer
     };
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
     let mut index = ReviewIndex::default();
     let mut after: Option<String> = None;
     let mut pages = 0;
@@ -65,6 +81,12 @@ fn main() {
             t.elapsed().as_millis()
         );
         let last = page.next.is_none();
+        for thread in &page.threads {
+            std::hash::Hash::hash(
+                &(&thread.id, thread.total_comments, thread.resolved),
+                &mut digest,
+            );
+        }
         index.add_page(page.threads, last);
         after = page.next;
         if last || !index.may_load_more() {
@@ -85,30 +107,53 @@ fn main() {
         index.complete,
         index.capped
     );
-    let Some(thread) = threads.iter().find(|t| t.replies_cursor.is_some()).cloned() else {
+    // The longest thread held: first replies (on open), then Load more
+    // replies until none is left.
+    let Some(thread) = threads
+        .iter()
+        .filter(|t| t.replies_cursor.is_some())
+        .max_by_key(|t| t.total_comments)
+        .cloned()
+    else {
         println!("no thread has replies to page");
         return;
     };
-    let t = Instant::now();
-    let replies = review_threads::fetch_replies(
-        &graphql,
-        &thread.id,
-        thread.replies_cursor.as_deref().unwrap(),
-    )
-    .expect("replies page");
-    let ordered = replies
-        .replies
+    let mut cursor = thread.replies_cursor.clone();
+    let mut loaded = Vec::new();
+    let mut page = 0;
+    while let Some(after) = cursor.take() {
+        page += 1;
+        let replies =
+            review_threads::fetch_replies(&graphql, &thread.id, &after).expect("replies page");
+        println!(
+            "replies page {page}: {} loaded, more {}",
+            replies.replies.len(),
+            replies.next.is_some()
+        );
+        loaded.extend(replies.replies);
+        cursor = replies.next;
+    }
+    for reply in &loaded {
+        std::hash::Hash::hash(&reply.id, &mut digest);
+    }
+    let ordered = loaded
         .windows(2)
         .all(|w| w[0].created_at <= w[1].created_at);
+    let root_repeated = loaded
+        .iter()
+        .any(|r| Some(&r.id) == thread.root.as_ref().map(|c| &c.id));
     println!(
-        "replies of a {}-comment thread: {} loaded, more {}, oldest first {ordered}, root repeated {} ({} ms)",
+        "replies of a {}-comment thread: {} in {page} pages, oldest first {ordered}, root repeated {root_repeated}",
         thread.total_comments.unwrap_or(0),
-        replies.replies.len(),
-        replies.next.is_some(),
-        replies
-            .replies
-            .iter()
-            .any(|r| Some(&r.id) == thread.root.as_ref().map(|c| &c.id)),
-        t.elapsed().as_millis()
+        loaded.len()
     );
+    // The byte ceiling: the same first page under a 4 KiB cap is refused
+    // whole, never cut.
+    let tight = |q: &str, v: &[(&str, &str)]| provider.reader_graphql(q, v, 4 * 1024);
+    let refused = review_threads::fetch_threads(&tight, repo, number, None);
+    println!(
+        "first page under a 4 KiB cap: {:?}",
+        refused.map(|p| p.threads.len())
+    );
+    println!("digest {:016x}", std::hash::Hasher::finish(&digest));
 }

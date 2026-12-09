@@ -131,6 +131,11 @@ impl ReviewIndex {
             self.bytes += bytes;
             self.threads.push(thread);
         }
+        // Full with more on GitHub: as capped as a refused thread (found
+        // live on a 180-thread pull request).
+        if !last_page && self.threads.len() >= MAX_THREADS_PER_READER {
+            self.capped = true;
+        }
         self.complete = last_page && !self.capped;
     }
 
@@ -541,6 +546,32 @@ mod tests {
         assert!(!index.complete);
         assert!(!index.may_load_more());
         assert!(index.bytes() <= MAX_REVIEW_BYTES);
+    }
+
+    /// Found live (bevyengine/bevy#6587, 180 threads): a page that fills
+    /// the reader exactly, with more on GitHub, is a capped list ("first
+    /// 100"), not a quiet one that looks whole.
+    #[test]
+    fn filling_the_reader_with_more_on_github_is_capped() {
+        let mut index = ReviewIndex::default();
+        let page = |from: usize| -> Vec<Thread> {
+            (from..from + 25)
+                .map(|n| thread(&format!("t{n}"), "x.rs", n as u32 + 1, Side::New))
+                .collect()
+        };
+        for from in [0, 25, 50, 75] {
+            index.add_page(page(from), false);
+        }
+        assert_eq!(index.threads().len(), MAX_THREADS_PER_READER);
+        assert!(index.capped, "more threads exist than the reader holds");
+        assert!(!index.complete && !index.may_load_more());
+        // Filling it on GitHub's last page is simply complete.
+        let mut whole = ReviewIndex::default();
+        for from in [0, 25, 50] {
+            whole.add_page(page(from), false);
+        }
+        whole.add_page(page(75), true);
+        assert!(whole.complete && !whole.capped);
     }
 
     /// N11: the held threads are always the first N in GitHub's order: a
