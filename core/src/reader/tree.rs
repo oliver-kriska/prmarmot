@@ -565,13 +565,20 @@ pub enum Mark {
     Changed,
 }
 
-/// What a collapsed folder counts: "8 files", or "2 matches" under a filter.
-pub fn folder_count(files: usize, filtered: bool) -> String {
-    match (filtered, files) {
+/// What a collapsed folder counts: "8 files", or "2 matches" under a filter;
+/// while pages remain, "loaded" says it is not the whole (ruling 1234:
+/// never imply completion from a partial page).
+pub fn folder_count(files: usize, filtered: bool, partial: bool) -> String {
+    let count = match (filtered, files) {
         (false, 1) => "1 file".to_owned(),
         (false, n) => format!("{n} files"),
         (true, 1) => "1 match".to_owned(),
         (true, n) => format!("{n} matches"),
+    };
+    if partial {
+        format!("{count} loaded")
+    } else {
+        count
     }
 }
 
@@ -609,13 +616,14 @@ pub fn empty(query: &str, unviewed_only: bool) -> Option<Empty> {
 }
 
 /// The list's count: loaded files the filter keeps, out of those listed,
-/// whatever is folded.
-pub fn header_count(matching: usize, listed: usize) -> String {
+/// whatever is folded; while pages remain, the files are "loaded".
+pub fn header_count(matching: usize, listed: usize, partial: bool) -> String {
     let noun = if listed == 1 { "file" } else { "files" };
-    if matching == listed {
-        format!("{listed} {noun}")
-    } else {
-        format!("{matching} of {listed} {noun}")
+    match (matching == listed, partial) {
+        (true, false) => format!("{listed} {noun}"),
+        (false, false) => format!("{matching} of {listed} {noun}"),
+        (true, true) => format!("{listed} {noun} loaded"),
+        (false, true) => format!("{matching} of {listed} loaded {noun}"),
     }
 }
 
@@ -662,13 +670,13 @@ pub fn leaf_name(
 
 /// What a folder says: full path, folder, open or closed, its count when
 /// closed, and whether the file being read is inside.
-pub fn folder_name(folder: &Folder, filtered: bool) -> String {
+pub fn folder_name(folder: &Folder, filtered: bool, partial: bool) -> String {
     let mut parts = vec![folder.path.clone(), "folder".to_owned()];
     if folder.open {
         parts.push("expanded".to_owned());
     } else {
         parts.push("collapsed".to_owned());
-        parts.push(folder_count(folder.files, filtered));
+        parts.push(folder_count(folder.files, filtered, partial));
     }
     if folder.reading {
         parts.push("contains current file".to_owned());
@@ -829,10 +837,13 @@ mod tests {
             .position(|p| p.ends_with("portable-simd.rs"));
         let rows = rows(&all(&PR_164952), &folds, false, reading);
         assert!(outline(&rows).contains(&"> src/tools/miri/ +5".to_owned()));
-        assert_eq!(folder_count(5, false), "5 files");
-        assert_eq!(folder_count(1, false), "1 file");
-        assert_eq!(folder_count(2, true), "2 matches");
-        assert_eq!(folder_count(1, true), "1 match");
+        assert_eq!(folder_count(5, false, false), "5 files");
+        assert_eq!(folder_count(1, false, false), "1 file");
+        assert_eq!(folder_count(2, true, false), "2 matches");
+        assert_eq!(folder_count(1, true, false), "1 match");
+        // Review 0c5ed7a M3: a partial listing never reads as the whole.
+        assert_eq!(folder_count(8, false, true), "8 files loaded");
+        assert_eq!(folder_count(2, true, true), "2 matches loaded");
     }
 
     #[test]
@@ -1017,13 +1028,17 @@ mod tests {
             reading: true,
         };
         assert_eq!(
-            folder_name(&folder, false),
+            folder_name(&folder, false, false),
             "src/tools/miri, folder, collapsed, 5 files, contains current file"
+        );
+        assert_eq!(
+            folder_name(&folder, false, true),
+            "src/tools/miri, folder, collapsed, 5 files loaded, contains current file"
         );
         folder.open = true;
         folder.reading = false;
         assert_eq!(
-            folder_name(&folder, true),
+            folder_name(&folder, true, true),
             "src/tools/miri, folder, expanded"
         );
         assert_eq!(empty("", false), None);
@@ -1048,8 +1063,10 @@ mod tests {
                 action: "Clear filters",
             })
         );
-        assert_eq!(header_count(3, 17), "3 of 17 files");
-        assert_eq!(header_count(17, 17), "17 files");
+        assert_eq!(header_count(3, 17, false), "3 of 17 files");
+        assert_eq!(header_count(17, 17, false), "17 files");
+        assert_eq!(header_count(17, 17, true), "17 files loaded");
+        assert_eq!(header_count(3, 17, true), "3 of 17 loaded files");
         assert_eq!(mark_text(Mark::Unviewed), "Unviewed");
     }
 

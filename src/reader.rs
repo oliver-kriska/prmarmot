@@ -2925,7 +2925,10 @@ impl ReaderView {
             .filter(|_| tree_focused)
             .and_then(|path| tree::locate(&rows, path));
         let inks = self.kind_inks(cx);
-        let count_text = tree::header_count(projection.matching, entries.len());
+        // While pages remain the counts are of what is loaded (review
+        // 0c5ed7a M3), as the batches notice says.
+        let partial = entries.len() < ready.pull.changed_files;
+        let count_text = tree::header_count(projection.matching, entries.len(), partial);
         let list = if count == 0 {
             let empty = tree::empty(&self.filter_text, self.unviewed_only);
             v_flex()
@@ -2968,6 +2971,7 @@ impl ReaderView {
                         inks,
                         cursor,
                         filtered,
+                        partial,
                     };
                     range
                         .filter_map(|ix| {

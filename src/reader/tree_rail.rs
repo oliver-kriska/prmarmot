@@ -45,6 +45,8 @@ pub(super) struct Context<'a> {
     pub cursor: Option<usize>,
     /// A filter is in force: collapsed counts say "matches".
     pub filtered: bool,
+    /// Pages remain: counts say "loaded".
+    pub partial: bool,
 }
 
 fn letter_ink(inks: &KindInks, kind: ChangeKind) -> u32 {
@@ -203,7 +205,7 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
     shell(ix, folder.reading, look.cursor == Some(ix), cx)
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
-        .aria_label(tree::folder_name(folder, look.filtered))
+        .aria_label(tree::folder_name(folder, look.filtered, look.partial))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
@@ -245,7 +247,11 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
                     .flex_none()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(tree::folder_count(folder.files, look.filtered)),
+                    .child(tree::folder_count(
+                        folder.files,
+                        look.filtered,
+                        look.partial,
+                    )),
             )
         })
         .when(folder.reading, |row| {
