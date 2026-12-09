@@ -21,7 +21,7 @@ use crate::design::type_size;
 use crate::theme::ThemePref;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::IndexPath;
-use prmarmot_local::config::{Colors, DetailsPosition, Skin};
+use prmarmot_local::config::{Colors, DetailsPosition, ReaderComments, Skin};
 use std::rc::Rc;
 
 /// A path with the home directory written as `~`.
@@ -200,6 +200,10 @@ pub struct SettingsView {
     /// Where Details opens, and what the file holds: saved only when changed.
     details_position: DetailsPosition,
     saved_details_position: DetailsPosition,
+    /// The diff reader's standing options, and what the file holds: each
+    /// saved only when changed (hub 1160).
+    reader: ReaderSection,
+    saved_reader: ReaderSection,
     /// The colours and the skin being edited, and what the file holds.
     colors: Colors,
     saved_colors: Colors,
@@ -284,6 +288,7 @@ impl SettingsView {
         .detach();
         let section_order = prmarmot_local::config::section_order(&file);
         let details_position = prmarmot_local::config::details_position(&file);
+        let reader = ReaderSection::from_file(&file);
         let look = Rc::new(crate::skin::Look::from_file(&file));
         let colors = look.colors.clone();
         let skin = look.skin;
@@ -335,6 +340,8 @@ impl SettingsView {
             section_order,
             details_position,
             saved_details_position: details_position,
+            reader,
+            saved_reader: reader,
             saved_colors: colors.clone(),
             colors,
             skin,
@@ -449,6 +456,14 @@ impl SettingsView {
                 .then_some(self.details_position),
             colors: (self.colors != self.saved_colors).then(|| self.colors.clone()),
             skin: (self.skin != self.saved_skin).then_some(self.skin),
+            reader_split: (self.reader.split != self.saved_reader.split)
+                .then_some(self.reader.split),
+            reader_syntax: (self.reader.syntax != self.saved_reader.syntax)
+                .then_some(self.reader.syntax),
+            reader_resolved: (self.reader.resolved != self.saved_reader.resolved)
+                .then_some(self.reader.resolved),
+            reader_comments: (self.reader.comments != self.saved_reader.comments)
+                .then_some(self.reader.comments),
         };
         match config::save_settings(&update) {
             Ok(()) => {
@@ -1034,6 +1049,7 @@ impl Render for SettingsView {
                                     .child("Automatic puts Details on the right when the window is wide enough to keep the full table beside it."),
                             ),
                     )
+                    .child(self.render_reader(cx))
                     .child(self.render_section_order(cx))
                     .child(
                         h_flex()
@@ -1210,6 +1226,133 @@ impl Render for SettingsView {
                             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                     ),
             )
+    }
+}
+
+/// The diff reader's section of Settings: only options the reader really
+/// has (hub 1160).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderSection {
+    split: bool,
+    syntax: bool,
+    resolved: bool,
+    comments: ReaderComments,
+}
+
+impl ReaderSection {
+    fn from_file(file: &prmarmot_local::config::FileConfig) -> Self {
+        Self {
+            split: prmarmot_local::config::reader_split(file),
+            syntax: prmarmot_local::config::reader_syntax(file),
+            resolved: prmarmot_local::config::reader_resolved(file),
+            comments: prmarmot_local::config::reader_comments(file),
+        }
+    }
+}
+
+impl SettingsView {
+    fn render_reader(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let caption = |text: &'static str| {
+            div()
+                .text_size(type_size::CAPTION)
+                .text_color(muted)
+                .child(text)
+        };
+        let reader = self.reader;
+        v_flex()
+            .gap_2()
+            .child(heading("Reading changes"))
+            .child(
+                h_flex().justify_between().child("Layout").child(
+                    ButtonGroup::new("settings-reader-layout")
+                        .small()
+                        .compact()
+                        .child(segment(
+                            Button::new("settings-reader-unified").label("Unified"),
+                            !reader.split,
+                            cx,
+                        ))
+                        .child(segment(
+                            Button::new("settings-reader-split").label("Split"),
+                            reader.split,
+                            cx,
+                        ))
+                        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                            if let Some(&ix) = selected.first() {
+                                this.reader.split = ix == 1;
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
+            .child(caption(
+                "Where a reader starts. Switching layout in the reader changes this too.",
+            ))
+            .child(
+                h_flex().justify_between().child("Syntax colouring").child(
+                    segment(Button::new("settings-reader-syntax"), reader.syntax, cx)
+                        .small()
+                        .accessibility_label("Syntax colouring")
+                        .label(if reader.syntax { "On" } else { "Off" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reader.syntax = !this.reader.syntax;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(caption(
+                "Files over 2,000 lines or 256 KB of changes are drawn without colouring.",
+            ))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child("Include resolved threads")
+                    .child(
+                        segment(Button::new("settings-reader-resolved"), reader.resolved, cx)
+                            .small()
+                            .accessibility_label("Include resolved threads")
+                            .label(if reader.resolved { "On" } else { "Off" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reader.resolved = !this.reader.resolved;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex().justify_between().child("Comments").child(
+                    ButtonGroup::new("settings-reader-comments")
+                        .small()
+                        .compact()
+                        .children(
+                            ReaderComments::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, mode)| {
+                                    segment(
+                                        Button::new(("settings-reader-comments", ix)).label(
+                                            match mode {
+                                                ReaderComments::Expanded => "Expanded",
+                                                ReaderComments::Collapsed => "Collapsed",
+                                                ReaderComments::Hidden => "Hidden",
+                                            },
+                                        ),
+                                        reader.comments == mode,
+                                        cx,
+                                    )
+                                }),
+                        )
+                        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                            if let Some(&ix) = selected.first() {
+                                this.reader.comments = ReaderComments::ALL[ix];
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
+            .child(caption(
+                "How each visit starts. More in the reader changes it for that visit only.",
+            ))
     }
 }
 

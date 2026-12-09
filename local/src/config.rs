@@ -73,6 +73,19 @@ pub struct FileConfig {
     /// `split`. Written when you choose one; changing width never does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader_layout: Option<String>,
+    /// `reader_syntax = false` draws the diff reader's code without syntax
+    /// colouring; on is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_syntax: Option<bool>,
+    /// `reader_resolved = true` lists resolved review threads when a
+    /// reader opens; off is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_resolved: Option<bool>,
+    /// How review comments start in the diff reader: `expanded` (the
+    /// default), `collapsed` (one line each) or `hidden` (in the Threads
+    /// list only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_comments: Option<String>,
     /// `colors`: `classic` (the default), `studio`, `mineral`, or the name
     /// of a theme in the `themes/` folder beside this file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +148,9 @@ impl Default for FileConfig {
             section_order: Vec::new(),
             details_position: None,
             reader_layout: None,
+            reader_syntax: None,
+            reader_resolved: None,
+            reader_comments: None,
             colors: None,
             skin: None,
             auth: None,
@@ -326,6 +342,7 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
     collapsed_section_warnings(file, &mut warnings);
     sort_warnings(file, &mut warnings);
     warnings.extend(details_position_warning(file));
+    warnings.extend(reader_comments_warning(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
     warnings
@@ -374,6 +391,60 @@ pub fn reader_split(file: &FileConfig) -> bool {
     file.reader_layout
         .as_deref()
         .is_some_and(|layout| layout.trim().eq_ignore_ascii_case("split"))
+}
+
+/// `reader_syntax`: syntax colouring in the diff reader, on unless off.
+pub fn reader_syntax(file: &FileConfig) -> bool {
+    file.reader_syntax.unwrap_or(true)
+}
+
+/// `reader_resolved`: whether a reader opens listing resolved threads.
+pub fn reader_resolved(file: &FileConfig) -> bool {
+    file.reader_resolved.unwrap_or(false)
+}
+
+/// How review comments start in each diff reader visit (`reader_comments`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReaderComments {
+    #[default]
+    Expanded,
+    Collapsed,
+    Hidden,
+}
+
+impl ReaderComments {
+    pub const ALL: [Self; 3] = [Self::Expanded, Self::Collapsed, Self::Hidden];
+
+    /// The `reader_comments` value.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Collapsed => "collapsed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.key().eq_ignore_ascii_case(key.trim()))
+    }
+}
+
+/// Where the file says comments start; an unknown value is Expanded, and
+/// [`ignored_values`] names it.
+pub fn reader_comments(file: &FileConfig) -> ReaderComments {
+    file.reader_comments
+        .as_deref()
+        .and_then(ReaderComments::from_key)
+        .unwrap_or_default()
+}
+
+fn reader_comments_warning(file: &FileConfig) -> Option<String> {
+    let value = file.reader_comments.as_deref()?;
+    ReaderComments::from_key(value)
+        .is_none()
+        .then(|| format!("ignoring reader_comments = {value:?}: use expanded, collapsed or hidden"))
 }
 
 pub fn details_position(file: &FileConfig) -> DetailsPosition {
@@ -1072,6 +1143,28 @@ mod tests {
         assert_eq!(
             ignored_values(&side),
             ["ignoring details_position = \"side\": use auto, bottom or right"]
+        );
+    }
+
+    #[test]
+    fn the_reader_section_reads_its_keys_with_their_defaults() {
+        let none = FileConfig::default();
+        assert!(reader_syntax(&none), "colouring is on by default");
+        assert!(!reader_resolved(&none));
+        assert_eq!(reader_comments(&none), ReaderComments::Expanded);
+        let set: FileConfig = toml::from_str(
+            "reader_syntax = false\nreader_resolved = true\nreader_comments = \"Collapsed\"\n",
+        )
+        .unwrap();
+        assert!(!reader_syntax(&set));
+        assert!(reader_resolved(&set));
+        assert_eq!(reader_comments(&set), ReaderComments::Collapsed);
+        assert!(ignored_values(&set).is_empty());
+        let odd: FileConfig = toml::from_str("reader_comments = \"folded\"").unwrap();
+        assert_eq!(reader_comments(&odd), ReaderComments::Expanded);
+        assert_eq!(
+            ignored_values(&odd),
+            ["ignoring reader_comments = \"folded\": use expanded, collapsed or hidden"]
         );
     }
 

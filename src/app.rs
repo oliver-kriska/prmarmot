@@ -167,6 +167,22 @@ pub struct Launch {
     pub details_position: DetailsPosition,
     /// `reader_layout = "split"` from the file.
     pub reader_split: bool,
+    /// Settings → Reading changes: colouring, resolved threads, comments.
+    pub reader_syntax: bool,
+    pub reader_resolved: bool,
+    pub reader_comments: prmarmot_local::config::ReaderComments,
+}
+
+/// Settings' comments choice as the reader's own mode.
+pub(crate) fn comments_from(
+    choice: prmarmot_local::config::ReaderComments,
+) -> crate::reader::Comments {
+    use prmarmot_local::config::ReaderComments;
+    match choice {
+        ReaderComments::Expanded => crate::reader::Comments::Expanded,
+        ReaderComments::Collapsed => crate::reader::Comments::Collapsed,
+        ReaderComments::Hidden => crate::reader::Comments::Hidden,
+    }
 }
 
 /// The right-hand Details panel's width (the iPad's inspector is 360–400 pt).
@@ -307,6 +323,11 @@ pub struct RootView {
     reader_account: Option<prmarmot_core::attention::SnapshotNamespace>,
     /// Unified or Split, kept for the next reader this run.
     reader_mode: gpui_component::diff::DiffMode,
+    /// Settings → Reading changes, for the next reader (syntax also for the
+    /// open one).
+    reader_syntax: bool,
+    reader_resolved: bool,
+    reader_comments: crate::reader::Comments,
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
     repo_select: Entity<SelectState<SearchableVec<String>>>,
@@ -635,6 +656,9 @@ impl RootView {
             reader: None,
             reader_row: None,
             reader_account: None,
+            reader_syntax: launch.reader_syntax,
+            reader_resolved: launch.reader_resolved,
+            reader_comments: comments_from(launch.reader_comments),
             reader_mode: if launch.reader_split {
                 gpui_component::diff::DiffMode::Split
             } else {
@@ -1137,6 +1161,21 @@ impl RootView {
                     this.collapsed = collapsed;
                     this.sorts = sorts;
                     this.sync_table(cx);
+                }
+                // Reading changes: the next reader starts from these; the
+                // open one takes the colouring now.
+                this.reader_mode = if prmarmot_local::config::reader_split(&file) {
+                    gpui_component::diff::DiffMode::Split
+                } else {
+                    gpui_component::diff::DiffMode::Unified
+                };
+                this.reader_syntax = prmarmot_local::config::reader_syntax(&file);
+                this.reader_resolved = prmarmot_local::config::reader_resolved(&file);
+                this.reader_comments =
+                    comments_from(prmarmot_local::config::reader_comments(&file));
+                if let Some((reader, _)) = this.reader.as_ref() {
+                    let syntax = this.reader_syntax;
+                    reader.update(cx, |reader, cx| reader.set_syntax(syntax, cx));
                 }
                 let position = prmarmot_local::config::details_position(&file);
                 if this.details_position != position {
@@ -2364,12 +2403,17 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let provider = self.state.read(cx).transport.clone();
-        let mode = self.reader_mode;
+        let defaults = crate::reader::Defaults {
+            mode: self.reader_mode,
+            syntax: self.reader_syntax,
+            resolved: self.reader_resolved,
+            comments: self.reader_comments,
+        };
         let mut target = target;
         target.layers = self.layers_for(&target.repo, target.number, cx);
         self.reader_account = self.state.read(cx).reading_account();
         let reader =
-            cx.new(|cx| crate::reader::ReaderView::new(target, provider, mode, window, cx));
+            cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
         let subscription = cx.subscribe_in(
             &reader,
             window,

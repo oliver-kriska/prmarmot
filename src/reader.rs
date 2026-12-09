@@ -182,7 +182,19 @@ enum NoticeAction {
     OpenInBrowser,
 }
 
+/// What each visit starts with, from Settings → Reading changes (hub 1160).
+#[derive(Debug, Clone, Copy)]
+pub struct Defaults {
+    pub mode: DiffMode,
+    pub syntax: bool,
+    pub resolved: bool,
+    pub comments: Comments,
+}
+
 pub struct ReaderView {
+    /// Syntax colouring (Settings, on by default); turning it off swaps in
+    /// an empty highlighter, so nothing is parsed for it.
+    syntax: bool,
     target: ReaderTarget,
     provider: Arc<dyn Provider>,
     body: Body,
@@ -265,10 +277,11 @@ impl ReaderView {
     pub fn new(
         target: ReaderTarget,
         provider: Arc<dyn Provider>,
-        mode: DiffMode,
+        defaults: Defaults,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mode = defaults.mode;
         let noun = provider.noun().choose("pull request", "merge request");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -286,6 +299,7 @@ impl ReaderView {
             }
         });
         let mut this = Self {
+            syntax: defaults.syntax,
             target,
             provider,
             body: Body::Loading,
@@ -322,6 +336,10 @@ impl ReaderView {
             #[cfg(feature = "perf")]
             switch_started: None,
         };
+        // Each visit starts from Settings (1169 #4): resolved threads and
+        // how comments are drawn.
+        this.review.include_resolved = defaults.resolved;
+        this.review.folds.set_mode(defaults.comments);
         // Labels of new activity are judged against the saved visit, which
         // stays frozen for this whole visit (R31).
         this.review.prior_cutoff = this
@@ -523,12 +541,16 @@ impl ReaderView {
             paged,
         } = opened;
         let mode = self.mode;
+        let syntax = self.syntax;
         // A new comparison (open or reload) clears Find (R19).
         self.find = None;
         let files = batch.files;
         let headers = header_only_paths(&batch.entries);
         let state = cx.new(|cx| {
             let mut state = DiffState::new(files.clone(), cx).with_mode(mode);
+            if !syntax {
+                state = state.with_syntax_highlighter(no_syntax);
+            }
             // A held or metadata-only file has no code: show its header and
             // reason only, not the widget's own empty-file text.
             state.set_files_collapsed(headers, true, cx);
@@ -694,6 +716,25 @@ impl ReaderView {
     pub fn set_include_resolved(&mut self, include: bool, cx: &mut Context<Self>) {
         self.review.include_resolved = include;
         cx.emit(ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// Settings → Syntax colouring, applied to the open reader in place:
+    /// the code is not rebuilt and the reading line stays.
+    pub fn set_syntax(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.syntax == on {
+            return;
+        }
+        self.syntax = on;
+        if let Body::Ready(ready) = &self.body {
+            ready.state.update(cx, |state, cx| {
+                if on {
+                    state.clear_syntax_highlighter(cx);
+                } else {
+                    state.set_syntax_highlighter(no_syntax, cx);
+                }
+            });
+        }
         cx.notify();
     }
 
@@ -2250,7 +2291,7 @@ impl ReaderView {
         let card_view = view.clone();
         Diff::new(&ready.state)
             .span_highlights(highlights.unwrap_or_default())
-            .syntax_highlight(SYNTAX)
+            .syntax_highlight(self.syntax)
             .soft_wrap(split)
             .sticky_header(true)
             .render_header(move |file, _window, cx| {
@@ -2805,13 +2846,11 @@ fn centered(text: SharedString, theme: &gpui_component::theme::Theme) -> impl In
         .child(text)
 }
 
-/// Syntax colouring is off by default (spec §7); the never-shipped
-/// `reader-syntax` (tree-sitter) and `reader-syntax-syntect` features turn it
-/// on for the measurement.
-const SYNTAX: bool = cfg!(any(
-    feature = "reader-syntax",
-    feature = "reader-syntax-syntect"
-));
+/// Colouring off: a highlighter that finds nothing, so the kit prepares
+/// no syntax and parses nothing for it.
+fn no_syntax(_: &str, _: &str) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    Vec::new()
+}
 
 /// The ceilings this run applies. A measurement build may switch automatic
 /// admission off with `PRMARMOT_READER_ADMISSION=hard`.

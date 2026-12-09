@@ -14,17 +14,21 @@ homepage = "https://github.com/oliver-kriska/prmarmot"
 [features]
 # Frame-time measurement for performance work (src/perf.rs); never shipped.
 perf = ["gpui/profiler"]
-# Measurement only, never in a default or release build: syntax colouring in
-# the diff reader, to compare on against off on screen. tree-sitter's runtime
-# and these grammars compile C through `cc` (already in the build for ring);
-# JSON comes bundled with the widget's tree-sitter feature.
+# Syntax colouring in the diff reader is on by default (Oliver, 2026-12-09;
+# `reader_syntax = false` or Settings turns it off at run time). The kit's
+# tree-sitter backend: it measured lighter than syntect (+15–50 MB reading
+# against +60–90 MB). Its runtime and these grammars compile C through `cc`
+# (already in the build for ring); JSON comes bundled with the widget's
+# tree-sitter feature.
+default = ["reader-syntax"]
 reader-syntax = [
     "gpui-component/tree-sitter-rust",
     "gpui-component/tree-sitter-toml",
     "gpui-component/tree-sitter-markdown",
 ]
-# The same, through syntect and two-face's bundled syntaxes (pure Rust,
-# fancy-regex). The widget uses tree-sitter when both are on.
+# Measurement only, never shipped: the same through syntect and two-face's
+# bundled syntaxes (pure Rust, fancy-regex). The widget uses tree-sitter when
+# both are on.
 reader-syntax-syntect = ["gpui-component/syntect"]
 
 [dependencies]

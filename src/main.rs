@@ -362,6 +362,9 @@ fn main() {
         sorts: app::sorts_from(&file),
         details_position: prmarmot_local::config::details_position(&file),
         reader_split: prmarmot_local::config::reader_split(&file),
+        reader_syntax: prmarmot_local::config::reader_syntax(&file),
+        reader_resolved: prmarmot_local::config::reader_resolved(&file),
+        reader_comments: prmarmot_local::config::reader_comments(&file),
     };
     let attention_preferences = AttentionPreferences::from_file(&file);
     let window_pref = file.window;

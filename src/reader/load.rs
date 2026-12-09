@@ -2,6 +2,10 @@
 //! and parse only what was admitted. Every file becomes one list entry and
 //! one stream file in the same order (spec R10); a file without code in the
 //! reader is a header-only placeholder whose header says why.
+//!
+//! Syntax colouring stops at a per-file bound (`admission::MAX_SYNTAX_FILE_LINES`
+//! lines, `admission::MAX_SYNTAX_FILE_BYTES` bytes): a larger file is parsed
+//! as plain text, so its colouring is never prepared.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -221,9 +225,11 @@ fn admit<S: AsRef<str>>(
         };
         match decision {
             Admission::Admit => match DiffFile::parse_with(text, options()) {
-                Ok(parsed) if parsed.len() == 1 => {
+                Ok(mut parsed) if parsed.len() == 1 => {
                     batch.entries.push(entry);
-                    batch.files.extend(parsed);
+                    batch
+                        .files
+                        .push(plain_if_large(parsed.remove(0), &Measure::of(&file)));
                     continue;
                 }
                 _ => entry.state = FileState::Unsupported,
@@ -262,6 +268,16 @@ fn sort_together(batch: &mut Batch) {
     batch.files.sort_by(|a, b| a.path().cmp(b.path()));
 }
 
+/// Past the colouring bound a file is plain text: the kit skips "text"
+/// when it prepares syntax (see the module header).
+fn plain_if_large(file: DiffFile, measure: &Measure) -> DiffFile {
+    if admission::coloured(measure) {
+        file
+    } else {
+        file.with_language("text")
+    }
+}
+
 /// Load file: admit the kept text on request (hard ceilings still apply)
 /// and parse it. `Err` carries the refusal for the header.
 pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFile, FileState> {
@@ -271,7 +287,9 @@ pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFil
     };
     match admission::admit_on_request(&Measure::of(file), budget, used) {
         Admission::Admit => match DiffFile::parse_with(text, options()) {
-            Ok(mut parsed) if parsed.len() == 1 => Ok(parsed.remove(0)),
+            Ok(mut parsed) if parsed.len() == 1 => {
+                Ok(plain_if_large(parsed.remove(0), &Measure::of(file)))
+            }
             _ => Err(FileState::Unsupported),
         },
         other => Err(other.into()),
@@ -327,6 +345,24 @@ mod tests {
 
     use prmarmot_core::reader::admission::Withheld;
     use prmarmot_core::reader::patch::ChangeKind;
+
+    #[test]
+    fn a_file_past_the_colouring_bound_is_parsed_as_plain_text() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let measure = |lines| Measure {
+            path: "src/a.rs",
+            bytes: text.len(),
+            lines,
+            longest_line: 1,
+            binary: false,
+            patch_present: true,
+        };
+        let parse = || DiffFile::parse_with(text, options()).unwrap().remove(0);
+        let small = plain_if_large(parse(), &measure(2));
+        assert_ne!(small.language().as_ref(), "text");
+        let large = plain_if_large(parse(), &measure(admission::MAX_SYNTAX_FILE_LINES + 1));
+        assert_eq!(large.language().as_ref(), "text");
+    }
 
     fn entry(path: &str, kind: ChangeKind, former: Option<&str>) -> FileEntry {
         FileEntry {

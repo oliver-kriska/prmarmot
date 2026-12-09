@@ -6,6 +6,12 @@
 //! the first visible stall and hard limits below loss of responsiveness or
 //! memory recovery on the actual build; until those runs exist these values
 //! only make the policy testable. Change them here, in one place.
+//!
+//! Syntax colouring has its own per-file bound: a file over
+//! [`MAX_SYNTAX_FILE_LINES`] lines or [`MAX_SYNTAX_FILE_BYTES`] bytes of patch
+//! is drawn without colouring (decided 2026-12-09, hub 1160). It sits at the
+//! automatic admission size, so every file that arrives by itself is
+//! coloured and only a file loaded by hand beyond it is plain.
 
 /// A file whose hunks fit every `AUTO_*` ceiling is shown without asking.
 pub const AUTO_FILE_BYTES: usize = 256 * 1024;
@@ -23,6 +29,9 @@ pub const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TOTAL_LINES: usize = 100_000;
 
 /// One response, decoded, before it is scanned: the transports' own cap.
+/// The largest file, in patch lines and bytes, given syntax colouring.
+pub const MAX_SYNTAX_FILE_LINES: usize = AUTO_FILE_LINES;
+pub const MAX_SYNTAX_FILE_BYTES: usize = AUTO_FILE_BYTES;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// GitHub lists at most 3,000 files of a pull request.
 pub const MAX_MANIFEST_FILES: usize = 3_000;
@@ -100,6 +109,12 @@ pub struct Measure<'a> {
     pub binary: bool,
     /// The source supplied text for it (a header-only change has text).
     pub patch_present: bool,
+}
+
+/// Whether a file is small enough for syntax colouring (see the module
+/// header).
+pub fn coloured(measure: &Measure) -> bool {
+    measure.lines <= MAX_SYNTAX_FILE_LINES && measure.bytes <= MAX_SYNTAX_FILE_BYTES
 }
 
 impl<'a> Measure<'a> {
@@ -297,6 +312,21 @@ pub fn kind_by_name(path: &str) -> Option<Deferred> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colouring_stops_at_the_automatic_file_size() {
+        let at = |lines, bytes| Measure {
+            path: "a.rs",
+            bytes,
+            lines,
+            longest_line: 80,
+            binary: false,
+            patch_present: true,
+        };
+        assert!(coloured(&at(MAX_SYNTAX_FILE_LINES, MAX_SYNTAX_FILE_BYTES)));
+        assert!(!coloured(&at(MAX_SYNTAX_FILE_LINES + 1, 10)));
+        assert!(!coloured(&at(10, MAX_SYNTAX_FILE_BYTES + 1)));
+    }
+
     use super::*;
 
     fn file(path: &str, bytes: usize, lines: usize, longest: usize) -> Measure<'_> {

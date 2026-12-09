@@ -66,6 +66,14 @@ pub struct SettingsUpdate {
     pub colors: Option<crate::config::Colors>,
     /// `Some` writes `skin`, and Classic (the default) removes it.
     pub skin: Option<crate::config::Skin>,
+    /// The diff reader's section. Each default removes its key, so an
+    /// untouched file stays as it was: `reader_layout` (Split or not),
+    /// `reader_syntax` (on), `reader_resolved` (off), `reader_comments`
+    /// (expanded).
+    pub reader_split: Option<bool>,
+    pub reader_syntax: Option<bool>,
+    pub reader_resolved: Option<bool>,
+    pub reader_comments: Option<crate::config::ReaderComments>,
 }
 
 /// Save editable settings while preserving comments and unrelated keys.
@@ -130,6 +138,35 @@ fn apply_settings(doc: &mut toml_edit::DocumentMut, update: &SettingsUpdate) -> 
             doc.remove("colors");
         } else {
             doc["colors"] = toml_edit::value(colors.key());
+        }
+    }
+    // The reader's section: each default removes its key.
+    if let Some(split) = update.reader_split {
+        if split {
+            doc["reader_layout"] = toml_edit::value("split");
+        } else {
+            doc.remove("reader_layout");
+        }
+    }
+    if let Some(syntax) = update.reader_syntax {
+        if syntax {
+            doc.remove("reader_syntax");
+        } else {
+            doc["reader_syntax"] = toml_edit::value(false);
+        }
+    }
+    if let Some(resolved) = update.reader_resolved {
+        if resolved {
+            doc["reader_resolved"] = toml_edit::value(true);
+        } else {
+            doc.remove("reader_resolved");
+        }
+    }
+    if let Some(comments) = update.reader_comments {
+        if comments == crate::config::ReaderComments::default() {
+            doc.remove("reader_comments");
+        } else {
+            doc["reader_comments"] = toml_edit::value(comments.key());
         }
     }
     if let Some(skin) = update.skin {
@@ -1109,6 +1146,38 @@ mod tests {
             DetailsPosition::Right
         );
         assert!(!save(DetailsPosition::Auto).contains("details_position"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_reader_section_is_written_and_each_default_removes_its_key() {
+        use crate::config::{self, ReaderComments};
+        let path = temp_config("reader-section");
+        std::fs::write(&path, "# mine\nrefresh_secs = 120\n").unwrap();
+        let save = |update: SettingsUpdate| {
+            save_settings_at(&path, &update).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let saved = save(SettingsUpdate {
+            reader_split: Some(true),
+            reader_syntax: Some(false),
+            reader_resolved: Some(true),
+            reader_comments: Some(ReaderComments::Hidden),
+            ..Default::default()
+        });
+        let parsed: FileConfig = toml::from_str(&saved).unwrap();
+        assert!(config::reader_split(&parsed));
+        assert!(!config::reader_syntax(&parsed));
+        assert!(config::reader_resolved(&parsed));
+        assert_eq!(config::reader_comments(&parsed), ReaderComments::Hidden);
+        let back = save(SettingsUpdate {
+            reader_split: Some(false),
+            reader_syntax: Some(true),
+            reader_resolved: Some(false),
+            reader_comments: Some(ReaderComments::Expanded),
+            ..Default::default()
+        });
+        assert_eq!(back, "# mine\nrefresh_secs = 120\n");
         let _ = std::fs::remove_file(path);
     }
 
