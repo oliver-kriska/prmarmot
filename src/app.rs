@@ -2865,13 +2865,13 @@ impl RootView {
                 repo: repo.clone(),
                 number,
                 title: String::new(),
-                url: layer_url(&url, from, number).unwrap_or_else(|| {
-                    prmarmot_core::reader::open::PullRef {
-                        repo: repo.clone(),
-                        number,
-                    }
-                    .url_for(state.transport.noun(), &web_host(state))
-                }),
+                url: layer_address(
+                    &url,
+                    from,
+                    (&repo, number),
+                    state.transport.noun(),
+                    &web_host(state),
+                ),
                 me,
                 author: None,
                 threads: false,
@@ -4184,6 +4184,25 @@ pub(crate) fn reader_target(
     })
 }
 
+/// A layer's browser address when the board no longer has its row: this
+/// one's with the number changed, or else built on the board's web host in
+/// the provider's own path.
+fn layer_address(
+    url: &str,
+    from: u64,
+    (repo, to): (&str, u64),
+    noun: prmarmot_core::provider::RequestNoun,
+    host: &str,
+) -> String {
+    layer_url(url, from, to).unwrap_or_else(|| {
+        prmarmot_core::reader::open::PullRef {
+            repo: repo.to_owned(),
+            number: to,
+        }
+        .url_for(noun, host)
+    })
+}
+
 /// The browser address of another PR in the same repository, from this
 /// one's: only its trailing number changes.
 fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
@@ -4223,8 +4242,8 @@ pub(crate) fn threads_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome, layer_url, mod_enter_reads_changes, reader_target, repo_count_status,
-        threads_target,
+        chrome, layer_address, layer_url, mod_enter_reads_changes, reader_target,
+        repo_count_status, threads_target,
     };
 
     #[test]
@@ -4246,6 +4265,32 @@ mod tests {
             )
             .as_deref(),
             Some("https://gitlab.example/team/sub/app/-/merge_requests/9")
+        );
+    }
+
+    /// Without an address to change, a layer's is built on the web host in
+    /// the provider's path: a merge request's on GitLab, GitHub's as before.
+    #[test]
+    fn a_layer_without_an_address_gets_its_forges_own() {
+        use prmarmot_core::provider::RequestNoun;
+        let host = prmarmot_local::config::ProviderKind::web_host("gitlab/gitlab.example");
+        assert_eq!(
+            layer_address("", 7, ("team/sub/app", 9), RequestNoun::Merge, host),
+            "https://gitlab.example/team/sub/app/-/merge_requests/9"
+        );
+        assert_eq!(
+            layer_address("", 42, ("tools/demo", 44), RequestNoun::Pull, "github.com"),
+            "https://github.com/tools/demo/pull/44"
+        );
+        assert_eq!(
+            layer_address(
+                "https://gitlab.example/team/sub/app/-/merge_requests/7",
+                7,
+                ("team/sub/app", 9),
+                RequestNoun::Merge,
+                host
+            ),
+            "https://gitlab.example/team/sub/app/-/merge_requests/9"
         );
     }
     use prmarmot_core::board::BoardRow;
