@@ -163,6 +163,9 @@ fn read_selected_label(noun: RequestNoun) -> String {
 /// View → Continue Last Read: the last place across PRs (`Shift+D`).
 const CONTINUE_LAST_READ: &str = "Continue Last Read";
 
+// One argument per thing the menu bar follows; the window keeps them as
+// one key (`MenuKey`) to redraw only on a change.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_app_menus(
     cx: &mut App,
     mode: Mode,
