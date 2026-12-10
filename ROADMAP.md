@@ -27,7 +27,7 @@ and long-running performance unverified; the rounded-clipping renderer patch was
 
 ## Where things stand — 2026-12-10
 
-- **v0.23.0** (2026-12-10) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
+- **v0.24.0** (2026-12-10) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
   `oliver-kriska/homebrew-tap`, and `prmarmot-cli` bundled in the app and linked by the cask, with its
   shell completions. Homebrew, the install script and `make install` all use the same
   `/Applications/prmarmot.app`.
@@ -40,13 +40,11 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   open thread is on (v0.16.0); branch trees without native stacks (v0.17.0); a repository switch that restores
   its rows, and a failed refresh tried again by itself (v0.18.0–v0.19.0); colour sets and the Glacier skin
   (v0.20.0); GPUI Fast, every page of a board loaded by itself with each loading step shown, and VoiceOver
-  (v0.21.0–v0.21.1); `state:`, `ci:`, `is:draft`, `is:conflict` and an Approved quick filter (v0.22.0).
-- **New in v0.23.0:** a read-only diff reader in the board window. It shows a PR's changes unified or side by
-  side, with a Files tree, review threads beside the code, Viewed marks taken from GitHub, find, and your
-  reading place kept between sittings. It colours code by its language, opens any PR by its link or number
-  (Open PR…), and loads a big PR's remaining files on request (Load remaining files). Nothing is written to
-  GitHub.
-- **On main for the next release:** stack ordering inside the Review queue (row 12 below), and a polish pass over
+  (v0.21.0–v0.21.1); `state:`, `ci:`, `is:draft`, `is:conflict` and an Approved quick filter (v0.22.0); a
+  read-only diff reader in the board window, unified or side by side, with a Files tree, review threads beside
+  the code, Viewed marks taken from GitHub, find, your reading place kept between sittings, code coloured by
+  its language, Open PR… and Load remaining files, writing nothing to GitHub (v0.23.0).
+- **New in v0.24.0:** stack ordering inside the Review queue (row 12 below), and a polish pass over
   the board and the reader. In a narrow window the header keeps the need-you count whole, marks a partial board,
   and says a failed or paused refresh in a few whole words, and the footer gives up whole key hints, never half a
   label. The footer's `Enter` hint reads "open in browser", and "3 selected ▾" opens the selection's menu. Where
@@ -196,7 +194,7 @@ reorder this list.
 | 9 | **Multi-account** — two `gh` identities, one board, account badge per row | core → both | M | 981 👍 on GitHub Desktop and 354 👍 on the GitHub CLI, both open for years; cheap after the Phase 4 transport |
 | 10 | **Notification policy** — digest at times you pick, catch-up on launch, silence when nothing needs you, per-repo mute | app | M | Off by default; reuses the transition engine |
 | 11 | **Released in v0.15.1:** `prmarmot-cli pr OWNER/NAME#N` (or the URL) — one PR in full: the Details panel's lines, the evidence behind the Note, the app's marks; `--json` prints `pr@1`, the `board@1` PR object plus `status` | CLI | S | Agents keep asking for a compact per-PR summary |
-| 12 | **Next release:** **stack ordering inside the queue** — in the Review queue the lowest layer of a stack whose reviews are requested from you reads "Review first"; an approved PR says which open lower layer it builds on, as a fact beside its Note and not as a blocker | core → app | S | GitHub ships stack *creation*; ordering in a queue is still nobody's |
+| 12 | **Released in v0.24.0:** **stack ordering inside the queue** — in the Review queue the lowest layer of a stack whose reviews are requested from you reads "Review first"; an approved PR says which open lower layer it builds on, as a fact beside its Note and not as a blocker | core → app | S | GitHub ships stack *creation*; ordering in a queue is still nobody's |
 | 13 | **Released in v0.15.1:** `prmarmot-cli report --since` standup Markdown — merged (yours or by whom), opened and where each stands, still needs you with the Note; `--json` prints `report@1` | CLI | S | Nearly free on the existing formatter |
 | 14 | Up to **three saved views** (capped) | app | L | Reserve; only if Ideas votes demand it |
 | 15 | **Released in v0.8.0:** JSON Schema for `board@1` and `event@1` (`cli/schema/`) + `prmarmot-cli completions bash\|zsh\|fish` | CLI | S | Hygiene, with a CLI release |
