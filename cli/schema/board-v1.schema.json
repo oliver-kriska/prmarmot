@@ -302,6 +302,37 @@
                 "parent": { "type": ["integer", "null"], "description": "Parent PR number in the same repository; null at the loaded root." },
                 "depth": { "type": "integer", "minimum": 0, "description": "Distance from the loaded root; siblings share a depth." }
               }
+            },
+            "unloaded_below": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "A native stack's layer position directly below this one that no loaded PR claims, while every loaded layer of the stack has a known position. Says nothing about that layer's state. Null otherwise, and in `pr` output. Absent in older releases."
+            }
+          }
+        },
+        "review_first": {
+          "type": ["object", "null"],
+          "description": "Review queue only: read this review first. Set when the review is requested from you (a returned thread included), not snoozed, at least one other such review in the same stack or branch tree builds on it, and none it builds on is one. Order is proven only by unique native layer positions or actual branch-tree parents, over every loaded PR before filters; siblings never get it. Null otherwise, and in `pr` output. Changes no category, count or note. Absent in older releases.",
+          "required": ["before"],
+          "properties": {
+            "before": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 1 },
+              "description": "The requested reviews that build on this one, ascending."
+            }
+          }
+        },
+        "builds_on": {
+          "type": ["object", "null"],
+          "description": "The nearest open loaded PR this one builds on. `native`: a lower layer of the same native stack, proven by unique positions. `branch`: the PR whose head branch is this PR's base (as `base_pr`). Every loaded PR is open; not a blocker, since GitHub can land eligible lower layers together and a PR merges into its own base branch. Null when no loaded PR proves it, and in `pr` output. Absent in older releases.",
+          "required": ["number", "kind", "merge_target"],
+          "properties": {
+            "number": { "type": "integer", "minimum": 1 },
+            "kind": { "enum": ["native", "branch"] },
+            "merge_target": {
+              "type": ["string", "null"],
+              "description": "`branch` only: this PR's own base branch, what merging it merges into. Null for `native`."
             }
           }
         },

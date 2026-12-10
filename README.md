@@ -855,7 +855,10 @@ linked PRs. `--json` emits `prmarmot-cli/board@1`:
   you answered last, and `returned_threads` for the ones you opened on someone
   else's PR that they answered), `labels`, `issue`, `stack`, `base_pr` (the unique
   loaded parent PR number, independent of native stack membership, or null),
-  typed `blockers`, and the
+  `builds_on` (the nearest open loaded PR this one builds on: `number`, `kind`
+  `native` or `branch`, and for `branch` the `merge_target` base branch; never
+  a blocker), `review_first` (Review queue: `before` lists the requested
+  reviews that build on this one, or null), typed `blockers`, and the
   plain-text `note`. `waiting_since` is the pickup age's start (null when the
   PR isn't waiting for a reviewer; for a PR its author's reply returned to
   you, the moment of that reply) and `stale` says whether it has waited
