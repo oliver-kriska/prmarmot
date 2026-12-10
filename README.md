@@ -1007,8 +1007,11 @@ requesting your review are followed.
 
 GitHub stops a GraphQL request after about 10 seconds, and a page of 60 PRs
 spread over many repositories can take longer. When GitHub gives up on a page,
-PR Marmot asks again at once for 30 PRs, and that view loads 30 at a time,
-Load more included, until you quit or change the repository.
+PR Marmot asks again at once for 30 PRs, sends that once more if GitHub gives
+up again, and then asks once for 15. The view keeps the size that worked, Load
+more included, until you quit or change the repository. At 15 a refresh sends
+no more requests than at 30, so it loads up to 150 PRs a search by itself and
+**Load more** goes on to 300.
 
 After the first page, the app loads the next pages by itself, one request
 after another, until every PR is in or a search holds 300 results (600 review
