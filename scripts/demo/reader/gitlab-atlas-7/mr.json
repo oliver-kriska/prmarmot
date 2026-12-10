@@ -1,0 +1,16 @@
+{
+ "id": 4207,
+ "iid": 7,
+ "title": "Group the board by whose turn it is",
+ "state": "opened",
+ "web_url": "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7",
+ "source_branch": "turns",
+ "target_branch": "main",
+ "author": {"username": "sam"},
+ "changes_count": "6",
+ "diff_refs": {
+  "base_sha": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+  "head_sha": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+  "start_sha": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9"
+ }
+}
