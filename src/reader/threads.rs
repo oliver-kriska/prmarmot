@@ -1528,8 +1528,8 @@ impl super::ReaderView {
         // refusal for size the browser (N10).
         let retry = match &self.review.status {
             Status::Failed { denied: true, .. } => Some((copy::CHECK_SIGN_IN, Recover::SignIn)),
-            Status::Failed { retry: true, .. } => Some(("Try again", Recover::Retry)),
-            Status::Failed { .. } => Some(("Open in browser", Recover::Browser)),
+            Status::Failed { retry: true, .. } => Some((copy::TRY_AGAIN, Recover::Retry)),
+            Status::Failed { .. } => Some((copy::OPEN_IN_BROWSER, Recover::Browser)),
             _ => None,
         };
         let more = self
@@ -1542,7 +1542,7 @@ impl super::ReaderView {
                 // Refused for size: say so; the list keeps what it has.
                 Some(Paging::Refused) => (copy::THREADS_FAILED, false),
                 Some(Paging::Denied) => (copy::THREADS_DENIED, false),
-                None => ("Load more threads", true),
+                None => (copy::LOAD_MORE_THREADS, true),
             });
         v_flex()
             .id("reader-threads")
@@ -1591,7 +1591,7 @@ impl super::ReaderView {
                     Button::new("reader-threads-more")
                         .xsmall()
                         .label(if actionable && label == copy::THREADS_FAILED {
-                            "Try again"
+                            copy::TRY_AGAIN
                         } else {
                             label
                         })
@@ -1854,10 +1854,10 @@ pub(super) fn render_card(
         let id = id.clone();
         let (label, enabled) = match card.replies_state {
             Some(Paging::Loading) => (copy::LOADING_REPLIES, false),
-            Some(Paging::Failed) => ("Try again", true),
+            Some(Paging::Failed) => (copy::TRY_AGAIN, true),
             Some(Paging::Refused) => (copy::REPLIES_FAILED, false),
             Some(Paging::Denied) => (copy::THREADS_DENIED, false),
-            None => ("Load more replies", true),
+            None => (copy::LOAD_MORE_REPLIES, true),
         };
         Button::new(SharedString::from(format!("thread-more-{id}")))
             .xsmall()
@@ -3024,6 +3024,29 @@ mod review_parity {
 
     fn status(s: &super::Status) -> String {
         format!("{s:?}")
+    }
+
+    /// The Threads list's four labels are core's, one copy: the file's code
+    /// (everything before its tests) names none of them in quotes.
+    #[test]
+    fn labels_are_cores() {
+        use prmarmot_core::reader::copy;
+        let source = include_str!("threads.rs");
+        let code = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("code before the tests");
+        assert!(code.len() < source.len(), "the tests' marker moved");
+        for label in [
+            copy::LOAD_MORE_THREADS,
+            copy::LOAD_MORE_REPLIES,
+            copy::TRY_AGAIN,
+            copy::OPEN_IN_BROWSER,
+            copy::CHECK_SIGN_IN,
+        ] {
+            let quoted = format!("\"{label}\"");
+            assert!(!code.contains(&quoted), "{quoted} is a second copy");
+        }
     }
 
     #[test]
