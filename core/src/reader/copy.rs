@@ -568,6 +568,26 @@ pub fn could_not_read(label: &str) -> String {
     format!("Couldn\u{2019}t read {label}. Check the link or your access.")
 }
 
+// Settings → Reading changes, drawn by both front ends (the iPad omits the
+// desktop's scheme-folder controls: Amp's ruling, hub 1534).
+pub const SETTINGS_READING: &str = "Reading changes";
+pub const SETTINGS_LAYOUT: &str = "Layout";
+pub const LAYOUT_UNIFIED: &str = "Unified";
+pub const LAYOUT_SPLIT: &str = "Split";
+pub const SETTINGS_LAYOUT_HELP: &str =
+    "Where a reader starts. Switching layout in the reader changes this too.";
+pub const SETTINGS_SYNTAX: &str = "Syntax colouring";
+pub const SETTINGS_RESOLVED: &str = "Include resolved threads";
+pub const SETTINGS_COMMENTS: &str = "Comments";
+pub const COMMENTS_MODE_EXPANDED: &str = "Expanded";
+pub const COMMENTS_MODE_COLLAPSED: &str = "Collapsed";
+pub const COMMENTS_MODE_HIDDEN: &str = "Hidden";
+pub const SETTINGS_COMMENTS_HELP: &str =
+    "How each visit starts. More in the reader changes it for that visit only.";
+pub const SETTINGS_DIFF_COLOURS: &str = "Diff colours";
+/// The Diff colours choice that draws in the colour set's own inks.
+pub const APP_COLOURS: &str = "Use app colours";
+
 // What a file was coloured as, said only in its header's full-path
 // description (Oliver's design ruling, 2026-12-10): exactly one sentence
 // per file, never a badge, a menu or a warning.
