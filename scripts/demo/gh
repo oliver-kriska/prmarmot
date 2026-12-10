@@ -1160,6 +1160,10 @@ def reader_fixture(root, args):
             raise SystemExit(1)
         sys.stdout.buffer.write(diff.read_bytes())
     elif len(parts) == 6 and parts[3] == "pulls" and parts[5] == "files":
+        # PRMARMOT_DEMO_READER_FAIL_PAGE N: GitHub gives up on that page.
+        if os.environ.get("PRMARMOT_DEMO_READER_FAIL_PAGE") == fields.get("page", "1"):
+            print("gh: HTTP 502: Bad Gateway", file=sys.stderr)
+            raise SystemExit(1)
         page = root / f"files-{int(fields.get('page', '1'))}.json"
         sys.stdout.write(page.read_text() if page.exists() else "[]")
     elif len(parts) == 5 and parts[3] == "pulls":

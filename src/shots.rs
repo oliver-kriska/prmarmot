@@ -487,6 +487,9 @@ pub(crate) enum TreeOp {
 #[derive(Clone, Copy)]
 enum Act {
     Nothing,
+    /// Hub 1437 follow-up: page 2 fails, the reader moves, Try again
+    /// brings the rest in and the line at the top stays at the top.
+    TryAgainPage,
     /// Find this text; the first match is current.
     Find(&'static str),
     /// Select these new-side lines of the file at this path.
@@ -1064,6 +1067,60 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             };
             cx.run_until_parked();
             hold.check(&mut cx, file, &format!("{}-held", scene.name), how);
+        }
+        Act::TryAgainPage => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let (first, retry) = cx.update(|cx| view.read(cx).shots_paging());
+            assert!(retry, "page 2 failed and Try again is offered");
+            // A deliberate move: next change, a few times.
+            for _ in 0..6 {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_press("]", window, cx))
+                })
+                .expect("step");
+                draw(&mut cx);
+                view.update(&mut cx, |reader, cx| {
+                    reader.shots_settle_change_step(cx);
+                });
+                draw(&mut cx);
+            }
+            let top = cx
+                .update(|cx| view.read(cx).shots_top_line(cx))
+                .expect("a top line");
+            println!("shots: try again: {first} loaded, top before {top:?}");
+            std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_try_again_page(window, cx))
+            })
+            .expect("try again");
+            settle(&mut cx, Duration::from_secs(60), |cx| {
+                view.read(cx).shots_paging().0 > first
+            });
+            draw(&mut cx);
+            let (after, retry) = cx.update(|cx| view.read(cx).shots_paging());
+            assert!(after > first, "the remaining pages came in");
+            assert!(!retry);
+            let now = cx
+                .update(|cx| view.read(cx).shots_top_line(cx))
+                .expect("a top line");
+            println!("shots: try again: {after} loaded, top after {now:?}");
+            assert_eq!(now.0, top.0, "the same file at the top");
+            // The kit's scroll_to_line clears the pinned header, so the
+            // line can sit up to two rows lower (as Load remaining files).
+            assert!(
+                now.1.abs_diff(top.1) <= 2,
+                "the line at the top stays: {top:?} -> {now:?}"
+            );
         }
         Act::LoadRemaining => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -3342,4 +3399,29 @@ fn open_pr_route_from_search_prefills_only_a_pull_request() {
         close(&mut board);
     }
     board.finish();
+}
+
+/// Hub 1437 follow-up 2: a page GitHub gave up on, a move in the code,
+/// then Try again: the rest comes in and the reading position holds.
+#[test]
+fn try_again_page_keeps_the_place() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; try again skipped");
+        return;
+    };
+    std::env::set_var("PRMARMOT_DEMO_READER_FAIL_PAGE", "2");
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::TryAgainPage,
+            width: 1200.,
+            height: 640.,
+            name: "try-again-page-light".into(),
+        },
+        &fixture,
+    );
+    std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
 }
