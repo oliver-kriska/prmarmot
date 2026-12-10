@@ -105,12 +105,16 @@ impl RootView {
                     .text_size(type_size::TITLE)
                     .child(title),
             )
-            .child(
+            .child(if github {
                 div()
                     .max_w(px(560.))
                     .text_color(theme.muted_foreground)
-                    .child(detail),
-            )
+                    .child(detail)
+            } else {
+                between_words(&detail)
+                    .max_w(px(560.))
+                    .text_color(theme.muted_foreground)
+            })
             .when(setup != SetupStatus::Checking, |view| {
                 view.child(
                     Button::new("retry-setup")
@@ -122,5 +126,120 @@ impl RootView {
                 )
             })
             .into_any_element()
+    }
+}
+
+/// The longest word kept whole; a longer one (a URL, say) may still wrap
+/// inside itself rather than run past the screen.
+const WHOLE_WORD: usize = 40;
+
+/// Commands a step names, kept on one line when the line has room for the
+/// whole command; on a narrower screen they break between arguments.
+const COMMANDS: [&str; 1] = ["prmarmot-cli auth login --with-token"];
+
+/// `detail` laid out word by word, so a line only breaks between words.
+/// The text wrapper also breaks after a hyphen, which split a command's
+/// `--with-token` across two lines; the words themselves are unchanged.
+pub(crate) fn between_words(detail: &str) -> Div {
+    h_flex()
+        .flex_wrap()
+        .items_start()
+        .children(units(detail).into_iter().map(|unit| {
+            if let [word] = unit.as_slice() {
+                word_item(word).into_any_element()
+            } else {
+                h_flex()
+                    .flex_wrap()
+                    .items_start()
+                    .children(unit.iter().map(|word| word_item(word)))
+                    .into_any_element()
+            }
+        }))
+}
+
+/// The detail's words, a named command's words grouped together.
+fn units(detail: &str) -> Vec<Vec<&str>> {
+    let words: Vec<&str> = detail.split_whitespace().collect();
+    let mut units = Vec::new();
+    let mut ix = 0;
+    while ix < words.len() {
+        let command = COMMANDS.iter().find_map(|command| {
+            let parts: Vec<&str> = command.split(' ').collect();
+            let end = ix + parts.len();
+            let found = end <= words.len()
+                && words[ix..end].iter().zip(&parts).all(|(word, part)| {
+                    *word == *part || word.trim_end_matches([')', '.', ',', ';', ':']) == *part
+                });
+            found.then_some(end)
+        });
+        let end = command.unwrap_or(ix + 1);
+        units.push(words[ix..end].to_vec());
+        ix = end;
+    }
+    units
+}
+
+fn word_item(word: &str) -> Div {
+    let item = div().child(format!("{word} "));
+    #[cfg(all(test, feature = "shots"))]
+    let item = item.relative().child(shots_word(word.to_owned()));
+    if word.chars().count() <= WHOLE_WORD {
+        item.whitespace_nowrap()
+    } else {
+        item
+    }
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Laid-out bounds of each word of a non-GitHub setup detail from the
+    /// last frame, in order, for the headless shots.
+    pub(crate) static SHOTS_WORDS: std::cell::RefCell<Vec<(String, gpui::Bounds<gpui::Pixels>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+fn shots_word(word: String) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, _, _| {
+            SHOTS_WORDS.with(|words| words.borrow_mut().push((word.clone(), bounds)))
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::units;
+
+    #[test]
+    fn a_named_command_is_one_unit_and_every_other_word_its_own() {
+        let detail = prmarmot_core::pushin::SIGN_IN_TOKEN_REJECTED;
+        let split = units(detail);
+        assert!(split.contains(&vec!["prmarmot-cli", "auth", "login", "--with-token"]));
+        assert!(split.iter().all(|unit| unit.len() == 1 || unit.len() == 4));
+        assert_eq!(
+            split.concat(),
+            detail.split_whitespace().collect::<Vec<_>>(),
+            "every word once, in order"
+        );
+        // Closing punctuation on the last argument keeps it in the command.
+        assert_eq!(
+            units("or run prmarmot-cli auth login --with-token). Then"),
+            [
+                vec!["or"],
+                vec!["run"],
+                vec!["prmarmot-cli", "auth", "login", "--with-token)."],
+                vec!["Then"],
+            ]
+        );
+        assert_eq!(
+            units("prmarmot-cli auth status"),
+            [["prmarmot-cli"], ["auth"], ["status"]]
+        );
     }
 }

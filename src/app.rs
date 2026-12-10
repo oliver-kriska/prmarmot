@@ -50,6 +50,8 @@ pub(crate) mod open_pr;
 mod pump;
 pub(crate) mod repo_list;
 mod setup;
+#[cfg(all(test, feature = "shots"))]
+pub(crate) use setup::{between_words, SHOTS_WORDS};
 mod updates;
 
 // `FocusSearch` (⌘F / Ctrl-F, Edit → Find), `OpenSettings` (⌘, / Ctrl-,,
