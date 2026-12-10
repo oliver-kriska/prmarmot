@@ -28,6 +28,21 @@ pub(crate) fn pin_label(pinned: bool) -> &'static str {
     }
 }
 
+/// Whether the picker may look the account's repositories up now:
+/// `signed_in` is how this run connected, `None` until a board is ready.
+/// A GitLab session nobody is signed in to (the sign-in screen, or a public
+/// project read without an account) waits quietly: listing projects needs an
+/// account, so asking would only bring back a failure with nothing to retry.
+/// It runs once someone signs in. GitHub and Pushin always may, as before.
+pub(crate) fn discovery_can_run(
+    provider: prmarmot_local::config::ProviderKind,
+    signed_in: Option<prmarmot_local::session::Connection>,
+) -> bool {
+    use prmarmot_local::session::Connection;
+    provider != prmarmot_local::config::ProviderKind::Gitlab
+        || signed_in.is_some_and(|via| via != Connection::Anonymous)
+}
+
 /// What a picker row does when chosen, if it is not a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepoAction {
@@ -277,6 +292,31 @@ impl SearchableListDelegate for RepoList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GitLab session with nobody signed in sends no discovery and so
+    /// shows no failure; signed in through glab or a token it lists the
+    /// projects; GitHub and Pushin are not gated.
+    #[test]
+    fn gitlab_lists_projects_only_once_someone_is_signed_in() {
+        use prmarmot_local::config::ProviderKind;
+        use prmarmot_local::session::Connection;
+        assert!(!discovery_can_run(ProviderKind::Gitlab, None));
+        assert!(!discovery_can_run(
+            ProviderKind::Gitlab,
+            Some(Connection::Anonymous)
+        ));
+        for via in [Connection::Glab, Connection::Token] {
+            assert!(discovery_can_run(ProviderKind::Gitlab, Some(via)));
+        }
+        for provider in [ProviderKind::Github, ProviderKind::Pushin] {
+            assert!(discovery_can_run(provider, None));
+            assert!(discovery_can_run(provider, Some(Connection::Token)));
+        }
+        assert!(discovery_can_run(
+            ProviderKind::Github,
+            Some(Connection::GhCli)
+        ));
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_owned()).collect()

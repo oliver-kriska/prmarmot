@@ -1636,10 +1636,6 @@ impl RootView {
         }
     }
 
-    fn supports_repo_discovery(&self, cx: &App) -> bool {
-        self.onboarding.read(cx).provider() != prmarmot_local::config::ProviderKind::Gitlab
-    }
-
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
         let capabilities = self.state.read(cx).transport.capabilities();
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
@@ -1648,14 +1644,25 @@ impl RootView {
         Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
     }
 
+    fn discovery_can_run(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        repo_list::discovery_can_run(
+            self.onboarding.read(cx).provider(),
+            state
+                .signed_in_via
+                .filter(|_| state.setup == SetupStatus::Ready),
+        )
+    }
+
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discovering_repos {
             return;
         }
-        self.repos_discovered = true;
-        if !self.supports_repo_discovery(cx) {
+        if !self.discovery_can_run(cx) {
+            // Not marked as run: the first board after sign-in runs it.
             return;
         }
+        self.repos_discovered = true;
         self.discovering_repos = true;
         self.repo_error = None;
         self.repo_status = "Finding accessible repositories…".into();
@@ -1719,7 +1726,7 @@ impl RootView {
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
-                discovery: self.supports_repo_discovery(cx),
+                discovery: self.discovery_can_run(cx),
                 current: self.state.read(cx).scope.repository().map(|repo| {
                     let pinned = self
                         .pinned_repos

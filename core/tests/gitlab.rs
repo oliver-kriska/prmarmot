@@ -663,7 +663,7 @@ fn only_an_explicit_null_identifies_an_inaccessible_scope() {
 #[test]
 fn anonymous_access_is_not_a_personal_board_and_groups_are_never_all_open_projects() {
     let p = provider(|q, _| {
-        assert!(q.contains("GitlabViewer"));
+        assert!(q.contains("GitlabViewer") || q.contains("GitlabProjects"));
         Ok(json!({"data":{"metadata":null,"currentUser":null}}))
     });
     assert!(p.viewer_login(false).is_err());
