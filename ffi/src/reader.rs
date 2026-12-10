@@ -82,6 +82,31 @@ impl From<PullIdentity> for ReaderPullIdentity {
     }
 }
 
+impl ReaderPullIdentity {
+    /// Core's identity, for a session opened from one read moments ago.
+    pub(crate) fn into_core(self) -> PullIdentity {
+        PullIdentity {
+            repo: self.repo,
+            number: self.number,
+            node_id: self.node_id,
+            title: self.title,
+            html_url: self.html_url,
+            state: match self.state {
+                ReaderPullState::Open => PullState::Open,
+                ReaderPullState::Closed => PullState::Closed,
+                ReaderPullState::Merged => PullState::Merged,
+                ReaderPullState::Unknown => PullState::Unknown,
+            },
+            base_ref: self.base_ref,
+            head_ref: self.head_ref,
+            base_oid: self.base_oid,
+            head_oid: self.head_oid,
+            changed_files: self.changed_files as usize,
+            author: self.author,
+        }
+    }
+}
+
 /// A reader error that is not GitHub's, on the existing [`FfiError`] cases:
 /// a new case would break every exhaustive `switch` in Swift.
 pub(crate) fn reader_error(error: ReaderError) -> FfiError {
@@ -105,7 +130,7 @@ pub(crate) fn reader_error(error: ReaderError) -> FfiError {
 
 /// Split a reader result so GitHub's own errors travel the bridge as
 /// `GhError` and the reader's stay intact for [`reader_error`].
-fn lift<T>(result: Result<T, ReaderError>) -> Result<Result<T, ReaderError>, GhError> {
+pub(crate) fn lift<T>(result: Result<T, ReaderError>) -> Result<Result<T, ReaderError>, GhError> {
     match result {
         Err(ReaderError::Gh(error)) => Err(error),
         other => Ok(other),
@@ -158,10 +183,44 @@ impl ReaderClient {
         .await
         .map(ReaderPullIdentity::from)
     }
+
+    /// Open a reader on `owner/name#number`: the whole diff when GitHub will
+    /// produce it, else the paged files list, each file admitted by the
+    /// desktop's rules. `known`: an identity [`Self::pull_identity`] read
+    /// moments ago (Open PR…), so it is not read again. `cancel` stops the
+    /// work between requests and files. A failure GitHub or the reader
+    /// gave comes back worded, not thrown; only a bridge failure throws.
+    pub async fn open_session(
+        self: Arc<Self>,
+        repo: String,
+        number: u64,
+        known: Option<ReaderPullIdentity>,
+        cancel: Arc<crate::reader_session::ReaderCancel>,
+    ) -> Result<crate::reader_session::ReaderOpen, FfiError> {
+        crate::reader_session::open(self, repo, number, known, cancel).await
+    }
 }
 
 impl ReaderClient {
-    async fn run<T, F>(&self, work: F) -> Result<T, FfiError>
+    /// `work` on the worker thread with the reader's provider; only the
+    /// bridge's own failures (no token, the transport gone) are errors.
+    pub(crate) async fn run_raw<T, F>(&self, work: F) -> Result<T, FfiError>
+    where
+        F: FnOnce(&dyn prmarmot_core::provider::Provider) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        transport::run_reader(
+            self.transport.clone(),
+            self.reader.clone(),
+            self.tokens.clone(),
+            &self.config.host,
+            &self.config.user_agent,
+            move |provider| Ok(work(provider)),
+        )
+        .await
+    }
+
+    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, FfiError>
     where
         F: FnOnce(
                 &dyn prmarmot_core::provider::Provider,
@@ -184,7 +243,7 @@ impl ReaderClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::transport::{BoundedRequest, BoundedResponse, GraphqlRequest, Header, HttpResponse};
     use prmarmot_core::github::TextBody;
@@ -192,13 +251,13 @@ mod tests {
 
     /// A Swift `URLSession` stand-in for the reader: answers from a script
     /// and records what it was asked.
-    struct Script {
-        answers: Mutex<Vec<Result<BoundedResponse, FfiError>>>,
-        seen: Mutex<Vec<BoundedRequest>>,
+    pub(crate) struct Script {
+        pub(crate) answers: Mutex<Vec<Result<BoundedResponse, FfiError>>>,
+        pub(crate) seen: Mutex<Vec<BoundedRequest>>,
     }
 
     impl Script {
-        fn new(answers: Vec<Result<BoundedResponse, FfiError>>) -> Arc<Self> {
+        pub(crate) fn new(answers: Vec<Result<BoundedResponse, FfiError>>) -> Arc<Self> {
             Arc::new(Self {
                 answers: Mutex::new(answers),
                 seen: Mutex::new(Vec::new()),
@@ -215,7 +274,7 @@ mod tests {
     }
 
     /// The board's transport, which no reader read may use.
-    struct Board(Mutex<usize>);
+    pub(crate) struct Board(pub(crate) Mutex<usize>);
 
     #[async_trait::async_trait]
     impl GithubTransport for Board {
@@ -233,7 +292,7 @@ mod tests {
         }
     }
 
-    struct Token;
+    pub(crate) struct Token;
 
     #[async_trait::async_trait]
     impl TokenSource for Token {
@@ -242,7 +301,11 @@ mod tests {
         }
     }
 
-    fn answer(status: u16, body: &[u8], over_limit: bool) -> Result<BoundedResponse, FfiError> {
+    pub(crate) fn answer(
+        status: u16,
+        body: &[u8],
+        over_limit: bool,
+    ) -> Result<BoundedResponse, FfiError> {
         Ok(BoundedResponse {
             status,
             headers: Vec::new(),
@@ -251,7 +314,7 @@ mod tests {
         })
     }
 
-    fn config() -> ClientConfig {
+    pub(crate) fn config() -> ClientConfig {
         ClientConfig {
             host: "github.com".into(),
             viewer: "sam".into(),
@@ -259,7 +322,7 @@ mod tests {
         }
     }
 
-    fn client(script: &Arc<Script>, board: &Arc<Board>) -> Arc<ReaderClient> {
+    pub(crate) fn client(script: &Arc<Script>, board: &Arc<Board>) -> Arc<ReaderClient> {
         ReaderClient::new(config(), board.clone(), script.clone(), Arc::new(Token))
     }
 

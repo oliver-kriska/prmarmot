@@ -86,6 +86,10 @@ pub fn open(
     budget: &Budget,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Opened, ReaderError> {
+    // Closed before it started: not even the identity is read.
+    if cancelled() {
+        return Err(ReaderError::Cancelled);
+    }
     let mut used = Used::default();
     let fetched = match known {
         Some(pull) if pull.repo == repo && pull.number == number => {
@@ -399,6 +403,18 @@ mod tests {
         let b = opened.batch.entries.iter().find(|e| e.path == "b").unwrap();
         assert_eq!(b.state, FileState::Unsupported);
         assert!(!opened.batch.shown.contains_key("b"));
+    }
+
+    #[test]
+    fn an_open_cancelled_before_it_starts_sends_nothing() {
+        let sent = RefCell::new(0);
+        let get = |_: &str, _: &[(&str, &str)], _: &str, _: usize| -> Result<TextBody, GhError> {
+            *sent.borrow_mut() += 1;
+            Ok(TextBody::Complete(PULL.into()))
+        };
+        let out = open(&get, "o/r", 7, None, &Budget::DEFAULT, &|| true);
+        assert_eq!(out.unwrap_err(), ReaderError::Cancelled);
+        assert_eq!(*sent.borrow(), 0);
     }
 
     #[test]
