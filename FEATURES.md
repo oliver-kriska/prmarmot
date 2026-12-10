@@ -912,7 +912,9 @@ values in the code. New features get the next free number in their area.
 - **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
   Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at
-  its end is greyed out. _since v0.23.0_
+  its end is greyed out. _since v0.23.0_ The steps sit under a **Navigate** heading and the comment modes under
+  **Comments**, in the same menu; **Open PR…** comes before **Reading settings…** and **Keyboard shortcuts**, which
+  are last, and a menu taller than the window scrolls. _unreleased_
 - **F-reader-6** **Files** shows the changed files as a tree. Chains of single folders are joined
   (`crates/hir-ty/src`); folders come first, then files, in natural order. Each file has its Viewed mark (or
   "changed since you viewed it"), its name, its unresolved-thread count and its change letter: **A**dded,

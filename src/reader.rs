@@ -3380,23 +3380,29 @@ impl ReaderView {
                     .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
-                        let entries = more::more_entries(narrow);
-                        let shortcuts = entries.len() - 1;
-                        for (ix, entry) in entries.into_iter().enumerate() {
-                            // Narrow: Recent reads goes in before Shortcuts.
-                            if ix == shortcuts {
-                                if let Some(recent) = recent.clone() {
-                                    menu = menu.submenu(
-                                        "Recent reads",
-                                        window,
-                                        cx,
-                                        move |menu, window, cx| (recent.menu)(menu, window, cx),
-                                    );
+                        for entry in more::more_entries(narrow) {
+                            let item = match entry {
+                                more::MoreEntry::Item(item) => item,
+                                more::MoreEntry::Separator => {
+                                    menu = menu.separator();
+                                    continue;
                                 }
-                            }
-                            let Some(item) = entry else {
-                                menu = menu.separator();
-                                continue;
+                                // A group's name, never chosen (hub 1562 5a).
+                                more::MoreEntry::Heading(text) => {
+                                    menu = menu.label(text);
+                                    continue;
+                                }
+                                more::MoreEntry::RecentReads => {
+                                    if let Some(recent) = recent.clone() {
+                                        menu = menu.submenu(
+                                            "Recent reads",
+                                            window,
+                                            cx,
+                                            move |menu, window, cx| (recent.menu)(menu, window, cx),
+                                        );
+                                    }
+                                    continue;
+                                }
                             };
                             let view = view.clone();
                             let enabled = bounds.is_some_and(|b| more::enabled(item, b));
@@ -3411,7 +3417,11 @@ impl ReaderView {
                                     }),
                             );
                         }
-                        menu
+                        // The headings add two lines: at the window's least
+                        // height the menu scrolls to its last item rather
+                        // than run off the window.
+                        let room = window.viewport_size().height - px(96.);
+                        menu.scrollable(true).max_h(room)
                     })
             })
     }
