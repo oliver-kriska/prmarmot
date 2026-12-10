@@ -33,7 +33,7 @@ pub const REVIEW_FIRST: &str = "Review first";
 pub const LOWER_LAYER_LABEL: &str = "Lower layer";
 
 /// The Details label of the PR whose branch this one targets: "Based on
-/// #41 · Open. Merge target: feature/base."
+/// #41 · Open. Merge target: feature/base", the branch name exact.
 pub const BASED_ON_LABEL: &str = "Based on";
 
 /// How a PR builds on another loaded PR.
@@ -147,12 +147,9 @@ pub fn stack_orders(
             }
         }
         let proven = |i: usize| native(&rows[i]).and_then(|s| proven_position(s, &claims));
-        // A layer whose place is unknown could sit in any slot.
-        let any_unplaced = members.iter().any(|&i| {
-            native(&rows[i])
-                .and_then(|s| s.position)
-                .is_none_or(|at| at < 1 || at > native(&rows[i]).map_or(0, |s| s.size))
-        });
+        // A layer whose place is unknown, out of range or claimed twice
+        // could sit in any slot.
+        let any_unplaced = members.iter().any(|&i| proven(i).is_none());
         for &i in members {
             let Some(at) = proven(i) else { continue };
             // The nearest proven lower layer.
@@ -275,7 +272,7 @@ impl RequestNoun {
 
     /// The neutral fact beside the Note of an approved PR that builds on an
     /// open loaded PR (My PRs, Involving me, All open): "Lower layer #41 is
-    /// open" or "Targets #41’s branch". `None` anywhere else. Never a
+    /// open" or "Targets #41's branch". `None` anywhere else. Never a
     /// blocker: GitHub can land eligible lower layers together, and a PR
     /// merges into its own base branch.
     pub fn builds_on_fact(self, mode: Mode, row: &BoardRow, order: &StackOrder) -> Option<String> {
@@ -286,7 +283,7 @@ impl RequestNoun {
         let prefix = self.prefix();
         Some(match on.kind {
             BuildsOnKind::Native => format!("Lower layer {prefix}{} is open", on.number),
-            BuildsOnKind::Branch => format!("Targets {prefix}{}’s branch", on.number),
+            BuildsOnKind::Branch => format!("Targets {prefix}{}'s branch", on.number),
         })
     }
 }
