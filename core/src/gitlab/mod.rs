@@ -73,6 +73,21 @@ fn refused(e: &GhError) -> bool {
     e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
 
+/// The sign-in screen's sentence when no GitLab sign-in is usable: the CLI's
+/// text ([`GhError::GitlabNotAuthenticated`]) without literal backticks, the
+/// commands themselves unchanged so they can be copied as shown.
+#[cfg(feature = "providers")]
+pub const SIGN_IN_NOT_AUTHENTICATED: &str = "Not signed in to GitLab. Use a read_api token (set \
+     PRMARMOT_GITLAB_TOKEN or run prmarmot-cli auth login --with-token). In auto mode, you can \
+     also sign in to this host with glab auth login.";
+
+/// The sign-in screen's sentence when `glab` is not signed in to `host`:
+/// [`GhError::GlabNotAuthenticated`]'s text without literal backticks.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab(host: &str) -> String {
+    format!("glab is not signed in to {host} — run glab auth login --hostname {host}")
+}
+
 fn invalid(message: &str) -> GhError {
     GhError::GraphqlErrors(vec![format!("GitLab: {message}")])
 }
