@@ -216,35 +216,46 @@ fn a_merged_row_without_a_merge_time_is_kept() {
     assert!(!report.truncated());
 }
 
+/// Forty merged rows by someone else: thirty review reads, and the ten left
+/// unread make the report truncated on their own, with or without a next
+/// page of merged rows (which adds one more unknown).
 #[test]
 fn review_reads_are_bounded_and_a_longer_list_is_truncated() {
-    let (p, fake) = provider(|path, query| {
-        if path == PULLS && has(query, "state", "merged") && !has(query, "assignee", "me") {
-            let rows: Vec<Value> = (1..=40)
-                .map(|n| pull(n, "robin", Some("2026-11-21T09:00:00Z")))
-                .collect();
-            (json!(rows), true)
-        } else {
-            (json!([]), false)
-        }
-    });
-    let report = p
-        .fetch_report(
-            &BoardScope::Repository("demo-labs/atlas".into()),
-            "me",
-            since(),
-        )
-        .unwrap();
-    assert!(report.merged.is_empty());
-    assert!(report.truncated());
-    let calls = fake.1.lock().unwrap();
-    let reviews = calls
-        .iter()
-        .filter(|(path, _)| path.ends_with("/reviews"))
-        .count();
-    assert_eq!(reviews, prmarmot_core::pushin::MAX_REPORT_REVIEW_READS);
-    // One page of each list, never more.
-    assert!(calls.iter().all(|(_, query)| has(query, "page", "1")));
+    let cap = prmarmot_core::pushin::MAX_REPORT_REVIEW_READS;
+    for next_page in [false, true] {
+        let (p, fake) = provider(move |path, query| {
+            if path == PULLS && has(query, "state", "merged") && !has(query, "assignee", "me") {
+                let rows: Vec<Value> = (1..=40)
+                    .map(|n| pull(n, "robin", Some("2026-11-21T09:00:00Z")))
+                    .collect();
+                (json!(rows), next_page)
+            } else {
+                (json!([]), false)
+            }
+        });
+        let report = p
+            .fetch_report(
+                &BoardScope::Repository("demo-labs/atlas".into()),
+                "me",
+                since(),
+            )
+            .unwrap();
+        assert!(report.merged.is_empty());
+        assert!(report.truncated(), "next page: {next_page}");
+        assert_eq!(
+            report.merged_total,
+            40 - cap + usize::from(next_page),
+            "next page: {next_page}"
+        );
+        let calls = fake.1.lock().unwrap();
+        let reviews = calls
+            .iter()
+            .filter(|(path, _)| path.ends_with("/reviews"))
+            .count();
+        assert_eq!(reviews, cap);
+        // One page of each list, never more.
+        assert!(calls.iter().all(|(_, query)| has(query, "page", "1")));
+    }
 }
 
 #[test]
