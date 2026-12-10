@@ -250,6 +250,9 @@ impl RequestNoun {
             }
             // "can't rebase" on an approved PR is a muted fact beside the
             // state, so eliding a narrow cell never hides the state itself.
+            // Someone else's PR that waits on its author alone is routine
+            // for you, not good news (Oliver, 2026-12-09).
+            Category::Await if row.waits_on_its_author() => plain_note(Tone::Routine, tooltip),
             Category::Await => match tooltip.strip_suffix(&format!(" · {CANNOT_REBASE_NOTE}")) {
                 Some(state) => NotePresentation {
                     tone: Tone::Success,

@@ -1192,7 +1192,7 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
         .chain(authors_threads)
         .collect();
     let state = if authors_alone {
-        format!("{} — waits on its author", parts.join(" · "))
+        format!("{}{WAITS_ON_ITS_AUTHOR}", parts.join(" · "))
     } else if parts.is_empty() {
         match row.review_state {
             ReviewState::Approved => "approved".to_owned(),
@@ -2217,7 +2217,31 @@ pub fn merge_queue_text(queue: MergeQueue) -> String {
     }
 }
 
+/// How the Note of someone else's PR ends when what it waits for is its
+/// author's alone ([`classify_other_author`]).
+pub(crate) const WAITS_ON_ITS_AUTHOR: &str = " — waits on its author";
+
 impl BoardRow {
+    /// Someone else's PR that waits on its author alone: a merge conflict, a
+    /// branch that cannot be rebased where rebasing is the only way, or
+    /// unresolved threads that are the author's to answer, alone or joined
+    /// (Oliver, 2026-12-09: its dot is grey, not "fine").
+    ///
+    /// A conflict or a blocking rebase on a waiting row is never your own PR
+    /// ([`classify_authored`] makes either an action), so the data decides.
+    /// Waiting threads alone are not: your own approved PR whose threads you
+    /// all answered waits too, and the row carries no owner (the iPad hands
+    /// rows back through a record without one), so that reason also asks
+    /// for the sentence the classifier ends the Note with.
+    pub fn waits_on_its_author(&self) -> bool {
+        self.category == Category::Await
+            && (self.conflict
+                || self.blocks_on_rebase()
+                || (self.unresolved > 0
+                    && self.returned() == 0
+                    && self.note.ends_with(WAITS_ON_ITS_AUTHOR)))
+    }
+
     /// GitHub cannot rebase this branch and the repository allows nothing
     /// else, so it blocks the merge like a conflict does.
     pub fn blocks_on_rebase(&self) -> bool {

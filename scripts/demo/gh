@@ -187,6 +187,34 @@ AVAILABLE = [
 ]
 
 
+def rebase_only(node):
+    """A repository that merges by rebase alone, and a branch GitHub cannot
+    rebase: "can't rebase" blocks the merge like a conflict does."""
+    node["canBeRebased"] = False
+    node["repository"].update({"mergeCommitAllowed": False, "squashMergeAllowed": False,
+                               "rebaseMergeAllowed": True})
+    return node
+
+
+#: Someone else's PRs that wait on their author alone, beside an ordinary
+#: approved one, in a repository of their own. Served only with
+#: PRMARMOT_DEMO_WAITING set, so the demo board itself does not change.
+WAITING = [
+    pr(531, "Rework atlas tile cache", author="jordan", repo="demo-labs/waiting",
+       decision="APPROVED", reviews=(("alex", "APPROVED"),), mergeable="CONFLICTING",
+       updated="2026-09-12T14:00:00Z"),
+    rebase_only(pr(532, "Split importer settings", author="taylor", repo="demo-labs/waiting",
+                   decision="APPROVED", reviews=(("alex", "APPROVED"),),
+                   updated="2026-09-12T13:00:00Z")),
+    pr(533, "Name device sync errors", author="casey", repo="demo-labs/waiting",
+       decision="APPROVED", reviews=(("alex", "APPROVED"),), unresolved=2,
+       updated="2026-09-12T12:00:00Z"),
+    pr(534, "Trim atlas export logging", author="morgan", repo="demo-labs/waiting",
+       decision="APPROVED", reviews=(("alex", "APPROVED"),),
+       updated="2026-09-12T11:00:00Z"),
+]
+
+
 def report_pr(number, title, *, author=VIEWER, repo="demo-labs/atlas", state="MERGED",
               created="2026-09-29T09:00:00Z", merged="2026-09-30T15:00:00Z"):
     """A PR as `prmarmot-cli report` lists it: plain fields, no windows."""
@@ -598,6 +626,8 @@ def graphql(args):
         if i and args[i - 1] == "-F" and arg.startswith("tracked[]=")
     ]
     all_nodes = AUTHORED + REQUESTED + AVAILABLE
+    if os.environ.get("PRMARMOT_DEMO_WAITING"):
+        all_nodes = all_nodes + WAITING
     tracked = [next((node for node in all_nodes if node["id"] == tracked_id), None)
                for tracked_id in tracked_ids]
     if scale_rows() and "search" in query:
@@ -697,6 +727,12 @@ class FixtureTests(unittest.TestCase):
         review = {item["number"] for item in REQUESTED + AVAILABLE}
         self.assertEqual(len(authored), 12)
         self.assertTrue(authored.isdisjoint(review))
+
+    def test_waiting_rows_are_their_own_repository(self):
+        numbers = {item["number"] for item in AUTHORED + REQUESTED + AVAILABLE}
+        self.assertTrue(numbers.isdisjoint({item["number"] for item in WAITING}))
+        self.assertTrue(all(item["repository"]["nameWithOwner"] == "demo-labs/waiting"
+                            and item["author"]["login"] != VIEWER for item in WAITING))
 
     def test_native_stack_has_three_ordered_layers(self):
         layers = [item for item in AUTHORED if item["stack"]]
