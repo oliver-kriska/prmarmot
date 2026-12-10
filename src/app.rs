@@ -1570,7 +1570,7 @@ impl RootView {
     /// the whole reason on hover; configured, pinned and current
     /// repositories stay in the picker.
     fn discovery_failed(&mut self, err: String) {
-        self.repo_status = format!("Repo discovery failed: {err}");
+        self.repo_status = format!("{}: {err}", chrome::REPO_DISCOVERY_FAILED);
         self.repo_error = Some(err);
     }
 
@@ -3935,7 +3935,7 @@ impl Render for RootView {
                     })
                 }
             })
-            .child(self.render_footer(cx))
+            .child(self.render_footer(window, cx))
             .when_some(preview, |root, settings| {
                 root.child(
                     v_flex()
@@ -4397,6 +4397,69 @@ mod tests {
         assert_eq!(Segment::of("partial results"), Segment::Partial);
         assert_eq!(Segment::of("nothing needs you"), Segment::NeedYou);
         assert_eq!(Segment::of("2 watched/snoozed"), Segment::Followed);
+    }
+
+    /// Amp, hub 1574: the footer keeps Settings, Shortcuts, Retry, Enter,
+    /// Esc and the reader's control or the selection menu; it shortens the
+    /// disabled reader's sentence, then sheds whole hints in order.
+    #[test]
+    fn the_footer_sheds_whole_hints_in_the_ruled_order() {
+        use chrome::{fit_footer, footer_gives, FooterGive, FooterParts};
+        let keys = |list: Vec<(String, String)>| -> Vec<(String, f32)> {
+            list.into_iter().map(|(key, _)| (key, 50.)).collect()
+        };
+        let single = keys(chrome::single_row_hints());
+        let parts = |fixed| FooterParts {
+            hints: &single,
+            reason: Some((200., 90.)),
+            legend: 0.,
+            fixed,
+        };
+        let gives = footer_gives(false);
+        // Room for all: nothing changes, as before.
+        let fit = fit_footer(1000., &parts(300.), &gives);
+        assert!(fit.keep.iter().all(|keep| *keep) && !fit.short_reason);
+        // The sentence shortens first, then watch, snooze, refresh, details,
+        // select go, each whole; Enter stays.
+        let all = 300. + 6. * 50. + 200. + 1.;
+        let fit = fit_footer(all - 1., &parts(300.), &gives);
+        assert!(fit.short_reason && fit.keep.iter().all(|keep| *keep));
+        let drawn = |fit: &chrome::FooterFit| -> Vec<&str> {
+            single
+                .iter()
+                .zip(&fit.keep)
+                .filter(|(_, keep)| **keep)
+                .map(|((key, _), _)| key.as_str())
+                .collect()
+        };
+        let fit = fit_footer(all - 110. - 1., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["↑↓", "⏎", "Space", "s", "r"]);
+        let fit = fit_footer(all - 110. - 200., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["↑↓", "⏎"]);
+        let fit = fit_footer(0., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["⏎"]);
+        // Several selected: the legend, then copy list, watch, snooze, copy
+        // URLs; the menu, Enter and Esc stay.
+        let multi = keys(chrome::multi_select_hints(11));
+        let fit = fit_footer(
+            0.,
+            &FooterParts {
+                hints: &multi,
+                reason: None,
+                legend: 80.,
+                fixed: 300.,
+            },
+            &footer_gives(true),
+        );
+        assert!(!fit.legend);
+        let kept: Vec<&str> = multi
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((key, _), _)| key.as_str())
+            .collect();
+        assert_eq!(kept, ["11 selected", "⏎", "Esc"]);
+        assert_eq!(footer_gives(true)[0], FooterGive::Legend);
     }
 
     #[test]

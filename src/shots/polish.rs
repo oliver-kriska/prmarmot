@@ -41,6 +41,9 @@ pub(super) enum Scene {
     ContinueAll,
     /// The partial My PRs with a place to continue, in Glacier.
     ContinueGlacier,
+    /// Eleven selected across all repositories after repository discovery
+    /// failed: the footer at its fullest.
+    FooterMany,
 }
 
 impl Scene {
@@ -58,6 +61,7 @@ impl Scene {
             Self::ContinueNoMenu => "continue-no-menu",
             Self::ContinueAll => "continue-all",
             Self::ContinueGlacier => "continue-glacier",
+            Self::FooterMany => "footer-many",
         }
     }
 
@@ -71,7 +75,8 @@ impl Scene {
             | Self::ContinueComplete
             | Self::ContinueNoMenu
             | Self::ContinueAll
-            | Self::ContinueGlacier => "authored",
+            | Self::ContinueGlacier
+            | Self::FooterMany => "authored",
             Self::HeaderReview | Self::Footer | Self::ContinueReview => "review",
         }
     }
@@ -220,7 +225,7 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
         theme,
         width,
         scene == Scene::ContinueGlacier,
-        scene == Scene::ContinueAll,
+        matches!(scene, Scene::ContinueAll | Scene::FooterMany),
     );
     if scene == Scene::ContinueNoMenu {
         crate::app::chrome::SHOTS_NO_MENU_BAR.with(|cell| cell.set(true));
@@ -324,6 +329,48 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                     cx.notify();
                 })
             });
+        }
+        Scene::FooterMany => {
+            let ids: Vec<String> = board.cx.update(|cx| {
+                board
+                    .state
+                    .read(cx)
+                    .rows
+                    .iter()
+                    .take(11)
+                    .map(|row| row.id.clone())
+                    .collect()
+            });
+            assert_eq!(ids.len(), 11, "eleven rows to select");
+            let root_read = root.clone();
+            settle(&mut board.cx, Duration::from_secs(10), |cx| {
+                !root_read.read(cx).shots_repo_outline(cx).is_empty()
+            });
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    table.update(cx, |table, cx| {
+                        table.set_selected_row(0, cx);
+                        cx.notify();
+                    });
+                })
+                .expect("select the first");
+            settle(&mut board.cx, Duration::from_secs(5), |_| true);
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    table.update(cx, |table, cx| {
+                        table.delegate_mut().set_multi(ids.clone());
+                        cx.notify();
+                    });
+                    root.update(cx, |app, cx| {
+                        app.shots_discovery_failed(
+                            "HTTP 502: the server took too long to list your repositories",
+                            cx,
+                        )
+                    });
+                })
+                .expect("select eleven and fail discovery");
         }
         Scene::Repos => {
             // The first board's discovery has finished before it fails
@@ -488,17 +535,66 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             .update(|cx| table.read(cx).delegate().selection_items());
         assert_eq!(items[0].1, crate::table::SelectionAction::Open);
     }
+    if matches!(which, Scene::Footer | Scene::Repos | Scene::FooterMany) {
+        // Hub 1574: the footer's row fits, Settings and (on a failure) Retry
+        // repositories whole inside the right edge, at 900 pt too; the
+        // wide footer is left alone where it fits.
+        let fit = crate::app::chrome::SHOTS_FOOTER
+            .with(|slot| slot.borrow().clone())
+            .expect("the footer was drawn");
+        let settings = probed("footer-settings");
+        println!(
+            "shots: {width} {} footer {fit:?} settings {settings:?}",
+            which.name()
+        );
+        assert!(
+            settings.right() <= px(width - 15.),
+            "{settings:?} at {width} pt"
+        );
+        if which != Scene::Footer {
+            let retry = probed("retry-repos");
+            assert!(retry.right() <= settings.left(), "{retry:?} at {width} pt");
+        }
+        if which == Scene::Repos {
+            // Nothing selected: the disabled reader's control is drawn.
+            let reader = probed("footer-reader");
+            assert!(
+                reader.right() <= settings.left(),
+                "{reader:?} at {width} pt"
+            );
+        }
+        if width >= 1440. && which != Scene::FooterMany {
+            assert!(
+                fit.keep.iter().all(|keep| *keep) && fit.legend && !fit.short_reason,
+                "{fit:?}"
+            );
+        }
+    }
+    if which == Scene::FooterMany {
+        // Eleven selected: Enter promises the first ten, never all.
+        let drawn = crate::app::chrome::SHOTS_SELECTION_BUTTON.with(|slot| slot.borrow().clone());
+        assert_eq!(drawn.as_deref(), Some("11 selected"));
+        let fit = crate::app::chrome::SHOTS_FOOTER
+            .with(|slot| slot.borrow().clone())
+            .expect("the footer was drawn");
+        let hints = crate::app::chrome::multi_select_hints(11);
+        for (key, label) in hints
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, k)| **k)
+            .map(|(h, _)| h)
+        {
+            println!("shots: {width} kept {key} {label}");
+        }
+        assert!(hints
+            .iter()
+            .zip(&fit.keep)
+            .any(|((_, label), keep)| *keep && label == "open first 10 in browser"));
+    }
     if which == Scene::Repos {
         // Item 4b: no Repos button; a failed discovery offers Retry
         // repositories in the footer, whole, and the picker keeps its
         // repositories and offers Refresh repositories under the count.
-        let retry = probed("retry-repos");
-        println!("shots: {width} retry {retry:?}");
-        // At 900 pt the footer overflows with nothing selected, as it did
-        // before this pass (a question for Amp); 1440 pt has room.
-        if width >= 1440. {
-            assert!(retry.right() <= px(width), "{retry:?} at {width} pt");
-        }
         let root = board.root.clone();
         let outline = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
         println!("shots: picker {outline:?}");
@@ -541,6 +637,7 @@ fn board_polish() {
                 Scene::ContinueNoMenu,
                 Scene::ContinueAll,
                 Scene::ContinueGlacier,
+                Scene::FooterMany,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);

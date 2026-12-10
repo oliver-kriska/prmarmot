@@ -189,6 +189,11 @@ values in the code. New features get the next free number in their area.
   - Saved as `details_position` = `"auto"`, `"bottom"` or `"right"` in config.toml.
 
   _since v0.13.0_
+- **F-board-19** Where the window is narrow, the footer drops whole key hints, never a bare key or half a label,
+  and every key still works and is listed under **Shortcuts**: with one row or none selected it drops watch,
+  snooze, refresh, details and select, in that order; with several, the "Shift+↑↓ extend" beside the count, then
+  copy list, watch, snooze and copy URLs. **Settings**, **Shortcuts**, `Enter`, `Esc`, the reader's button and the
+  selection's count stay. _unreleased_
 
 ## Categorization and notes
 
@@ -472,6 +477,8 @@ values in the code. New features get the next free number in their area.
 - **F-repo-3** The picker is searchable and fills from your accessible repositories. It lists up to 1,000
   repositories, read in 10 pages of 100, plus configured, pinned, and current ones. If discovery fails, those three
   still show, and **Retry repositories** beside the footer's error looks again, the whole reason on hover.
+  However narrow the footer, "Repo discovery failed" and **Retry repositories** stay whole; the reason after them
+  may elide. _unreleased_
   Organization SSO and GitHub permissions decide what's visible. _since v0.3.0_
   Discovery starts once the first board has loaded, or when you open the picker, so it never competes with the
   board's first request. _since v0.15.1_ The footer shows discovery's status only while it is working or failed;
@@ -892,8 +899,8 @@ values in the code. New features get the next free number in their area.
 - **F-reader-2** Ways in: a **Diff** button at the end of a hovered or selected row's title, `d` with one row
   selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Selected PR's Changes** (_unreleased_; was **Read Changes**). With a
   saved place they read **Resume** and **Continue reading**, and a book icon marks the row. With nothing selected the
-  footer's button is disabled and says "Select one PR to read its changes."; it is hidden while several rows are
-  selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
+  footer's button is disabled and says "Select one PR to read its changes." (where the footer is narrow, "Select
+  one PR", the whole sentence on hover; _unreleased_); it is hidden while several rows are selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
   your turn. Opening fetches nothing until you click, and hovering marks nothing. **Back to board** or `Esc` returns
   to the row you came from; `Esc` first closes Find and the file filter. _since v0.23.0_
 - **F-reader-3** Opening asks GitHub for the changes, the first page of review threads and your Viewed marks, all

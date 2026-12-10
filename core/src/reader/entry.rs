@@ -31,6 +31,16 @@ pub fn footer_none(noun: RequestNoun) -> &'static str {
     )
 }
 
+/// [`footer_none`] where the footer has no room for the sentence: its
+/// beginning, "Select one PR", cut from the sentence itself. The sentence
+/// stays its accessible description and its tooltip.
+pub fn footer_none_short(noun: RequestNoun) -> &'static str {
+    let sentence = footer_none(noun);
+    sentence
+        .strip_suffix(" to read its changes.")
+        .unwrap_or(sentence)
+}
+
 /// The tooltip of both controls on the desktop, which names its key.
 pub fn tooltip(saved: bool, noun: RequestNoun) -> &'static str {
     tooltip_on(saved, noun, Platform::Desktop)
@@ -93,6 +103,16 @@ mod tests {
             accessible_name(true, "o/r", RequestNoun::Pull, 12),
             "Continue reading o/r #12"
         );
+    }
+
+    #[test]
+    fn the_short_footer_line_begins_the_sentence() {
+        assert_eq!(footer_none_short(RequestNoun::Pull), "Select one PR");
+        for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+            let short = footer_none_short(noun);
+            assert_ne!(short, footer_none(noun));
+            assert!(footer_none(noun).starts_with(&format!("{short} ")));
+        }
     }
 
     #[test]

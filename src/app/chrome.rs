@@ -1085,7 +1085,11 @@ impl RootView {
             )
     }
 
-    pub(super) fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         // With several rows selected, the keys act on all of them, and the
         // first "key" is the count.
@@ -1106,10 +1110,125 @@ impl RootView {
         } else {
             single_row_hints()
         };
+        // The row measured as drawn (Amp, hub 1574): what is never given up,
+        // each hint whole, the disabled reader's sentence and the selection
+        // menu's legend; then the fit sheds whole hints in the ruled order.
+        let glacier = crate::skin::glacier(cx);
+        let fit = {
+            let style = window.text_style();
+            let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+                let mut run_style = style.clone();
+                run_style.font_weight = weight;
+                let run = run_style.to_run(text.len());
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(text, size, &[run], None)
+                        .width,
+                )
+            };
+            let rem = window.rem_size();
+            let text_sm = gpui::rems(0.875).to_pixels(rem);
+            let pad = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+            let normal = style.font_weight;
+            let button = |label: &str| measure(label, text_sm, normal) + pad;
+            let key_w = |key: &str| measure(key, type_size::CAPTION, FontWeight::MEDIUM) + 10.;
+            let gap = FOOTER_GAP;
+            let widths: Vec<(String, f32)> = hints
+                .iter()
+                .enumerate()
+                .map(|(ix, (key, label))| {
+                    let w = if ix == 0 && selected > 1 {
+                        button(&format!("{key}\u{2009}\u{25be}"))
+                    } else {
+                        key_w(key) + 4. + measure(label, type_size::SMALL, normal)
+                    };
+                    (key.clone(), w + gap)
+                })
+                .collect();
+            let legend = if selected > 1 {
+                2. + measure(&hints[0].1, type_size::SMALL, normal)
+            } else {
+                0.
+            };
+            let (control, reason) = match reader {
+                ReaderFooter::Hidden => (0., None),
+                ReaderFooter::Disabled => (
+                    button(prmarmot_core::reader::entry::footer_action(false)) + 4. + gap,
+                    Some((
+                        measure(
+                            prmarmot_core::reader::entry::footer_none(noun),
+                            type_size::SMALL,
+                            normal,
+                        ),
+                        measure(
+                            prmarmot_core::reader::entry::footer_none_short(noun),
+                            type_size::SMALL,
+                            normal,
+                        ),
+                    )),
+                ),
+                ReaderFooter::Ready { saved } => (
+                    button(prmarmot_core::reader::entry::footer_action(saved))
+                        + 4.
+                        + key_w("d")
+                        + gap,
+                    None,
+                ),
+            };
+            let state = self.state.read(cx);
+            // Shortcuts, the spacer, then what the right end holds.
+            let mut fixed = control + button("Shortcuts") + gap + gap;
+            if let Some(message) = &self.feedback {
+                fixed += measure(message, type_size::SMALL, normal) + gap;
+            }
+            if let Some(error) = state
+                .attention
+                .as_ref()
+                .and_then(|attention| attention.storage_error.as_deref())
+            {
+                fixed += measure(error, type_size::CAPTION, normal).min(260.) + gap;
+            }
+            if state.notification_error.is_some() {
+                fixed += button("Enable notifications\u{2026}") + gap;
+            }
+            if self.repo_status != self.repo_count {
+                // A failure keeps its state whole; its reason may elide.
+                if self.repo_error.is_some() {
+                    fixed += measure(REPO_DISCOVERY_FAILED, type_size::CAPTION, normal);
+                }
+                fixed += gap;
+            }
+            if self.repo_error.is_some() {
+                fixed += button(RETRY_REPOS) + gap;
+            }
+            fixed += button("Settings");
+            if glacier {
+                // The keys' tray and its padding.
+                fixed += 16.;
+            }
+            fit_footer(
+                self.viewport_width - 2. * crate::design::HEADER_PAD_X,
+                &FooterParts {
+                    hints: &widths,
+                    reason,
+                    legend,
+                    fixed,
+                },
+                &footer_gives(selected > 1),
+            )
+        };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_FOOTER.with(|slot| *slot.borrow_mut() = Some(fit.clone()));
+        let hints: Vec<(String, String)> = hints
+            .into_iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(hint, _)| hint)
+            .collect();
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
         // the keycaps in one tray.
-        let glacier = crate::skin::glacier(cx);
         let mut bar = h_flex()
             .flex_shrink_0()
             .px(px(crate::design::HEADER_PAD_X))
@@ -1137,8 +1256,19 @@ impl RootView {
             ReaderFooter::Hidden => None,
             ReaderFooter::Disabled => Some(
                 h_flex()
+                    .id("footer-reader")
+                    .relative()
+                    .children(crate::app::shots_probe("footer-reader"))
                     .gap_1()
                     .items_center()
+                    // Short, the whole sentence is the group's description
+                    // and its tooltip (Amp, hub 1574).
+                    .when(fit.short_reason, |group| {
+                        let full = prmarmot_core::reader::entry::footer_none(noun);
+                        group
+                            .aria_description(full)
+                            .tooltip(move |window, cx| Tooltip::new(full).build(window, cx))
+                    })
                     .child(
                         Button::new("footer-read-changes")
                             .small()
@@ -1150,7 +1280,13 @@ impl RootView {
                         div()
                             .text_size(type_size::SMALL)
                             .text_color(theme.muted_foreground)
-                            .child(prmarmot_core::reader::entry::footer_none(noun)),
+                            .child(if fit.short_reason {
+                                SharedString::from(prmarmot_core::reader::entry::footer_none_short(
+                                    noun,
+                                ))
+                            } else {
+                                prmarmot_core::reader::entry::footer_none(noun).into()
+                            }),
                     ),
             ),
             ReaderFooter::Ready { saved } => {
@@ -1161,6 +1297,7 @@ impl RootView {
                 });
                 Some(
                     h_flex()
+                        .id("footer-reader")
                         .gap_1()
                         .items_center()
                         .child(
@@ -1179,7 +1316,24 @@ impl RootView {
             }
         };
         let mut control = control;
-        let split = if selected > 1 { usize::MAX } else { 3 };
+        // After Space, where the `d` hint was: after however many of
+        // select, open and details are drawn.
+        let split = if selected > 1 {
+            usize::MAX
+        } else {
+            hints
+                .iter()
+                .position(|(key, _)| key == "Space")
+                .map_or_else(
+                    || {
+                        hints
+                            .iter()
+                            .position(|(key, _)| key == "⏎")
+                            .map_or(0, |ix| ix + 1)
+                    },
+                    |ix| ix + 1,
+                )
+        };
         // The count opens the selection's menu, the right-click one, so the
         // batch actions are a click away (Amp, hub 1406).
         let selection_button = selection_button_label(selected);
@@ -1187,11 +1341,10 @@ impl RootView {
         SHOTS_SELECTION_BUTTON.with(|slot| *slot.borrow_mut() = selection_button.clone());
         let mut selection_button = selection_button.map(|label| {
             let table = self.table.downgrade();
-            // Extra-small, its caret a character ("3 selected ▾", Amp's
-            // words): about the keycap's footprint, so the batch keys still
-            // fit beside it at 900 pt.
+            // A small button like the footer's others, its caret a
+            // character ("3 selected ▾", Amp's words, hub 1574).
             Button::new("selection-menu")
-                .xsmall()
+                .small()
                 .map(|button| crate::skin::quiet(button, cx))
                 .label(format!("{label}\u{2009}\u{25be}"))
                 .accessibility_label(label)
@@ -1200,13 +1353,20 @@ impl RootView {
                     None => menu,
                 })
         });
+        let legend = fit.legend;
         let mut hint = |key: String, label: String| match selection_button.take() {
-            Some(button) => h_flex().gap_0p5().items_center().child(button).child(
-                div()
-                    .text_size(type_size::SMALL)
-                    .text_color(theme.muted_foreground)
-                    .child(label),
-            ),
+            Some(button) => h_flex()
+                .gap_0p5()
+                .items_center()
+                .child(button)
+                .when(legend, |hint| {
+                    hint.child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                }),
             None => hint(key, label),
         };
         if glacier {
@@ -1225,6 +1385,10 @@ impl RootView {
                 }
                 tray = tray.child(hint(key, label));
             }
+            // After the last hint drawn, when those after it were shed.
+            if let Some(control) = control.take() {
+                tray = tray.child(control);
+            }
             bar = bar.child(tray);
         } else {
             for (ix, (key, label)) in hints.into_iter().enumerate() {
@@ -1234,6 +1398,9 @@ impl RootView {
                     }
                 }
                 bar = bar.child(hint(key, label));
+            }
+            if let Some(control) = control.take() {
+                bar = bar.child(control);
             }
         }
         bar.child(
@@ -1293,16 +1460,28 @@ impl RootView {
         // on hover (Amp, hub 1562 4b).
         .when(self.repo_status != self.repo_count, |bar| {
             let status = self.repo_status.clone();
+            // A failure's state stays whole; its reason may elide (Amp,
+            // hub 1574).
+            let reason = self
+                .repo_error
+                .is_some()
+                .then(|| status.strip_prefix(REPO_DISCOVERY_FAILED))
+                .flatten()
+                .map(str::to_owned);
             bar.child(
-                div()
+                h_flex()
                     .id("repo-status")
                     .min_w_0()
-                    .truncate()
                     .text_size(type_size::CAPTION)
                     .text_color(theme.muted_foreground)
-                    .child(status.clone())
+                    .map(|line| match reason {
+                        Some(reason) => line
+                            .child(div().flex_shrink_0().child(REPO_DISCOVERY_FAILED))
+                            .child(div().min_w_0().truncate().child(reason)),
+                        None => line.child(div().min_w_0().truncate().child(status.clone())),
+                    })
                     .when(self.repo_error.is_some(), |text| {
-                        text.tooltip(move |window, cx| {
+                        text.aria_label(status.clone()).tooltip(move |window, cx| {
                             Tooltip::new(status.clone()).build(window, cx)
                         })
                     }),
@@ -1327,12 +1506,18 @@ impl RootView {
             )
         })
         .child(
-            Button::new("configuration")
-                .small()
-                .map(|button| crate::skin::quiet(button, cx))
-                .label("Settings")
-                .tooltip("Reviewer suggestions, refresh interval and appearance")
-                .on_click(cx.listener(|this, _, window, cx| this.show_config(window, cx))),
+            div()
+                .relative()
+                .flex_shrink_0()
+                .children(crate::app::shots_probe("footer-settings"))
+                .child(
+                    Button::new("configuration")
+                        .small()
+                        .map(|button| crate::skin::quiet(button, cx))
+                        .label("Settings")
+                        .tooltip("Reviewer suggestions, refresh interval and appearance")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_config(window, cx))),
+                ),
         )
     }
 
@@ -1734,6 +1919,10 @@ pub(crate) fn continue_label(number: u64, short: bool) -> String {
 
 /// The footer's way back after repository discovery failed.
 pub(crate) const RETRY_REPOS: &str = "Retry repositories";
+/// A failed repository discovery's state, which the footer keeps whole.
+pub(crate) const REPO_DISCOVERY_FAILED: &str = "Repo discovery failed";
+/// The footer's gap between its children (`gap_3`).
+const FOOTER_GAP: f32 = 12.;
 
 /// Continue's widths as drawn: its button with "Continue #123", with
 /// "Continue", and the Recent reads chevron beside it.
@@ -2123,12 +2312,112 @@ thread_local! {
     /// The footer's selection button as last drawn, for the headless shots.
     pub(crate) static SHOTS_SELECTION_BUTTON: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The footer's fit as last drawn.
+    pub(crate) static SHOTS_FOOTER: std::cell::RefCell<Option<FooterFit>> =
+        const { std::cell::RefCell::new(None) };
     /// Draw the header as on a host without a visible menu bar.
     pub(crate) static SHOTS_NO_MENU_BAR: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// The header's status text as last drawn.
     pub(crate) static SHOTS_STATUS: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// What the footer gives up, in order, when its row doesn't fit (Amp, hub
+/// 1574). Settings, Shortcuts, Retry repositories, the Enter hint, Esc and
+/// the reader's control or the selection menu are never on it; every key
+/// still works and Shortcuts lists them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FooterGive {
+    /// With nothing selected, "Select one PR to read its changes." reads
+    /// "Select one PR".
+    ShortReason,
+    /// The selection menu's "Shift+↑↓ extend" beside it.
+    Legend,
+    /// A key with its label, whole: a bare key teaches nothing.
+    Hint(&'static str),
+}
+
+/// The footer's order of giving way: with several rows selected the
+/// legend, then copy list, watch, snooze and copy URLs; otherwise the
+/// disabled reader's sentence shortens before watch, snooze, refresh,
+/// details and select go.
+pub(crate) fn footer_gives(multi: bool) -> Vec<FooterGive> {
+    use FooterGive::*;
+    if multi {
+        vec![Legend, Hint("Shift+Y"), Hint("w"), Hint("s"), Hint("y")]
+    } else {
+        vec![
+            ShortReason,
+            Hint("w"),
+            Hint("s"),
+            Hint("r"),
+            Hint("Space"),
+            Hint("↑↓"),
+        ]
+    }
+}
+
+/// What the footer's row holds, measured as drawn.
+pub(crate) struct FooterParts<'a> {
+    /// Each hint's key and its width with the gap after it.
+    pub hints: &'a [(String, f32)],
+    /// The disabled reader's sentence and its short form, when drawn.
+    pub reason: Option<(f32, f32)>,
+    /// The selection menu's legend, its gap included.
+    pub legend: f32,
+    /// Everything else the row draws, whatever its width, gaps included.
+    pub fixed: f32,
+}
+
+/// The footer as it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FooterFit {
+    /// Per hint, whether it is drawn.
+    pub keep: Vec<bool>,
+    pub short_reason: bool,
+    pub legend: bool,
+}
+
+/// Fits the footer's row into `room`, giving up `gives` in order until it
+/// fits. A window that never fits keeps what is never given up.
+pub(crate) fn fit_footer(room: f32, parts: &FooterParts, gives: &[FooterGive]) -> FooterFit {
+    let mut fit = FooterFit {
+        keep: vec![true; parts.hints.len()],
+        short_reason: false,
+        legend: true,
+    };
+    let need = |fit: &FooterFit| -> f32 {
+        let hints: f32 = parts
+            .hints
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((_, w), _)| *w)
+            .sum();
+        let reason = parts.reason.map_or(
+            0.,
+            |(full, short)| if fit.short_reason { short } else { full },
+        );
+        parts.fixed + hints + reason + if fit.legend { parts.legend } else { 0. } + 1.
+    };
+    for give in gives {
+        if need(&fit) <= room {
+            break;
+        }
+        match give {
+            FooterGive::ShortReason => fit.short_reason = parts.reason.is_some(),
+            FooterGive::Legend => fit.legend = false,
+            FooterGive::Hint(key) => {
+                for (keep, (held, _)) in fit.keep.iter_mut().zip(parts.hints) {
+                    if held == key {
+                        *keep = false;
+                    }
+                }
+            }
+        }
+    }
+    fit
 }
 
 /// The footer's keys with several rows selected; the first "key" is the
