@@ -9,6 +9,8 @@ pub mod http;
 mod model;
 mod report;
 
+#[cfg(feature = "providers")]
+pub use report::review_cap_note;
 pub use report::MAX_REPORT_REVIEW_READS;
 
 use std::collections::VecDeque;

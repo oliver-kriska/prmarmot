@@ -480,8 +480,13 @@ pub struct ReportView {
     pub waiting: Vec<(BoardRow, Marks)>,
     /// Every open PR the board fetch returned, for the opened list's status.
     pub open_rows: Vec<BoardRow>,
-    /// A search matched more than the 100 rows its list holds.
+    /// A search matched more than the 100 rows its list holds, or the
+    /// review-read cap left rows unread: the lists are not all of it.
     pub truncated: bool,
+    /// Truncated by a page limit, the reason the page-limit note gives.
+    pub page_truncated: bool,
+    /// Merged rows whose reviews the provider's cap left unread (Pushin).
+    pub skipped_review_reads: usize,
     /// Your open PRs filled more than the one page read, so `blocked`,
     /// `waiting` and the opened list's statuses come from that page only.
     pub open_truncated: bool,
@@ -528,6 +533,8 @@ pub fn report_view(
     let blocked = in_category(prmarmot_core::board::Category::Action);
     let waiting = in_category(prmarmot_core::board::Category::Await);
     let truncated = report.truncated();
+    let page_truncated = report.page_truncated();
+    let skipped_review_reads = report.skipped_review_reads;
     ReportView {
         since,
         scope,
@@ -539,6 +546,8 @@ pub fn report_view(
         waiting,
         open_rows: board.rows,
         truncated,
+        page_truncated,
+        skipped_review_reads,
         open_truncated: board.truncated,
         rate: report.rate.or(board.rate),
         noun: RequestNoun::Pull,

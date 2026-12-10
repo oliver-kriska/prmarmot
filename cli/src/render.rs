@@ -657,10 +657,13 @@ pub fn report_title(view: &ReportView) -> String {
 /// What the report could not read in full, one sentence each.
 fn report_footers(view: &ReportView) -> Vec<String> {
     let mut footers = Vec::new();
-    if view.truncated {
+    if view.page_truncated {
         footers.push(
             "More than a page matched; Merged and Opened show the first 100 each.".to_owned(),
         );
+    }
+    if view.skipped_review_reads > 0 {
+        footers.push(prmarmot_core::pushin::review_cap_note());
     }
     if view.open_truncated {
         footers.push(format!(
@@ -2038,6 +2041,7 @@ mod tests {
             merged_total: 150,
             opened_total: 1,
             rate: None,
+            skipped_review_reads: 0,
         };
         let board = BoardFetch {
             rows: vec![blocked, waiting],
@@ -2113,6 +2117,65 @@ mod tests {
 
         let text = report_text(&view, Paint::new(false));
         assert!(text.contains("\nMerged (2)\n  acme/widgets#7  Ship | it — yours, merged 2026-10-01\n    https://github.com/acme/widgets/pull/7\n"), "{text}");
+    }
+
+    /// Pushin's review-read cap has its own note, shown only when the cap
+    /// skipped a lookup; the page-limit note keeps its own reason, and both
+    /// show when both are true. The JSON's `truncated` still says the lists
+    /// are not all of it, with no new key.
+    #[test]
+    fn the_review_read_cap_has_its_own_note_apart_from_the_page_limit() {
+        use prmarmot_core::report::ReportFetch;
+        let attention = AttentionState::empty(SnapshotNamespace::new("pushin.example", "me"));
+        let now = Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let cap_note = "Merged may omit PRs you reviewed. Apart from PRs you opened or were \
+                        assigned, the report checked only the first 30 merged PRs for your reviews.";
+        assert_eq!(prmarmot_core::pushin::review_cap_note(), cap_note);
+        let page_note = "More than a page matched; Merged and Opened show the first 100 each.";
+        for (skipped, page_limit, notes) in [
+            (10, false, vec![cap_note]),
+            (10, true, vec![page_note, cap_note]),
+            (0, true, vec![page_note]),
+            (0, false, vec![]),
+        ] {
+            let report = ReportFetch {
+                merged_total: skipped + usize::from(page_limit),
+                skipped_review_reads: skipped,
+                ..ReportFetch::default()
+            };
+            let view = crate::view::report_view(
+                report,
+                fetch_of(Vec::new()),
+                now,
+                BoardScope::Repository("demo-labs/atlas".into()),
+                &attention,
+                "me".into(),
+                prmarmot_core::pickup::DEFAULT_STALE_AFTER_DAYS,
+                now,
+            );
+            assert_eq!(report_footers(&view), notes, "{skipped} {page_limit}");
+            let value = report_json(&view);
+            assert_eq!(value["truncated"], skipped > 0 || page_limit);
+            let mut keys: Vec<&String> = value.as_object().unwrap().keys().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    "blocked",
+                    "generated_at",
+                    "merged",
+                    "open_truncated",
+                    "opened",
+                    "rate_limit",
+                    "schema",
+                    "scope",
+                    "since",
+                    "truncated",
+                    "viewer",
+                    "waiting"
+                ]
+            );
+        }
     }
 
     #[test]
