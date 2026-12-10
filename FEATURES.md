@@ -485,7 +485,10 @@ values in the code. New features get the next free number in their area.
   how many repositories it found heads **Refresh repositories** at the end of the picker, which looks again.
   The footer has no **Repos** button. _unreleased_
 - **F-repo-4** **Pin** adds a repository shortcut to the toolbar, and **Pinned** removes it. Up to 12 pins are kept
-  in order. Pins never fetch in the background. _since v0.4.0_
+  in order. Pins never fetch in the background. _since v0.4.0_ The repository picker lists the pinned repositories under
+  **Pinned**, in pin order, right after **All repositories** and before the rest, and offers **Pin current
+  repository** / **Unpin current repository** under its count (not in All repositories); at 12 pins it says to
+  unpin one first. _unreleased_
 - **F-repo-5** A repository that doesn't exist, or that the account can't see, gets its own error instead of an
   empty list. _since v0.7.0_
 - **F-repo-6** The starting scope comes from `--repo owner/name` or `--all-repos`, then `PRMARMOT_REPO` /

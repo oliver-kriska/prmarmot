@@ -1238,6 +1238,21 @@ impl RootView {
         });
     }
 
+    /// The picker's Pin or Unpin current repository: as the toolbar's
+    /// toggle, and at the pin limit it says so rather than doing nothing.
+    fn pin_from_picker(&mut self, cx: &mut Context<Self>) {
+        let pinned = self.state.read(cx).scope.repository().is_some_and(|repo| {
+            self.pinned_repos
+                .iter()
+                .any(|pin| pin.eq_ignore_ascii_case(repo))
+        });
+        if !pinned && self.pinned_repos.len() >= crate::config::MAX_PINNED_REPOS {
+            self.show_feedback_owned(pin_limit_text(), cx);
+            return;
+        }
+        self.toggle_pin(cx);
+    }
+
     fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.state.read(cx).scope.repository().map(str::to_owned) else {
             return;
@@ -1579,9 +1594,17 @@ impl RootView {
         RepoList::new(
             &RepoListInput {
                 all_label: ALL_REPOS_LABEL,
+                pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
                 discovery: self.supports_repo_discovery(cx),
+                current: self.state.read(cx).scope.repository().map(|repo| {
+                    let pinned = self
+                        .pinned_repos
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(repo));
+                    (repo, pinned)
+                }),
             },
             self.repo_action.clone(),
         )
@@ -3363,9 +3386,11 @@ impl RootView {
         let list = RepoList::new(
             &RepoListInput {
                 all_label: ALL_REPOS_LABEL,
+                pinned: &[],
                 repos,
                 count: "",
                 discovery: false,
+                current: None,
             },
             chosen,
         );
@@ -3376,8 +3401,11 @@ impl RootView {
             window,
             |this: &mut Self, _, event: &SelectEvent<RepoList>, window, cx| {
                 let SelectEvent::Confirm(chosen) = event;
-                if let Some(RepoAction::Refresh) = this.repo_action.take() {
-                    this.discover_repos(window, cx);
+                if let Some(action) = this.repo_action.take() {
+                    match action {
+                        RepoAction::Refresh => this.discover_repos(window, cx),
+                        RepoAction::TogglePin => this.pin_from_picker(cx),
+                    }
                     cx.defer_in(window, |this, window, cx| {
                         this.table.focus_handle(cx).focus(window, cx);
                     });

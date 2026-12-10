@@ -1,7 +1,9 @@
-//! The repository picker's list: All repositories first, then the
-//! repositories without duplicates, then the list's own action under the
-//! repository count (Amp, hub 1562 4b): Refresh repositories, which looks
-//! them up again now that the footer has no Repos button.
+//! The repository picker's list (Amp, hub 1562 3e and 4b): All
+//! repositories first, then the pinned ones in pin order, then the other
+//! repositories without duplicates, then the list's own actions under the
+//! repository count: Refresh repositories, which looks them up again now
+//! that the footer has no Repos button, and Pin or Unpin current
+//! repository.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,11 +16,24 @@ use gpui_component::IndexPath;
 
 /// The action that looks the repositories up again.
 pub(crate) const REFRESH_REPOS: &str = "Refresh repositories";
+/// The heading over the pinned repositories.
+pub(crate) const PINNED: &str = "Pinned";
+
+/// The pin action's label for the open repository.
+pub(crate) fn pin_label(pinned: bool) -> &'static str {
+    if pinned {
+        "Unpin current repository"
+    } else {
+        "Pin current repository"
+    }
+}
 
 /// What a picker row does when chosen, if it is not a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepoAction {
     Refresh,
+    /// Pin the open repository, or unpin it when it is pinned.
+    TogglePin,
 }
 
 /// One row of the picker: a repository or All repositories (its label is
@@ -64,12 +79,17 @@ impl SearchableListItem for RepoChoice {
 /// What the picker holds.
 pub(crate) struct RepoListInput<'a> {
     pub all_label: &'a str,
+    /// The pinned repositories, in pin order.
+    pub pinned: &'a [String],
     /// Every repository the picker knows: configured, discovered, current.
     pub repos: &'a [String],
     /// "214 repositories · discovery limit reached", once discovery ran.
     pub count: &'a str,
     /// Whether this provider lists repositories (Refresh repositories).
     pub discovery: bool,
+    /// The open repository and whether it is pinned; `None` in All
+    /// repositories, where there is nothing to pin.
+    pub current: Option<(&'a str, bool)>,
 }
 
 /// The picker's sections; a section's title is drawn over it when it has one.
@@ -84,26 +104,39 @@ pub(crate) struct RepoList {
 }
 
 impl RepoList {
-    pub(crate) fn new(input: &RepoListInput, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
+    pub(crate) fn new<'a>(input: &RepoListInput<'a>, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
         let mut sections = vec![(None, vec![RepoChoice::repo(input.all_label)])];
         let mut seen: Vec<&str> = vec![input.all_label];
-        let mut rest: Vec<RepoChoice> = Vec::new();
-        for repo in input.repos {
-            if seen.iter().any(|s| s.eq_ignore_ascii_case(repo)) {
-                continue;
+        // Each repository once, in the first group that has it.
+        let mut group = |names: &'a [String]| -> Vec<RepoChoice> {
+            let mut rows = Vec::new();
+            for repo in names {
+                if seen.iter().any(|s| s.eq_ignore_ascii_case(repo)) {
+                    continue;
+                }
+                seen.push(repo);
+                rows.push(RepoChoice::repo(repo));
             }
-            seen.push(repo);
-            rest.push(RepoChoice::repo(repo));
+            rows
+        };
+        let pinned = group(input.pinned);
+        let rest = group(input.repos);
+        if !pinned.is_empty() {
+            sections.push((Some(PINNED.into()), pinned));
         }
         if !rest.is_empty() {
             sections.push((None, rest));
         }
+        let mut actions = Vec::new();
         if input.discovery {
+            actions.push(RepoChoice::action(REFRESH_REPOS, RepoAction::Refresh));
+        }
+        if let Some((_, pinned)) = input.current {
+            actions.push(RepoChoice::action(pin_label(pinned), RepoAction::TogglePin));
+        }
+        if !actions.is_empty() {
             let title = (!input.count.is_empty()).then(|| input.count.to_owned().into());
-            sections.push((
-                title,
-                vec![RepoChoice::action(REFRESH_REPOS, RepoAction::Refresh)],
-            ));
+            sections.push((title, actions));
         }
         let mut list = Self {
             sections,
@@ -253,12 +286,74 @@ mod tests {
         RepoList::new(
             &RepoListInput {
                 all_label: "All repositories",
+                pinned: &[],
                 repos,
                 count,
                 discovery,
+                current: None,
             },
             Rc::default(),
         )
+    }
+
+    /// Amp, hub 1562 3e: All repositories, then the pins in pin order, then
+    /// the rest once each; one Pin or Unpin action for the open repository,
+    /// none in All repositories.
+    #[test]
+    fn pinned_come_after_all_in_pin_order_with_one_pin_action() {
+        let pinned = names(&["acme/web", "acme/api"]);
+        let repos = names(&["acme/api", "acme/web", "acme/docs", "ACME/WEB"]);
+        let with = |current| {
+            RepoList::new(
+                &RepoListInput {
+                    all_label: "All repositories",
+                    pinned: &pinned,
+                    repos: &repos,
+                    count: "3 repositories",
+                    discovery: true,
+                    current,
+                },
+                Rc::default(),
+            )
+            .outline()
+        };
+        assert_eq!(
+            with(Some(("acme/docs", false))),
+            [
+                (None, names(&["All repositories"])),
+                (Some(PINNED.into()), names(&["acme/web", "acme/api"])),
+                (None, names(&["acme/docs"])),
+                (
+                    Some("3 repositories".into()),
+                    names(&[REFRESH_REPOS, "Pin current repository"])
+                ),
+            ]
+        );
+        assert_eq!(
+            with(Some(("acme/web", true))).pop().unwrap().1,
+            names(&[REFRESH_REPOS, "Unpin current repository"])
+        );
+        assert_eq!(with(None).pop().unwrap().1, names(&[REFRESH_REPOS]));
+        // The action is chosen, not selected.
+        let mut list = RepoList::new(
+            &RepoListInput {
+                all_label: "All repositories",
+                pinned: &pinned,
+                repos: &repos,
+                count: "",
+                discovery: false,
+                current: Some(("acme/docs", false)),
+            },
+            Rc::default(),
+        );
+        let at = |section: usize, row: usize| IndexPath::default().section(section).row(row);
+        let mut selection = vec![(at(2, 0), list.item(at(2, 0)).cloned().unwrap())];
+        list.on_will_change(
+            &mut selection,
+            &[SearchableListChange::Select { index: at(3, 0) }],
+        );
+        assert_eq!(list.chosen.take(), Some(RepoAction::TogglePin));
+        assert_eq!(selection[0].1.value(), "acme/docs");
     }
 
     #[test]
