@@ -33,7 +33,7 @@ use prmarmot_core::search::{
 };
 use prmarmot_core::status::unavailable_filter_text;
 use prmarmot_local::config::{collapse_view, DetailsPosition, DEFAULT_COLLAPSED};
-use repo_list::{RepoAction, RepoList, RepoListInput};
+use repo_list::{PickerWords, RepoAction, RepoList, RepoListInput};
 
 use crate::design::type_size;
 use crate::state::{AppState, SetupStatus};
@@ -99,8 +99,6 @@ pub struct ForgetRecentRead {
     pub index: usize,
 }
 
-const ALL_REPOS_LABEL: &str = "All repositories";
-
 fn search_placeholder(mode: Mode, noun: RequestNoun) -> &'static str {
     match mode {
         Mode::AllOpen => noun.choose("Filter open PRs…", "Filter open MRs…"),
@@ -110,41 +108,15 @@ fn search_placeholder(mode: Mode, noun: RequestNoun) -> &'static str {
 /// Chips (`label:`, `author:`, `repo:`, `is:`) the search box holds at most.
 const MAX_FILTER_CHIPS: usize = 8;
 
-fn scope_label(scope: &BoardScope) -> String {
+fn scope_label(scope: &BoardScope, words: PickerWords) -> String {
     match scope {
-        BoardScope::AllRepositories => ALL_REPOS_LABEL.to_owned(),
+        BoardScope::AllRepositories => words.all.to_owned(),
         BoardScope::Repository(repo) => repo.clone(),
     }
 }
 
-/// The footer's repository count: the repositories in the picker, not
-/// counting its "All repositories" entry.
-/// The Pin button's tooltip when every pin is taken.
-fn pin_limit_text() -> String {
-    format!(
-        "Unpin a repository first ({} pins maximum)",
-        crate::config::MAX_PINNED_REPOS
-    )
-}
-
-fn repo_count_status(count: usize, truncated: bool) -> String {
-    format!(
-        "{count} {}{}",
-        if count == 1 {
-            "repository"
-        } else {
-            "repositories"
-        },
-        if truncated {
-            " · discovery limit reached"
-        } else {
-            ""
-        }
-    )
-}
-
 fn scope_from_label(label: &str) -> BoardScope {
-    if label == ALL_REPOS_LABEL {
+    if PickerWords::is_all(label) {
         BoardScope::AllRepositories
     } else {
         BoardScope::Repository(label.to_owned())
@@ -554,7 +526,7 @@ impl RootView {
 
     /// Discovery failed with `err`, as a refused `user/repos` does.
     pub(crate) fn shots_discovery_failed(&mut self, err: &str, cx: &mut Context<Self>) {
-        self.discovery_failed(err.to_owned());
+        self.discovery_failed(err.to_owned(), cx);
         cx.notify();
     }
 
@@ -573,6 +545,11 @@ impl RootView {
     /// Whether discovery is running, and why it last failed.
     pub(crate) fn shots_discovery(&self) -> (bool, Option<String>) {
         (self.discovering_repos, self.repo_error.clone())
+    }
+
+    /// The picker's status line as the footer draws it.
+    pub(crate) fn shots_repo_status(&self) -> String {
+        self.repo_status.to_string()
     }
 
     pub(crate) fn shots_repo_outline(&self, cx: &App) -> Vec<(Option<String>, Vec<String>)> {
@@ -727,8 +704,14 @@ impl RootView {
         );
         let repo_action: Rc<Cell<Option<RepoAction>>> = Rc::default();
         let repo_names = launch.repos.clone();
-        let repo_select =
-            Self::build_repo_select(&state, &repo_names, repo_action.clone(), window, cx);
+        let repo_select = Self::build_repo_select(
+            &state,
+            PickerWords::for_provider(auth.provider),
+            &repo_names,
+            repo_action.clone(),
+            window,
+            cx,
+        );
         let search = Self::build_search(mode, noun, window, cx);
 
         // Theme: apply the configured preference, and while in System mode
@@ -1357,7 +1340,7 @@ impl RootView {
                 .any(|pin| pin.eq_ignore_ascii_case(repo))
         });
         if !pinned && self.pinned_repos.len() >= crate::config::MAX_PINNED_REPOS {
-            self.show_feedback_owned(pin_limit_text(), cx);
+            self.show_feedback_owned(self.picker_words(cx).pin_limit(), cx);
             return;
         }
         self.toggle_pin(cx);
@@ -1599,7 +1582,8 @@ impl RootView {
             prmarmot_core::status::EmptyAction::ShowAllRepositories => {
                 self.select_scope(BoardScope::AllRepositories, cx);
                 self.repo_select.update(cx, |select, cx| {
-                    select.set_selected_value(&ALL_REPOS_LABEL.to_owned(), window, cx);
+                    let all = self.picker_words(cx).all.to_owned();
+                    select.set_selected_value(&all, window, cx);
                 });
             }
             prmarmot_core::status::EmptyAction::LoadMore => {
@@ -1644,6 +1628,11 @@ impl RootView {
         Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
     }
 
+    /// The picker's words for this run's provider.
+    pub(crate) fn picker_words(&self, cx: &App) -> PickerWords {
+        PickerWords::for_provider(self.onboarding.read(cx).provider())
+    }
+
     fn discovery_can_run(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
         repo_list::discovery_can_run(
@@ -1665,7 +1654,7 @@ impl RootView {
         self.repos_discovered = true;
         self.discovering_repos = true;
         self.repo_error = None;
-        self.repo_status = "Finding accessible repositories…".into();
+        self.repo_status = self.picker_words(cx).finding.into();
         cx.notify();
         let connector = self.state.read(cx).connector();
         cx.spawn_in(window, async move |this, cx| {
@@ -1677,22 +1666,23 @@ impl RootView {
                 this.discovering_repos = false;
                 match result {
                     Ok(discovery) => {
-                        let current = scope_label(&this.state.read(cx).scope);
+                        let words = this.picker_words(cx);
+                        let current = scope_label(&this.state.read(cx).scope, words);
                         let mut repos = this.configured_repos.clone();
                         repos.extend(discovery.repos);
-                        if current != ALL_REPOS_LABEL {
+                        if !PickerWords::is_all(&current) {
                             repos.push(current.clone());
                         }
                         repos.sort_unstable_by_key(|r| r.to_lowercase());
                         repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-                        this.repo_count = repo_count_status(repos.len(), discovery.truncated);
+                        this.repo_count = words.count(repos.len(), discovery.truncated);
                         this.repo_status = this.repo_count.clone();
                         this.repo_names = repos;
                     }
                     Err(err) => {
                         let err =
                             err.message_for(this.onboarding.read(cx).provider().display_name());
-                        this.discovery_failed(err);
+                        this.discovery_failed(err, cx);
                     }
                 }
                 this.sync_repo_list(window, cx);
@@ -1713,8 +1703,8 @@ impl RootView {
     /// A failed discovery: the footer says so and offers Retry repositories,
     /// the whole reason on hover; configured, pinned and current
     /// repositories stay in the picker.
-    fn discovery_failed(&mut self, err: String) {
-        self.repo_status = format!("{}: {err}", chrome::REPO_DISCOVERY_FAILED);
+    fn discovery_failed(&mut self, err: String, cx: &App) {
+        self.repo_status = format!("{}: {err}", self.picker_words(cx).failed);
         self.repo_error = Some(err);
     }
 
@@ -1722,7 +1712,7 @@ impl RootView {
     fn repo_list(&self, cx: &App) -> RepoList {
         RepoList::new(
             &RepoListInput {
-                all_label: ALL_REPOS_LABEL,
+                words: self.picker_words(cx),
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
@@ -1743,7 +1733,7 @@ impl RootView {
     /// board's scope.
     fn sync_repo_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.repo_list(cx);
-        let current = scope_label(&self.state.read(cx).scope);
+        let current = scope_label(&self.state.read(cx).scope, self.picker_words(cx));
         self.repo_select.update(cx, |select, cx| {
             select.set_items(list, window, cx);
             select.set_selected_value(&current, window, cx);
@@ -3517,17 +3507,18 @@ impl RootView {
     /// and pinned ones; discovery fills in the rest when it first opens.
     fn build_repo_select(
         state: &Entity<AppState>,
+        words: PickerWords,
         repos: &[String],
         chosen: Rc<Cell<Option<RepoAction>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<SelectState<RepoList>> {
-        let current = scope_label(&state.read(cx).scope);
+        let current = scope_label(&state.read(cx).scope, words);
         // Refresh repositories joins once the provider is known: the
         // picker's first open lists it (`sync_repo_list`).
         let list = RepoList::new(
             &RepoListInput {
-                all_label: ALL_REPOS_LABEL,
+                words,
                 pinned: &[],
                 repos,
                 count: "",
@@ -4219,8 +4210,7 @@ pub(crate) fn threads_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome, layer_url, mod_enter_reads_changes, reader_target, repo_count_status,
-        threads_target,
+        chrome, layer_url, mod_enter_reads_changes, reader_target, threads_target, PickerWords,
     };
 
     #[test]
@@ -4791,11 +4781,51 @@ mod tests {
 
     #[test]
     fn the_repository_count_leaves_out_all_repositories_and_says_one_repository() {
-        assert_eq!(repo_count_status(1, false), "1 repository");
-        assert_eq!(repo_count_status(3, false), "3 repositories");
+        let count = |n, truncated| PickerWords::REPOSITORY.count(n, truncated);
+        assert_eq!(count(1, false), "1 repository");
+        assert_eq!(count(3, false), "3 repositories");
         assert_eq!(
-            repo_count_status(1000, true),
+            count(1000, true),
             "1000 repositories · discovery limit reached"
         );
+    }
+
+    /// Either wording's All row opens every repository, so a value the
+    /// picker held under the other wording never becomes a repository name.
+    #[test]
+    fn all_projects_and_all_repositories_both_mean_every_repository() {
+        use super::scope_from_label;
+        use prmarmot_core::board::BoardScope;
+        assert_eq!(
+            scope_from_label("All projects"),
+            BoardScope::AllRepositories
+        );
+        assert_eq!(
+            scope_from_label("All repositories"),
+            BoardScope::AllRepositories
+        );
+        assert_eq!(
+            scope_from_label("acme/api"),
+            BoardScope::Repository("acme/api".into())
+        );
+    }
+
+    /// Design ruling (hub 1690): on GitLab the picker counts projects; on
+    /// GitHub and Pushin, repositories.
+    #[test]
+    fn gitlab_counts_projects_and_the_others_repositories() {
+        use prmarmot_local::config::ProviderKind;
+        let count =
+            |provider, n, truncated| PickerWords::for_provider(provider).count(n, truncated);
+        assert_eq!(count(ProviderKind::Gitlab, 1, false), "1 project");
+        assert_eq!(count(ProviderKind::Gitlab, 3, false), "3 projects");
+        assert_eq!(
+            count(ProviderKind::Gitlab, 1000, true),
+            "1000 projects · discovery limit reached"
+        );
+        for provider in [ProviderKind::Github, ProviderKind::Pushin] {
+            assert_eq!(count(provider, 1, false), "1 repository");
+            assert_eq!(count(provider, 3, false), "3 repositories");
+        }
     }
 }
