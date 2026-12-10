@@ -125,7 +125,7 @@ impl Capabilities {
         review_request_times: false,
         commits_since_review: false,
         all_repositories: true, // authored and requested connections only
-        reports: false,
+        reports: true,          // not a merge request you only commented on
         embedded_details: true,
         conditional_requests: false,
         success_rate_limit_headers: true, // when the host enables API limits

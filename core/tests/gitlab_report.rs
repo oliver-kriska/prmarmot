@@ -262,3 +262,9 @@ fn an_unreadable_scope_a_signed_out_answer_or_an_error_is_not_an_empty_report() 
     }
     assert!(calls.lock().unwrap().is_empty());
 }
+
+#[test]
+fn gitlab_says_it_has_the_report() {
+    let (p, _) = provider(|| panic!("no request"));
+    assert!(p.capabilities().reports);
+}
