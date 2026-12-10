@@ -101,6 +101,39 @@ fn stops_at_a_thousand_projects_and_ten_requests() {
     assert_eq!(calls.lock().unwrap().len(), 10);
 }
 
+/// Exactly 1,000 projects and no next page is the whole list, not "limit
+/// reached". The cap can only fall before a page's last node when GitLab
+/// sends more nodes than the 100 asked for (ten full pages are needed to
+/// reach 1,000, so the 1,000th is otherwise the last node of the tenth);
+/// the nodes past it were not listed, so that list is truncated even with
+/// no next page.
+#[test]
+fn exactly_a_thousand_is_whole_and_nodes_past_the_cap_are_truncation() {
+    let pages = |last_page_len: usize| {
+        provider(move |after| {
+            let n: usize = after.map_or(0, |a| a.parse().unwrap());
+            let len = if n == 9 { last_page_len } else { 100 };
+            let paths: Vec<Value> = (0..len)
+                .map(|i| json!(format!("group/sub/project-{}", n * 100 + i)))
+                .collect();
+            let next = (n < 9).then(|| (n + 1).to_string());
+            Ok(page(&paths, next.as_deref()))
+        })
+    };
+    let (p, calls) = pages(100);
+    let found = p.discover_repos().unwrap();
+    assert_eq!(found.repos.len(), 1_000);
+    assert!(!found.truncated, "exactly 1,000 and nothing after");
+    assert_eq!(calls.lock().unwrap().len(), 10);
+
+    let (p, calls) = pages(101);
+    let found = p.discover_repos().unwrap();
+    assert_eq!(found.repos.len(), 1_000);
+    assert_eq!(found.repos.last().unwrap(), "group/sub/project-999");
+    assert!(found.truncated, "a node past the cap on the last page");
+    assert_eq!(calls.lock().unwrap().len(), 10);
+}
+
 #[test]
 fn a_cursor_that_does_not_move_ends_discovery_as_truncated() {
     let (p, calls) = provider(|_| Ok(page(&[json!("robin/notes")], Some("same"))));
