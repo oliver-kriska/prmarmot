@@ -36,6 +36,12 @@ pub struct PullRequest {
     pub state: String,
     pub draft: bool,
     pub merged: bool,
+    /// Null until it merges; read only by the report.
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    /// Null while open; the report's stand-in for a merge time it lacks.
+    #[serde(default)]
+    pub closed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub html_url: String,
