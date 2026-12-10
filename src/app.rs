@@ -445,7 +445,26 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The board window's view, for the headless shots.
+    pub(crate) static SHOTS_ROOT: std::cell::RefCell<Option<gpui::WeakEntity<RootView>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// Open Details beside or below the board, as Space does.
+    pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
+        self.set_details_open(true, cx);
+        cx.notify();
+    }
+
+    /// Scroll Details to its last line, as the pane's own scrolling does.
+    pub(crate) fn shots_details_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.details_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
     /// Open board Search and type `text` into it, as a person would.
     pub(crate) fn shots_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);
@@ -3202,6 +3221,8 @@ impl RootView {
         });
         #[cfg(all(test, feature = "shots"))]
         crate::table::SHOTS_TABLE.with(|slot| *slot.borrow_mut() = Some(table.downgrade()));
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_ROOT.with(|slot| *slot.borrow_mut() = Some(cx.entity().downgrade()));
         table
     }
 
