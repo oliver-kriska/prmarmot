@@ -222,6 +222,28 @@ pub fn admit_on_request(file: &Measure<'_>, budget: &Budget, used: &mut Used) ->
     decision
 }
 
+/// Load remaining files (Amp's review, "Load only what the reader can
+/// show"): the files kept for Load file, in diff order, each admitted on
+/// request against what this reader has left. One that no longer fits is
+/// refused and later, smaller ones are still tried; nothing is fetched and
+/// no ceiling is raised. Charges `used` for what it admits.
+pub fn admit_remaining(files: &[Measure<'_>], budget: &Budget, used: &mut Used) -> Vec<Admission> {
+    files
+        .iter()
+        .map(|file| admit_on_request(file, budget, used))
+        .collect()
+}
+
+/// How many of `files` one Load remaining files would admit now: the N in
+/// "Load remaining files (N)", never the files left over.
+pub fn remaining_that_fit(files: &[Measure<'_>], budget: &Budget, used: Used) -> usize {
+    let mut used = used;
+    admit_remaining(files, budget, &mut used)
+        .into_iter()
+        .filter(|decision| *decision == Admission::Admit)
+        .count()
+}
+
 fn decide(file: &Measure<'_>, budget: &Budget, used: Used, requested: bool) -> Admission {
     if file.binary {
         return Admission::Withhold(Withheld::Binary);
@@ -492,5 +514,61 @@ mod tests {
         assert_eq!(measure.bytes, diff.len());
         assert_eq!(measure.lines, 2);
         assert_eq!(measure.path, "x");
+    }
+
+    #[test]
+    fn load_remaining_takes_what_fits_in_order_and_skips_what_does_not() {
+        // 1,500 bytes and 150 lines in all; 1,000 bytes already used.
+        let start = Used {
+            bytes: 1_000,
+            lines: 10,
+        };
+        let kept = [
+            file("a", 300, 10, 20),
+            file("b", 400, 10, 20),
+            file("c", 150, 10, 20),
+            file("d", 100, 10, 20),
+        ];
+        assert_eq!(remaining_that_fit(&kept, &SMALL, start), 2);
+        let mut used = start;
+        assert_eq!(
+            admit_remaining(&kept, &SMALL, &mut used),
+            vec![
+                Admission::Admit,
+                Admission::Withhold(Withheld::OverReaderLimit),
+                Admission::Admit,
+                Admission::Withhold(Withheld::OverReaderLimit),
+            ]
+        );
+        assert_eq!(
+            used,
+            Used {
+                bytes: 1_450,
+                lines: 30
+            }
+        );
+        // Counting does not charge: the same files fit again.
+        assert_eq!(remaining_that_fit(&kept, &SMALL, start), 2);
+    }
+
+    #[test]
+    fn load_remaining_counts_lines_as_well_as_bytes() {
+        let start = Used {
+            bytes: 0,
+            lines: 140,
+        };
+        let kept = [file("a", 10, 20, 20), file("b", 10, 10, 20)];
+        assert_eq!(remaining_that_fit(&kept, &SMALL, start), 1);
+        assert_eq!(remaining_that_fit(&[], &SMALL, start), 0);
+    }
+
+    #[test]
+    fn load_remaining_never_raises_the_readers_ceilings() {
+        let full = Used {
+            bytes: MAX_TOTAL_BYTES,
+            lines: 0,
+        };
+        let kept = [file("Cargo.lock", 1, 1, 1)];
+        assert_eq!(remaining_that_fit(&kept, &Budget::DEFAULT, full), 0);
     }
 }

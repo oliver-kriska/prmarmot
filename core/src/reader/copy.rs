@@ -350,6 +350,58 @@ pub fn syntax_bound() -> String {
     )
 }
 
+/// Thousands grouped with a comma: 100000 → "100,000".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, digit) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The batch action beside the shown count: "Load remaining files (12)".
+/// `n` is how many fit now, never the files left over.
+pub fn load_remaining(n: usize) -> String {
+    format!("Load remaining files ({n})")
+}
+
+/// What Load remaining files can take, said before it is used, from the
+/// reader's own ceilings: "Up to 8 MB or 100,000 lines of changes in this
+/// reader, whichever comes first."
+pub fn load_remaining_limit() -> String {
+    use super::admission::{MAX_TOTAL_BYTES, MAX_TOTAL_LINES};
+    format!(
+        "Up to {} MB or {} lines of changes in this reader, whichever comes first.",
+        MAX_TOTAL_BYTES / (1024 * 1024),
+        grouped(MAX_TOTAL_LINES)
+    )
+}
+
+/// The batch action while a page or a reload is on its way: the batch is
+/// admitted against what that load leaves.
+pub const WAITING_FOR_FILES: &str = "Waiting for files…";
+/// The batch action while its files are being prepared.
+pub const LOADING_FILES: &str = "Loading files…";
+
+/// What one Load remaining files did: "Loaded 8 files. 3 can only be opened
+/// in the browser." `browser_only` counts the files it could not load.
+pub fn loaded_remaining(loaded: usize, browser_only: usize) -> String {
+    let first = match loaded {
+        0 => "No files loaded.".to_owned(),
+        1 => "Loaded 1 file.".to_owned(),
+        n => format!("Loaded {n} files."),
+    };
+    if browser_only == 0 {
+        first
+    } else {
+        format!("{first} {browser_only} can only be opened in the browser.")
+    }
+}
+
 /// The footer's progress: "3 of 93 viewed".
 pub fn viewed_count(viewed: usize, total: usize) -> String {
     format!("{viewed} of {total} viewed")
@@ -457,6 +509,30 @@ mod tests {
         assert_eq!(
             super::syntax_bound(),
             "Files over 2,000 lines or 256 KB of changes are drawn without colouring."
+        );
+    }
+
+    #[test]
+    fn load_remaining_is_worded_from_the_readers_ceilings() {
+        assert_eq!(super::load_remaining(12), "Load remaining files (12)");
+        assert_eq!(
+            super::load_remaining_limit(),
+            "Up to 8 MB or 100,000 lines of changes in this reader, whichever comes first."
+        );
+        assert_eq!(super::grouped(999), "999");
+        assert_eq!(super::grouped(1_000), "1,000");
+    }
+
+    #[test]
+    fn load_remaining_says_what_it_did() {
+        assert_eq!(
+            super::loaded_remaining(8, 3),
+            "Loaded 8 files. 3 can only be opened in the browser."
+        );
+        assert_eq!(super::loaded_remaining(1, 0), "Loaded 1 file.");
+        assert_eq!(
+            super::loaded_remaining(0, 1),
+            "No files loaded. 1 can only be opened in the browser."
         );
     }
 
