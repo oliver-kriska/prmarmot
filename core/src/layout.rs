@@ -517,7 +517,10 @@ impl RequestNoun {
             SectionKind::Approved | SectionKind::Category(Category::Action | Category::Await) => {
                 self.choose("My PRs, Involving me, All open", "My MRs, All open")
             }
-            SectionKind::Category(Category::Todo) => "Review queue, All open",
+            SectionKind::Category(Category::Todo) => self.choose(
+                "Review queue, Involving me, All open",
+                "Review queue, All open",
+            ),
             SectionKind::Category(Category::Available) => self.choose(
                 "Review queue, Involving me, All open",
                 "Review queue, All open",
@@ -565,7 +568,7 @@ pub fn group_label(mode: Mode, cat: Category, _all_repos: bool) -> &'static str 
     match (mode, cat) {
         (Mode::Authored | Mode::AllOpen, Category::Action) => "Needs action",
         (Mode::Authored | Mode::AllOpen, Category::Await) => "Awaiting review",
-        (Mode::Review | Mode::AllOpen, Category::Todo) => "Requested from you",
+        (_, Category::Todo) => "Requested from you",
         (_, Category::Available) => "Available to review · no reviewer requested",
         (Mode::Review, Category::Done) => "Reviewed",
         (_, Category::Draft) => "Drafts",
@@ -647,7 +650,7 @@ impl RequestNoun {
              it yet, or you answered every open comment: you are waiting on them."
                 .into()
         }
-        (Mode::Review | Mode::AllOpen, SectionKind::Category(Category::Todo)) => {
+        (_, SectionKind::Category(Category::Todo)) => {
             "Your review is requested, by name or through one of your teams, and you have not \
              reviewed it yet."
                 .into()

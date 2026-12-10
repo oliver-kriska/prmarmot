@@ -1113,9 +1113,21 @@ fn asks_me_to_review(pr: &RawPr, me: &str) -> bool {
     })
 }
 
+/// One row of Involving me. Your own PR reads as in My PRs. A PR that names
+/// you among its requested reviewers reads as in the review queue while your
+/// review is still owed, as it does in All open, so it is never someone
+/// else's "waits on its author" (review 8, finding 6). A request through a
+/// team is not known here (All open learns it from the queue's own search,
+/// which Involving me does not send). Anyone else's reads as their facts.
 fn derive_involving_row(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow {
     if is_own_pr(pr, me) {
         return derive_row(pr, Mode::Authored, repo, me, cfg);
+    }
+    if !pr.is_draft && asks_me_to_review(pr, me) {
+        let row = derive_review_row(pr, repo, me, cfg, QueueProvenance::Requested);
+        if row.category == Category::Todo {
+            return row;
+        }
     }
 
     let mut row = derive_row(pr, Mode::Authored, repo, me, cfg);
@@ -1296,7 +1308,9 @@ pub fn carry_forward_conflicts(
         row.conflict = true;
         match mode {
             Mode::Review => row.note = review_note(row, me),
-            Mode::AllOpen if row.category == Category::Todo => row.note = review_note(row, me),
+            Mode::Authored | Mode::AllOpen if row.category == Category::Todo => {
+                row.note = review_note(row, me)
+            }
             Mode::Authored | Mode::AllOpen if row.author.as_deref() == Some(me) => {
                 classify_authored(row, cfg)
             }

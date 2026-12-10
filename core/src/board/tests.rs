@@ -4372,3 +4372,83 @@ fn a_pr_that_waits_on_its_author_has_a_routine_dot() {
     assert!(!queued.waits_on_its_author());
     assert_eq!(note_presentation(&queued).tone, Tone::Danger);
 }
+
+/// Review 8, finding 6 (hub 1401): a PR that names you as a reviewer reads
+/// in Involving me as it does in All open, under Requested from you, and is
+/// never someone else's grey "waits on its author". One that does not name
+/// you keeps its conflict as its author's.
+#[test]
+fn involving_me_reads_a_review_asked_of_you_as_all_open_does() {
+    use crate::cells::{note_presentation, Tone};
+    let asks_me = json!({"totalCount": 1, "nodes": [
+        {"requestedReviewer": {"__typename": "User", "login": "me"}}
+    ]});
+    let mut asked = someone_elses(8, "alice", "2026-12-09T10:00:00Z");
+    asked["mergeable"] = json!("CONFLICTING");
+    asked["reviewRequests"] = asks_me.clone();
+    let mut unasked = someone_elses(9, "alice", "2026-12-09T11:00:00Z");
+    unasked["mergeable"] = json!("CONFLICTING");
+    let prs = [pr(asked.clone()), pr(unasked)];
+    let involving = derive_involving_rows(&prs, "acme/widgets", "me", &cfg());
+    let all_open = derive_all_open_rows(&prs, "acme/widgets", "me", &cfg(), &[]);
+    let row = |rows: &[BoardRow], n: u64| rows.iter().find(|r| r.number == n).unwrap().clone();
+
+    let (here, there) = (row(&involving, 8), row(&all_open, 8));
+    assert_eq!(here.category, Category::Todo, "{}", here.note);
+    assert_eq!(here.queue_provenance, Some(QueueProvenance::Requested));
+    assert_eq!(
+        (
+            here.category,
+            &here.note,
+            here.queue_provenance,
+            &here.blockers
+        ),
+        (
+            there.category,
+            &there.note,
+            there.queue_provenance,
+            &there.blockers
+        )
+    );
+    assert!(!here.waits_on_its_author(), "{}", here.note);
+    assert_eq!(
+        note_presentation(&here).tone,
+        note_presentation(&there).tone
+    );
+    assert!(crate::status::row_needs_you(&here));
+    assert!(crate::status::needs_you_here(Mode::Authored, here.category));
+    assert_eq!(
+        crate::layout::group_label(Mode::Authored, Category::Todo, true),
+        "Requested from you"
+    );
+
+    let theirs = row(&involving, 9);
+    assert_eq!(theirs.category, Category::Await);
+    assert_eq!(
+        theirs.note,
+        "alice's PR · merge conflict — waits on its author"
+    );
+    assert!(theirs.waits_on_its_author());
+    assert_eq!(note_presentation(&theirs).tone, Tone::Routine);
+    assert!(!crate::status::row_needs_you(&theirs));
+
+    // A draft asks nothing of you yet, and a conflict GitHub is recomputing
+    // is carried forward as the queue's, not as someone else's.
+    let mut draft = asked.clone();
+    draft["isDraft"] = json!(true);
+    let draft = derive_involving_rows(&[pr(draft)], "acme/widgets", "me", &cfg()).remove(0);
+    assert_eq!(draft.category, Category::Draft);
+    let mut recomputing = asked;
+    recomputing["mergeable"] = json!("UNKNOWN");
+    let mut rows = derive_involving_rows(&[pr(recomputing)], "acme/widgets", "me", &cfg());
+    assert_eq!(rows[0].category, Category::Todo);
+    assert_eq!(
+        carry_forward_conflicts(&mut rows, |_| Some(true), Mode::Authored, "me", &cfg()),
+        1
+    );
+    assert_eq!(rows[0].category, Category::Todo);
+    assert_eq!(
+        rows[0].note, here.note,
+        "carried forward as the queue reads it"
+    );
+}
