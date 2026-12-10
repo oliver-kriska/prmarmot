@@ -134,7 +134,7 @@ impl Capabilities {
         conditional_requests: false,
         success_rate_limit_headers: true, // when the host enables API limits
         collaborator_repositories: false,
-        assignees: false,
+        assignees: true, // the report reads the merge requests assigned to you
         bot_identity: true,
         device_flow: false,
         outdated_threads: false,
