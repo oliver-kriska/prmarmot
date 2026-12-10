@@ -194,7 +194,9 @@ values in the code. New features get the next free number in their area.
   snooze, refresh, details and select, in that order; with several, the "Shift+↑↓ extend" beside the count, then
   copy list, watch, snooze and copy URLs. **Settings**, **Shortcuts**, `Enter`, `Esc`, the reader's button and the
   selection's count stay. _unreleased_
-- **F-board-20** Where the filter row's buttons don't all fit beside an open Search, the row turns compact:
+- **F-board-20** An open Search takes the room the filter row's buttons leave, up to its full width; a chip that
+  doesn't fit scrolls inside it, so adding one while typing doesn't change the row. Where the buttons don't fit
+  beside Search at its least width, the row turns compact, with the search's words, caret and chips as they were:
   **Search**, **Changed**, **Filters**, **Sort**, Load more and **Details** stay. **Filters** holds **Stale**,
   **Agents** and **Approved** as checked choices and says how many are on ("Filters 2"); the search's chips remain
   the place to remove them. **Sort** offers **Default order**, **Recent first** and, in the Review queue,

@@ -600,6 +600,45 @@ impl RootView {
         cx.notify();
     }
 
+    /// Lay the window out `width` pt wide, as a resize would: a headless
+    /// window cannot be resized, so the width the app fits to is set.
+    pub(crate) fn shots_fit_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.viewport_width = width;
+        cx.notify();
+    }
+
+    /// The empty board's sentence when the search matches nothing.
+    pub(crate) fn shots_no_match_text(&self, cx: &App) -> String {
+        self.no_match_text(cx)
+    }
+
+    /// Remove search chip `index`, as its own × does.
+    pub(crate) fn shots_remove_chip(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_filter_chip(index, window, cx);
+        cx.notify();
+    }
+
+    /// Search as the person left it: whether the field has the keyboard,
+    /// its text, the caret's offset and the chips.
+    pub(crate) fn shots_search_state(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (bool, String, usize, usize) {
+        let field = self.search.read(cx);
+        (
+            self.search.focus_handle(cx).is_focused(window),
+            field.value().to_string(),
+            field.cursor(),
+            self.filter_chips.len(),
+        )
+    }
+
     /// Type `text` into board Search, then take its Open PR… route.
     pub(crate) fn shots_route(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| {
@@ -1589,7 +1628,11 @@ impl RootView {
         if exact {
             noun.all_open_no_match_text(&self.filter_summary())
         } else {
-            noun.no_loaded_match_text(&self.filter_summary())
+            // "or load more" only while GitHub has another page.
+            noun.no_loaded_match_text_paged(
+                &self.filter_summary(),
+                s.truncated && s.pagination_can_load_more(),
+            )
         }
     }
 
@@ -4587,6 +4630,53 @@ mod tests {
     /// compact one; a count that changes by a digit never toggles it back;
     /// the Sort trigger is named and the search box widens where there is
     /// room; Filters counts only its three choices.
+    /// The wide row counts the open search box at its floor: with room
+    /// past the wide controls the box widens up to its full width, so a
+    /// third chip scrolls inside it rather than switch the row; only when
+    /// the controls and the floor no longer fit does the row turn compact.
+    #[test]
+    fn a_wide_row_caps_the_search_box_before_turning_compact() {
+        use chrome::{fit_tools, ToolsFit, ToolsParts};
+        // Three chips want 630 pt; the controls leave 548 pt for the box.
+        let three = ToolsParts {
+            wide: 1100.,
+            wide_open: 1100.,
+            compact: 600.,
+            sort_name: 0.,
+            search: Some((630., 240.)),
+        };
+        assert_eq!(
+            fit_tools(1408., &three, false),
+            ToolsFit {
+                compact: false,
+                sort_named: false,
+                search: Some(548.)
+            }
+        );
+        // Two chips fit whole, as before.
+        let two = ToolsParts {
+            search: Some((520., 240.)),
+            ..three
+        };
+        assert_eq!(fit_tools(1408., &two, false).search, Some(520.));
+        // Narrower, the box gives way to its floor before the row does.
+        assert_eq!(
+            fit_tools(1100., &three, false),
+            ToolsFit {
+                compact: false,
+                sort_named: false,
+                search: Some(240.)
+            }
+        );
+        assert!(fit_tools(1099., &three, false).compact);
+        // Search closed: nothing to cap.
+        let closed = ToolsParts {
+            search: None,
+            ..three
+        };
+        assert_eq!(fit_tools(1408., &closed, false).search, None);
+    }
+
     #[test]
     fn the_filter_row_is_wide_where_it_fits_and_compact_otherwise() {
         use crate::app::{approved_chip, quick_filters_on, stale_chip, FilterChip, Qualifier};
@@ -4594,6 +4684,7 @@ mod tests {
         use prmarmot_core::board::Mode;
         let parts = ToolsParts {
             wide: 1200.,
+            wide_open: 1200.,
             compact: 600.,
             sort_name: 40.,
             search: None,
@@ -4617,7 +4708,8 @@ mod tests {
         let fit = fit_tools(600. + 240. + 40. + 100., &open, false);
         assert_eq!((fit.sort_named, fit.search), (true, Some(340.)));
         assert_eq!(fit_tools(700., &open, false).search, Some(240.));
-        assert_eq!(fit_tools(1408., &open, false).search, Some(520.));
+        // Wide: the floor plus the room past the wide controls.
+        assert_eq!(fit_tools(1408., &open, false).search, Some(448.));
         // Filters counts its three choices only.
         let chips = [
             stale_chip(),
