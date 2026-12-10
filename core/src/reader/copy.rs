@@ -502,6 +502,51 @@ pub fn reply_count(count: usize) -> String {
     }
 }
 
+// Open PR… (hub 1411, Task 4; Amp's "Open a PR without changing the board").
+/// View → Open PR… and the reader's More.
+pub const OPEN_PR: &str = "Open PR\u{2026}";
+/// The pointer route at the bottom of board Search.
+pub const OPEN_PR_ROUTE: &str = "Open a PR by link or number\u{2026}";
+/// The sheet's field.
+pub const OPEN_PR_FIELD: &str = "PR link or number";
+/// The sheet's action.
+pub const OPEN: &str = "Open";
+/// Back to the field after a failed open.
+pub const EDIT_LINK: &str = "Edit link";
+pub const NOT_A_PULL_REQUEST: &str = "That isn\u{2019}t a pull request link or number.";
+pub const NEEDS_REPOSITORY: &str = "Add the repository, for example owner/repo#123.";
+/// A pull request GitHub counts no changed files in (Amp's Open PR table);
+/// [`NO_FILE_CHANGES`] stays for a comparison that came back empty.
+pub const NO_PULL_REQUEST_CHANGES: &str = "This pull request has no file changes.";
+/// Beside the PR identity when GitHub says it is closed or merged.
+pub const CLOSED: &str = "Closed";
+pub const MERGED: &str = "Merged";
+
+/// The help under the field; `here` is the repository a bare `#123` means.
+pub fn open_pr_help(here: Option<&str>) -> String {
+    let help = "Paste a GitHub pull request link or enter owner/repo#123.";
+    match here {
+        Some(repo) => format!("{help} Here, #123 means {repo}#123."),
+        None => help.to_owned(),
+    }
+}
+
+/// A pull request link for another host than the signed-in one.
+pub fn other_host(host: &str, current: &str) -> String {
+    format!("This link is for {host}. You\u{2019}re signed in to {current}.")
+}
+
+/// While the pull request is read: "Loading owner/repo#123…".
+pub fn opening(label: &str) -> String {
+    format!("Loading {label}\u{2026}")
+}
+
+/// A pull request that could not be read. It never says the PR exists: a
+/// private one and a missing one answer alike.
+pub fn could_not_read(label: &str) -> String {
+    format!("Couldn\u{2019}t read {label}. Check the link or your access.")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -739,6 +784,25 @@ mod tests {
         assert_eq!(
             batches_loaded(200, 571),
             "Loading files in batches. 200 of 571 files loaded."
+        );
+    }
+
+    #[test]
+    fn open_pr_is_worded_as_amp_ruled() {
+        assert_eq!(OPEN_PR, "Open PR\u{2026}");
+        assert_eq!(OPEN_PR_ROUTE, "Open a PR by link or number\u{2026}");
+        assert_eq!(
+            open_pr_help(None),
+            "Paste a GitHub pull request link or enter owner/repo#123."
+        );
+        assert_eq!(
+            open_pr_help(Some("acme/widgets")),
+            "Paste a GitHub pull request link or enter owner/repo#123. Here, #123 means acme/widgets#123."
+        );
+        assert_eq!(opening("cli/cli#15302"), "Loading cli/cli#15302\u{2026}");
+        assert_eq!(
+            could_not_read("cli/cli#999999999"),
+            "Couldn\u{2019}t read cli/cli#999999999. Check the link or your access."
         );
     }
 }

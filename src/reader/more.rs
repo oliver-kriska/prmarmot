@@ -28,6 +28,8 @@ pub enum MoreItem {
     OpenInBrowser,
     /// Settings, at Reading changes (hub 1198 #5).
     ReadingSettings,
+    /// Open PR… beside Recent reads (hub 1411, Task 4).
+    OpenPr,
     Shortcuts,
 }
 
@@ -37,7 +39,10 @@ pub fn more_entries(narrow: bool) -> Vec<Option<MoreItem>> {
     if narrow {
         // Reload and Open in browser leave the toolbar for More, in their
         // own group before the last (Recent reads joins them as a submenu).
-        let at = entries.len() - 2;
+        let at = entries
+            .iter()
+            .position(|entry| *entry == Some(MoreItem::ReadingSettings))
+            .unwrap_or(entries.len());
         entries.splice(
             at..at,
             [Some(MoreItem::Reload), Some(MoreItem::OpenInBrowser), None],
@@ -132,6 +137,8 @@ const MORE: &[Option<MoreItem>] = &[
     Some(MoreItem::ExpandLoaded),
     None,
     Some(MoreItem::ReadingSettings),
+    // Narrow, Recent reads goes in after it, before Shortcuts.
+    Some(MoreItem::OpenPr),
     Some(MoreItem::Shortcuts),
 ];
 
@@ -155,6 +162,7 @@ impl MoreItem {
             Self::Reload => "Reload changes",
             Self::OpenInBrowser => "Open in browser",
             Self::ReadingSettings => "Reading settings\u{2026}",
+            Self::OpenPr => copy::OPEN_PR,
             Self::Shortcuts => "Keyboard shortcuts",
         }
     }
@@ -190,6 +198,7 @@ pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
         ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl+F" }),
         ("Next / previous match (in Find)", "Enter / Shift+Enter"),
         ("Reload changes", if mac { "⌘R" } else { "Ctrl+R" }),
+        (copy::OPEN_PR, if mac { "⌘O" } else { "Ctrl+O" }),
         ("Close find, the picker, or the reader", "Esc"),
     ]
 }
@@ -213,6 +222,7 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         MoreItem::ReadingSettings
         | MoreItem::Reload
         | MoreItem::OpenInBrowser
+        | MoreItem::OpenPr
         | MoreItem::Shortcuts => true,
         MoreItem::FindFile
         | MoreItem::FindInChanges
@@ -278,6 +288,7 @@ impl ReaderView {
             MoreItem::ReadingSettings => {
                 cx.emit(ReaderEvent::ReadingSettings(self.more_focus.clone()))
             }
+            MoreItem::OpenPr => cx.emit(ReaderEvent::OpenPr),
             MoreItem::Shortcuts => cx.emit(ReaderEvent::ShowShortcuts),
         }
     }
@@ -351,6 +362,7 @@ mod tests {
                 "Reload changes",
                 "Open in browser",
                 "Reading settings\u{2026}",
+                "Open PR\u{2026}",
                 "Keyboard shortcuts"
             ]
         );
@@ -384,16 +396,19 @@ mod tests {
             "Collapse loaded files",
             "Expand loaded files",
             "Reading settings\u{2026}",
+            // Hub 1411 Task 4: Open PR… beside Recent reads.
+            "Open PR\u{2026}",
             "Keyboard shortcuts",
         ];
         assert_eq!(labels(false), wide);
         // Narrow: Reload and Open in browser move in, in their own group
         // before the last one.
-        let mut narrow = wide[..wide.len() - 2].to_vec();
+        let mut narrow = wide[..wide.len() - 3].to_vec();
         narrow.extend([
             "Reload changes",
             "Open in browser",
             "Reading settings\u{2026}",
+            "Open PR\u{2026}",
             "Keyboard shortcuts",
         ]);
         assert_eq!(labels(true), narrow);

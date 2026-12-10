@@ -23,6 +23,32 @@ pub struct PullIdentity {
     pub head_oid: String,
     /// GitHub's count of changed files, before anything is fetched.
     pub changed_files: usize,
+    /// The PR's author, for whose turn a thread is on when the reader was
+    /// opened without a board row (Open PR…); `None` when GitHub sent none.
+    pub author: Option<String>,
+}
+
+impl PullState {
+    /// What stands beside the PR's identity in the reader: "Closed" or
+    /// "Merged" when GitHub said so (Amp's Open PR table), nothing while open
+    /// or unknown.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Closed => Some(super::copy::CLOSED),
+            Self::Merged => Some(super::copy::MERGED),
+            Self::Open | Self::Unknown => None,
+        }
+    }
+}
+
+/// The empty reader's sentence: GitHub counted no changed files, or the
+/// comparison came back empty although it did.
+pub fn empty_sentence(pull: &PullIdentity) -> &'static str {
+    if pull.changed_files == 0 {
+        super::copy::NO_PULL_REQUEST_CHANGES
+    } else {
+        super::copy::NO_FILE_CHANGES
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +233,36 @@ mod tests {
             patch: patch.map(str::to_owned),
             held_back: None,
         }
+    }
+
+    /// Amp's Open PR table: Closed or Merged beside the identity, and
+    /// "This pull request has no file changes." when GitHub counts none.
+    #[test]
+    fn a_closed_or_merged_pull_request_says_so_and_an_empty_one_says_why() {
+        assert_eq!(PullState::Closed.label(), Some("Closed"));
+        assert_eq!(PullState::Merged.label(), Some("Merged"));
+        assert_eq!(PullState::Open.label(), None);
+        assert_eq!(PullState::Unknown.label(), None);
+        let mut pull = PullIdentity {
+            repo: "cli/cli".into(),
+            number: 1,
+            node_id: "PR_1".into(),
+            title: String::new(),
+            html_url: String::new(),
+            state: PullState::Merged,
+            base_ref: "trunk".into(),
+            head_ref: "x".into(),
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+            changed_files: 0,
+            author: None,
+        };
+        assert_eq!(
+            empty_sentence(&pull),
+            "This pull request has no file changes."
+        );
+        pull.changed_files = 2;
+        assert_eq!(empty_sentence(&pull), "No file changes in this comparison.");
     }
 
     #[test]

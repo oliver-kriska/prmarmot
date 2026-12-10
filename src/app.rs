@@ -44,6 +44,7 @@ use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion}
 
 mod chrome;
 mod details;
+pub(crate) mod open_pr;
 mod pump;
 mod setup;
 mod updates;
@@ -69,6 +70,7 @@ gpui::actions!(
         OpenReleaseNotes,
         ReportProblem,
         ContinueReading,
+        OpenPr,
         ReadChanges,
         ReadChangesKey,
         ClearReadingHistory,
@@ -432,6 +434,42 @@ pub struct RootView {
 /// A dialog's way back: the root view, asked at close where focus belongs.
 #[derive(Clone)]
 pub(crate) struct ReturnFocus(gpui::WeakEntity<RootView>);
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The window and the Open PR… sheet it last opened, for the headless
+    /// shots.
+    pub(crate) static SHOTS_OPEN_PR: std::cell::RefCell<
+        Option<(gpui::WeakEntity<RootView>, gpui::WeakEntity<open_pr::OpenPrSheet>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+impl RootView {
+    /// Type `text` into board Search, then take its Open PR… route.
+    pub(crate) fn shots_route(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| {
+            search.set_value(text.to_owned(), window, cx)
+        });
+        self.open_pr_route(window, cx);
+    }
+
+    /// The open reader's PR and the board row it returns to.
+    pub(crate) fn shots_reading(
+        &self,
+        cx: &App,
+    ) -> Option<(String, u64, Option<String>, Option<&'static str>)> {
+        let (reader, _) = self.reader.as_ref()?;
+        let reader = reader.read(cx);
+        let target = reader.target();
+        Some((
+            target.repo.clone(),
+            target.number,
+            self.reader_row.clone(),
+            reader.shots_pull_state(),
+        ))
+    }
+}
 
 impl ReturnFocus {
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -2312,6 +2350,7 @@ impl RootView {
                 resume: None,
                 layers: None,
                 came_from: None,
+                known: None,
             },
         };
         target.resume = Some(place);
@@ -2322,6 +2361,148 @@ impl RootView {
             self.reader = None;
         }
         self.reader_row = row.map(|row| row.id);
+        self.show_reader(target, window, cx);
+    }
+
+    /// View → Open PR… (⌘O / Ctrl+O), the board Search's route and the
+    /// reader's More (hub 1411, Task 4): a sheet for one pull request named by
+    /// a link or a reference. Only where the provider reads changes (GitHub).
+    /// `prefill` is board Search's text when it already names a PR; nothing
+    /// reads the clipboard.
+    pub(super) fn open_pr_sheet(
+        &mut self,
+        prefill: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let state = self.state.read(cx);
+        let provider = state.transport.clone();
+        if !provider.reads_changes() {
+            return;
+        }
+        let host = state
+            .reading
+            .as_ref()
+            .map(|reading| reading.namespace().host.clone())
+            .unwrap_or_else(|| "github.com".into());
+        // `#123` means the repository on screen: the reader's PR, or the
+        // board's one repository; never a highlighted row.
+        let here = match &self.reader {
+            Some((reader, _)) => Some(reader.read(cx).target().repo.clone()),
+            None => state.scope.repository().map(str::to_owned),
+        };
+        let view = cx.entity().downgrade();
+        let opened: open_pr::Opened = std::rc::Rc::new(move |pull, window, cx| {
+            let view = view.clone();
+            window.defer(cx, move |window, cx| {
+                window.close_dialog(cx);
+                let _ = view.update(cx, |this, cx| this.open_pulled(pull, window, cx));
+            });
+        });
+        let view = cx.entity().downgrade();
+        let check: open_pr::CheckSignIn = std::rc::Rc::new(move |window, cx| {
+            let view = view.clone();
+            window.defer(cx, move |window, cx| {
+                window.close_dialog(cx);
+                let _ = view.update(cx, |this, cx| this.show_config(window, cx));
+            });
+        });
+        let sheet = cx.new(|cx| {
+            open_pr::OpenPrSheet::new(host, here, prefill, provider, opened, check, window, cx)
+        });
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_OPEN_PR
+            .with(|slot| *slot.borrow_mut() = Some((cx.entity().downgrade(), sheet.downgrade())));
+        let focus = self.return_focus(cx);
+        let content = sheet.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let focus = focus.clone();
+            dialog
+                .title(prmarmot_core::reader::copy::OPEN_PR)
+                .w(px(468.))
+                .close_button(true)
+                .child(content.clone())
+                .on_close(move |_, window, cx| focus.focus(window, cx))
+        });
+        sheet.update(cx, |sheet, cx| sheet.focus(window, cx));
+    }
+
+    /// Board Search's route to Open PR…: the sheet, prefilled with what
+    /// Search holds when that already names one PR.
+    pub(super) fn open_pr_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefill = self.search_reference(cx);
+        self.open_pr_sheet(prefill, window, cx);
+    }
+
+    /// Board Search's text, when it already names one pull request, to
+    /// prefill Open PR…; never a guess from a highlighted row.
+    fn search_reference(&self, cx: &App) -> Option<String> {
+        let text = self.search.read(cx).value().trim().to_owned();
+        let state = self.state.read(cx);
+        let host = state
+            .reading
+            .as_ref()
+            .map(|reading| reading.namespace().host.clone())
+            .unwrap_or_else(|| "github.com".into());
+        prmarmot_core::reader::open::parse(&text, &host, state.scope.repository())
+            .is_ok()
+            .then_some(text)
+    }
+
+    /// Open PR… answered: read `pull` in the reader without touching the
+    /// board. A row for it on the board lends its Note-free reader target;
+    /// otherwise the identity names it. A reader already open is left like
+    /// any other (its place saved) and keeps its board return point.
+    fn open_pulled(
+        &mut self,
+        pull: prmarmot_core::reader::comparison::PullIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        let me = state.me.clone();
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.repo == pull.repo && row.number == pull.number)
+            .cloned();
+        let mut target = match row
+            .as_ref()
+            .and_then(|row| reader_target(Some(row), true, me.as_deref()))
+        {
+            Some(target) => target,
+            None => crate::reader::ReaderTarget {
+                repo: pull.repo.clone(),
+                number: pull.number,
+                title: pull.title.clone(),
+                url: pull.html_url.clone(),
+                me,
+                author: pull.author.clone(),
+                threads: false,
+                resume: None,
+                layers: None,
+                came_from: None,
+                known: None,
+            },
+        };
+        target.resume = match row.as_ref() {
+            Some(row) => state.place(&row.id).cloned(),
+            None => state
+                .recent_places()
+                .into_iter()
+                .find(|place| place.repo == pull.repo && place.number == pull.number),
+        };
+        target.known = Some(pull);
+        if let Some((reader, _)) = self.reader.as_ref() {
+            let leaving = reader.read(cx).place(cx);
+            self.save_place_as_read(leaving, cx);
+            self.reader = None;
+        } else {
+            self.reader_row = row.map(|row| row.id);
+        }
         self.show_reader(target, window, cx);
     }
 
@@ -2383,6 +2564,7 @@ impl RootView {
                 resume: None,
                 layers: None,
                 came_from: None,
+                known: None,
             },
         };
         target.resume = match row.as_ref() {
@@ -2476,6 +2658,7 @@ impl RootView {
                         this.show_config(window, cx);
                     }
                 }
+                crate::reader::ReaderEvent::OpenPr => this.open_pr_sheet(None, window, cx),
                 crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
                 crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
                 crate::reader::ReaderEvent::Closed(pr_id) => {
@@ -3293,6 +3476,9 @@ impl RootView {
                 this.continue_reading(None, window, cx)
             }))
             .on_action(
+                cx.listener(|this, _: &OpenPr, window, cx| this.open_pr_sheet(None, window, cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
             )
             .on_action(
@@ -3473,6 +3659,9 @@ impl Render for RootView {
                 this.continue_reading(None, window, cx)
             }))
             .on_action(
+                cx.listener(|this, _: &OpenPr, window, cx| this.open_pr_sheet(None, window, cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &ReadChanges, window, cx| this.read_changes_menu(window, cx)),
             )
             .on_action(
@@ -3614,6 +3803,7 @@ pub(crate) fn reader_target(
         resume: None,
         layers: None,
         came_from: None,
+        known: None,
     })
 }
 
@@ -3746,6 +3936,7 @@ mod tests {
             [
                 ("Read the selected PR's changes", "d / ⌘⏎"),
                 ("Continue reading", "Shift+D"),
+                ("Open PR\u{2026}", "⌘O"),
             ]
         );
         let other = chrome::reader_entry_lines(RequestNoun::Pull, false, true);
@@ -3794,6 +3985,12 @@ mod tests {
         }
         let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true);
         assert!(board.contains(&("Continue reading", "Shift+D")));
+        assert!(board.contains(&("Open PR\u{2026}", "⌘O")));
+        assert!(
+            !chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)
+                .iter()
+                .any(|(what, _)| what.starts_with("Open PR"))
+        );
         assert!(board.contains(&("Copy selected PRs as a list (one PR: its group)", "Shift+Y")));
         assert!(board.contains(&("Copy selected PR URLs", "y")));
         let other = chrome::board_sheet_lines(RequestNoun::Pull, false, "views", true);

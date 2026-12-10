@@ -81,6 +81,9 @@ pub struct ReaderTarget {
     /// Opened by a layer switch from this PR: its failure page offers
     /// Return to it (R49).
     pub came_from: Option<u64>,
+    /// The identity Open PR… read before leaving the board: the first open
+    /// uses it instead of reading it again; a reload reads afresh.
+    pub known: Option<prmarmot_core::reader::comparison::PullIdentity>,
 }
 
 /// The window's Recent reads: whether there is any, and its menu.
@@ -113,6 +116,8 @@ pub enum ReaderEvent {
     /// Check sign-in after a denial: the window opens Settings, which shows
     /// the account this sign-in reads with.
     CheckSignIn,
+    /// More → Open PR…: the window's sheet (hub 1411, Task 4).
+    OpenPr,
     /// GitHub said this pull request (its node ID) is closed or merged:
     /// the window forgets its place (R44).
     Closed(String),
@@ -138,7 +143,7 @@ enum Body {
     Loading,
     /// The sentence, and whether it is about the sign-in.
     Failed(String, bool),
-    Empty(PullIdentity),
+    Empty(Box<PullIdentity>),
     Ready(Box<Ready>),
 }
 
@@ -550,6 +555,15 @@ impl ReaderView {
     }
 
     /// Hub 1318: the files marked Viewed, sorted.
+    /// "Closed" or "Merged" as the header shows it beside the identity.
+    pub(crate) fn shots_pull_state(&self) -> Option<&'static str> {
+        match &self.body {
+            Body::Ready(ready) => ready.pull.state.label(),
+            Body::Empty(pull) => pull.state.label(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn shots_viewed(&self) -> Vec<String> {
         let mut viewed: Vec<String> = self.viewed.iter().cloned().collect();
         viewed.sort();
@@ -906,6 +920,7 @@ impl ReaderView {
     fn spawn_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let repo = self.target.repo.clone();
         let number = self.target.number;
+        let known = self.target.known.take();
         let provider = self.provider.clone();
         let cancel = self.loads.start();
         let budget = budget();
@@ -913,7 +928,7 @@ impl ReaderView {
             let opened = cx
                 .background_spawn(async move {
                     let cancelled = || cancel.load(Ordering::Relaxed);
-                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                    load::open(provider.as_ref(), &repo, number, known, &budget, &cancelled)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.install(opened, window, cx));
@@ -937,7 +952,7 @@ impl ReaderView {
             Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
                 Outcome::Empty => {
                     self.note_state(&opened.pull, cx);
-                    Body::Empty(opened.pull)
+                    Body::Empty(Box::new(opened.pull))
                 }
                 Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
                 Outcome::Ready => {
@@ -1364,6 +1379,14 @@ impl ReaderView {
             used,
             paged,
         } = opened;
+        // Opened without a board row (Open PR…, a place whose row is gone):
+        // the identity names the PR and its author, for thread turns.
+        if self.target.author.is_none() {
+            self.target.author = pull.author.clone();
+        }
+        if self.target.title.is_empty() {
+            self.target.title = pull.title.clone();
+        }
         let mode = self.mode;
         let syntax = self.syntax;
         // A new comparison (open or reload) clears Find (R19).
@@ -2576,7 +2599,7 @@ impl ReaderView {
             let opened = cx
                 .background_spawn(async move {
                     let cancelled = || cancel.load(Ordering::Relaxed);
-                    load::open(provider.as_ref(), &repo, number, &budget, &cancelled)
+                    load::open(provider.as_ref(), &repo, number, None, &budget, &cancelled)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2616,7 +2639,7 @@ impl ReaderView {
                             // GitHub now counts no files: say so, as an open would.
                             Outcome::Empty => {
                                 this.note_state(&opened.pull, cx);
-                                this.body = Body::Empty(opened.pull);
+                                this.body = Body::Empty(Box::new(opened.pull));
                                 this.notice = None;
                             }
                             Outcome::NotLoaded => {
@@ -3183,6 +3206,12 @@ impl ReaderView {
                 None,
             ),
         };
+        // Closed or Merged beside the identity (Amp's Open PR table).
+        let state = match &self.body {
+            Body::Ready(ready) => ready.pull.state.label(),
+            Body::Empty(pull) => pull.state.label(),
+            _ => None,
+        };
         let mode = self.mode;
         h_flex()
             .w_full()
@@ -3207,6 +3236,18 @@ impl ReaderView {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
             )
             .child(div().text_color(theme.muted_foreground).child(reference))
+            .children(state.map(|label| {
+                div()
+                    .id("reader-pull-state")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(crate::design::type_size::SMALL)
+                    .text_color(theme.muted_foreground)
+                    .child(label)
+            }))
             // Title and branches sit together and give way in that order:
             // the title shrinks first, the branches keep a readable width,
             // and the spacer, not the title, takes what is left over.
@@ -4456,7 +4497,11 @@ impl Render for ReaderView {
         let body = match &self.body {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
             Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
-            Body::Empty(_) => centered(copy::NO_FILE_CHANGES.into(), &theme).into_any_element(),
+            Body::Empty(pull) => centered(
+                prmarmot_core::reader::comparison::empty_sentence(pull).into(),
+                &theme,
+            )
+            .into_any_element(),
             Body::Ready(ready) => self.render_diff(ready, cx),
         };
         // One-file comparisons need no permanent rail (R14).

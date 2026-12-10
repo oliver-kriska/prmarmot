@@ -126,6 +126,20 @@ impl RootView {
             .when(self.search_open, |bar| {
                 bar.child(self.render_search_box(cx))
             })
+            // Open PR…'s pointer route, beside Search and apart from what it
+            // filters (hub 1411, Task 4). Typing here never fetches; the
+            // text only prefills the sheet when it already names a PR.
+            .when(self.search_open && state.transport.reads_changes(), |bar| {
+                bar.child(
+                    Button::new("open-pr-route")
+                        .xsmall()
+                        .ghost()
+                        .label(prmarmot_core::reader::copy::OPEN_PR_ROUTE)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_pr_route(window, cx)),
+                        ),
+                )
+            })
             .when(
                 self.filtering() || self.changed_only || self.needs_you_only,
                 |bar| {
@@ -1656,5 +1670,10 @@ pub(crate) fn reader_entry_lines(
             if mac { "d / ⌘⏎" } else { "d / Ctrl+Enter" },
         ),
         ("Continue reading", "Shift+D"),
+        // Hub 1411 Task 4: one PR by link or number, from anywhere.
+        (
+            prmarmot_core::reader::copy::OPEN_PR,
+            if mac { "⌘O" } else { "Ctrl+O" },
+        ),
     ]
 }

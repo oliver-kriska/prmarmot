@@ -771,6 +771,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         },
         layers: None,
         came_from: None,
+        known: None,
     };
     let defaults = crate::reader::Defaults {
         mode: if scene.split {
@@ -2951,4 +2952,394 @@ fn time_draws(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str, 
         times[times.len() / 2],
         times[times.len() - 1],
     );
+}
+
+/// The demo board, with the reader's reads answered from `fixture` and
+/// logged to a file, for Open PR… (hub 1411, Task 4).
+struct OpenPrBoard {
+    cx: HeadlessAppContext,
+    window: AnyWindowHandle,
+    state: gpui::Entity<crate::state::AppState>,
+    home: PathBuf,
+    log: PathBuf,
+}
+
+fn open_pr_board(fixture: &Path, missing: bool) -> OpenPrBoard {
+    let home = isolate(&demo_config("light"));
+    let log = home.join("gh-reader.log");
+    std::env::set_var("PRMARMOT_DEMO_READER", fixture);
+    std::env::set_var("PRMARMOT_DEMO_GH_LOG", &log);
+    if missing {
+        std::env::set_var("PRMARMOT_DEMO_READER_MISSING", "1");
+    } else {
+        std::env::remove_var("PRMARMOT_DEMO_READER_MISSING");
+    }
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+        // As the kit's own dialog tests: the entrance settles at once.
+        cx.set_reduce_motion(true);
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        let board = state.read(cx);
+        !board.rows.is_empty() && board.last_synced.is_some()
+    });
+    OpenPrBoard {
+        cx,
+        window: window.into(),
+        state,
+        home,
+        log,
+    }
+}
+
+impl OpenPrBoard {
+    fn dispatch(&mut self, action: Box<dyn gpui::Action>) {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.dispatch_action(action, cx)
+            })
+            .expect("dispatch");
+        self.cx.run_until_parked();
+    }
+
+    fn dialog(&mut self) -> bool {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.has_active_dialog(cx)
+            })
+            .expect("dialog state")
+    }
+
+    fn sheet(
+        &self,
+    ) -> (
+        gpui::Entity<crate::app::RootView>,
+        gpui::Entity<crate::app::open_pr::OpenPrSheet>,
+    ) {
+        crate::app::SHOTS_OPEN_PR
+            .with(|slot| slot.borrow().clone())
+            .and_then(|(root, sheet)| Some((root.upgrade()?, sheet.upgrade()?)))
+            .expect("the Open PR sheet")
+    }
+
+    fn type_and_read(&mut self, text: &str) -> (Option<String>, bool, Vec<&'static str>) {
+        let (_, sheet) = self.sheet();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                sheet.update(cx, |sheet, cx| sheet.shots_type(text, window, cx))
+            })
+            .expect("type");
+        self.cx.run_until_parked();
+        self.cx.update(|cx| sheet.read(cx).shots_state(cx))
+    }
+
+    fn press_open(&mut self) {
+        let (_, sheet) = self.sheet();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                sheet.update(cx, |sheet, cx| sheet.open(window, cx))
+            })
+            .expect("open");
+    }
+
+    /// The open reader, read through the window (the sheet is gone once it
+    /// hands the PR over).
+    fn reading(&mut self) -> Option<(String, u64, Option<String>, Option<&'static str>)> {
+        let root = crate::app::SHOTS_OPEN_PR
+            .with(|slot| slot.borrow().clone())
+            .and_then(|(root, _)| root.upgrade())
+            .expect("the window");
+        self.cx.update(|cx| root.read(cx).shots_reading(cx))
+    }
+
+    /// The reader's reads of the PR's own REST resource, `pulls/N`.
+    fn identity_reads(&self, number: u64) -> usize {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with(&format!("/pulls/{number}")))
+            .count()
+    }
+
+    fn finish(self) {
+        for key in [
+            "PRMARMOT_DEMO_READER",
+            "PRMARMOT_DEMO_GH_LOG",
+            "PRMARMOT_DEMO_READER_MISSING",
+        ] {
+            std::env::remove_var(key);
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+/// Hub 1411 Task 4 (Amp's Open PR table): from the board, ⌘O's sheet
+/// refuses what isn't one PR on this host with core's sentence, takes a
+/// `/files` link, reads the PR's identity once, and opens it in the reader
+/// without touching the board; the header says Merged. One identity read
+/// for the whole open (the sheet's read is handed to the reader).
+#[test]
+fn open_pr_reads_one_pr_off_the_board_once() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    let repo = pull["base"]["repo"]["full_name"]
+        .as_str()
+        .expect("repo")
+        .to_owned();
+    let number = pull["number"].as_u64().expect("number");
+    let mut board = open_pr_board(&fixture, false);
+    let rows = board.cx.update(|cx| board.state.read(cx).rows.len());
+    board.dispatch(Box::new(crate::app::OpenPr));
+    assert!(board.dialog(), "⌘O opened the sheet");
+    use prmarmot_core::reader::copy;
+    // All repositories on screen: a bare number names no repository.
+    let (sentence, open, _) = board.type_and_read("#5");
+    assert_eq!(sentence.as_deref(), Some(copy::NEEDS_REPOSITORY));
+    assert!(!open);
+    let (sentence, open, _) = board.type_and_read("not a link");
+    assert_eq!(sentence.as_deref(), Some(copy::NOT_A_PULL_REQUEST));
+    assert!(!open);
+    let (sentence, open, _) =
+        board.type_and_read(&format!("https://gitlab.example.com/{repo}/pull/{number}"));
+    assert_eq!(
+        sentence,
+        Some(copy::other_host("gitlab.example.com", "github.com"))
+    );
+    assert!(!open);
+    let link = format!("https://github.com/{repo}/pull/{number}/files#diff-1");
+    let (sentence, open, _) = board.type_and_read(&link);
+    assert_eq!(sentence, None);
+    assert!(open, "a /files link is one PR");
+    let any = board.window;
+    let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+    shoot(&mut board.cx, any, "open-pr-sheet-light");
+    board.press_open();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        crate::app::SHOTS_OPEN_PR
+            .with(|slot| slot.borrow().clone())
+            .and_then(|(root, _)| root.upgrade())
+            .and_then(|root| root.read(cx).shots_reading(cx))
+            .is_some_and(|reading| reading.3.is_some())
+    });
+    let reading = board.reading().expect("the reader opened");
+    assert_eq!((reading.0.as_str(), reading.1), (repo.as_str(), number));
+    assert_eq!(
+        reading.2, None,
+        "not a board row: Back returns to the board as it was"
+    );
+    assert_eq!(reading.3, Some("Merged"), "the header says Merged");
+    assert!(!board.dialog(), "the sheet closed");
+    assert_eq!(
+        board.cx.update(|cx| board.state.read(cx).rows.len()),
+        rows,
+        "the board is untouched"
+    );
+    assert_eq!(board.identity_reads(number), 1, "the identity is read once");
+    assert!(
+        board
+            .cx
+            .update(|cx| board.state.read(cx).recent_places().is_empty()),
+        "opening alone leaves no place"
+    );
+    let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+    shoot(&mut board.cx, any, "open-pr-reader-merged-light");
+    board.finish();
+}
+
+/// Amp's table, "missing or unreadable": the sheet says it could not read
+/// the PR and offers Edit link and Open in browser; nothing else changes.
+#[test]
+fn open_pr_that_cannot_be_read_stays_in_the_sheet() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let mut board = open_pr_board(&fixture, true);
+    let places = board
+        .cx
+        .update(|cx| board.state.read(cx).recent_places().len());
+    // Slow enough to see the read under way.
+    std::env::set_var("PRMARMOT_DEMO_READER_DELAY", "1");
+    board.dispatch(Box::new(crate::app::OpenPr));
+    board.type_and_read("cli/cli#999999999");
+    board.press_open();
+    let (_, sheet) = board.sheet();
+    let (loading, open, _) = board.cx.update(|cx| sheet.read(cx).shots_state(cx));
+    assert_eq!(
+        loading,
+        Some(prmarmot_core::reader::copy::opening("cli/cli#999999999")),
+        "the reference is named while it is read"
+    );
+    assert!(!open, "Open waits for the read");
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        sheet
+            .read(cx)
+            .shots_state(cx)
+            .0
+            .is_some_and(|text| text.starts_with("Couldn"))
+    });
+    let (sentence, _, actions) = board.cx.update(|cx| sheet.read(cx).shots_state(cx));
+    assert_eq!(
+        sentence,
+        Some(prmarmot_core::reader::copy::could_not_read(
+            "cli/cli#999999999"
+        ))
+    );
+    assert!(actions.contains(&prmarmot_core::reader::copy::EDIT_LINK));
+    assert!(actions.contains(&"Open in browser"));
+    std::env::remove_var("PRMARMOT_DEMO_READER_DELAY");
+    assert!(board.dialog(), "the sheet stays");
+    assert_eq!(board.reading(), None, "no reader opened");
+    assert_eq!(
+        board
+            .cx
+            .update(|cx| board.state.read(cx).recent_places().len()),
+        places,
+        "no history entry on failure"
+    );
+    let any = board.window;
+    let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+    shoot(&mut board.cx, any, "open-pr-missing-light");
+    board.finish();
+}
+
+/// From a reader: Open PR… replaces it, and Back still returns to the
+/// board row the first reader came from (Amp's "history and Back").
+#[test]
+fn open_pr_from_a_reader_keeps_the_board_return_point() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let mut board = open_pr_board(&fixture, false);
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let any = board.window;
+    board
+        .cx
+        .update_window(any, |_, _, cx| {
+            table.update(cx, |table, cx| {
+                let prs = table.delegate().shots_pr_rows();
+                table.set_selected_row(prs[0], cx);
+            })
+        })
+        .expect("select");
+    let row = board
+        .cx
+        .update(|cx| table.read(cx).delegate().shots_pr_id(0));
+    board.dispatch(Box::new(crate::app::ReadChanges));
+    // A failed open leaves the reader as it was.
+    std::env::set_var("PRMARMOT_DEMO_READER_MISSING", "1");
+    board.dispatch(Box::new(crate::app::OpenPr));
+    assert!(board.dialog(), "⌘O works in the reader");
+    let first = board
+        .reading()
+        .map(|r| (r.0, r.1))
+        .expect("the first reader");
+    board.type_and_read("cli/cli#1");
+    board.press_open();
+    let (_, sheet) = board.sheet();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        sheet
+            .read(cx)
+            .shots_state(cx)
+            .2
+            .contains(&"Open in browser")
+    });
+    assert_eq!(
+        board.reading().map(|r| (r.0, r.1)),
+        Some(first),
+        "the failed open kept the reader"
+    );
+    std::env::remove_var("PRMARMOT_DEMO_READER_MISSING");
+    let pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    let reference = format!(
+        "{}#{}",
+        pull["base"]["repo"]["full_name"].as_str().expect("repo"),
+        pull["number"].as_u64().expect("number")
+    );
+    let (_, open, _) = board.type_and_read(&reference);
+    assert!(open);
+    board.press_open();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        crate::app::SHOTS_OPEN_PR
+            .with(|slot| slot.borrow().clone())
+            .and_then(|(root, _)| root.upgrade())
+            .and_then(|root| root.read(cx).shots_reading(cx))
+            .is_some_and(|reading| reading.3.is_some())
+    });
+    board.cx.run_until_parked();
+    let reading = board.reading().expect("a reader");
+    assert_eq!(reading.2, Some(row), "Back still returns to the first row");
+    board.finish();
+}
+
+/// Board Search's route (Amp: "Open a PR by link or number…" at the bottom
+/// of Search): a link already typed into Search prefills the sheet; a
+/// filter does not, and nothing is read from the clipboard.
+#[test]
+fn open_pr_route_from_search_prefills_only_a_pull_request() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let mut board = open_pr_board(&fixture, false);
+    // ⌘O once, for the window's view; then Search's route twice.
+    board.dispatch(Box::new(crate::app::OpenPr));
+    let (app, _) = board.sheet();
+    let window = board.window;
+    let close = |board: &mut OpenPrBoard| {
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.close_dialog(cx)
+            })
+            .expect("close");
+        board.cx.run_until_parked();
+    };
+    close(&mut board);
+    let link = "https://github.com/cli/cli/pull/15302";
+    for (typed, prefilled) in [(link, link), ("label:bug", "")] {
+        board.dispatch(Box::new(crate::app::FocusSearch));
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.shots_route(typed, window, cx))
+            })
+            .expect("route");
+        board.cx.run_until_parked();
+        assert!(board.dialog(), "the route opens the sheet");
+        let (_, sheet) = board.sheet();
+        assert_eq!(
+            board.cx.update(|cx| sheet.read(cx).shots_value(cx)),
+            prefilled
+        );
+        close(&mut board);
+    }
+    board.finish();
 }
