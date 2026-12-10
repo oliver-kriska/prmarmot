@@ -901,14 +901,18 @@ impl ReaderView {
         !self.filter_text.trim().is_empty()
     }
 
-    /// Which entries the Files filter keeps: the path query, and Unviewed
-    /// only.
-    fn tree_shown(&self, ready: &Ready) -> Vec<bool> {
-        let mut shown = vec![false; ready.entries.len()];
-        for at in files::filter(&ready.entries, &self.filter_text) {
-            shown[at] = !(self.unviewed_only && self.viewed.contains(&ready.entries[at].path));
+    /// Everything the Files tree reads now.
+    fn tree_inputs<'a>(&'a self, ready: &'a Ready) -> tree_rail::TreeInputs<'a> {
+        tree_rail::TreeInputs {
+            entries: &ready.entries,
+            query: &self.filter_text,
+            unviewed_only: self.unviewed_only,
+            viewed: &self.viewed,
+            changed: &self.viewed_changed,
+            viewed_gen: self.viewed_gen,
+            folds: self.tree_folds.as_ref(),
+            current: ready.current,
         }
-        shown
     }
 
     /// The tree as it is drawn now: built once per change of what it shows.
@@ -916,39 +920,10 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return tree_rail::Projection::default();
         };
-        let key = tree_rail::TreeKey {
-            listing: Rc::as_ptr(&ready.entries) as usize,
-            query: self.filter_text.clone(),
-            unviewed_only: self.unviewed_only,
-            viewed: self.viewed_gen,
-            folds: self.tree_folds.as_ref().map_or(0, |f| f.generation() + 1),
-            current: ready.current,
-        };
-        self.tree_cache.borrow_mut().get(key, &ready.entries, || {
-            let shown = self.tree_shown(ready);
-            let items: Vec<tree::Item> = ready
-                .entries
-                .iter()
-                .zip(&shown)
-                .map(|(entry, &shown)| tree::Item {
-                    path: &entry.path,
-                    shown,
-                })
-                .collect();
-            let open = tree::Folds::new(tree::Shape::Open, None);
-            let folds = self.tree_folds.as_ref().unwrap_or(&open);
-            tree_rail::Projection {
-                rows: Rc::new(tree::rows(&items, folds, self.searching(), ready.current)),
-                marks: Rc::new(
-                    ready
-                        .entries
-                        .iter()
-                        .map(|entry| self.mark_of(&entry.path))
-                        .collect(),
-                ),
-                matching: shown.iter().filter(|&&s| s).count(),
-            }
-        })
+        let inputs = self.tree_inputs(ready);
+        self.tree_cache
+            .borrow_mut()
+            .get(inputs.key(), &ready.entries, || inputs.project())
     }
 
     /// The tree's displayed rows.
@@ -1022,17 +997,6 @@ impl ReaderView {
             hex(theme.foreground),
             &crate::code_colors::rail_rows(&theme.colors),
         )
-    }
-
-    /// The Viewed slot of a file.
-    fn mark_of(&self, path: &str) -> tree::Mark {
-        if self.viewed.contains(path) {
-            tree::Mark::Viewed
-        } else if self.viewed_changed.contains(path) {
-            tree::Mark::Changed
-        } else {
-            tree::Mark::Unviewed
-        }
     }
 
     /// Open or close a folder of the tree; the code is not touched.

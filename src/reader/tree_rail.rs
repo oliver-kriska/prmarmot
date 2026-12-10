@@ -366,6 +366,102 @@ pub(super) struct TreeKey {
     pub current: Option<usize>,
 }
 
+/// Everything one projection of the tree reads, and nothing else: the
+/// projection is a function of these alone, and [`TreeInputs::key`] names
+/// every field, so an input cannot reach the rows without reaching the key
+/// (review 8, nit 8). Sets are keyed by the counter their owner bumps on
+/// every change.
+pub(super) struct TreeInputs<'a> {
+    pub entries: &'a std::rc::Rc<Vec<FileEntry>>,
+    pub query: &'a str,
+    pub unviewed_only: bool,
+    /// The Viewed marks and the changed-since-viewed ones, with the
+    /// counter bumped whenever either changes.
+    pub viewed: &'a std::collections::HashSet<String>,
+    pub changed: &'a std::collections::HashSet<String>,
+    pub viewed_gen: u64,
+    /// The visit's folds, none before they exist (every folder open).
+    pub folds: Option<&'a tree::Folds>,
+    pub current: Option<usize>,
+}
+
+impl TreeInputs<'_> {
+    /// The cache key. Every field is taken apart here: a new input left
+    /// out of the key does not compile.
+    pub fn key(&self) -> TreeKey {
+        let TreeInputs {
+            entries,
+            query,
+            unviewed_only,
+            viewed: _,
+            changed: _,
+            viewed_gen,
+            folds,
+            current,
+        } = self;
+        TreeKey {
+            listing: std::rc::Rc::as_ptr(entries) as usize,
+            query: (*query).to_owned(),
+            unviewed_only: *unviewed_only,
+            viewed: *viewed_gen,
+            folds: folds.map_or(0, |f| f.generation() + 1),
+            current: *current,
+        }
+    }
+
+    /// Which entries the Files filter keeps: the path query, and Unviewed
+    /// only.
+    pub fn shown(&self) -> Vec<bool> {
+        let mut shown = vec![false; self.entries.len()];
+        for at in prmarmot_core::reader::files::filter(self.entries, self.query) {
+            shown[at] = !(self.unviewed_only && self.viewed.contains(&self.entries[at].path));
+        }
+        shown
+    }
+
+    /// The projection: rows, marks and the filter's count.
+    pub fn project(&self) -> Projection {
+        let shown = self.shown();
+        let items: Vec<tree::Item> = self
+            .entries
+            .iter()
+            .zip(&shown)
+            .map(|(entry, &shown)| tree::Item {
+                path: &entry.path,
+                shown,
+            })
+            .collect();
+        let open = tree::Folds::new(tree::Shape::Open, None);
+        let folds = self.folds.unwrap_or(&open);
+        let searching = !self.query.trim().is_empty();
+        Projection {
+            rows: std::rc::Rc::new(tree::rows(&items, folds, searching, self.current)),
+            marks: std::rc::Rc::new(
+                self.entries
+                    .iter()
+                    .map(|entry| mark(self.viewed, self.changed, &entry.path))
+                    .collect(),
+            ),
+            matching: shown.iter().filter(|&&s| s).count(),
+        }
+    }
+}
+
+/// A file's Viewed slot in the tree.
+pub(super) fn mark(
+    viewed: &std::collections::HashSet<String>,
+    changed: &std::collections::HashSet<String>,
+    path: &str,
+) -> Mark {
+    if viewed.contains(path) {
+        Mark::Viewed
+    } else if changed.contains(path) {
+        Mark::Changed
+    } else {
+        Mark::Unviewed
+    }
+}
+
 /// One projection: the rows, each entry's Viewed slot and how many loaded
 /// files the filters keep.
 #[derive(Clone, Default)]
@@ -445,6 +541,114 @@ mod tests {
             cache.get(changed, &listing, Projection::default);
             assert_eq!(cache.builds, 2 + 2 * at as u64, "part {at} rebuilds");
             cache.get(key(), &listing, Projection::default);
+        }
+    }
+
+    fn entry(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: None,
+        }
+    }
+
+    /// Review 8, nit 8: every input the rows depend on reaches the key.
+    /// Each change below alters what the tree shows; each must alter the
+    /// key too, or the cache would keep stale rows.
+    #[test]
+    fn every_input_the_rows_read_is_in_the_key() {
+        use std::collections::HashSet;
+        let entries = Rc::new(vec![entry("src/a.rs"), entry("src/b/c.rs"), entry("d.rs")]);
+        let other = Rc::new(vec![entry("src/a.rs"), entry("d.rs")]);
+        let none = HashSet::new();
+        let viewed: HashSet<String> = ["src/a.rs".to_owned()].into();
+        let mut folds = tree::Folds::new(tree::Shape::Open, None);
+        let base = TreeInputs {
+            entries: &entries,
+            query: "",
+            unviewed_only: false,
+            viewed: &none,
+            changed: &none,
+            viewed_gen: 0,
+            folds: None,
+            current: None,
+        };
+        let shows = |inputs: &TreeInputs| {
+            let p = inputs.project();
+            (
+                format!("{:?}", p.rows),
+                format!("{:?}", p.marks),
+                p.matching,
+            )
+        };
+        let before = (base.key(), shows(&base));
+        let rows_before = before.1.clone();
+        let mut cases: Vec<(&str, TreeInputs)> = vec![
+            (
+                "listing",
+                TreeInputs {
+                    entries: &other,
+                    ..base
+                },
+            ),
+            (
+                "query",
+                TreeInputs {
+                    query: "b/",
+                    ..base
+                },
+            ),
+            (
+                "unviewed only",
+                TreeInputs {
+                    unviewed_only: true,
+                    viewed: &viewed,
+                    viewed_gen: 1,
+                    ..base
+                },
+            ),
+            (
+                "a Viewed mark",
+                TreeInputs {
+                    viewed: &viewed,
+                    viewed_gen: 1,
+                    ..base
+                },
+            ),
+            (
+                "a changed mark",
+                TreeInputs {
+                    changed: &viewed,
+                    viewed_gen: 1,
+                    ..base
+                },
+            ),
+            (
+                "current",
+                TreeInputs {
+                    current: Some(0),
+                    ..base
+                },
+            ),
+        ];
+        folds.set("src", false, false);
+        cases.push((
+            "folds",
+            TreeInputs {
+                folds: Some(&folds),
+                ..base
+            },
+        ));
+        for (what, inputs) in &cases {
+            let after = (inputs.key(), shows(inputs));
+            assert_ne!(after.1, rows_before, "{what} changes what the tree shows");
+            assert_ne!(after.0, before.0, "{what} reaches the key");
         }
     }
 }
