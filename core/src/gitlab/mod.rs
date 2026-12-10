@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::board::{
     self, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, FetchProgress, Mode,
-    Tracked, TrackedFetch, TrackedPr, TrackedPrStatus,
+    PageSize, Tracked, TrackedFetch, TrackedPr, TrackedPrStatus,
 };
 use crate::github::{gh_cli::RepoDiscovery, GhError, GithubTransport};
 use crate::provider::{Capabilities, Provider};
@@ -63,6 +63,14 @@ pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
             | ROW_ID
     )
     .then(|| format!("GraphQL errors: GitLab: {}", reason.replace("PR", "MR")))
+}
+
+/// GitLab gave up on the request rather than refused it: the cut-off words
+/// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
+/// gitlab.com answers with "Request timed out" when a GraphQL query runs
+/// past its limit (about 17 s on 2026-12-10).
+fn refused(e: &GhError) -> bool {
+    e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
 
 fn invalid(message: &str) -> GhError {
@@ -288,6 +296,12 @@ impl GitlabProvider {
         }
     }
 
+    /// Whether [`Fields::lighter`] would leave anything out of this
+    /// server's selection: not once it has, nor where `stack` is unknown.
+    fn lighter_differs(&self, lighter: bool) -> bool {
+        !lighter && self.fields.lock().unwrap().is_some_and(|f| f.stack)
+    }
+
     fn advance(
         &self,
         mode: Mode,
@@ -297,6 +311,9 @@ impl GitlabProvider {
         board: &mut BoardFetch,
     ) -> Result<(), GhError> {
         let mut small = board.pagination.small_pages();
+        // GitLab's last step: 30 rows without `stack` ([`Fields::lighter`]),
+        // kept for the view like GitHub's 15-row pages.
+        let mut lighter = board.pagination.pages() == PageSize::Tiny;
         let pagination = board
             .pagination
             .gitlab
@@ -306,7 +323,7 @@ impl GitlabProvider {
             return Err(invalid("cursor belongs to a different board"));
         }
         for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
-            let read = |first| {
+            let read = |first, lighter| {
                 self.facts(|fields| {
                     cursor.search.page(
                         scope,
@@ -314,20 +331,20 @@ impl GitlabProvider {
                         first,
                         cursor.after.as_deref(),
                         &pagination.filter,
-                        fields,
+                        fields.lighter(lighter),
                     )
                 })
+                .map(|(body, fields)| (body, fields.lighter(lighter)))
             };
             let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
-            let (body, fields) = match read(first) {
-                Err(e)
-                    if first > SMALL
-                        && (e.is_query_timeout()
-                            || matches!(e, GhError::Http { status: 503, .. })) =>
-                {
-                    first = SMALL;
+            // One more request at most, and only when it asks for less: fewer
+            // rows, or the same rows without `stack`.
+            let (body, fields) = match read(first, lighter) {
+                Err(e) if refused(&e) && (first > SMALL || self.lighter_differs(lighter)) => {
+                    lighter |= self.lighter_differs(lighter);
+                    first = first.min(SMALL);
                     small = true;
-                    read(first)?
+                    read(first, lighter)?
                 }
                 result => result?,
             };
@@ -391,7 +408,9 @@ impl GitlabProvider {
         board.truncated = pagination.cursors.iter().any(|c| c.more)
             || board.access.pull_requests > 0
             || pagination.tracked_truncated;
-        if small {
+        if lighter {
+            board.pagination.mark_pages(PageSize::Tiny);
+        } else if small {
             board.pagination.mark_small_pages();
         }
         board::infer_branch_stacks(&mut board.rows);
@@ -627,9 +646,8 @@ impl Provider for GitlabProvider {
                 .collect(),
             filter: filter.clone(),
         });
-        if pages.is_reduced() {
-            pagination.mark_small_pages();
-        }
+        // A view keeps the step it needed, 30 rows or 30 without `stack`.
+        pagination.mark_pages(pages);
         let mut board = BoardFetch {
             rows: Vec::new(),
             rate: None,

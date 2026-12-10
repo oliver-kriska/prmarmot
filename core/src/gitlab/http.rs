@@ -12,6 +12,16 @@ use crate::github::{response::graphql_body, GhError, GithubTransport, Headers, T
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// How much of a 503's body is read for GitLab's reason: its timeout answer
+/// is about a hundred bytes.
+const UNAVAILABLE_BYTES: u64 = 4096;
+/// How gitlab.com's GraphQL error begins when a query ran past its time
+/// limit; it comes with HTTP 503.
+const TIMED_OUT: &str = "Request timed out";
+/// What a person reads then: the sentence every front end shows when a
+/// provider other than GitHub did not finish a request
+/// ([`GhError::stream_message_for`]), not "refused".
+const GAVE_UP: &str = "GitLab did not complete this request — try again in a moment";
 
 /// Validate a GitLab authority (DNS name and optional port) before using or displaying it.
 pub fn check_host(host: &str) -> Result<(), GhError> {
@@ -95,13 +105,22 @@ impl HttpTransport {
         if let Some(token) = &self.token {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
-        let res = req
+        let mut res = req
             .send(graphql_body(query, vars, ids).to_string().as_str())
             .map_err(|e| match e {
                 ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
                 _ => GhError::Network("GitLab request failed".into()),
             })?;
         let status = res.status().as_u16();
+        if status == 503 {
+            let body = res
+                .body_mut()
+                .with_config()
+                .limit(UNAVAILABLE_BYTES)
+                .read_to_vec()
+                .unwrap_or_default();
+            return Err(unavailable(&body));
+        }
         let header = |k: &str| res.headers().get(k)?.to_str().ok();
         check_status(status, |k| header(k)?.parse().ok())?;
         *self.rate.lock().unwrap() = budget(
@@ -336,6 +355,9 @@ impl GlabTransport {
             .ok_or_else(|| GhError::Parse("missing glab response status".into()))?;
         if status == 401 {
             return Err(GhError::GlabNotAuthenticated(self.host.clone()));
+        }
+        if status == 503 {
+            return Err(unavailable(body.as_bytes()));
         }
         let header = |key: &str| {
             headers
@@ -576,6 +598,29 @@ fn check_status(status: u16, header: impl Fn(&str) -> Option<u64>) -> Result<(),
     }
 }
 
+/// A GraphQL 503: GitLab's time limit when its error says so, any other
+/// 503 the plain status. Either way the provider may ask once for less
+/// (`gitlab::refused`).
+fn unavailable(body: &[u8]) -> GhError {
+    let timed_out = serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+        v["errors"].as_array().is_some_and(|errors| {
+            errors.iter().any(|e| {
+                e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with(TIMED_OUT))
+            })
+        })
+    });
+    if timed_out {
+        GhError::Http {
+            status: 503,
+            message: GAVE_UP.into(),
+        }
+    } else {
+        http_error(503)
+    }
+}
+
 fn http_error(status: u16) -> GhError {
     GhError::Http {
         status,
@@ -751,6 +796,49 @@ mod tests {
     /// answer within the ceiling is kept, a longer one is not (`None`), a
     /// 401 is glab's signed-out error, and a mutation never runs glab.
     #[cfg(unix)]
+    /// gitlab.com's answer when a GraphQL query ran past its limit, written
+    /// by hand from the shape it sends: HTTP 503 and one error.
+    const TIMED_OUT_BODY: &str = r#"{"errors":[{"message":"Request timed out. Please try a less complex query or a smaller set of records."}]}"#;
+
+    /// GitLab's time limit reads as the sentence every front end shows for
+    /// a provider that did not finish a request, from glab and from HTTPS
+    /// alike; any other 503 keeps its plain status.
+    #[test]
+    fn gitlabs_time_limit_is_worded_as_a_request_it_did_not_finish() {
+        let shared = GhError::GraphqlErrors(vec!["timeout".into()])
+            .stream_message_for(crate::provider::GITLAB_NAME);
+        let timed_out = format!("HTTP/2.0 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{TIMED_OUT_BODY}");
+        let (glab, dir) = fake_glab("timed-out", timed_out.as_bytes());
+        let error = glab.graphql("query { x }", &[]).unwrap_err();
+        assert!(matches!(error, GhError::Http { status: 503, .. }));
+        assert_eq!(error.message_for(crate::provider::GITLAB_NAME), shared);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let busy = "HTTP/2.0 503 Service Unavailable\r\n\r\n<html>maintenance</html>";
+        let (glab, dir) = fake_glab("busy", busy.as_bytes());
+        let error = glab.graphql("query { x }", &[]).unwrap_err();
+        assert_eq!(error.to_string(), "GitLab refused the request (HTTP 503)");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let transport =
+            HttpTransport::new(&listener.local_addr().unwrap().to_string(), None, "test").unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TIMED_OUT_BODY}", TIMED_OUT_BODY.len()).unwrap();
+        });
+        let error = transport.graphql("query { x }", &[]).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(error, GhError::Http { status: 503, .. }));
+        assert_eq!(error.message_for(crate::provider::GITLAB_NAME), shared);
+    }
+
     #[test]
     fn glab_graphql_bounded_keeps_an_answer_within_its_ceiling() {
         let body = r#"{"data":{"project":null}}"#;

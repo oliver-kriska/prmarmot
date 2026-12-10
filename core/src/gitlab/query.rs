@@ -44,6 +44,17 @@ impl Fields {
         }
     }
 
+    /// The same rows without `stack`, for a view GitLab gave up on. On a
+    /// large project that one field is what runs past GitLab's limit: with it
+    /// a page timed out at 60, 30 and 15 rows alike, without it the same 60
+    /// rows came back in about 6 s. Stacks are then drawn from branches.
+    pub fn lighter(self, lighter: bool) -> Self {
+        Self {
+            stack: self.stack && !lighter,
+            ..self
+        }
+    }
+
     /// Only validation failures naming known optional fields may reduce the
     /// selection. A missing project or a refused search is not an empty board.
     pub fn downgrade(&mut self, errors: &[Value]) -> bool {
