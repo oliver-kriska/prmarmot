@@ -440,8 +440,115 @@ fn counts(patch: &str) -> (usize, usize) {
 /// One read of review threads: up to [`DISCUSSION_PAGES_PER_READ`] pages of
 /// discussions from `after` (a page number), keeping those on the diff.
 /// The merge request's identity comes first: its head is the revision the
-/// threads are read against, and the base of "outdated".
+/// threads are read against, and the base of "outdated". Outdated threads
+/// then get their quoted lines where GitLab answers for them
+/// ([`add_excerpts`]).
 pub fn threads(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+    web_url: &str,
+    after: Option<&str>,
+) -> Result<ThreadPage, ReaderError> {
+    let mut page = discussion_pages(transport, repo, number, web_url, after)?;
+    add_excerpts(transport, repo, number, &mut page.threads);
+    Ok(page)
+}
+
+/// GraphQL pages of discussions read for excerpts in one threads read, at
+/// most: the three REST pages the same read can take.
+pub const MAX_EXCERPT_PAGES: usize = 3;
+
+/// The discussions' quoted lines, 100 a page from the start, nothing else.
+pub const EXCERPTS_QUERY: &str = "query($fullPath: ID!, $iid: String!, $after: String) { \
+project(fullPath: $fullPath) { mergeRequest(iid: $iid) { \
+discussions(first: 100, after: $after) { pageInfo { hasNextPage endCursor } \
+nodes { id truncatedDiffLines { text } } } } } }";
+
+/// The quoted lines of `threads` that are outdated, from GitLab's GraphQL
+/// discussions (the REST answer has no diff text): pages are walked from
+/// the start, each discussion matched by its exact ID, until every outdated
+/// thread is found, the list ends or [`MAX_EXCERPT_PAGES`] were read.
+/// Nothing is asked when no thread is outdated. A refused, timed-out or
+/// over-ceiling page ends the walk quietly: the threads keep no excerpt.
+pub fn add_excerpts(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+    threads: &mut [Thread],
+) {
+    let mut wanted: Vec<usize> = (0..threads.len())
+        .filter(|&i| threads[i].outdated && threads[i].excerpt.is_none())
+        .collect();
+    if wanted.is_empty() || !valid_project_path(repo) {
+        return;
+    }
+    let iid = number.to_string();
+    let mut after: Option<String> = None;
+    for _ in 0..MAX_EXCERPT_PAGES {
+        let mut vars = vec![("fullPath", repo), ("iid", iid.as_str())];
+        if let Some(cursor) = &after {
+            vars.push(("after", cursor.as_str()));
+        }
+        let Ok(Some(value)) =
+            transport.graphql_bounded(EXCERPTS_QUERY, &vars, MAX_REVIEW_RESPONSE_BYTES)
+        else {
+            return;
+        };
+        let Some(list) = value.pointer("/data/project/mergeRequest/discussions") else {
+            return;
+        };
+        for node in list
+            .get("nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = node
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("gid://gitlab/Discussion/"))
+            else {
+                continue;
+            };
+            if let Some(at) = wanted.iter().position(|&i| threads[i].id == id) {
+                if let Some(excerpt) = excerpt(node.get("truncatedDiffLines")) {
+                    threads[wanted[at]].excerpt = Some(excerpt);
+                }
+                wanted.swap_remove(at);
+            }
+        }
+        let info = list.get("pageInfo");
+        let more = info
+            .and_then(|i| i.get("hasNextPage"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        after = info
+            .and_then(|i| i.get("endCursor"))
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty() && c.len() <= 1024 && c.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_owned);
+        if wanted.is_empty() || !more || after.is_none() {
+            return;
+        }
+    }
+}
+
+/// GitLab's lines above a note, up to and including its line, each with
+/// its diff sign, as one bounded text; none when there are none.
+fn excerpt(lines: Option<&Value>) -> Option<String> {
+    let text: Vec<&str> = lines?
+        .as_array()?
+        .iter()
+        .filter_map(|line| line.get("text").and_then(Value::as_str))
+        .collect();
+    if text.is_empty() {
+        return None;
+    }
+    Some(bounded_body(&text.join("\n"), MAX_COMMENT_BYTES).0)
+}
+
+fn discussion_pages(
     transport: &dyn GithubTransport,
     repo: &str,
     number: u64,
@@ -687,10 +794,13 @@ mod tests {
 
     /// Hand-written answers in order; every request logged. GraphQL is
     /// never asked: the reader reads GitLab by REST GET alone.
+    type GraphAnswer = Result<Option<Value>, GhError>;
+
     #[derive(Default)]
     struct Script {
         log: Mutex<Vec<String>>,
         answers: Mutex<VecDeque<Answer>>,
+        graphs: Mutex<VecDeque<GraphAnswer>>,
     }
 
     impl Script {
@@ -698,7 +808,13 @@ mod tests {
             Self {
                 log: Mutex::default(),
                 answers: Mutex::new(answers.into()),
+                graphs: Mutex::default(),
             }
+        }
+        /// GraphQL answers for the excerpt follow-up, in order.
+        fn graphql(self, graphs: Vec<GraphAnswer>) -> Self {
+            *self.graphs.lock().unwrap() = graphs.into();
+            self
         }
         fn log(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -707,7 +823,21 @@ mod tests {
 
     impl GithubTransport for Script {
         fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
-            panic!("the reader never sends GraphQL to GitLab")
+            panic!("the reader's GraphQL is bounded")
+        }
+        fn graphql_bounded(
+            &self,
+            query: &str,
+            vars: &[(&str, &str)],
+            max_bytes: usize,
+        ) -> GraphAnswer {
+            assert_eq!(query, EXCERPTS_QUERY);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("GQL {vars:?} {max_bytes}"));
+            let next = self.graphs.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Err(GhError::Network("unscripted".into())))
         }
         fn rest_text(
             &self,
@@ -1038,6 +1168,124 @@ mod tests {
         .to_string()
     }
 
+    /// One GraphQL page of discussions for the excerpt follow-up.
+    fn excerpts(nodes: Value, next: Option<&str>) -> GraphAnswer {
+        Ok(Some(
+            serde_json::json!({"data": {"project": {"mergeRequest": {"discussions": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": nodes,
+            }}}}}),
+        ))
+    }
+
+    fn lines(texts: &[&str]) -> Value {
+        texts
+            .iter()
+            .map(|t| serde_json::json!({"text": t}))
+            .collect()
+    }
+
+    const GQL_FIRST: &str = "GQL [(\"fullPath\", \"team/sub/app\"), (\"iid\", \"7\")] 4194304";
+
+    /// The outdated thread gets GitLab's quoted lines, found by its exact
+    /// ID on the second page; the walk stops there, and the current
+    /// threads, whose lines are on screen, ask for and keep none.
+    #[test]
+    fn an_outdated_thread_gets_its_quoted_lines_matched_by_id() {
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]).graphql(vec![
+            excerpts(
+                serde_json::json!([
+                    {"id": "gid://gitlab/Discussion/added", "truncatedDiffLines": lines(&["+a"])},
+                    {"id": "gid://gitlab/Discussion/outdatedX", "truncatedDiffLines": lines(&["+no"])},
+                    {"id": "gid://gitlab/Note/outdated", "truncatedDiffLines": lines(&["+no"])},
+                ]),
+                Some("c1"),
+            ),
+            excerpts(
+                serde_json::json!([
+                    {"id": "gid://gitlab/Discussion/outdated",
+                     "truncatedDiffLines": lines(&[" fn parse() {", "-    old()", "+    new()"])},
+                ]),
+                Some("c2"),
+            ),
+        ]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        let log = script.log();
+        assert_eq!(
+            log[2..],
+            [
+                GQL_FIRST.to_owned(),
+                "GQL [(\"fullPath\", \"team/sub/app\"), (\"iid\", \"7\"), (\"after\", \"c1\")] 4194304".to_owned(),
+            ]
+        );
+        let by = |id: &str| page.threads.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(
+            by("outdated").excerpt.as_deref(),
+            Some(" fn parse() {\n-    old()\n+    new()")
+        );
+        assert!(page
+            .threads
+            .iter()
+            .filter(|t| t.id != "outdated")
+            .all(|t| t.excerpt.is_none()));
+    }
+
+    /// With no outdated thread on the diff, nothing more is asked.
+    #[test]
+    fn current_threads_ask_for_no_excerpt() {
+        let all: Vec<Value> = serde_json::from_str(&discussions()).unwrap();
+        let current: Vec<Value> = all.into_iter().filter(|d| d["id"] != "outdated").collect();
+        let script = Script::new(vec![
+            mr(HEAD, "1".into()),
+            paged(Value::Array(current).to_string(), None),
+        ]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        assert!(page.threads.iter().all(|t| !t.outdated));
+        assert_eq!(script.log().len(), 2, "no GraphQL request");
+    }
+
+    /// A refused, timed-out or over-ceiling follow-up, or an answer without
+    /// the list, leaves the threads as read, with no excerpt and no error.
+    #[test]
+    fn a_failed_follow_up_leaves_the_threads_as_read() {
+        for failed in [
+            Err(GhError::Http {
+                status: 502,
+                message: "bad gateway".into(),
+            }),
+            Err(GhError::Timeout("glab request exceeded 60s".into())),
+            Ok(None),
+            Ok(Some(serde_json::json!({"data": {"project": null}}))),
+        ] {
+            let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)])
+                .graphql(vec![failed]);
+            let page = threads(&script, REPO, 7, URL, None).unwrap();
+            assert_eq!(page.threads.len(), 6);
+            assert!(page.threads.iter().all(|t| t.excerpt.is_none()));
+            assert_eq!(script.log().len(), 3, "one request, not retried");
+        }
+    }
+
+    /// Never more than three GraphQL pages a read, however long the list.
+    #[test]
+    fn the_walk_stops_at_three_pages() {
+        let page_of = |n: usize| excerpts(serde_json::json!([]), Some(["c1", "c2", "c3"][n]));
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)])
+            .graphql(vec![page_of(0), page_of(1), page_of(2), page_of(0)]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        let asked = script.log().iter().filter(|l| l.starts_with("GQL")).count();
+        assert_eq!(asked, 3);
+        assert!(page.threads.iter().all(|t| t.excerpt.is_none()));
+        // The list's end stops it sooner.
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)])
+            .graphql(vec![excerpts(serde_json::json!([]), None)]);
+        threads(&script, REPO, 7, URL, None).unwrap();
+        assert_eq!(
+            script.log().iter().filter(|l| l.starts_with("GQL")).count(),
+            1
+        );
+    }
+
     #[test]
     fn threads_are_the_discussions_on_the_diff_placed_on_their_lines() {
         let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]);
@@ -1047,6 +1295,8 @@ mod tests {
             [
                 format!("GET {MR} [] application/json 1048576"),
                 format!("GET {MR}/discussions [(\"per_page\", \"100\"), (\"page\", \"1\")] application/json 4194304"),
+                // The outdated thread's quoted lines (refused here: none).
+                GQL_FIRST.to_owned(),
             ]
         );
         let ids: Vec<&str> = page.threads.iter().map(|t| t.id.as_str()).collect();
@@ -1153,11 +1403,50 @@ mod live {
         println!("{repo}!{number}: {kind}, {files} files, {bytes} bytes");
     }
 
+    /// glab, counting the follow-up GraphQL reads.
+    struct Counted(GlabTransport, std::sync::atomic::AtomicUsize);
+
+    impl GithubTransport for Counted {
+        fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
+            self.0.graphql(query, vars)
+        }
+        fn graphql_bounded(
+            &self,
+            query: &str,
+            vars: &[(&str, &str)],
+            max_bytes: usize,
+        ) -> Result<Option<Value>, GhError> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.graphql_bounded(query, vars, max_bytes)
+        }
+        fn rest_text(
+            &self,
+            path: &str,
+            query: &[(&str, &str)],
+            accept: &str,
+            max_bytes: usize,
+        ) -> Result<(TextBody, crate::github::Headers), GhError> {
+            self.0.rest_text(path, query, accept, max_bytes)
+        }
+    }
+
     fn read_threads(repo: &str, number: u64) {
-        let page = threads(&glab(), repo, number, "https://gitlab.com/x", None).unwrap();
-        let outdated = page.threads.iter().filter(|t| t.outdated).count();
+        let counted = Counted(glab(), Default::default());
+        let page = threads(&counted, repo, number, "https://gitlab.com/x", None).unwrap();
         println!(
-            "{repo}!{number}: {} threads, {outdated} outdated, next {:?}",
+            "{repo}!{number}: {} GraphQL follow-up requests",
+            counted.1.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        let outdated = page.threads.iter().filter(|t| t.outdated).count();
+        let quoted = page.threads.iter().filter(|t| t.excerpt.is_some()).count();
+        let lines = page
+            .threads
+            .iter()
+            .filter_map(|t| t.excerpt.as_ref())
+            .map(|e| e.lines().count())
+            .max();
+        println!(
+            "{repo}!{number}: {} threads, {outdated} outdated, {quoted} with quoted lines (at most {lines:?} lines), next {:?}",
             page.threads.len(),
             page.next
         );
