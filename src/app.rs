@@ -389,6 +389,9 @@ pub struct RootView {
     width_class: TableWidthClass,
     /// Last-seen viewport width (px), the basis for the elastic Title/Note split.
     viewport_width: f32,
+    /// The header count slot's width with the picker at full width, as the
+    /// last layout found it (`chrome::fit_header`).
+    header_room: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// Manually-resized column widths, remembered per (queue, width class) so a
     /// background refresh or a same-class window resize can't reset a layout the
     /// user dragged. Bounded by construction: 3 views × 3 classes × 2 scopes
@@ -466,7 +469,10 @@ pub(crate) fn shots_probe(key: &'static str) -> Option<AnyElement> {
                 },
                 |_, _, _, _| {},
             )
+            // At the border box's corner, not after the padding.
             .absolute()
+            .top_0()
+            .left_0()
             .size_full()
             .into_any_element(),
         )
@@ -739,6 +745,7 @@ impl RootView {
             selection_anchor: None,
             width_class: initial_class,
             viewport_width: initial_width,
+            header_room: Default::default(),
             col_overrides: HashMap::new(),
             content_need: None,
             needs_you_danger: false,
@@ -3802,7 +3809,7 @@ impl Render for RootView {
             .child(
                 TitleBar::new()
                     .when(glacier, |bar| bar.bg(gpui::transparent_black()))
-                    .child(self.render_header(cx)),
+                    .child(self.render_header(window, cx)),
             )
             .child(self.render_update_banners(cx))
             .child(self.render_tools(cx))
@@ -4108,6 +4115,62 @@ mod tests {
         let reader = crate::reader::more::shortcut_lines(false);
         assert!(reader.contains(&("Toggle Viewed (code focused)", "v")));
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
+    }
+
+    /// Amp, hub 1549 E: at narrow widths the header gives up the loaded
+    /// count and its separator first, segments go whole, the picker shrinks
+    /// to its floor, and the attention capsule is never given up.
+    #[test]
+    fn the_header_gives_way_loaded_count_first_and_never_the_capsule() {
+        use chrome::{fit_header, Segment, HEADER_GIVES, PICKER_FLOOR, PICKER_WIDTH};
+        let sep = 10.;
+        let line = [(Segment::Count, 50.), (Segment::NeedYou, 75.)];
+        // Before the first layout, and with room: everything, as before.
+        for room in [None, Some(500.)] {
+            let fit = fit_header(room, &line, sep, HEADER_GIVES);
+            assert_eq!(fit.keep, [true, true]);
+            assert_eq!(fit.picker, PICKER_WIDTH);
+        }
+        // 900 pt: the count goes with its separator, then the picker gives
+        // what the capsule still needs, plus a point to spare.
+        let fit = fit_header(Some(41.), &line, sep, HEADER_GIVES);
+        assert_eq!(fit.keep, [false, true]);
+        assert_eq!(fit.picker, PICKER_WIDTH - (75. + 1. - 41.));
+        // Room for the capsule alone: the count goes, the picker stays.
+        let fit = fit_header(Some(80.), &line, sep, HEADER_GIVES);
+        assert_eq!(
+            (fit.keep.as_slice(), fit.picker),
+            (&[false, true][..], PICKER_WIDTH)
+        );
+        // The order is the list's: count, partial results, watched.
+        let long = [
+            (Segment::Count, 50.),
+            (Segment::Partial, 90.),
+            (Segment::NeedYou, 75.),
+            (Segment::Followed, 110.),
+        ];
+        let fit = fit_header(
+            Some(75. + 90. + 110. + 2. * sep + 1.),
+            &long,
+            sep,
+            HEADER_GIVES,
+        );
+        assert_eq!(fit.keep, [false, true, true, true]);
+        let fit = fit_header(Some(75. + 110. + sep + 1.), &long, sep, HEADER_GIVES);
+        assert_eq!(fit.keep, [false, false, true, true]);
+        // Nothing left to give but the picker, down to its floor; the
+        // capsule stays even when it is then clipped.
+        let fit = fit_header(Some(0.), &long, sep, HEADER_GIVES);
+        assert_eq!(fit.keep, [false, false, true, false]);
+        assert_eq!(fit.picker, PICKER_WIDTH - 76.);
+        let fit = fit_header(Some(-100.), &long, sep, HEADER_GIVES);
+        assert_eq!(fit.keep, [false, false, true, false]);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        assert_eq!(Segment::of("4 loaded"), Segment::Count);
+        assert_eq!(Segment::of("60 of 759 open"), Segment::Count);
+        assert_eq!(Segment::of("partial results"), Segment::Partial);
+        assert_eq!(Segment::of("nothing needs you"), Segment::NeedYou);
+        assert_eq!(Segment::of("2 watched/snoozed"), Segment::Followed);
     }
 
     #[test]

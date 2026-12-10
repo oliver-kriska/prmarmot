@@ -200,6 +200,33 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
 /// What each scene drew, read back as state.
 fn check(which: Scene, board: &mut Board, width: f32) {
     let table = board.table.clone();
+    if matches!(which, Scene::HeaderMine | Scene::HeaderReview) {
+        // Item 1: the attention capsule and the sync age are whole, and the
+        // loaded count gives way first.
+        let (counts, fit) = crate::app::chrome::SHOTS_HEADER
+            .with(|slot| slot.borrow().clone())
+            .expect("the header was drawn");
+        let (slot, capsule, sync) = (
+            probed("header-counts"),
+            probed("need-you"),
+            probed("sync-status"),
+        );
+        println!("shots: {width} {counts:?} {fit:?} slot {slot:?} capsule {capsule:?}");
+        assert!(
+            capsule.right() <= slot.right() + px(0.5),
+            "the capsule is clipped at {width} pt: {capsule:?} in {slot:?}"
+        );
+        assert!(sync.right() <= px(width), "{sync:?}");
+        if width >= 1440. {
+            assert!(fit.keep.iter().all(|keep| *keep), "{fit:?}");
+            assert_eq!(fit.picker, crate::app::chrome::PICKER_WIDTH);
+        } else {
+            assert!(
+                !fit.keep[0],
+                "the loaded count stays at {width} pt: {fit:?}"
+            );
+        }
+    }
     if which == Scene::Heading {
         // Item 2: the heading stays inside its slot, so the buttons after it
         // keep their room; at 900 pt the long title has to give way.

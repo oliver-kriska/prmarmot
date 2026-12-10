@@ -419,7 +419,11 @@ impl RootView {
         )
     }
 
-    pub(super) fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_header(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let state = self.state.read(cx);
         let noun = self.noun(cx);
         let theme = cx.theme();
@@ -453,6 +457,9 @@ impl RootView {
         // — a spinner would defeat the idle-GPU half of the spike gate.
         let github =
             self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Github;
+        // The queue's sync age is kept whole (Amp, hub 1549 E); an error,
+        // a pause or progress may be long and still shortens.
+        let mut sync_age = false;
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
             (
                 if github {
@@ -480,6 +487,7 @@ impl RootView {
         } else if let Some(progress) = state.fetch_progress_text() {
             (progress, theme.muted_foreground)
         } else {
+            sync_age = true;
             (
                 noun.queue_sync_text(
                     state.mode,
@@ -515,6 +523,74 @@ impl RootView {
         // appearing subordinate. Keyboard 1/2/3 and v remain accelerators.
         // All open needs one repository, so with all of them it stays in
         // place, disabled, and says why on hover rather than disappearing.
+        // What the count line needs, segment by segment, measured as drawn:
+        // the words at BODY, the capsule at SMALL (semibold when lit) with
+        // its padding and, while on, its check mark.
+        let style = window.text_style();
+        let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+            let mut run_style = style.clone();
+            run_style.font_weight = weight;
+            let run = run_style.to_run(text.len());
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, size, &[run], None)
+                    .width,
+            )
+        };
+        let capsule_w = {
+            let count = self.counts.needs_you;
+            let phrase = match count {
+                0 => "nothing needs you".to_owned(),
+                1 => "1 needs you".to_owned(),
+                n => format!("{n} need you"),
+            };
+            let weight = if count > 0 {
+                FontWeight::SEMIBOLD
+            } else {
+                style.font_weight
+            };
+            let mut w =
+                measure(&phrase, type_size::SMALL, weight) + 2. * crate::skin::CAPSULE_PAD_X;
+            if self.needs_you_only {
+                w += measure("✓", type_size::CAPTION, style.font_weight) + 6.;
+            }
+            w
+        };
+        let segments: Vec<(Segment, f32)> = counts
+            .split(" · ")
+            .map(|text| match Segment::of(text) {
+                Segment::NeedYou => (Segment::NeedYou, capsule_w),
+                kind => (kind, measure(text, type_size::BODY, style.font_weight)),
+            })
+            .collect();
+        let sep_w = measure(" · ", type_size::BODY, style.font_weight);
+        let fit = fit_header(self.header_room.get(), &segments, sep_w, HEADER_GIVES);
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_HEADER.with(|slot| *slot.borrow_mut() = Some((counts.clone(), fit.clone())));
+        // The slot's laid-out width, with the picker at full width, for
+        // the next frame's fit; a change redraws the header once.
+        let room_probe = {
+            let room = self.header_room.clone();
+            let view = cx.entity().downgrade();
+            let picker = fit.picker;
+            gpui::canvas(
+                move |bounds, _, cx| {
+                    let now = f32::from(bounds.size.width) + picker - PICKER_WIDTH;
+                    if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
+                        room.set(Some(now));
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
         let all_repos = state.scope.is_all();
         let view_switcher = if crate::skin::glacier(cx) {
             self.render_view_segments(state.mode, all_repos, cx)
@@ -540,7 +616,7 @@ impl RootView {
             .items_center()
             .child(
                 div()
-                    .w(px(220.))
+                    .w(px(fit.picker))
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
@@ -556,14 +632,18 @@ impl RootView {
             .child(
                 div()
                     .id("header-counts")
+                    .relative()
                     .min_w_0()
                     .flex_1()
                     .truncate()
+                    .child(room_probe)
                     .text_size(type_size::BODY)
                     .text_color(theme.muted_foreground)
                     .font_features(crate::design::tabular_numbers())
+                    .children(crate::app::shots_probe("header-counts"))
                     .child(counts_line(
                         &counts,
+                        &fit.keep,
                         needs_you_control(
                             self.counts.needs_you,
                             self.needs_you_only,
@@ -571,6 +651,8 @@ impl RootView {
                             noun,
                             cx,
                         )
+                        .relative()
+                        .children(crate::app::shots_probe("need-you"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.needs_you_only = !this.needs_you_only;
                             this.sync_table(cx);
@@ -583,7 +665,9 @@ impl RootView {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .max_w(px(self.viewport_width * 0.28))
+                    .when(!sync_age, |status| {
+                        status.max_w(px(self.viewport_width * 0.28))
+                    })
                     .gap_3()
                     .text_size(type_size::SMALL)
                     .text_color(theme.muted_foreground)
@@ -591,8 +675,15 @@ impl RootView {
                     .child(
                         div()
                             .id("sync-status")
-                            .min_w_0()
-                            .truncate()
+                            .relative()
+                            .children(crate::app::shots_probe("sync-status"))
+                            .map(|sync| {
+                                if sync_age {
+                                    sync.flex_shrink_0().whitespace_nowrap()
+                                } else {
+                                    sync.min_w_0().truncate()
+                                }
+                            })
                             .text_color(status_color)
                             .child(status_text.clone())
                             .tooltip(move |window, cx| {
@@ -1329,6 +1420,122 @@ fn hinted_label(label: &'static str, key: &'static str, cx: &App) -> Div {
         .child(keycap(key, cx))
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The header's count line and its fit as last drawn (headless shots).
+    pub(crate) static SHOTS_HEADER: std::cell::RefCell<Option<(String, HeaderFit)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a segment of the header's count line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Segment {
+    /// "4 loaded", or All open's "60 of 759 open".
+    Count,
+    /// "partial results".
+    Partial,
+    /// The "N need you" capsule: never given up.
+    NeedYou,
+    /// "2 watched/snoozed".
+    Followed,
+}
+
+impl Segment {
+    pub(crate) fn of(text: &str) -> Self {
+        if is_need_you_segment(text) {
+            Self::NeedYou
+        } else if text == "partial results" {
+            Self::Partial
+        } else if text.ends_with("watched/snoozed") {
+            Self::Followed
+        } else {
+            Self::Count
+        }
+    }
+}
+
+/// What the header gives up, in order, when its line doesn't fit (Amp, hub
+/// 1549 E and hub 1406): a count segment with its separator, or room from
+/// the repository picker down to [`PICKER_FLOOR`]. The attention capsule,
+/// the sync age and the API budget are never on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Give {
+    Segment(Segment),
+    Picker,
+}
+
+/// The order the header gives way in. The loaded count goes first (Amp's
+/// ruling); the rest of the order and the floor wait on Amp (hub 1562 1a)
+/// and are data here.
+pub(crate) const HEADER_GIVES: &[Give] = &[
+    Give::Segment(Segment::Count),
+    Give::Segment(Segment::Partial),
+    Give::Segment(Segment::Followed),
+    Give::Picker,
+];
+/// The repository picker's width when there is room.
+pub(crate) const PICKER_WIDTH: f32 = 220.;
+/// The narrowest the picker gets.
+pub(crate) const PICKER_FLOOR: f32 = 140.;
+
+/// The header's count line as it is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HeaderFit {
+    /// The repository picker's width.
+    pub picker: f32,
+    /// Per segment of the line, whether it is drawn.
+    pub keep: Vec<bool>,
+}
+
+/// Fits the count line into `room`, the width its slot would have with the
+/// picker at [`PICKER_WIDTH`] (`None` before the first layout: everything,
+/// as before). `segments` are the line's parts with their widths, `sep_w`
+/// the " · " between two drawn ones. Whole segments are dropped, never cut;
+/// what still doesn't fit is clipped by the slot as before.
+pub(crate) fn fit_header(
+    room: Option<f32>,
+    segments: &[(Segment, f32)],
+    sep_w: f32,
+    gives: &[Give],
+) -> HeaderFit {
+    let mut fit = HeaderFit {
+        picker: PICKER_WIDTH,
+        keep: vec![true; segments.len()],
+    };
+    let Some(room) = room else {
+        return fit;
+    };
+    let need = |keep: &[bool]| -> f32 {
+        let drawn: Vec<f32> = segments
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((_, w), _)| *w)
+            .collect();
+        drawn.iter().sum::<f32>() + sep_w * drawn.len().saturating_sub(1) as f32
+    };
+    // A point to spare for rounding between measuring and layout.
+    let short = |fit: &HeaderFit| need(&fit.keep) + 1. - (room + PICKER_WIDTH - fit.picker);
+    for give in gives {
+        if short(&fit) <= 0. {
+            break;
+        }
+        match give {
+            Give::Segment(kind) => {
+                for (keep, (segment, _)) in fit.keep.iter_mut().zip(segments) {
+                    if segment == kind && *segment != Segment::NeedYou {
+                        *keep = false;
+                    }
+                }
+            }
+            Give::Picker => {
+                fit.picker = (fit.picker - short(&fit).max(0.)).max(PICKER_FLOOR);
+            }
+        }
+    }
+    fit
+}
+
 /// Whether a segment of the header's count line is its "need you" phrase
 /// (`nothing needs you`, `1 needs you`, `N need you`; core writes them).
 fn is_need_you_segment(segment: &str) -> bool {
@@ -1400,7 +1607,7 @@ pub(super) fn needs_you_control(
 /// control that filters to those rows, the other counts as text around it.
 /// The control keeps its width; the words around it shorten with an
 /// ellipsis.
-fn counts_line(counts: &str, control: impl IntoElement, cx: &App) -> Div {
+fn counts_line(counts: &str, keep: &[bool], control: impl IntoElement, cx: &App) -> Div {
     let _ = cx;
     let segments: Vec<&str> = counts.split(" · ").collect();
     let control_at = segments
@@ -1412,10 +1619,16 @@ fn counts_line(counts: &str, control: impl IntoElement, cx: &App) -> Div {
         .min_w_0()
         .items_center()
         .whitespace_nowrap();
+    let mut drawn = 0;
     for (ix, segment) in segments.iter().enumerate() {
-        if ix > 0 {
+        // A segment the header gave up goes with its separator.
+        if !keep.get(ix).copied().unwrap_or(true) {
+            continue;
+        }
+        if drawn > 0 {
             line = line.child(div().flex_shrink_0().child(" · "));
         }
+        drawn += 1;
         // The control is taken only at its own segment: taking it for every
         // segment would drop it on the first and leave the words in its place.
         let control_here = (control_at == Some(ix)).then(|| control.take()).flatten();
