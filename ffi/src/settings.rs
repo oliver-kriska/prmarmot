@@ -65,6 +65,26 @@ pub struct AppConfig {
     /// read it.
     #[uniffi(default = [])]
     pub section_order: Vec<String>,
+    /// `reader_layout`: `split`, or `None` for Unified (the default). Read
+    /// the five reader keys through [`reader_settings`]; write them with
+    /// [`with_reader_settings`]. A value of a type the desktop ignores
+    /// anyway (and names in its banner) is not carried.
+    #[uniffi(default = None)]
+    pub reader_layout: Option<String>,
+    /// `reader_syntax`: `false` turns syntax colouring off; `None` is on.
+    #[uniffi(default = None)]
+    pub reader_syntax: Option<bool>,
+    /// `reader_resolved`: `true` lists resolved threads; `None` is off.
+    #[uniffi(default = None)]
+    pub reader_resolved: Option<bool>,
+    /// `reader_comments`: `collapsed` / `hidden`; `None` is expanded.
+    #[uniffi(default = None)]
+    pub reader_comments: Option<String>,
+    /// `reader_colors`: `review` / `blue-orange`; `None` is app colours.
+    /// A desktop `user:<file>` scheme is kept as written, and reads as app
+    /// colours on the iPad.
+    #[uniffi(default = None)]
+    pub reader_colors: Option<String>,
     pub auth: Option<AuthConfig>,
     pub window: Option<WindowConfig>,
 }
@@ -130,6 +150,11 @@ impl From<FileConfig> for AppConfig {
             stale_after_days: file.stale_after_days,
             agent_authors: file.agent_authors,
             section_order: file.section_order,
+            reader_layout: text(&file.reader_layout),
+            reader_syntax: file.reader_syntax.as_ref().and_then(toml::Value::as_bool),
+            reader_resolved: file.reader_resolved.as_ref().and_then(toml::Value::as_bool),
+            reader_comments: text(&file.reader_comments),
+            reader_colors: text(&file.reader_colors),
             auth: file.auth.map(|auth| AuthConfig {
                 host: auth.host,
                 client_id: auth.client_id,
@@ -179,12 +204,11 @@ impl From<AppConfig> for FileConfig {
             sort: BTreeMap::new(),
             // A desktop layout choice; the iPad has its own inspector.
             details_position: None,
-            // A desktop reader choice; the iPad has no reader yet.
-            reader_layout: None,
-            reader_syntax: None,
-            reader_resolved: None,
-            reader_comments: None,
-            reader_colors: None,
+            reader_layout: config.reader_layout.map(toml::Value::String),
+            reader_syntax: config.reader_syntax.map(toml::Value::Boolean),
+            reader_resolved: config.reader_resolved.map(toml::Value::Boolean),
+            reader_comments: config.reader_comments.map(toml::Value::String),
+            reader_colors: config.reader_colors.map(toml::Value::String),
             colors: None,
             skin: None,
             auth: config.auth.map(|auth| AuthSection {
@@ -206,4 +230,11 @@ impl WindowConfig {
             height: self.height,
         }
     }
+}
+
+fn text(value: &Option<toml::Value>) -> Option<String> {
+    value
+        .as_ref()
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
 }
