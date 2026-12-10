@@ -3022,6 +3022,10 @@ struct OpenPrBoard {
 }
 
 fn open_pr_board(fixture: &Path, missing: bool) -> OpenPrBoard {
+    open_pr_board_at(fixture, missing, 1200.)
+}
+
+fn open_pr_board_at(fixture: &Path, missing: bool, width: f32) -> OpenPrBoard {
     let home = isolate(&demo_config("light"));
     let log = home.join("gh-reader.log");
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
@@ -3043,7 +3047,7 @@ fn open_pr_board(fixture: &Path, missing: bool) -> OpenPrBoard {
     });
     let mut state = None;
     let window = cx
-        .open_window(size(px(1200.), px(800.)), |window, cx| {
+        .open_window(size(px(width), px(800.)), |window, cx| {
             let (root, board) = boot.open(window, cx);
             state = Some(board);
             root
@@ -3424,4 +3428,43 @@ fn try_again_page_keeps_the_place() {
         &fixture,
     );
     std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
+}
+
+/// Amp's follow-up to hub 1467: board Search open at 900 pt with filter
+/// chips and words, and the Open PR… route beside it; 1200 pt to compare.
+#[test]
+fn open_pr_route_beside_search_at_900_and_1200() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    for width in [900., 1200.] {
+        let mut board = open_pr_board_at(&fixture, false, width);
+        board.dispatch(Box::new(crate::app::OpenPr));
+        let (app, _) = board.sheet();
+        let window = board.window;
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.close_dialog(cx)
+            })
+            .expect("close");
+        board.cx.run_until_parked();
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.shots_search("label:bug author:alex retry", window, cx)
+                })
+            })
+            .expect("search");
+        let_time_pass(&mut board.cx, window, Duration::from_millis(400));
+        shoot(
+            &mut board.cx,
+            window,
+            &format!("open-pr-route-{width}-light"),
+        );
+        board.finish();
+    }
 }
