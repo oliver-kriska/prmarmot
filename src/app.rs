@@ -2632,11 +2632,7 @@ impl RootView {
             return;
         }
         let me = state.me.clone();
-        let host = state
-            .reading
-            .as_ref()
-            .map(|reading| reading.namespace().host.clone())
-            .unwrap_or_else(|| "github.com".into());
+        let host = web_host(state);
         let row = self
             .table
             .read(cx)
@@ -2652,7 +2648,11 @@ impl RootView {
                 repo: place.repo.clone(),
                 number: place.number,
                 title: String::new(),
-                url: format!("https://{host}/{}/pull/{}", place.repo, place.number),
+                url: prmarmot_core::reader::open::PullRef {
+                    repo: place.repo.clone(),
+                    number: place.number,
+                }
+                .url_for(provider.noun(), &host),
                 me,
                 author: None,
                 threads: false,
@@ -2693,11 +2693,7 @@ impl RootView {
             return;
         }
         let noun = provider.noun();
-        let host = state
-            .reading
-            .as_ref()
-            .map(|reading| reading.namespace().host.clone())
-            .unwrap_or_else(|| "github.com".into());
+        let host = web_host(state);
         // `#123` means the repository on screen: the reader's PR, or the
         // board's one repository; never a highlighted row.
         let here = match &self.reader {
@@ -2752,11 +2748,7 @@ impl RootView {
     fn search_reference(&self, cx: &App) -> Option<String> {
         let text = self.search.read(cx).value().trim().to_owned();
         let state = self.state.read(cx);
-        let host = state
-            .reading
-            .as_ref()
-            .map(|reading| reading.namespace().host.clone())
-            .unwrap_or_else(|| "github.com".into());
+        let host = web_host(state);
         state
             .transport
             .open_reference(&text, &host, state.scope.repository())
@@ -2863,12 +2855,11 @@ impl RootView {
                 number,
                 title: String::new(),
                 url: layer_url(&url, from, number).unwrap_or_else(|| {
-                    let host = state
-                        .reading
-                        .as_ref()
-                        .map(|reading| reading.namespace().host.clone())
-                        .unwrap_or_else(|| "github.com".into());
-                    format!("https://{host}/{repo}/pull/{number}")
+                    prmarmot_core::reader::open::PullRef {
+                        repo: repo.clone(),
+                        number,
+                    }
+                    .url_for(state.transport.noun(), &web_host(state))
                 }),
                 me,
                 author: None,
@@ -4190,6 +4181,19 @@ fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
         let base = url.strip_suffix(&format!("{kind}{from}"))?;
         Some(format!("{base}{kind}{to}"))
     })
+}
+
+/// The host this board's links and references name: the signed-in
+/// namespace's host without its state key (`gitlab/` keeps GitLab state
+/// apart and is never part of a web address); github.com before sign-in.
+fn web_host(state: &crate::state::AppState) -> String {
+    state
+        .reading
+        .as_ref()
+        .map(|reading| {
+            prmarmot_local::config::ProviderKind::web_host(&reading.namespace().host).to_owned()
+        })
+        .unwrap_or_else(|| "github.com".into())
 }
 
 /// What "Read threads" opens: the same reader, entered at its first thread,

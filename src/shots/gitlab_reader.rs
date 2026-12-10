@@ -27,6 +27,9 @@ fn demo(name: &str) -> PathBuf {
 /// The demo merge request's REST reads, answered from files.
 struct DemoGitlab;
 
+/// Reads of the demo merge request's own resource (its identity).
+static IDENTITY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl GithubTransport for DemoGitlab {
     fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
         Err(GhError::Network("the demo answers REST reads only".into()))
@@ -41,7 +44,10 @@ impl GithubTransport for DemoGitlab {
     ) -> Result<(TextBody, Headers), GhError> {
         let mr = "projects/demo-labs%2Fplatform%2Fatlas/merge_requests/7";
         let file = match path.strip_prefix(mr) {
-            Some("") => demo("gitlab-atlas-7").join("mr.json"),
+            Some("") => {
+                IDENTITY_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                demo("gitlab-atlas-7").join("mr.json")
+            }
             Some("/raw_diffs") => demo("atlas-128").join("compare.diff"),
             Some("/discussions") => demo("gitlab-atlas-7").join("discussions.json"),
             _ => {
@@ -217,6 +223,97 @@ fn gitlab_open_mr_sheet() {
             shoot(&mut cx, any, &format!("{name}-{theme}"));
         }
     }
+}
+
+/// The whole path on a GitLab board: the menu's Open MR… action opens the
+/// sheet; a merge request link on the board's own host is offered (another
+/// GitLab host is refused, naming this one); Open reads the merge
+/// request's identity and hands it to the reader, which shows the merge
+/// request's changes, without touching the board. The board is the demo board given the GitLab provider and
+/// the GitLab state namespace a GitLab sign-in sets (`gitlab/<host>`), as
+/// the GitLab board itself needs GitLab's board reads, which the demo does
+/// not answer.
+#[test]
+fn gitlab_open_mr_from_the_menu_lands_in_the_reader() {
+    let mut board = open_pr_board(&demo("atlas-128"), false);
+    let rows = board.cx.update(|cx| board.state.read(cx).rows.len());
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, _| {
+            state.transport = Arc::new(GitlabProvider::new(Arc::new(DemoGitlab)));
+            let key = prmarmot_local::config::ProviderKind::Gitlab.state_host("gitlab.example");
+            state.reading = Some(prmarmot_local::reading_state::ReadingState::load(
+                prmarmot_core::attention::SnapshotNamespace::new(key, "demo-user"),
+                chrono::Utc::now(),
+            ));
+        })
+    });
+    IDENTITY_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+    board.dispatch(Box::new(crate::app::OpenPr));
+    assert!(board.dialog(), "Open MR… opened the sheet");
+    let (sentence, open, _) =
+        board.type_and_read("https://gitlab.com/demo-labs/platform/atlas/-/merge_requests/7");
+    assert_eq!(
+        sentence,
+        Some(prmarmot_core::reader::copy::other_host(
+            "gitlab.com",
+            "gitlab.example"
+        ))
+    );
+    assert!(!open);
+    let (sentence, open, _) = board
+        .type_and_read("https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7/diffs");
+    assert_eq!(sentence, None);
+    assert!(
+        open,
+        "a merge request link on this host is one merge request"
+    );
+    board.press_open();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        crate::app::SHOTS_OPEN_PR
+            .with(|slot| slot.borrow().clone())
+            .and_then(|(root, _)| root.upgrade())
+            .and_then(|root| root.read(cx).shots_reader())
+            .is_some_and(|reader| reader.read(cx).shown())
+    });
+    let reading = board.reading().expect("the reader opened");
+    assert_eq!(
+        (reading.0.as_str(), reading.1),
+        ("demo-labs/platform/atlas", 7)
+    );
+    assert_eq!(reading.2, None, "not a board row");
+    assert_eq!(
+        reading.3, None,
+        "an open merge request: no Merged or Closed"
+    );
+    let root = crate::app::SHOTS_OPEN_PR
+        .with(|slot| slot.borrow().clone())
+        .and_then(|(root, _)| root.upgrade())
+        .expect("the window");
+    let (shown, url) = board.cx.update(|cx| {
+        let reader = root.read(cx).shots_reader().expect("the reader");
+        let reader = reader.read(cx);
+        (reader.shown(), reader.target().url.clone())
+    });
+    assert!(shown, "the reader shows the merge request's changes");
+    assert_eq!(
+        url,
+        "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7"
+    );
+    assert!(!board.dialog(), "the sheet closed");
+    // The sheet's read is handed to the reader, which reads the identity
+    // again only to check the head did not move under the raw diff (GitLab's
+    // raw diff names no commit) and for the threads read, whose head is the
+    // base of "outdated". A dropped hand-over would make it four.
+    assert_eq!(IDENTITY_READS.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        board.cx.update(|cx| board.state.read(cx).rows.len()),
+        rows,
+        "the board is untouched"
+    );
+    let any = board.window;
+    let_time_pass(&mut board.cx, any, Duration::from_millis(500));
+    shoot(&mut board.cx, any, "gitlab-open-mr-reader-light");
+    board.finish();
 }
 
 /// The sheet with the dialog's padding around it.

@@ -1061,6 +1061,13 @@ impl ProviderKind {
         }
     }
 
+    /// The host links and references name, from a state key made by
+    /// [`Self::state_host`]: GitLab's `gitlab/` keeps its state apart, and
+    /// is never part of a web address.
+    pub fn web_host(state_host: &str) -> &str {
+        state_host.strip_prefix("gitlab/").unwrap_or(state_host)
+    }
+
     pub fn pr_url(self, host: &str, repo: &str, number: u64) -> String {
         let path = if self == Self::Gitlab {
             "-/merge_requests"
@@ -1703,6 +1710,22 @@ store = 'vault'",
             ProviderKind::Unsupported
         );
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_state_key_gives_back_its_web_host() {
+        for (kind, host) in [
+            (ProviderKind::Github, "github.com"),
+            (ProviderKind::Gitlab, "gitlab.example.com"),
+            (ProviderKind::Pushin, "pushin.eu"),
+        ] {
+            let key = kind.state_host(host);
+            assert_eq!(ProviderKind::web_host(&key), host, "{key}");
+        }
+        assert_eq!(
+            ProviderKind::Gitlab.state_host("gitlab.example.com"),
+            "gitlab/gitlab.example.com"
+        );
     }
 
     #[test]
