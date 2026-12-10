@@ -160,3 +160,68 @@ fn gitlab_stack_header() {
         assert!(stack_header(theme).exists());
     }
 }
+
+/// The sign-in on a GitLab configuration whose host is
+/// `gitlab.example`: the token step's empty field suggests "Personal
+/// access token"; the host step keeps the configured host as its value,
+/// and once emptied suggests gitlab.com.
+fn sign_in(theme: &str, token: bool) -> PathBuf {
+    let config = format!(
+        "{}\n[auth]\nprovider = \"gitlab\"\nhost = \"gitlab.example\"\n",
+        demo_config(theme)
+    );
+    let home = isolate(&config);
+    let (file, _) = crate::config::ConfigWarnings::load();
+    let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    assert_eq!(
+        settings.provider,
+        prmarmot_local::config::ProviderKind::Gitlab
+    );
+    let look = crate::skin::Look::from_file(&file);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(look);
+    });
+    let pref = crate::theme::ThemePref::resolve(Some(theme));
+    let mut view = None;
+    let window = cx
+        .open_window(size(px(900.), px(420.)), |window, cx| {
+            pref.apply(window, cx);
+            let onboarding =
+                cx.new(|cx| crate::onboarding::OnboardingView::new(settings, window, cx));
+            view = Some(onboarding.clone());
+            cx.new(|cx| gpui_component::Root::new(onboarding, window, cx))
+        })
+        .expect("headless window");
+    let view = view.expect("sign-in");
+    let any: AnyWindowHandle = window.into();
+    let host = cx
+        .update_window(any, |_, window, cx| {
+            view.update(cx, |view, cx| view.shots_show(token, !token, window, cx))
+        })
+        .expect("step");
+    assert_eq!(host, "gitlab.example", "the configured host is the value");
+    for _ in 0..3 {
+        cx.update_window(any, |_, window, cx| {
+            window.refresh();
+            let arena = window.draw(cx);
+            arena.clear(cx);
+        })
+        .expect("draw");
+        cx.run_until_parked();
+    }
+    let step = if token { "token" } else { "host" };
+    let path = shoot(&mut cx, any, &format!("gitlab-sign-in-{step}-{theme}"));
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn gitlab_sign_in_placeholders() {
+    for theme in ["light", "dark"] {
+        for token in [true, false] {
+            assert!(sign_in(theme, token).exists());
+        }
+    }
+}
