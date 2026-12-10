@@ -85,6 +85,7 @@ impl OpenPrSheet {
                 _ => {}
             },
         );
+        let here = number_means(provider.as_ref(), &host, here);
         Self {
             input,
             host,
@@ -304,5 +305,52 @@ impl OpenPrSheet {
             _ => Vec::new(),
         };
         (sentence, open, actions)
+    }
+}
+
+/// What a bare number means on the sheet: `here` only where the provider
+/// reads a bare number against it. A GitLab group board's scope
+/// (`group:team`) names no project, so the help line must not offer
+/// `group:team!123`, which the field refuses.
+fn number_means(provider: &dyn Provider, host: &str, here: Option<String>) -> Option<String> {
+    here.filter(|here| provider.open_reference("1", host, Some(here)).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number_means;
+    use prmarmot_core::github::{GhError, GithubTransport};
+    use prmarmot_core::gitlab::GitlabProvider;
+    use prmarmot_core::provider::RequestNoun;
+    use prmarmot_core::reader::copy::open_request_help;
+    use std::sync::Arc;
+
+    struct NoRequests;
+    impl GithubTransport for NoRequests {
+        fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+            panic!("the sheet's help sends nothing")
+        }
+    }
+
+    /// On a GitLab group board the help names no project for `!123`; on a
+    /// project board, and on GitHub, it names the one on screen as before.
+    #[test]
+    fn a_group_board_offers_no_project_for_a_bare_number() {
+        let gitlab = GitlabProvider::new(Arc::new(NoRequests));
+        let group = number_means(&gitlab, "gitlab.example", Some("group:team".into()));
+        assert_eq!(group, None);
+        assert_eq!(
+            open_request_help(RequestNoun::Merge, group.as_deref()),
+            "Paste a GitLab merge request link or enter group/project!123."
+        );
+        assert_eq!(
+            number_means(&gitlab, "gitlab.example", Some("team/app".into())).as_deref(),
+            Some("team/app")
+        );
+        let github = prmarmot_core::github::provider::GithubProvider::for_cli("github.com");
+        assert_eq!(
+            number_means(&github, "github.com", Some("acme/widgets".into())).as_deref(),
+            Some("acme/widgets")
+        );
     }
 }
