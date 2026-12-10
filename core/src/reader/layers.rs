@@ -7,6 +7,7 @@
 //! is never jumped, nothing wraps and nothing is prefetched.
 
 use crate::board::BoardRow;
+use crate::provider::RequestNoun;
 
 /// One PR the reader can switch to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +19,11 @@ pub struct Layer {
 /// Where the current PR sits among the loaded PRs related to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layers {
-    /// A native stack: GitHub's own position metadata.
+    /// A native stack: the forge's own position metadata. Its own number
+    /// keeps `#` on every forge (a stack, not a request).
     Native {
+        /// Whose requests these are: `#` or `!` before their numbers.
+        noun: RequestNoun,
         stack: u64,
         size: u64,
         /// `None`: GitHub gave no position for the current PR.
@@ -30,6 +34,8 @@ pub enum Layers {
     },
     /// A branch tree inferred from loaded PRs: no layer numbers.
     Tree {
+        /// Whose requests these are: `#` or `!` before their numbers.
+        noun: RequestNoun,
         /// The loaded PR whose head branch this one targets.
         parent: Option<Layer>,
         /// Loaded PRs that target this one's head branch.
@@ -61,6 +67,11 @@ impl Layers {
     /// The layers around `current`, from the rows the board has loaded.
     /// `None` when it is in no stack or tree.
     pub fn of(current: &BoardRow, rows: &[BoardRow]) -> Option<Layers> {
+        Self::of_for(RequestNoun::Pull, current, rows)
+    }
+
+    /// [`Layers::of`], named in `noun`'s numbers (`!12` on GitLab).
+    pub fn of_for(noun: RequestNoun, current: &BoardRow, rows: &[BoardRow]) -> Option<Layers> {
         let stack = current.stack.as_ref()?;
         let same = |row: &&BoardRow| {
             row.repo == current.repo
@@ -91,6 +102,7 @@ impl Layers {
                     }
                 }
                 Some(Layers::Native {
+                    noun,
                     stack: stack.number,
                     size: stack.size,
                     position: stack.position,
@@ -120,7 +132,11 @@ impl Layers {
                     .collect();
                 children.sort_by_key(|c| c.number);
                 children.dedup_by_key(|c| c.number);
-                Some(Layers::Tree { parent, children })
+                Some(Layers::Tree {
+                    noun,
+                    parent,
+                    children,
+                })
             }
         }
     }
@@ -177,6 +193,14 @@ impl Layers {
 
     /// The bar's label: "Stack #7 · Layer 2 of 4", "Stack #7 · 4 layers ·
     /// position unknown", or "Branch tree".
+    /// The sign before every request number these layers name: `#`, or
+    /// `!` on GitLab. A native stack's own number keeps `#`.
+    pub fn sign(&self) -> char {
+        match self {
+            Layers::Native { noun, .. } | Layers::Tree { noun, .. } => noun.prefix(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Layers::Native { stack, size, .. } => match self.at() {
@@ -198,6 +222,7 @@ impl Layers {
     /// The menu's heading: "Stack #7 · 3 of 4 layers loaded", or for a
     /// tree "Parent #41" / "Root among loaded PRs".
     pub fn heading(&self) -> String {
+        let sign = self.sign();
         match self {
             Layers::Native {
                 stack,
@@ -208,9 +233,11 @@ impl Layers {
                 "Stack #{stack} \u{b7} {} of {size} layers loaded",
                 loaded.len()
             ),
-            Layers::Tree { parent, .. } => match parent {
-                Some(parent) => format!("Parent #{}", parent.number),
-                None => "Root among loaded PRs".into(),
+            Layers::Tree { noun, parent, .. } => match parent {
+                Some(parent) => format!("Parent {sign}{}", parent.number),
+                None => noun
+                    .choose("Root among loaded PRs", "Root among loaded MRs")
+                    .into(),
             },
         }
     }
@@ -218,6 +245,7 @@ impl Layers {
     /// Every destination by name: a stack's positions in order with its
     /// missing ones disabled, or a tree's parent and children.
     pub fn menu(&self, current: u64) -> Vec<MenuEntry> {
+        let sign = self.sign();
         match self {
             Layers::Native { size, loaded, .. } => {
                 let mut entries = Vec::new();
@@ -226,7 +254,7 @@ impl Layers {
                 for at in 1..=(*size).min(MAX_LISTED_POSITIONS) {
                     match self.loaded_at(at) {
                         Some(layer) => entries.push(MenuEntry {
-                            label: format!("{at}  #{}  {}", layer.number, layer.title),
+                            label: format!("{at}  {sign}{}  {}", layer.number, layer.title),
                             current: layer.number == current,
                             target: Some(layer),
                         }),
@@ -241,7 +269,7 @@ impl Layers {
                 if !every {
                     for (at, layer) in loaded.iter().filter(|(at, _)| *at > MAX_LISTED_POSITIONS) {
                         entries.push(MenuEntry {
-                            label: format!("{at}  #{}  {}", layer.number, layer.title),
+                            label: format!("{at}  {sign}{}  {}", layer.number, layer.title),
                             current: layer.number == current,
                             target: Some(layer.clone()),
                         });
@@ -249,18 +277,20 @@ impl Layers {
                 }
                 entries
             }
-            Layers::Tree { parent, children } => {
+            Layers::Tree {
+                parent, children, ..
+            } => {
                 let mut entries = Vec::new();
                 if let Some(parent) = parent {
                     entries.push(MenuEntry {
-                        label: format!("Parent #{}  {}", parent.number, parent.title),
+                        label: format!("Parent {sign}{}  {}", parent.number, parent.title),
                         target: Some(parent.clone()),
                         current: false,
                     });
                 }
                 for child in children {
                     entries.push(MenuEntry {
-                        label: format!("Child #{}  {}", child.number, child.title),
+                        label: format!("Child {sign}{}  {}", child.number, child.title),
                         target: Some(child.clone()),
                         current: false,
                     });
@@ -272,8 +302,9 @@ impl Layers {
 
     /// Previous control's name: "Previous layer" or "Parent #41".
     pub fn previous_label(&self) -> String {
+        let sign = self.sign();
         match (self, self.previous()) {
-            (Layers::Tree { .. }, Step::To(parent)) => format!("Parent #{}", parent.number),
+            (Layers::Tree { .. }, Step::To(parent)) => format!("Parent {sign}{}", parent.number),
             (Layers::Tree { .. }, _) => "Parent not loaded".into(),
             _ => "Previous layer".into(),
         }
@@ -281,8 +312,9 @@ impl Layers {
 
     /// Next control's name: "Next layer", "Child #44" or "Choose child (2)".
     pub fn next_label(&self) -> String {
+        let sign = self.sign();
         match (self, self.next()) {
-            (Layers::Tree { .. }, Step::To(child)) => format!("Child #{}", child.number),
+            (Layers::Tree { .. }, Step::To(child)) => format!("Child {sign}{}", child.number),
             (Layers::Tree { .. }, Step::Choose(many)) => format!("Choose child ({})", many.len()),
             (Layers::Tree { .. }, Step::Unavailable) => "No child loaded".into(),
             _ => "Next layer".into(),
@@ -296,12 +328,22 @@ pub const MAX_LISTED_POSITIONS: u64 = 30;
 
 /// The switch failure page's way back (R49).
 pub fn return_to(number: u64) -> String {
-    format!("Return to #{number}")
+    return_to_for(RequestNoun::Pull, number)
+}
+
+/// [`return_to`] in `noun`'s numbers.
+pub fn return_to_for(noun: RequestNoun, number: u64) -> String {
+    format!("Return to {}{number}", noun.prefix())
 }
 
 /// A switch that could not open its destination (R49).
 pub fn could_not_open(number: u64) -> String {
-    format!("Couldn\u{2019}t open #{number}.")
+    could_not_open_for(RequestNoun::Pull, number)
+}
+
+/// [`could_not_open`] in `noun`'s numbers.
+pub fn could_not_open_for(noun: RequestNoun, number: u64) -> String {
+    format!("Couldn\u{2019}t open {}{number}.", noun.prefix())
 }
 
 #[cfg(test)]
@@ -367,6 +409,60 @@ mod tests {
         );
         assert!(menu[1].current && menu[2].target.is_none());
         assert_eq!(menu[3].target.as_ref().unwrap().number, 44);
+    }
+
+    /// On GitLab every merge request these layers name is `!N`, and a
+    /// tree's root is among loaded MRs; a native stack's own number keeps
+    /// `#`. GitHub's words are what `of` always gave.
+    #[test]
+    fn gitlab_layers_name_merge_requests_with_their_sign() {
+        let rows = vec![row(41, 7, 3, Some(1)), row(42, 7, 3, Some(2))];
+        let stack = Layers::of_for(RequestNoun::Merge, &rows[1], &rows).unwrap();
+        assert_eq!(stack.sign(), '!');
+        assert_eq!(stack.label(), "Stack #7 \u{b7} Layer 2 of 3");
+        let labels: Vec<String> = stack.menu(42).into_iter().map(|e| e.label).collect();
+        assert_eq!(
+            labels,
+            ["1  !41  Title 41", "2  !42  Title 42", "Layer 3 not loaded"]
+        );
+        assert_eq!(
+            Layers::of(&rows[1], &rows),
+            Layers::of_for(RequestNoun::Pull, &rows[1], &rows)
+        );
+
+        let rows = vec![
+            tree(40, None),
+            tree(41, Some(40)),
+            tree(42, Some(41)),
+            tree(43, Some(41)),
+        ];
+        let middle = Layers::of_for(RequestNoun::Merge, &rows[1], &rows).unwrap();
+        assert_eq!(middle.heading(), "Parent !40");
+        assert_eq!(middle.previous_label(), "Parent !40");
+        let labels: Vec<String> = middle.menu(41).into_iter().map(|e| e.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Parent !40  Title 40",
+                "Child !42  Title 42",
+                "Child !43  Title 43"
+            ]
+        );
+        let root = Layers::of_for(RequestNoun::Merge, &rows[0], &rows).unwrap();
+        assert_eq!(root.next_label(), "Child !41");
+        #[cfg(feature = "providers")]
+        assert_eq!(root.heading(), "Root among loaded MRs");
+        assert_eq!(
+            Layers::of(&rows[0], &rows).unwrap().heading(),
+            "Root among loaded PRs"
+        );
+        assert_eq!(return_to_for(RequestNoun::Merge, 41), "Return to !41");
+        assert_eq!(
+            could_not_open_for(RequestNoun::Merge, 41),
+            "Couldn\u{2019}t open !41."
+        );
+        assert_eq!(return_to(41), "Return to #41");
+        assert_eq!(could_not_open(41), "Couldn\u{2019}t open #41.");
     }
 
     #[test]

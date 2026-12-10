@@ -221,6 +221,8 @@ impl GithubTransport for HttpTransport {
 pub struct GlabTransport {
     host: String,
     rate: Mutex<Option<RateLimitInfo>>,
+    /// `glab`, found on PATH; a test points it at a stand-in.
+    program: std::path::PathBuf,
 }
 
 impl GlabTransport {
@@ -229,7 +231,14 @@ impl GlabTransport {
         Ok(Self {
             host: host.into(),
             rate: Mutex::default(),
+            program: "glab".into(),
         })
+    }
+
+    #[cfg(test)]
+    fn with_program(mut self, program: impl Into<std::path::PathBuf>) -> Self {
+        self.program = program.into();
+        self
     }
 
     /// GitLab may return a null currentUser instead of HTTP 401. Both
@@ -251,7 +260,7 @@ impl GlabTransport {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new("glab");
+        let mut cmd = Command::new(&self.program);
         cmd.current_dir("/");
         for key in [
             "GITLAB_TOKEN",
@@ -709,6 +718,89 @@ mod tests {
             seen
         });
         (host, server)
+    }
+
+    /// A stand-in for glab in its own directory: it writes its arguments
+    /// to `args` and prints `out` (status line, headers, body) as glab's
+    /// `--include` does.
+    #[cfg(unix)]
+    fn fake_glab(name: &str, out: &[u8]) -> (GlabTransport, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("prmarmot-glab-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("out"), out).unwrap();
+        let script = dir.join("glab");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat '{0}/out'\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let transport = GlabTransport::new("gitlab.example")
+            .unwrap()
+            .with_program(script);
+        (transport, dir)
+    }
+
+    /// glab's bounded GraphQL read without a live call: the read-only query
+    /// and its variables go to `glab api graphql --include` for the host; an
+    /// answer within the ceiling is kept, a longer one is not (`None`), a
+    /// 401 is glab's signed-out error, and a mutation never runs glab.
+    #[cfg(unix)]
+    #[test]
+    fn glab_graphql_bounded_keeps_an_answer_within_its_ceiling() {
+        let body = r#"{"data":{"project":null}}"#;
+        let ok = format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+        let (glab, dir) = fake_glab("fits", ok.as_bytes());
+        let kept = glab
+            .graphql_bounded(
+                "query($p: ID!) { project(fullPath: $p) { id } }",
+                &[("p", "a/b")],
+                body.len(),
+            )
+            .unwrap();
+        assert_eq!(kept, Some(serde_json::json!({"data": {"project": null}})));
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "api",
+                "graphql",
+                "--hostname",
+                "gitlab.example",
+                "--include",
+                "-f",
+                "query=query($p: ID!) { project(fullPath: $p) { id } }",
+                "-f",
+                "p=a/b"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Longer than the ceiling and the headers' allowance: none of it.
+        let long = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{{\"data\":{{\"x\":\"{}\"}}}}",
+            "a".repeat(REST_HEADER_BYTES + 200)
+        );
+        let (glab, dir) = fake_glab("long", long.as_bytes());
+        assert_eq!(glab.graphql_bounded("query { x }", &[], 100).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (glab, dir) = fake_glab("signed-out", b"HTTP/2.0 401 Unauthorized\r\n\r\n{}");
+        assert!(matches!(
+            glab.graphql_bounded("query { x }", &[], 1024),
+            Err(GhError::GlabNotAuthenticated(host)) if host == "gitlab.example"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (glab, dir) = fake_glab("mutation", ok.as_bytes());
+        assert!(glab.graphql_bounded("mutation { x }", &[], 1024).is_err());
+        assert!(!dir.join("args").exists(), "glab never ran");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One GraphQL POST answered with `reply`; the request line, headers

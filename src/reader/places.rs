@@ -659,6 +659,19 @@ mod tests {
         assert!(recent_label(&place, '#', "now").starts_with("tools/demo #42 "));
         assert!(recent_label(&place, '!', "now").starts_with("tools/demo !42 "));
         assert_eq!(menu_label(&place, '!'), "tools/demo !42 \u{b7} src/a.rs");
+        // Continue names it in the forge's sign too.
+        assert_eq!(
+            crate::app::chrome::continue_label('#', place.number, false),
+            "Continue #42"
+        );
+        assert_eq!(
+            crate::app::chrome::continue_label('!', place.number, false),
+            "Continue !42"
+        );
+        assert_eq!(
+            crate::app::chrome::continue_label('!', place.number, true),
+            "Continue"
+        );
         let mut places = prmarmot_core::reader::place::Places::default();
         places.save(place, now);
         assert_eq!(places.marked(now), ["PR_1"]);
