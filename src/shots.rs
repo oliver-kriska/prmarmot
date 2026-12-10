@@ -3177,10 +3177,10 @@ fn open_pr_reads_one_pr_off_the_board_once() {
     assert_eq!(sentence.as_deref(), Some(copy::NOT_A_PULL_REQUEST));
     assert!(!open);
     let (sentence, open, _) =
-        board.type_and_read(&format!("https://gitlab.example.com/{repo}/pull/{number}"));
+        board.type_and_read(&format!("https://code.example.com/{repo}/pull/{number}"));
     assert_eq!(
         sentence,
-        Some(copy::other_host("gitlab.example.com", "github.com"))
+        Some(copy::other_host("code.example.com", "github.com"))
     );
     assert!(!open);
     let link = format!("https://github.com/{repo}/pull/{number}/files#diff-1");
