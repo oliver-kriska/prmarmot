@@ -314,7 +314,7 @@ pub trait GithubTransport: Send + Sync {
         _query: &[(&str, &str)],
         _accept: &str,
         _max_bytes: usize,
-    ) -> Result<(TextBody, Vec<(String, String)>), GhError> {
+    ) -> Result<(TextBody, Headers), GhError> {
         Err(GhError::Parse("this sign-in cannot read changes".into()))
     }
 }
@@ -384,6 +384,9 @@ pub trait RestTransport: Send + Sync {
         })
     }
 }
+
+/// Response headers as (lower-cased name, value) pairs.
+pub type Headers = Vec<(String, String)>;
 
 /// A text response read under a byte ceiling.
 #[derive(Debug, Clone, PartialEq, Eq)]

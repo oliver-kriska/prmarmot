@@ -1,0 +1,1239 @@
+//! The diff reader for GitLab merge requests: read-only REST GETs, none of
+//! them part of a board refresh, each sent only when someone opens a reader.
+//!
+//! FACT (measured 2026-12-10, gitlab.com): `raw_diffs` answers with the whole
+//! merge request as one plain `diff --git` text, the same format the reader
+//! already parses (411 files, 2.07 MB in 1.3 s), and keeps files the paged
+//! `diffs` list leaves empty as too large. It is asked by number, not by
+//! commits, so each answer is bracketed by a second identity read: the head
+//! before and after must match. A server without the endpoint (404), a diff
+//! over the reader's ceiling, or fewer files than the merge request counts
+//! (GitLab's own diff limits) falls back to the paged list, which says how
+//! far it got. Review threads come from the REST discussions list, every
+//! note of a thread in one answer, with multi-line ranges GraphQL lacks.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use crate::github::diff::{hold_patches, valid_oid, Fetched, ReaderError, Stopped};
+use crate::github::review_threads::ThreadPage;
+use crate::github::{GhError, GithubTransport, TextBody};
+use crate::provider::ReaderPages;
+use crate::reader::admission::{
+    Withheld, MAX_COMMENT_BYTES, MAX_MANIFEST_FILES, MAX_RESPONSE_BYTES, MAX_REVIEW_RESPONSE_BYTES,
+    PAGED_PATCH_HOLD_BYTES,
+};
+use crate::reader::comparison::{append_sorted, Evidence, ManifestFile, PullIdentity, PullState};
+use crate::reader::patch::ChangeKind;
+use crate::reader::place::Side;
+use crate::reader::review::{
+    bounded_body, Comment, Edge, Subject, Thread, MAX_COMMENTS_PER_THREAD, THREADS_PER_PAGE,
+};
+
+use super::valid_project_path;
+
+const JSON: &str = "application/json";
+const TEXT: &str = "text/plain";
+/// One merge request's JSON: a few kilobytes in practice.
+const MAX_MR_BYTES: usize = 1024 * 1024;
+/// Files a page of the paged diff list holds; GitLab accepted 100.
+pub const PAGE_SIZE: usize = 100;
+/// Discussions a page holds. Most are system notes, so one thread read
+/// may go on to the next page, at most this many pages in all.
+const DISCUSSION_PAGE_SIZE: usize = 100;
+const DISCUSSION_PAGES_PER_READ: usize = 3;
+/// The last discussions page asked for: 3,000 discussions.
+const MAX_DISCUSSION_PAGE: usize = 30;
+
+/// The last page of the paged diff list under [`MAX_MANIFEST_FILES`].
+pub const fn last_page() -> usize {
+    MAX_MANIFEST_FILES.div_ceil(PAGE_SIZE)
+}
+
+/// How many files GitLab counts in the merge request: `changes_count` is a
+/// string, `N+` past its own limit, and empty until the diff is prepared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    Exact(usize),
+    AtLeast(usize),
+    Unknown,
+}
+
+impl Count {
+    fn read(value: Option<&Value>) -> Count {
+        let Some(text) = value.and_then(Value::as_str) else {
+            return Count::Unknown;
+        };
+        let (digits, more) = match text.strip_suffix('+') {
+            Some(digits) => (digits, true),
+            None => (text, false),
+        };
+        match (digits.parse::<usize>(), more) {
+            (Ok(n), false) => Count::Exact(n),
+            (Ok(n), true) => Count::AtLeast(n),
+            _ => Count::Unknown,
+        }
+    }
+
+    /// Whether `files` received are fewer than the merge request holds.
+    fn short_of(self, files: usize) -> bool {
+        match self {
+            Count::Exact(n) => files < n,
+            Count::AtLeast(_) => true,
+            Count::Unknown => false,
+        }
+    }
+}
+
+fn project(repo: &str) -> Result<String, ReaderError> {
+    if !valid_project_path(repo) {
+        return Err(ReaderError::Invalid(format!("not a project: {repo}")));
+    }
+    Ok(repo.replace('/', "%2F"))
+}
+
+fn mr_path(repo: &str, number: u64) -> Result<String, ReaderError> {
+    if number == 0 {
+        return Err(ReaderError::Invalid("no merge request number".into()));
+    }
+    Ok(format!(
+        "projects/{}/merge_requests/{number}",
+        project(repo)?
+    ))
+}
+
+fn get(
+    transport: &dyn GithubTransport,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    max_bytes: usize,
+) -> Result<(String, crate::github::Headers), ReaderError> {
+    match transport.rest_text(path, query, accept, max_bytes)? {
+        (TextBody::Complete(text), headers) => Ok((text, headers)),
+        (TextBody::TooLarge, _) => Err(ReaderError::TooLarge),
+    }
+}
+
+fn json(text: &str, what: &str) -> Result<Value, ReaderError> {
+    serde_json::from_str(text)
+        .map_err(|e| ReaderError::Gh(GhError::Parse(format!("{what} was not JSON: {e}"))))
+}
+
+/// One identity read: the merge request, GitLab's file count, and the
+/// three commits its diff is between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub pull: PullIdentity,
+    pub count: Count,
+    pub refs: DiffRefs,
+}
+
+/// The merge request's identity, current revision and file count.
+pub fn identity(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+) -> Result<Read, ReaderError> {
+    let (text, _) = get(transport, &mr_path(repo, number)?, &[], JSON, MAX_MR_BYTES)?;
+    parse_identity(repo, number, &json(&text, "the merge request")?)
+}
+
+pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, ReaderError> {
+    let missing = |what: &str| ReaderError::Gh(GhError::Parse(format!("a reply without {what}")));
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| missing(pointer))
+    };
+    if value.get("iid").and_then(Value::as_u64) != Some(number) {
+        return Err(missing("the number asked for"));
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| missing("/id"))?;
+    let state = match value.get("state").and_then(Value::as_str) {
+        Some("opened") => PullState::Open,
+        Some("merged") => PullState::Merged,
+        Some("closed" | "locked") => PullState::Closed,
+        _ => PullState::Unknown,
+    };
+    // Empty until GitLab has prepared the diff of a new merge request.
+    let (base_oid, head_oid) = match (text("/diff_refs/base_sha"), text("/diff_refs/head_sha")) {
+        (Ok(base), Ok(head)) => (base, head),
+        _ => {
+            return Err(ReaderError::Gh(GhError::Parse(
+                "the changes are not ready yet; try again in a moment".into(),
+            )))
+        }
+    };
+    if !valid_oid(&base_oid) || !valid_oid(&head_oid) {
+        return Err(ReaderError::Invalid(
+            "a commit ID that is not hexadecimal".into(),
+        ));
+    }
+    let web_url = text("/web_url")?;
+    if !web_url.starts_with("https://") {
+        return Err(ReaderError::Invalid("a link that is not https".into()));
+    }
+    let count = Count::read(value.get("changes_count"));
+    let changed_files = match count {
+        Count::Exact(n) | Count::AtLeast(n) => n,
+        Count::Unknown => 0,
+    };
+    let refs = DiffRefs {
+        base: base_oid.clone(),
+        head: head_oid.clone(),
+        start: text("/diff_refs/start_sha").ok().filter(|s| valid_oid(s)),
+    };
+    Ok(Read {
+        pull: PullIdentity {
+            repo: repo.to_owned(),
+            number,
+            node_id: format!("gid://gitlab/MergeRequest/{id}"),
+            title: text("/title")?,
+            html_url: web_url,
+            state,
+            base_ref: text("/target_branch")?,
+            head_ref: text("/source_branch")?,
+            base_oid,
+            head_oid,
+            changed_files,
+            author: value
+                .pointer("/author/username")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
+        count,
+        refs,
+    })
+}
+
+/// Files in a git diff, by its `diff --git` lines.
+fn files_in(text: &str) -> usize {
+    usize::from(text.starts_with("diff --git ")) + text.matches("\ndiff --git ").count()
+}
+
+/// Open a comparison: the whole raw diff when GitLab gives all of it, else
+/// the paged list. `known` is an identity read moments ago for the same
+/// merge request. `cancelled` is checked before every request.
+pub fn comparison(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+    known: Option<PullIdentity>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, ReaderError> {
+    let mut pull = match known {
+        Some(pull) if pull.repo == repo && pull.number == number => pull,
+        _ => identity(transport, repo, number)?.pull,
+    };
+    let raw = format!("{}/raw_diffs", mr_path(repo, number)?);
+    // One automatic retry when the head moves under the read; a second move
+    // is reported rather than chased.
+    let mut moved = 0;
+    loop {
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        let text = match get(transport, &raw, &[], TEXT, MAX_RESPONSE_BYTES) {
+            Ok((text, _)) => text,
+            Err(ReaderError::TooLarge | ReaderError::Gh(GhError::Http { status: 404, .. })) => {
+                break
+            }
+            Err(error) => return Err(error),
+        };
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        // Asked by number: the head before and after must be the same.
+        let Read {
+            pull: after, count, ..
+        } = identity(transport, repo, number)?;
+        if after.revision() != pull.revision() {
+            moved += 1;
+            if moved == 2 {
+                return Err(ReaderError::Changed);
+            }
+            pull = after;
+            continue;
+        }
+        if count.short_of(files_in(&text)) {
+            // GitLab's own limits cut the diff: the paged list says so.
+            break;
+        }
+        return Ok(Fetched::Whole { pull: after, text });
+    }
+    paged(transport, pull, cancelled)
+}
+
+fn paged(
+    transport: &dyn GithubTransport,
+    mut pull: PullIdentity,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, ReaderError> {
+    for _ in 0..2 {
+        let (files, stopped) = pages(transport, &pull, 1, cancelled)?;
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        match identity(transport, &pull.repo, pull.number) {
+            Ok(Read {
+                pull: after, count, ..
+            }) if after.revision() == pull.revision() => {
+                let stopped =
+                    stopped.or_else(|| count.short_of(files.len()).then_some(Stopped::SourceCap));
+                return Ok(Fetched::Manifest {
+                    pull,
+                    files,
+                    evidence: Evidence::HeadUnchanged,
+                    stopped,
+                });
+            }
+            Ok(read) => pull = read.pull,
+            Err(_) => {
+                return Ok(Fetched::Manifest {
+                    pull,
+                    files,
+                    evidence: Evidence::Unverified,
+                    stopped,
+                })
+            }
+        }
+    }
+    Err(ReaderError::Changed)
+}
+
+/// Try again after a failed page: the pages from `page` on, bracketed by
+/// the identity like the first pass.
+pub fn more(
+    transport: &dyn GithubTransport,
+    pull: &PullIdentity,
+    page: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReaderPages, ReaderError> {
+    let (files, stopped) = pages(transport, pull, page, cancelled)?;
+    if cancelled() {
+        return Err(ReaderError::Cancelled);
+    }
+    let evidence = match identity(transport, &pull.repo, pull.number) {
+        Ok(read) if read.pull.revision() == pull.revision() => Evidence::HeadUnchanged,
+        Ok(_) => return Err(ReaderError::Changed),
+        Err(_) => Evidence::Unverified,
+    };
+    Ok((files, stopped, evidence))
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.trim())
+}
+
+/// The next page GitLab names, if any: `X-Next-Page` is empty on the last.
+fn next_page(headers: &[(String, String)]) -> Option<usize> {
+    header(headers, "x-next-page").and_then(|v| v.parse().ok())
+}
+
+fn pages(
+    transport: &dyn GithubTransport,
+    pull: &PullIdentity,
+    first: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<ManifestFile>, Option<Stopped>), ReaderError> {
+    let path = format!("{}/diffs", mr_path(&pull.repo, pull.number)?);
+    let per_page = PAGE_SIZE.to_string();
+    let mut files = Vec::new();
+    let mut held = 0;
+    for page in first..=last_page() {
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        let page_text = page.to_string();
+        let query = [
+            ("per_page", per_page.as_str()),
+            ("page", page_text.as_str()),
+        ];
+        let got = get(transport, &path, &query, JSON, MAX_RESPONSE_BYTES).and_then(|(text, h)| {
+            let value = json(&text, "a page of changed files")?;
+            let items = value.as_array().ok_or_else(|| {
+                ReaderError::Gh(GhError::Parse("a page that is not a list".into()))
+            })?;
+            let list = items
+                .iter()
+                .map(manifest_file)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((list, next_page(&h)))
+        });
+        match got {
+            Ok((list, next)) => {
+                let from = files.len();
+                append_sorted(&mut files, list, |f| f.path.as_str());
+                hold_patches(&mut files[from..], &mut held, PAGED_PATCH_HOLD_BYTES);
+                if next != Some(page + 1) {
+                    return Ok((files, None));
+                }
+                if page == last_page() {
+                    return Ok((files, Some(Stopped::SourceCap)));
+                }
+            }
+            Err(error) if page == first => return Err(error),
+            Err(error) => return Ok((files, Some(Stopped::PageFailed { page, error }))),
+        }
+    }
+    Ok((files, None))
+}
+
+/// One file of the paged list. GitLab's `diff` is the hunks alone; a file
+/// GitLab collapsed or found too large comes without them.
+pub fn manifest_file(item: &Value) -> Result<ManifestFile, ReaderError> {
+    let text = |key: &str| item.get(key).and_then(Value::as_str);
+    let flag = |key: &str| item.get(key).and_then(Value::as_bool) == Some(true);
+    let path = text("new_path")
+        .or_else(|| text("old_path"))
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ReaderError::Gh(GhError::Parse("a changed file without a name".into())))?
+        .to_owned();
+    let kind = if flag("new_file") {
+        ChangeKind::Added
+    } else if flag("deleted_file") {
+        ChangeKind::Removed
+    } else if flag("renamed_file") {
+        ChangeKind::Renamed
+    } else {
+        ChangeKind::Modified
+    };
+    let withheld = flag("too_large") || flag("collapsed");
+    let patch = text("diff")
+        .filter(|d| !d.is_empty() && !withheld)
+        .map(str::to_owned);
+    let (additions, deletions) = patch.as_deref().map(counts).unwrap_or((0, 0));
+    Ok(ManifestFile {
+        former_path: (kind == ChangeKind::Renamed)
+            .then(|| text("old_path").map(str::to_owned))
+            .flatten(),
+        kind,
+        additions,
+        deletions,
+        blob: None,
+        patch,
+        held_back: withheld.then_some(Withheld::TooLarge),
+        path,
+    })
+}
+
+/// Added and removed lines of a hunks-only patch.
+fn counts(patch: &str) -> (usize, usize) {
+    patch
+        .lines()
+        .fold((0, 0), |(add, del), line| match line.as_bytes().first() {
+            Some(b'+') => (add + 1, del),
+            Some(b'-') => (add, del + 1),
+            _ => (add, del),
+        })
+}
+
+/// One read of review threads: up to [`DISCUSSION_PAGES_PER_READ`] pages of
+/// discussions from `after` (a page number), keeping those on the diff.
+/// The merge request's identity comes first: its head is the revision the
+/// threads are read against, and the base of "outdated".
+pub fn threads(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+    web_url: &str,
+    after: Option<&str>,
+) -> Result<ThreadPage, ReaderError> {
+    let first = match after {
+        None => 1,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .ok()
+            .filter(|p| (2..=MAX_DISCUSSION_PAGE).contains(p))
+            .ok_or_else(|| ReaderError::Invalid("not a page of threads".into()))?,
+    };
+    let Read {
+        pull,
+        refs: current,
+        ..
+    } = identity(transport, repo, number)?;
+    let path = format!("{}/discussions", mr_path(repo, number)?);
+    let per_page = DISCUSSION_PAGE_SIZE.to_string();
+    let link = web_url.starts_with("https://").then_some(web_url);
+    let mut page = ThreadPage {
+        threads: Vec::new(),
+        total: None,
+        next: None,
+        head_oid: Some(pull.head_oid.clone()),
+        partial: false,
+    };
+    let mut at = first;
+    for _ in 0..DISCUSSION_PAGES_PER_READ {
+        let at_text = at.to_string();
+        let query = [("per_page", per_page.as_str()), ("page", at_text.as_str())];
+        let read = get(transport, &path, &query, JSON, MAX_REVIEW_RESPONSE_BYTES).and_then(
+            |(text, headers)| {
+                let value = json(&text, "a page of discussions")?;
+                match value {
+                    Value::Array(list) => Ok((list, headers)),
+                    _ => Err(ReaderError::Gh(GhError::Parse(
+                        "discussions that are not a list".into(),
+                    ))),
+                }
+            },
+        );
+        let (list, headers) = match read {
+            Ok(read) => read,
+            Err(error) if at == first => return Err(error),
+            // The threads read so far stay; More threads asks this page again.
+            Err(_) => {
+                page.next = Some(at.to_string());
+                return Ok(page);
+            }
+        };
+        for discussion in &list {
+            match thread(discussion, &current, link) {
+                Found::Thread(thread) => page.threads.push(*thread),
+                Found::NotOnDiff => {}
+                Found::Unreadable => page.partial = true,
+            }
+        }
+        match next_page(&headers).filter(|n| *n == at + 1 && *n <= MAX_DISCUSSION_PAGE) {
+            Some(next) if page.threads.len() < THREADS_PER_PAGE => at = next,
+            Some(next) => {
+                page.next = Some(next.to_string());
+                return Ok(page);
+            }
+            None => return Ok(page),
+        }
+    }
+    page.next = Some(at.to_string());
+    Ok(page)
+}
+
+/// The three commits GitLab compares a note's position with: a thread is
+/// current only when its position names the merge request's own diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRefs {
+    pub base: String,
+    pub head: String,
+    pub start: Option<String>,
+}
+
+enum Found {
+    Thread(Box<Thread>),
+    NotOnDiff,
+    Unreadable,
+}
+
+fn number_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn line_of(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
+/// A side and line from a position's `old_line`/`new_line`, or a line
+/// range end with its `type` (`old` removed, `new` added, none unchanged).
+fn anchor(point: &Value) -> Option<(Side, u32)> {
+    let old = line_of(point.get("old_line"));
+    let new = line_of(point.get("new_line"));
+    match point.get("type").and_then(Value::as_str) {
+        Some("old") => old.map(|l| (Side::Old, l)),
+        Some("new") => new.map(|l| (Side::New, l)),
+        _ => new
+            .map(|l| (Side::New, l))
+            .or_else(|| old.map(|l| (Side::Old, l))),
+    }
+}
+
+fn thread(discussion: &Value, current: &DiffRefs, link: Option<&str>) -> Found {
+    let Some(notes) = discussion.get("notes").and_then(Value::as_array) else {
+        return Found::Unreadable;
+    };
+    let notes: Vec<&Value> = notes
+        .iter()
+        .filter(|n| n.get("system").and_then(Value::as_bool) != Some(true))
+        .collect();
+    let Some(root) = notes.first() else {
+        return Found::NotOnDiff;
+    };
+    let Some(position) = root.get("position").filter(|p| p.is_object()) else {
+        return Found::NotOnDiff;
+    };
+    let Some(id) = discussion
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Found::Unreadable;
+    };
+    let text = |key: &str| position.get(key).and_then(Value::as_str);
+    let Some(path) = text("new_path")
+        .or_else(|| text("old_path"))
+        .filter(|p| !p.is_empty())
+    else {
+        return Found::Unreadable;
+    };
+    let subject = match text("position_type") {
+        Some("file" | "image") => Subject::File,
+        _ => Subject::Line,
+    };
+    let is_current = text("base_sha") == Some(current.base.as_str())
+        && text("head_sha") == Some(current.head.as_str())
+        && current
+            .start
+            .as_deref()
+            .is_none_or(|start| text("start_sha") == Some(start));
+    let range = position.get("line_range").filter(|r| r.is_object());
+    let (end, start) = match (subject, range) {
+        (Subject::File, _) => (None, None),
+        (Subject::Line, Some(range)) => (
+            range.get("end").and_then(anchor),
+            range.get("start").and_then(anchor),
+        ),
+        (Subject::Line, None) => (anchor(position), None),
+    };
+    // A one-line range is a line.
+    let start = start.filter(|s| Some(*s) != end);
+    let resolved = discussion.get("resolved").and_then(Value::as_bool) == Some(true)
+        || root.get("resolved").and_then(Value::as_bool) == Some(true);
+    let comments: Vec<Comment> = notes
+        .iter()
+        .take(MAX_COMMENTS_PER_THREAD)
+        .filter_map(|n| comment(n, text("head_sha"), link))
+        .collect();
+    let mut comments = comments.into_iter();
+    let Some(root_comment) = comments.next() else {
+        return Found::Unreadable;
+    };
+    let replies: Vec<Comment> = comments.collect();
+    let last = notes.last().copied();
+    Found::Thread(Box::new(Thread {
+        id: id.to_owned(),
+        path: path.to_owned(),
+        subject,
+        resolved,
+        outdated: !is_current,
+        side: end.map(|(side, _)| side),
+        line: end.filter(|_| is_current).map(|(_, line)| line),
+        start_side: start.map(|(side, _)| side),
+        start_line: start.filter(|_| is_current).map(|(_, line)| line),
+        original_line: end.map(|(_, line)| line),
+        original_start_line: start.map(|(_, line)| line),
+        excerpt: None,
+        root: Some(root_comment),
+        latest: last.map(|n| Edge {
+            author: author(n),
+            created_at: time(n.get("created_at")),
+        }),
+        total_comments: Some(notes.len()),
+        replies_complete: notes.len() <= MAX_COMMENTS_PER_THREAD
+            && replies.len() + 1 == notes.len(),
+        replies,
+        replies_cursor: None,
+    }))
+}
+
+fn author(note: &Value) -> Option<String> {
+    note.pointer("/author/username")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    value
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// A note as a comment, or `None` without an ID. The body is bounded; the
+/// link is the merge request's page at the note.
+fn comment(note: &Value, commit: Option<&str>, link: Option<&str>) -> Option<Comment> {
+    let id = number_text(note.get("id"))?;
+    let raw = note.get("body").and_then(Value::as_str).unwrap_or("");
+    let (body, body_truncated) = bounded_body(raw, MAX_COMMENT_BYTES);
+    Some(Comment {
+        permalink: link.map(|url| format!("{url}#note_{id}")),
+        id,
+        author: author(note),
+        created_at: time(note.get("created_at")),
+        body,
+        body_truncated,
+        original_commit: commit.filter(|c| valid_oid(c)).map(str::to_owned),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    type Answer = Result<(TextBody, crate::github::Headers), GhError>;
+
+    /// Hand-written answers in order; every request logged. GraphQL is
+    /// never asked: the reader reads GitLab by REST GET alone.
+    #[derive(Default)]
+    struct Script {
+        log: Mutex<Vec<String>>,
+        answers: Mutex<VecDeque<Answer>>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<Answer>) -> Self {
+            Self {
+                log: Mutex::default(),
+                answers: Mutex::new(answers.into()),
+            }
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl GithubTransport for Script {
+        fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
+            panic!("the reader never sends GraphQL to GitLab")
+        }
+        fn rest_text(
+            &self,
+            path: &str,
+            query: &[(&str, &str)],
+            accept: &str,
+            max_bytes: usize,
+        ) -> Answer {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("GET {path} {query:?} {accept} {max_bytes}"));
+            let next = self.answers.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Err(GhError::Network("unscripted".into())))
+        }
+    }
+
+    const BASE: &str = "1111111111111111111111111111111111111111";
+    const HEAD: &str = "2222222222222222222222222222222222222222";
+    const NEWER: &str = "3333333333333333333333333333333333333333";
+    const START: &str = "4444444444444444444444444444444444444444";
+    const REPO: &str = "team/sub/app";
+    const MR: &str = "projects/team%2Fsub%2Fapp/merge_requests/7";
+    const URL: &str = "https://gitlab.example/team/sub/app/-/merge_requests/7";
+
+    fn ok(text: impl Into<String>) -> Answer {
+        Ok((TextBody::Complete(text.into()), Vec::new()))
+    }
+
+    fn paged(text: impl Into<String>, next: Option<usize>) -> Answer {
+        let next = next.map(|n| n.to_string()).unwrap_or_default();
+        Ok((
+            TextBody::Complete(text.into()),
+            vec![("x-next-page".into(), next)],
+        ))
+    }
+
+    fn mr(head: &str, changes: Value) -> Answer {
+        ok(serde_json::json!({
+            "id": 900, "iid": 7, "title": "Teach the parser", "state": "opened",
+            "web_url": URL, "source_branch": "topic", "target_branch": "main",
+            "author": {"username": "ana"}, "changes_count": changes,
+            "diff_refs": {"base_sha": BASE, "head_sha": head, "start_sha": START},
+        })
+        .to_string())
+    }
+
+    fn raw(files: usize) -> Answer {
+        let one = |i: usize| {
+            format!("diff --git a/f{i} b/f{i}\n--- a/f{i}\n+++ b/f{i}\n@@ -1 +1,2 @@\n a\n+b\n")
+        };
+        ok((0..files).map(one).collect::<String>())
+    }
+
+    fn not_found() -> Answer {
+        Err(GhError::Http {
+            status: 404,
+            message: "GitLab refused the request (HTTP 404)".into(),
+        })
+    }
+
+    fn never() -> bool {
+        false
+    }
+
+    #[test]
+    fn identity_reads_the_merge_request_and_its_file_count() {
+        let script = Script::new(vec![mr(HEAD, "1000+".into())]);
+        let read = identity(&script, REPO, 7).unwrap();
+        assert_eq!(read.pull.repo, REPO);
+        assert_eq!(read.pull.node_id, "gid://gitlab/MergeRequest/900");
+        assert_eq!(read.pull.html_url, URL);
+        assert_eq!(read.pull.state, PullState::Open);
+        assert_eq!(
+            (read.pull.base_ref.as_str(), read.pull.head_ref.as_str()),
+            ("main", "topic")
+        );
+        assert_eq!(
+            (read.pull.base_oid.as_str(), read.pull.head_oid.as_str()),
+            (BASE, HEAD)
+        );
+        assert_eq!(read.pull.author.as_deref(), Some("ana"));
+        assert_eq!(read.count, Count::AtLeast(1000));
+        assert_eq!(read.pull.changed_files, 1000);
+        assert_eq!(read.refs.start.as_deref(), Some(START));
+        assert_eq!(
+            script.log(),
+            [format!("GET {MR} [] application/json 1048576")]
+        );
+        assert_eq!(Count::read(Some(&"411".into())), Count::Exact(411));
+        assert_eq!(Count::read(None), Count::Unknown);
+    }
+
+    #[test]
+    fn identity_refuses_an_unready_diff_another_number_or_a_plain_link() {
+        let mut value: Value = serde_json::from_str(&match mr(HEAD, "1".into()) {
+            Ok((TextBody::Complete(t), _)) => t,
+            _ => unreachable!(),
+        })
+        .unwrap();
+        assert!(parse_identity(REPO, 7, &value).is_ok());
+        assert!(parse_identity(REPO, 8, &value).is_err(), "another number");
+        value["web_url"] = "http://gitlab.example/x".into();
+        assert!(parse_identity(REPO, 7, &value).is_err(), "plain http");
+        value["web_url"] = URL.into();
+        value["diff_refs"] = Value::Null;
+        let error = parse_identity(REPO, 7, &value).unwrap_err();
+        assert!(format!("{error:?}").contains("not ready"), "{error:?}");
+        assert!(matches!(
+            identity(&Script::default(), "app", 7),
+            Err(ReaderError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_whole_raw_diff_is_bracketed_by_two_identity_reads() {
+        let script = Script::new(vec![mr(HEAD, "2".into()), raw(2), mr(HEAD, "2".into())]);
+        let fetched = comparison(&script, REPO, 7, None, &never).unwrap();
+        let Fetched::Whole { pull, text } = fetched else {
+            panic!("a whole diff")
+        };
+        assert_eq!(pull.head_oid, HEAD);
+        assert_eq!(files_in(&text), 2);
+        assert_eq!(
+            script.log(),
+            [
+                format!("GET {MR} [] application/json 1048576"),
+                format!("GET {MR}/raw_diffs [] text/plain 33554432"),
+                format!("GET {MR} [] application/json 1048576"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_known_identity_saves_the_first_read() {
+        let pull = parse_identity(
+            REPO,
+            7,
+            &serde_json::from_str(&match mr(HEAD, "1".into()) {
+                Ok((TextBody::Complete(t), _)) => t,
+                _ => unreachable!(),
+            })
+            .unwrap(),
+        )
+        .unwrap()
+        .pull;
+        let script = Script::new(vec![raw(1), mr(HEAD, "1".into())]);
+        let fetched = comparison(&script, REPO, 7, Some(pull), &never).unwrap();
+        assert!(matches!(fetched, Fetched::Whole { .. }));
+        assert_eq!(script.log().len(), 2);
+    }
+
+    #[test]
+    fn a_head_that_moves_twice_is_reported_rather_than_chased() {
+        let script = Script::new(vec![
+            mr(HEAD, "1".into()),
+            raw(1),
+            mr(NEWER, "1".into()),
+            raw(1),
+            mr(BASE, "1".into()),
+        ]);
+        assert_eq!(
+            comparison(&script, REPO, 7, None, &never),
+            Err(ReaderError::Changed)
+        );
+        let script = Script::new(vec![
+            mr(HEAD, "1".into()),
+            raw(1),
+            mr(NEWER, "1".into()),
+            raw(1),
+            mr(NEWER, "1".into()),
+        ]);
+        let Ok(Fetched::Whole { pull, .. }) = comparison(&script, REPO, 7, None, &never) else {
+            panic!("one move is followed")
+        };
+        assert_eq!(pull.head_oid, NEWER);
+    }
+
+    fn files_page(range: std::ops::Range<usize>) -> String {
+        let items: Vec<Value> = range
+            .map(|i| {
+                serde_json::json!({"new_path": format!("f{i:03}"), "old_path": format!("f{i:03}"),
+                "diff": "@@ -1 +1,2 @@\n a\n+b\n", "new_file": false, "renamed_file": false,
+                "deleted_file": false, "too_large": false, "collapsed": false})
+            })
+            .collect();
+        Value::from(items).to_string()
+    }
+
+    #[test]
+    fn without_raw_diffs_the_paged_list_is_read_and_bracketed() {
+        let script = Script::new(vec![
+            mr(HEAD, "150".into()),
+            not_found(),
+            paged(files_page(0..100), Some(2)),
+            paged(files_page(100..150), None),
+            mr(HEAD, "150".into()),
+        ]);
+        let Ok(Fetched::Manifest {
+            files,
+            evidence,
+            stopped,
+            ..
+        }) = comparison(&script, REPO, 7, None, &never)
+        else {
+            panic!("the paged list")
+        };
+        assert_eq!(files.len(), 150);
+        assert_eq!(evidence, Evidence::HeadUnchanged);
+        assert_eq!(stopped, None);
+        assert_eq!((files[0].additions, files[0].deletions), (1, 0));
+        let log = script.log();
+        assert_eq!(
+            log[2],
+            format!("GET {MR}/diffs [(\"per_page\", \"100\"), (\"page\", \"1\")] application/json 33554432")
+        );
+        assert_eq!(log.len(), 5);
+    }
+
+    #[test]
+    fn a_raw_diff_short_of_gitlabs_count_is_read_in_pages_and_says_capped() {
+        let script = Script::new(vec![
+            mr(HEAD, "1000+".into()),
+            raw(3),
+            mr(HEAD, "1000+".into()),
+            paged(files_page(0..3), None),
+            mr(HEAD, "1000+".into()),
+        ]);
+        let Ok(Fetched::Manifest { files, stopped, .. }) =
+            comparison(&script, REPO, 7, None, &never)
+        else {
+            panic!("the paged list")
+        };
+        assert_eq!(files.len(), 3);
+        assert_eq!(stopped, Some(Stopped::SourceCap));
+    }
+
+    #[test]
+    fn a_later_page_that_fails_keeps_the_pages_before_it() {
+        let script = Script::new(vec![
+            mr(HEAD, "150".into()),
+            Ok((TextBody::TooLarge, Vec::new())),
+            paged(files_page(0..100), Some(2)),
+            Err(GhError::Network("down".into())),
+            mr(HEAD, "150".into()),
+        ]);
+        let Ok(Fetched::Manifest { files, stopped, .. }) =
+            comparison(&script, REPO, 7, None, &never)
+        else {
+            panic!("the paged list")
+        };
+        assert_eq!(files.len(), 100);
+        assert!(matches!(stopped, Some(Stopped::PageFailed { page: 2, .. })));
+        let pull = identity(&Script::new(vec![mr(HEAD, "150".into())]), REPO, 7)
+            .unwrap()
+            .pull;
+        let script = Script::new(vec![
+            paged(files_page(100..150), None),
+            mr(HEAD, "150".into()),
+        ]);
+        let (more_files, stopped, evidence) = more(&script, &pull, 2, &never).unwrap();
+        assert_eq!(
+            (more_files.len(), stopped, evidence),
+            (50, None, Evidence::HeadUnchanged)
+        );
+        assert!(script.log()[0].contains("(\"page\", \"2\")"));
+    }
+
+    #[test]
+    fn a_paged_file_keeps_its_kind_and_a_withheld_one_says_why() {
+        let file = manifest_file(&serde_json::json!({"new_path": "b.rs", "old_path": "a.rs",
+            "diff": "@@ -1,2 +1 @@\n-x\n-y\n+z\n", "renamed_file": true}))
+        .unwrap();
+        assert_eq!(file.kind, ChangeKind::Renamed);
+        assert_eq!(file.former_path.as_deref(), Some("a.rs"));
+        assert_eq!((file.additions, file.deletions), (1, 2));
+        assert!(file
+            .to_git_diff()
+            .unwrap()
+            .starts_with("diff --git a/a.rs b/b.rs\nrename from a.rs"));
+        let big = manifest_file(
+            &serde_json::json!({"new_path": "big.md", "old_path": "big.md",
+            "diff": "", "too_large": true}),
+        )
+        .unwrap();
+        assert_eq!((big.patch, big.held_back), (None, Some(Withheld::TooLarge)));
+        let gone = manifest_file(
+            &serde_json::json!({"new_path": "old.rs", "old_path": "old.rs",
+            "diff": "@@ -1 +0,0 @@\n-x\n", "deleted_file": true}),
+        )
+        .unwrap();
+        assert_eq!((gone.kind, gone.former_path), (ChangeKind::Removed, None));
+    }
+
+    fn note(id: u64, author: &str, position: Value) -> Value {
+        serde_json::json!({"id": id, "type": "DiffNote", "system": false, "body": format!("note {id}"),
+            "author": {"username": author}, "created_at": "2026-12-01T10:00:00.000Z",
+            "resolvable": true, "resolved": false, "position": position})
+    }
+
+    fn position(head: &str, old: Value, new: Value) -> Value {
+        serde_json::json!({"base_sha": BASE, "start_sha": START, "head_sha": head,
+            "old_path": "src/lib.rs", "new_path": "src/lib.rs", "position_type": "text",
+            "old_line": old, "new_line": new, "line_range": null})
+    }
+
+    fn discussions() -> String {
+        let mut range = position(HEAD, Value::Null, 12.into());
+        range["line_range"] = serde_json::json!({
+            "start": {"line_code": "x_8_9", "type": null, "old_line": 8, "new_line": 9},
+            "end": {"line_code": "x_0_12", "type": "new", "old_line": null, "new_line": 12}});
+        let mut file = position(HEAD, Value::Null, Value::Null);
+        file["position_type"] = "file".into();
+        let mut resolved = note(60, "ana", position(HEAD, 3.into(), 3.into()));
+        resolved["resolved"] = true.into();
+        serde_json::json!([
+            {"id": "sys", "individual_note": true, "notes": [{"id": 1, "system": true, "body": "requested review"}]},
+            {"id": "general", "individual_note": false, "notes": [note(2, "ana", Value::Null)]},
+            {"id": "added", "notes": [note(10, "bo", position(HEAD, Value::Null, 5.into())),
+                                      note(11, "ana", Value::Null),
+                                      {"id": 12, "system": true, "body": "resolved"}]},
+            {"id": "removed", "notes": [note(20, "bo", position(HEAD, 7.into(), Value::Null))]},
+            {"id": "range", "notes": [note(30, "bo", range)]},
+            {"id": "outdated", "notes": [note(40, "bo", position(NEWER, Value::Null, 4.into()))]},
+            {"id": "file", "notes": [note(50, "bo", file)]},
+            {"id": "resolved", "notes": [resolved]},
+        ])
+        .to_string()
+    }
+
+    #[test]
+    fn threads_are_the_discussions_on_the_diff_placed_on_their_lines() {
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        assert_eq!(
+            script.log(),
+            [
+                format!("GET {MR} [] application/json 1048576"),
+                format!("GET {MR}/discussions [(\"per_page\", \"100\"), (\"page\", \"1\")] application/json 4194304"),
+            ]
+        );
+        let ids: Vec<&str> = page.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["added", "removed", "range", "outdated", "file", "resolved"]
+        );
+        assert_eq!((page.next, page.partial), (None, false));
+        assert_eq!(page.head_oid.as_deref(), Some(HEAD));
+        let by = |id: &str| page.threads.iter().find(|t| t.id == id).unwrap();
+
+        let added = by("added");
+        assert_eq!(
+            (added.side, added.line, added.outdated),
+            (Some(Side::New), Some(5), false)
+        );
+        assert_eq!(added.path, "src/lib.rs");
+        let root = added.root.as_ref().unwrap();
+        assert_eq!(root.permalink.as_deref(), Some(&*format!("{URL}#note_10")));
+        assert_eq!(root.original_commit.as_deref(), Some(HEAD));
+        assert_eq!(added.replies.len(), 1, "the system note is not a reply");
+        assert_eq!(
+            (added.total_comments, added.replies_complete),
+            (Some(2), true)
+        );
+        assert!(added.replies_cursor.is_none());
+        assert_eq!(
+            added.latest.as_ref().unwrap().author.as_deref(),
+            Some("ana")
+        );
+
+        let removed = by("removed");
+        assert_eq!((removed.side, removed.line), (Some(Side::Old), Some(7)));
+
+        let range = by("range");
+        assert_eq!(
+            (range.start_side, range.start_line),
+            (Some(Side::New), Some(9))
+        );
+        assert_eq!((range.side, range.line), (Some(Side::New), Some(12)));
+
+        let outdated = by("outdated");
+        assert!(outdated.outdated);
+        assert_eq!((outdated.line, outdated.original_line), (None, Some(4)));
+
+        let file = by("file");
+        assert_eq!((file.subject, file.line), (Subject::File, None));
+        assert!(by("resolved").resolved);
+        assert!(!added.resolved);
+    }
+
+    #[test]
+    fn a_page_of_system_notes_reads_on_and_the_next_page_is_the_cursor() {
+        let empty =
+            serde_json::json!([{"id": "s", "notes": [{"id": 1, "system": true}]}]).to_string();
+        let script = Script::new(vec![
+            mr(HEAD, "1".into()),
+            paged(empty.clone(), Some(2)),
+            paged(empty.clone(), Some(3)),
+            paged(empty, Some(4)),
+        ]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        assert!(page.threads.is_empty());
+        assert_eq!(page.next.as_deref(), Some("4"));
+        assert_eq!(script.log().len(), 4, "identity and three pages at most");
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]);
+        threads(&script, REPO, 7, URL, Some("4")).unwrap();
+        assert!(script.log()[1].contains("(\"page\", \"4\")"));
+        assert!(threads(&Script::default(), REPO, 7, URL, Some("x")).is_err());
+        assert!(threads(&Script::default(), REPO, 7, URL, Some("31")).is_err());
+    }
+
+    #[test]
+    fn a_plain_link_is_never_made_a_permalink() {
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]);
+        let page = threads(&script, REPO, 7, "javascript:alert(1)", None).unwrap();
+        assert!(page
+            .threads
+            .iter()
+            .all(|t| t.root.as_ref().unwrap().permalink.is_none()));
+    }
+}
+
+/// Read-only live checks against gitlab.com through the signed-in `glab`,
+/// one merge request a test so each can be timed from outside (core never
+/// reads the clock): `cargo test -p prmarmot-core --features http --lib
+/// gitlab::reader::live -- --ignored --nocapture --test-threads=1`.
+/// Nothing is recorded or kept.
+#[cfg(all(test, feature = "http"))]
+mod live {
+    use super::*;
+    use crate::gitlab::http::GlabTransport;
+
+    fn glab() -> GlabTransport {
+        GlabTransport::new("gitlab.com").unwrap()
+    }
+
+    fn open(repo: &str, number: u64) {
+        let fetched = comparison(&glab(), repo, number, None, &|| false).unwrap();
+        let (kind, files, bytes) = match &fetched {
+            Fetched::Whole { text, .. } => ("whole", files_in(text), text.len()),
+            Fetched::Manifest { files, .. } => ("paged", files.len(), 0),
+        };
+        println!("{repo}!{number}: {kind}, {files} files, {bytes} bytes");
+    }
+
+    fn read_threads(repo: &str, number: u64) {
+        let page = threads(&glab(), repo, number, "https://gitlab.com/x", None).unwrap();
+        let outdated = page.threads.iter().filter(|t| t.outdated).count();
+        println!(
+            "{repo}!{number}: {} threads, {outdated} outdated, next {:?}",
+            page.threads.len(),
+            page.next
+        );
+    }
+
+    fn in_pages(number: u64) {
+        let pull = identity(&glab(), "gitlab-org/gitlab", number).unwrap().pull;
+        let Ok(Fetched::Manifest {
+            files,
+            evidence,
+            stopped,
+            ..
+        }) = paged(&glab(), pull, &|| false)
+        else {
+            panic!("pages")
+        };
+        let withheld = files.iter().filter(|f| f.held_back.is_some()).count();
+        println!(
+            "gitlab-org/gitlab!{number} in pages: {} files, {withheld} held back, {evidence:?}, {stopped:?}",
+            files.len()
+        );
+    }
+
+    /// A small project of your own, as `group/project!N`, from
+    /// `PRMARMOT_LIVE_GITLAB_MR`; none set skips the test.
+    fn own_merge_request() -> Option<(String, u64)> {
+        let value = std::env::var("PRMARMOT_LIVE_GITLAB_MR").ok()?;
+        let (repo, number) = value.rsplit_once('!')?;
+        Some((repo.to_owned(), number.parse().ok()?))
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn open_own_merge_request() {
+        match own_merge_request() {
+            Some((repo, number)) => open(&repo, number),
+            None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
+        }
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn threads_own_merge_request() {
+        match own_merge_request() {
+            Some((repo, number)) => read_threads(&repo, number),
+            None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
+        }
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn open_gitlab_272273() {
+        open("gitlab-org/gitlab", 272273);
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn threads_gitlab_272273() {
+        read_threads("gitlab-org/gitlab", 272273);
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn open_gitlab_280293() {
+        open("gitlab-org/gitlab", 280293);
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn pages_gitlab_272273() {
+        in_pages(272273);
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn pages_gitlab_280293() {
+        in_pages(280293);
+    }
+}

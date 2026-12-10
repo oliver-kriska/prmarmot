@@ -206,6 +206,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether Open PR… can name one of this provider's requests by a link
+    /// or a reference. The sheet reads the existing provider's links only.
+    fn opens_links(&self) -> bool {
+        self.reads_changes()
+    }
+
     /// Whether the reader may seed its Viewed checkboxes from marks the
     /// viewer made on the provider's own site. A provider without such marks
     /// is never asked, so a refusal is never reported for it.

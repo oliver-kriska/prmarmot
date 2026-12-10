@@ -6,6 +6,7 @@
 pub mod http;
 mod model;
 mod query;
+pub mod reader;
 mod report;
 
 use std::collections::BTreeMap;
@@ -470,6 +471,66 @@ impl Provider for GitlabProvider {
             native_stacks: self.fields.lock().unwrap().is_some_and(|f| f.stack),
             ..Capabilities::GITLAB
         }
+    }
+
+    fn reads_changes(&self) -> bool {
+        true
+    }
+
+    /// Open PR… reads the existing provider's links and `owner/repo#123`;
+    /// a merge request link is not one of them yet.
+    fn opens_links(&self) -> bool {
+        false
+    }
+
+    fn reader_identity(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<crate::reader::comparison::PullIdentity, crate::github::diff::ReaderError> {
+        reader::identity(self.transport.as_ref(), repo, number).map(|read| read.pull)
+    }
+
+    fn reader_comparison(
+        &self,
+        repo: &str,
+        number: u64,
+        known: Option<crate::reader::comparison::PullIdentity>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::github::diff::Fetched, crate::github::diff::ReaderError> {
+        reader::comparison(self.transport.as_ref(), repo, number, known, cancelled)
+    }
+
+    fn reader_more(
+        &self,
+        pull: &crate::reader::comparison::PullIdentity,
+        page: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::provider::ReaderPages, crate::github::diff::ReaderError> {
+        reader::more(self.transport.as_ref(), pull, page, cancelled)
+    }
+
+    fn reader_threads(
+        &self,
+        repo: &str,
+        number: u64,
+        web_url: &str,
+        after: Option<&str>,
+    ) -> Result<crate::github::review_threads::ThreadPage, crate::github::diff::ReaderError> {
+        reader::threads(self.transport.as_ref(), repo, number, web_url, after)
+    }
+
+    /// Every note of a GitLab thread arrives with it: there is no later page.
+    fn reader_replies(
+        &self,
+        _thread_id: &str,
+        _after: &str,
+    ) -> Result<crate::github::review_threads::ReplyPage, crate::github::diff::ReaderError> {
+        Ok(crate::github::review_threads::ReplyPage {
+            replies: Vec::new(),
+            next: None,
+            partial: false,
+        })
     }
 
     fn viewer_login(&self, _cached: bool) -> Result<String, GhError> {
