@@ -17,7 +17,7 @@ pub fn row_action(saved: bool) -> &'static str {
 /// The footer's control for the one selected row.
 pub fn footer_action(saved: bool) -> &'static str {
     if saved {
-        "Continue reading"
+        super::copy::CONTINUE_READING
     } else {
         "Read changes"
     }
@@ -76,6 +76,19 @@ pub fn accessible_name(saved: bool, repo: &str, noun: RequestNoun, number: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The footer's "Continue reading" is copy's, the one the iPad gets
+    /// through ReaderEntryWords: no second copy here.
+    #[test]
+    fn continue_reading_is_copys() {
+        assert_eq!(footer_action(true), super::super::copy::CONTINUE_READING);
+        let code = include_str!("entry.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("code");
+        let quoted = format!("\"{}\"", super::super::copy::CONTINUE_READING);
+        assert!(!code.contains(&quoted), "{quoted} is a second copy");
+    }
 
     #[test]
     fn the_words_follow_the_saved_place() {

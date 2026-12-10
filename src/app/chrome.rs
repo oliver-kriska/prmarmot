@@ -894,7 +894,7 @@ impl RootView {
                             .small()
                             .ghost()
                             .icon(gpui_component::IconName::ChevronDown)
-                            .tooltip("Recent reads")
+                            .tooltip(prmarmot_core::reader::copy::RECENT_READS)
                             .dropdown_menu(move |menu, window, cx| {
                                 recent_reads_menu(menu_view.clone(), menu, window, cx)
                             }),
@@ -2554,7 +2554,7 @@ pub(crate) fn recent_reads_menu(
     };
     let places = root.read(cx).state.read(cx).recent_places();
     let now = chrono::Utc::now();
-    let mut menu = menu.label("Recent reads");
+    let mut menu = menu.label(prmarmot_core::reader::copy::RECENT_READS);
     if root.read(cx).state.read(cx).reading_session_only {
         // A failed write keeps places in memory only (§6).
         menu = menu.label(crate::reader::places::SESSION_ONLY);

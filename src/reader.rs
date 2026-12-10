@@ -3375,7 +3375,7 @@ impl ReaderView {
                     .track_focus(&self.more_focus)
                     .small()
                     .ghost()
-                    .label("More")
+                    .label(copy::MORE)
                     .dropdown_caret(true)
                     .dropdown_menu(move |menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
@@ -5616,8 +5616,7 @@ mod chrome_copy_tests {
     use prmarmot_core::reader::copy;
 
     /// The view's code (everything before its first tests, comments left
-    /// out) quotes none of the labels it reads from core. "More" and
-    /// "Recent reads" inside the More menu follow with c4b.
+    /// out) quotes none of the labels it reads from core.
     #[test]
     fn the_view_reads_its_labels_from_core() {
         let source = include_str!("reader.rs");
@@ -5646,14 +5645,15 @@ mod chrome_copy_tests {
             copy::THREADS,
             copy::LOAD_FILE,
             copy::VIEWED,
+            copy::MORE,
+            copy::RECENT_READS,
         ] {
             let quoted = format!("\"{label}\"");
             assert!(!code.contains(&quoted), "{quoted} is a second copy");
         }
     }
 
-    /// More's labels still live in more.rs until c4b; until then they must
-    /// say exactly what core says, so c4b changes no word.
+    /// More's items, its headings and the shortcut sheet say what core says.
     #[test]
     fn more_says_what_core_says() {
         for (item, core) in [
@@ -5688,6 +5688,95 @@ mod chrome_copy_tests {
             pair(copy::PREVIOUS_THREAD, copy::NEXT_THREAD),
         ] {
             assert!(lines.iter().any(|(l, _)| *l == want), "{want}");
+        }
+        assert_eq!(super::more::NAVIGATE, copy::NAVIGATE);
+        assert_eq!(super::more::COMMENTS, copy::SETTINGS_COMMENTS);
+    }
+
+    /// The code of a file (before `marker`, when it has tests after one),
+    /// comments left out.
+    fn code_of(source: &str, marker: Option<&str>) -> String {
+        let code = match marker {
+            Some(marker) => {
+                let code = source.split(marker).next().expect("code");
+                assert!(code.len() < source.len(), "the tests' marker moved");
+                code
+            }
+            None => source,
+        };
+        code.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// More, the board's menus and the View menu keep no second copy of a
+    /// reader label: each reads core's (c4b).
+    #[test]
+    fn the_menus_read_the_reader_labels_from_core() {
+        let pair = |a: &str, b: &str| format!("{a} / {b}");
+        let more: Vec<String> = [
+            copy::FIND_FILE,
+            copy::FIND_IN_CHANGES,
+            copy::PREVIOUS_CHANGE,
+            copy::NEXT_CHANGE,
+            copy::PREVIOUS_FILE,
+            copy::NEXT_FILE,
+            copy::PREVIOUS_THREAD,
+            copy::NEXT_THREAD,
+            copy::COLLAPSE_LOADED_FILES,
+            copy::EXPAND_LOADED_FILES,
+            copy::EXPAND_ALL_COMMENTS,
+            copy::COLLAPSE_ALL_COMMENTS,
+            copy::HIDE_ALL_COMMENTS,
+            copy::RELOAD_CHANGES,
+            copy::OPEN_IN_BROWSER,
+            copy::READING_SETTINGS,
+            copy::RECENT_READS,
+            copy::NAVIGATE,
+            copy::SETTINGS_COMMENTS,
+        ]
+        .iter()
+        .map(|label| (*label).to_owned())
+        .chain([
+            pair(copy::PREVIOUS_CHANGE, copy::NEXT_CHANGE),
+            pair(copy::PREVIOUS_FILE, copy::NEXT_FILE),
+            pair(copy::PREVIOUS_THREAD, copy::NEXT_THREAD),
+        ])
+        .collect();
+        let files: [(&str, String, Vec<String>); 4] = [
+            (
+                "reader/more.rs",
+                code_of(
+                    include_str!("reader/more.rs"),
+                    Some("#[cfg(test)]\nmod tests {"),
+                ),
+                more,
+            ),
+            (
+                "app.rs",
+                code_of(include_str!("app.rs"), Some("#[cfg(test)]\nmod tests {")),
+                vec![copy::RELOAD_CHANGES.to_owned()],
+            ),
+            (
+                "app/chrome.rs",
+                code_of(include_str!("app/chrome.rs"), None),
+                vec![copy::RECENT_READS.to_owned()],
+            ),
+            (
+                "main.rs",
+                code_of(
+                    include_str!("main.rs"),
+                    Some("#[cfg(test)]\nmod cli_tests {"),
+                ),
+                vec![copy::RECENT_READS.to_owned()],
+            ),
+        ];
+        for (file, code, labels) in &files {
+            for label in labels {
+                let quoted = format!("\"{label}\"");
+                assert!(!code.contains(&quoted), "{file}: {quoted} is a second copy");
+            }
         }
     }
 }

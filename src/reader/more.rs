@@ -3,6 +3,7 @@
 //! menu list). One list each, so the menu, the sheet and the tests agree.
 
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use gpui::{px, App, Context, Window};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -37,7 +38,7 @@ pub(crate) fn fill_menu(
             }
             MoreEntry::RecentReads => {
                 if let Some(recent) = recent.clone() {
-                    menu = menu.submenu("Recent reads", window, cx, move |menu, window, cx| {
+                    menu = menu.submenu(copy::RECENT_READS, window, cx, move |menu, window, cx| {
                         recent(menu, window, cx)
                     });
                 }
@@ -101,9 +102,10 @@ pub enum MoreEntry {
     RecentReads,
 }
 
-/// The headings of More's two groups of choices (Amp, hub 1562 5a).
-pub const NAVIGATE: &str = "Navigate";
-pub const COMMENTS: &str = "Comments";
+/// The headings of More's two groups of choices (Amp, hub 1562 5a):
+/// core's, the same as the iPad's More → Navigate and More → Comments.
+pub const NAVIGATE: &str = copy::NAVIGATE;
+pub const COMMENTS: &str = copy::SETTINGS_COMMENTS;
 
 /// More in order for the window's width (Amp, hub 1562 5a/5b): Find; the
 /// steps under Navigate; the comment modes under Comments; the file folds;
@@ -239,22 +241,22 @@ impl MoreItem {
     /// The spec's exact wording (§5, reader chrome rows).
     pub fn label(self) -> &'static str {
         match self {
-            Self::FindFile => "Find file by path",
-            Self::FindInChanges => "Find in loaded changes",
-            Self::PreviousChange => "Previous change",
-            Self::NextChange => "Next change",
-            Self::PreviousFile => "Previous file",
-            Self::NextFile => "Next file",
-            Self::PreviousThread => "Previous thread",
-            Self::NextThread => "Next thread",
-            Self::CollapseLoaded => "Collapse loaded files",
-            Self::ExpandLoaded => "Expand loaded files",
-            Self::ExpandComments => "Expand all comments",
-            Self::CollapseComments => "Collapse all comments",
-            Self::HideComments => "Hide all comments",
-            Self::Reload => "Reload changes",
-            Self::OpenInBrowser => "Open in browser",
-            Self::ReadingSettings => "Reading settings\u{2026}",
+            Self::FindFile => copy::FIND_FILE,
+            Self::FindInChanges => copy::FIND_IN_CHANGES,
+            Self::PreviousChange => copy::PREVIOUS_CHANGE,
+            Self::NextChange => copy::NEXT_CHANGE,
+            Self::PreviousFile => copy::PREVIOUS_FILE,
+            Self::NextFile => copy::NEXT_FILE,
+            Self::PreviousThread => copy::PREVIOUS_THREAD,
+            Self::NextThread => copy::NEXT_THREAD,
+            Self::CollapseLoaded => copy::COLLAPSE_LOADED_FILES,
+            Self::ExpandLoaded => copy::EXPAND_LOADED_FILES,
+            Self::ExpandComments => copy::EXPAND_ALL_COMMENTS,
+            Self::CollapseComments => copy::COLLAPSE_ALL_COMMENTS,
+            Self::HideComments => copy::HIDE_ALL_COMMENTS,
+            Self::Reload => copy::RELOAD_CHANGES,
+            Self::OpenInBrowser => copy::OPEN_IN_BROWSER,
+            Self::ReadingSettings => copy::READING_SETTINGS,
             Self::OpenPr => copy::OPEN_PR,
             Self::Shortcuts => "Keyboard shortcuts",
         }
@@ -278,22 +280,34 @@ pub fn footer_items(threads: bool, narrow: bool) -> &'static [MoreItem] {
 /// spelled out as `Shift+`, never a capital to mean Shift; ⌘ stays on macOS,
 /// `Ctrl+` elsewhere.
 pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
+    // Each pair is core's two labels, composed once for the process.
+    static CHANGES: LazyLock<String> =
+        LazyLock::new(|| step_pair(copy::PREVIOUS_CHANGE, copy::NEXT_CHANGE));
+    static FILES: LazyLock<String> =
+        LazyLock::new(|| step_pair(copy::PREVIOUS_FILE, copy::NEXT_FILE));
+    static THREADS: LazyLock<String> =
+        LazyLock::new(|| step_pair(copy::PREVIOUS_THREAD, copy::NEXT_THREAD));
     vec![
-        ("Previous change / Next change", "[ / ]"),
-        ("Previous file / Next file", ", / ."),
-        ("Previous thread / Next thread", "Shift+P / Shift+N"),
+        (CHANGES.as_str(), "[ / ]"),
+        (FILES.as_str(), ", / ."),
+        (THREADS.as_str(), "Shift+P / Shift+N"),
         (
             "Previous / next stack layer, or branch-tree parent / child",
             "p / n",
         ),
         ("Toggle Viewed (code focused)", "v"),
-        ("Find file by path", "/"),
-        ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl+F" }),
+        (copy::FIND_FILE, "/"),
+        (copy::FIND_IN_CHANGES, if mac { "⌘F" } else { "Ctrl+F" }),
         ("Next / previous match (in Find)", "Enter / Shift+Enter"),
-        ("Reload changes", if mac { "⌘R" } else { "Ctrl+R" }),
+        (copy::RELOAD_CHANGES, if mac { "⌘R" } else { "Ctrl+R" }),
         (copy::OPEN_PR, if mac { "⌘O" } else { "Ctrl+O" }),
         ("Close find, the picker, or the reader", "Esc"),
     ]
+}
+
+/// "Previous change / Next change": a sheet line naming two steps.
+fn step_pair(previous: &str, next: &str) -> String {
+    format!("{previous} / {next}")
 }
 
 /// Where the reader stands, for which More entries can do anything: whether

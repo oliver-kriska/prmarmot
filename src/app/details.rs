@@ -145,7 +145,7 @@ impl RootView {
         let fields = self.noun(cx).detail_fields_ordered(
             row,
             mode,
-            Utc::now(),
+            crate::table::board_now(),
             crate::table::waiting_offset_secs(row),
             &order,
         );

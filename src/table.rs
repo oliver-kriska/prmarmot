@@ -11,7 +11,7 @@
 //! Nothing here may animate: the table sits idle between refreshes and any
 //! continuous animation would defeat the idle-GPU half of the spike gate.
 
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rems, AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, InteractiveElement,
@@ -719,11 +719,34 @@ pub fn label_chip(theme: &gpui_component::Theme, glacier: bool, cx: &App) -> Div
 /// Core formats the waiting timestamp with a fixed offset. Resolve it at
 /// that instant, not today: daylight saving may have changed since then.
 pub(crate) fn waiting_offset_secs(row: &BoardRow) -> i32 {
+    #[cfg(feature = "shots")]
+    if shots_pinned_now().is_some() {
+        return 0;
+    }
     row.waiting_since
         .as_deref()
         .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
         .map(|since| since.with_timezone(&Local).offset().local_minus_utc())
         .unwrap_or(0) // No valid timestamp means core omits the waiting line.
+}
+
+/// The clock a PR's age is read against: the wall clock, except in the
+/// headless pictures, which pin it to the demo's own (`PRMARMOT_DEMO_NOW`)
+/// so a picture says the same on every run and in every zone.
+pub(crate) fn board_now() -> DateTime<Utc> {
+    #[cfg(feature = "shots")]
+    if let Some(at) = shots_pinned_now() {
+        return at;
+    }
+    Utc::now()
+}
+
+#[cfg(feature = "shots")]
+fn shots_pinned_now() -> Option<DateTime<Utc>> {
+    let pin = std::env::var("PRMARMOT_DEMO_NOW").ok()?;
+    DateTime::parse_from_rfc3339(pin.trim())
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// "Small · 42 changed lines in 3 files (+30 −12)".
@@ -761,7 +784,7 @@ pub fn row_copy_items(
     mode: Mode,
     noun: RequestNoun,
 ) -> Vec<(&'static str, String)> {
-    noun.copy_items(row, mode, Utc::now(), waiting_offset_secs(row))
+    noun.copy_items(row, mode, board_now(), waiting_offset_secs(row))
 }
 
 /// A row's action, by PR id: the row is looked up when it runs, so a frame
@@ -1394,7 +1417,7 @@ impl BoardTableDelegate {
         // So is the hovered row, but the pointer has not moved: it stays
         // only while the same PR is still at that index (review 0c5ed7a L8).
         let hovered = pins.hovered;
-        let now = Utc::now();
+        let now = board_now();
         let noun = self.noun;
         self.common_labels = if self.mode == Mode::AllOpen {
             common_labels(&self.rows)
@@ -2654,7 +2677,7 @@ impl BoardTableDelegate {
         } = self.noun.note_presentation(row);
         // How long it has waited for a reviewer trails the Note and,
         // like the primary, never elides; a stale wait is amber.
-        let now = Utc::now();
+        let now = board_now();
         let wait = waiting_secs(row, now).map(|secs| {
             let stale = is_stale(row, now, self.stale_after_days);
             (format!(" · {}", wait_label(secs)), stale)

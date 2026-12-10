@@ -1979,6 +1979,9 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
         .replace("view = \"authored\"", &format!("view = \"{view}\""));
     let home = isolate(&config);
     std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
+    // One clock for the demo's timestamps and the board's ages, and no zone:
+    // Details' "Waiting … (since 2026-12-09 15:00)" is a wall-clock time.
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
     // Nothing snoozed or marked by the demo's seed.
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     let (file, warnings) = crate::config::ConfigWarnings::load();
@@ -2065,6 +2068,29 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
             assert!(!first(&mut cx, 542), "#542 does not");
             assert!(first(&mut cx, 571), "#571 reads first");
             assert!(!first(&mut cx, 572), "#572 does not");
+            // Details' wall-clock time follows the pinned clock, not this
+            // run's: the picture is the same on every run, in every zone.
+            let lines = cx.update(|cx| {
+                let row = state
+                    .read(cx)
+                    .rows
+                    .iter()
+                    .find(|row| row.number == 541)
+                    .cloned()
+                    .expect("#541 is loaded");
+                prmarmot_core::detail::detail_lines(
+                    &row,
+                    prmarmot_core::board::Mode::Review,
+                    crate::table::board_now(),
+                    crate::table::waiting_offset_secs(&row),
+                )
+            });
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.ends_with("21h (since 2026-12-09 15:00)")),
+                "{lines:?}"
+            );
         }
         StackScene::Siblings => {
             for number in [551, 552, 553] {
@@ -2194,6 +2220,7 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
         assert_eq!(now, Some(561), "Show #561 selected the lower layer");
     }
     std::env::remove_var("PRMARMOT_DEMO_STACKS");
+    std::env::remove_var("PRMARMOT_DEMO_NOW");
     let _ = std::fs::remove_dir_all(home);
     path
 }

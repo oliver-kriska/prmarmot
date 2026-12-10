@@ -2981,7 +2981,7 @@ impl RootView {
     /// View → Refresh while reading reloads the changes, so it says so.
     pub(crate) fn refresh_menu_label(reading: bool) -> &'static str {
         if reading {
-            "Reload changes"
+            prmarmot_core::reader::copy::RELOAD_CHANGES
         } else {
             "Refresh"
         }

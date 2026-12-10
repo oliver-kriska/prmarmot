@@ -556,7 +556,7 @@ fn view_menu_items(
         read_changes,
         MenuItem::action(CONTINUE_LAST_READ, app::ContinueReading).disabled(recent.is_empty()),
         MenuItem::submenu(Menu {
-            name: "Recent reads".into(),
+            name: prmarmot_core::reader::copy::RECENT_READS.into(),
             items: recent_reads_items(recent),
             disabled: recent.is_empty(),
         }),
