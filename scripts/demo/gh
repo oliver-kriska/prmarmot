@@ -271,8 +271,9 @@ STACKS_AUTHORED = [
        stack=(81, 1), stack_size=2, waited=30),
     # A longer Note of its own: a branch GitHub cannot rebase, in a repository
     # that allows the other methods too.
+    # Two labels on the long title: where Details puts them at 900 pt.
     cannot_rebase(pr(562, "Ledger: expose balances per account and currency through the read model",
-                     repo="demo-labs/stacks", decision="APPROVED",
+                     repo="demo-labs/stacks", decision="APPROVED", labels=("feature", "performance"),
                      reviews=(("alex", "APPROVED"),), stack=(81, 2), stack_size=2)),
 ]
 

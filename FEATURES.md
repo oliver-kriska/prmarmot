@@ -178,6 +178,8 @@ values in the code. New features get the next free number in their area.
   - Both list each fact as a label and a value (Author, CI, Unresolved comments, Requested reviewers, Reviews,
     Waiting, Size, Issue, Stack), under the PR's title and label chips. Beside the table it is 360 px wide and one
     column; below it keeps 210 px and puts who is involved and how the PR stands in two columns, scrolling inside.
+    Below, the title gives way before the buttons (the whole title on hover), and when it must, the label chips
+    leave its line for a **Labels** row of the pane, still filtering on click. _unreleased_
   - Saved as `details_position` = `"auto"`, `"bottom"` or `"right"` in config.toml.
 
   _since v0.13.0_

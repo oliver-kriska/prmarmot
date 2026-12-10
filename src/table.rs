@@ -237,7 +237,7 @@ fn chip_text_style(window: &Window) -> gpui::TextStyle {
 }
 
 /// Pixel width of a label chip showing `text`.
-fn chip_width(window: &mut Window, text: &str) -> f32 {
+pub(crate) fn chip_width(window: &mut Window, text: &str) -> f32 {
     let run = chip_text_style(window).to_run(text.len());
     let text_w = window
         .text_system()

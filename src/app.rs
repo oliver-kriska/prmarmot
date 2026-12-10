@@ -404,6 +404,12 @@ pub struct RootView {
     /// The header count slot's width with the picker at full width, as the
     /// last layout found it (`chrome::fit_header`).
     header_room: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The bottom Details bar's title slot, as the last layout found it.
+    detail_bar_room: Rc<Cell<Option<f32>>>,
+    /// Whether the bottom Details bar has room for the heading and its label
+    /// chips whole; otherwise the chips are a row of the pane (Amp, hub 1562
+    /// 2a). Worked out each frame before the pane is drawn.
+    detail_chips_in_bar: bool,
     /// Manually-resized column widths, remembered per (queue, width class) so a
     /// background refresh or a same-class window resize can't reset a layout the
     /// user dragged. Bounded by construction: 3 views × 3 classes × 2 scopes
@@ -508,6 +514,12 @@ impl RootView {
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);
         cx.notify();
+    }
+
+    /// Whether the bottom Details bar drew the label chips beside the
+    /// heading.
+    pub(crate) fn shots_detail_chips_in_bar(&self) -> bool {
+        self.detail_chips_in_bar
     }
 
     /// Discovery failed with `err`, as a refused `user/repos` does.
@@ -775,6 +787,8 @@ impl RootView {
             width_class: initial_class,
             viewport_width: initial_width,
             header_room: Default::default(),
+            detail_bar_room: Default::default(),
+            detail_chips_in_bar: true,
             col_overrides: HashMap::new(),
             content_need: None,
             needs_you_danger: false,
@@ -3713,6 +3727,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.detail_chips_in_bar = self.detail_chips_fit(window, cx);
         // Body state from truth, not `generation` (which also bumps on a switch
         // to an unseen queue and on a repo change): a queue has loaded ONLY
         // once a fetch succeeded (`last_synced`). Otherwise show the real

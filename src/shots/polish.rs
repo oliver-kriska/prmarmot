@@ -96,6 +96,7 @@ pub(super) fn open(view: &str, theme: &str, width: f32) -> Board {
         .replace("scope = \"all\"", "scope = \"repo\"")
         .replace("view = \"authored\"", &format!("view = \"{view}\""));
     let home = isolate(&config);
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
     std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     let (file, warnings) = crate::config::ConfigWarnings::load();
@@ -258,6 +259,17 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             heading.right() <= slot.right() + px(0.5),
             "the heading runs past its slot at {width} pt: {heading:?} {slot:?}"
         );
+        // Item 2a: at 900 pt the title gives way, so its labels leave the
+        // bar for a row of the pane; at 1440 pt they fit beside it whole.
+        let root = board.root.clone();
+        let in_bar = board
+            .cx
+            .update(|cx| root.read(cx).shots_detail_chips_in_bar());
+        let row =
+            crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get("detail-labels-row").copied());
+        println!("shots: {width} chips in bar {in_bar} labels row {row:?}");
+        assert_eq!(in_bar, width >= 1440., "at {width} pt");
+        assert_eq!(row.is_some(), width < 1440., "at {width} pt");
     }
     if which == Scene::Footer {
         // Item 4: the count is a button that opens the selection's menu,

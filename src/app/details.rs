@@ -36,17 +36,108 @@ pub(super) fn parent_reach(
     })
 }
 
+/// Whether the bottom bar's title slot (`room`, from the last layout; not
+/// known before the first) holds the heading `title` wide and its label chips
+/// whole, the heading's `gap` apart and the chips' `chip_gap` apart.
+pub(super) fn chips_fit_bar(
+    room: Option<f32>,
+    title: f32,
+    chips: &[f32],
+    gap: f32,
+    chip_gap: f32,
+) -> bool {
+    let Some(room) = room else {
+        return true;
+    };
+    if chips.is_empty() {
+        return true;
+    }
+    let chips_w = chips.iter().sum::<f32>() + chip_gap * (chips.len() - 1) as f32;
+    title + gap + chips_w <= room + 0.5
+}
+
+/// The bar heading's gap to its chips, and the chips' own gap (`gap_x_3`,
+/// `gap_1`).
+const HEADING_GAP: f32 = 12.;
+const CHIP_GAP: f32 = 4.;
+
 impl RootView {
+    /// Whether the bottom Details bar shows the selected PR's label chips
+    /// beside its heading this frame: only when the heading need not give
+    /// way for them (Amp, hub 1562 2a).
+    pub(super) fn detail_chips_fit(&self, window: &mut Window, cx: &App) -> bool {
+        let table = self.table.read(cx);
+        let Some(row) = table.selected_row().and_then(|ix| table.delegate().row(ix)) else {
+            return true;
+        };
+        if row.labels.is_empty() {
+            return true;
+        }
+        let title = format!("{}{}  {}", self.noun(cx).prefix(), row.number, row.title);
+        let mut style = window.text_style();
+        style.font_weight = FontWeight::SEMIBOLD;
+        let size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(title.len());
+        let title_w = f32::from(
+            window
+                .text_system()
+                .layout_line(&title, size, &[run], None)
+                .width,
+        );
+        let chips: Vec<f32> = row
+            .labels
+            .iter()
+            .map(|label| crate::table::chip_width(window, label))
+            .collect();
+        chips_fit_bar(
+            self.detail_bar_room.get(),
+            title_w,
+            &chips,
+            HEADING_GAP,
+            CHIP_GAP,
+        )
+    }
+
+    /// The PR's labels as chips; a click filters by the label, as in the
+    /// table.
+    fn detail_label_chips(&self, row: &BoardRow, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (hover_border, hover_text) = (theme.muted_foreground, theme.foreground);
+        h_flex()
+            .flex_wrap()
+            .gap_1()
+            .text_size(type_size::BODY)
+            .children(row.labels.iter().enumerate().map(|(ix, label)| {
+                let target = FilterChip::new(Qualifier::Label, label);
+                let tip = format!("Filter by {}", target.term());
+                label_chip(theme, crate::skin::glacier(cx), cx)
+                    .id(("detail-label", ix))
+                    .role(gpui::Role::Button)
+                    .aria_label(tip.clone())
+                    .cursor_pointer()
+                    .text_color(theme.secondary_foreground)
+                    .hover(|style| style.border_color(hover_border).text_color(hover_text))
+                    .child(label.clone())
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.filter_by(target.clone(), window, cx)
+                    }))
+            }))
+    }
+
     /// Details' rows: core's facts as a muted label beside its value (the
     /// Note first, unlabelled), a hairline between them, then the attention
-    /// and snooze lines, muted. Labels are the chip row above, so their fact
-    /// is left out here. `columns` (the wide, short bottom pane) puts who is
-    /// involved in one group and the PR's health in another, side by side.
+    /// and snooze lines, muted. Labels are the heading's chips, so their fact
+    /// is left out here unless `labels_here` (the bottom bar has no room for
+    /// them): then it is a row of clickable chips. `columns` (the wide, short
+    /// bottom pane) puts who is involved in one group and the PR's health in
+    /// another, side by side.
     pub(super) fn detail_field_rows(
         &self,
         row: &BoardRow,
         mode: Mode,
         columns: bool,
+        labels_here: bool,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme();
@@ -82,6 +173,29 @@ impl RootView {
                 &mut rows
             };
             match (field.kind, field.label) {
+                (DetailKind::Labels, Some(label)) if labels_here => group.push(
+                    h_flex()
+                        .id(("detail-fact", ix))
+                        .relative()
+                        .role(gpui::Role::Label)
+                        .aria_value(format!("{label}: {}", field.value))
+                        .items_start()
+                        .gap_2()
+                        .pb(px(6.))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .children(crate::app::shots_probe("detail-labels-row"))
+                        .child(
+                            div()
+                                .w(px(DETAILS_LABEL_WIDTH))
+                                .flex_shrink_0()
+                                .text_size(type_size::SMALL)
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .child(self.detail_label_chips(row, cx).flex_1().min_w_0())
+                        .into_any_element(),
+                ),
                 (DetailKind::Labels, _) => {}
                 // The Note: the same tone dot as the table's Note cell, so
                 // the line that explains the row keeps its severity here too.
@@ -275,9 +389,11 @@ impl RootView {
         let mode = self.state.read(cx).mode;
         let noun = self.noun(cx);
         let theme = cx.theme();
-        let (hover_border, hover_text) = (theme.muted_foreground, theme.foreground);
+        // The right panel heads itself with the chips; the bottom bar only
+        // when they fit whole beside the heading, else they are a row below.
+        let chips_in_heading = right || self.detail_chips_in_bar;
         let field_rows: Vec<AnyElement> = selected
-            .map(|row| self.detail_field_rows(row, mode, !right, cx))
+            .map(|row| self.detail_field_rows(row, mode, !right, !chips_in_heading, cx))
             .unwrap_or_default();
         // The PR's title and its labels as chips, on one line when they fit;
         // a chip click filters by the label, as in the table. It heads the
@@ -319,33 +435,8 @@ impl RootView {
                 .gap_x_3()
                 .gap_y_1()
                 .child(name)
-                .when(!row.labels.is_empty(), |heading| {
-                    heading.child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .text_size(type_size::BODY)
-                            .children(row.labels.iter().enumerate().map(|(ix, label)| {
-                                let target = FilterChip::new(Qualifier::Label, label);
-                                let tip = format!("Filter by {}", target.term());
-                                label_chip(theme, crate::skin::glacier(cx), cx)
-                                    .id(("detail-label", ix))
-                                    .role(gpui::Role::Button)
-                                    .aria_label(tip.clone())
-                                    .cursor_pointer()
-                                    .text_color(theme.secondary_foreground)
-                                    .hover(|style| {
-                                        style.border_color(hover_border).text_color(hover_text)
-                                    })
-                                    .child(label.clone())
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.filter_by(target.clone(), window, cx)
-                                    }))
-                            })),
-                    )
+                .when(!row.labels.is_empty() && chips_in_heading, |heading| {
+                    heading.child(self.detail_label_chips(row, cx))
                 })
         });
         let (bar_heading, content_heading) = if right {
@@ -381,6 +472,30 @@ impl RootView {
                     .gap_2()
                     .child(div().flex_1().min_w_0().relative().map(|title| {
                         let title = title.children(crate::app::shots_probe("detail-bar-title"));
+                        // The slot's width for the next frame's chip fit; a
+                        // change redraws once.
+                        let room = self.detail_bar_room.clone();
+                        let view = cx.entity().downgrade();
+                        let title = title.when(!right, |title| {
+                            title.child(
+                                gpui::canvas(
+                                    move |bounds, _, cx| {
+                                        let now = f32::from(bounds.size.width);
+                                        if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
+                                            room.set(Some(now));
+                                            cx.defer(move |cx| {
+                                                let _ = view.update(cx, |_, cx| cx.notify());
+                                            });
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            )
+                        });
                         match bar_heading {
                             Some(heading) => title.child(heading),
                             None if !right => title
@@ -573,6 +688,17 @@ mod tests {
 
     fn upper_order(loaded: &[BoardRow]) -> StackOrder {
         stack_orders(loaded, Mode::Authored, |_| false)[1].clone()
+    }
+
+    #[test]
+    fn label_chips_stay_in_the_bar_only_beside_a_whole_heading() {
+        // Before the first layout, as before: in the bar.
+        assert!(chips_fit_bar(None, 900., &[60.], 12., 4.));
+        // No labels: nothing to move.
+        assert!(chips_fit_bar(Some(100.), 900., &[], 12., 4.));
+        // 300 + 12 + (50 + 4 + 60) = 426.
+        assert!(chips_fit_bar(Some(426.), 300., &[50., 60.], 12., 4.));
+        assert!(!chips_fit_bar(Some(425.), 300., &[50., 60.], 12., 4.));
     }
 
     #[test]
