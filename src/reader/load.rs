@@ -28,7 +28,7 @@ pub struct Batch {
     /// One per entry whose header could be built, in entry order.
     pub files: Vec<DiffFile>,
     /// Text kept for deferred files, so Load file needs no request.
-    pub deferred: HashMap<String, String>,
+    pub deferred: HashMap<String, Kept>,
     /// Changed words of each admitted file inside the colouring bound
     /// (hub 1203 A), worked out here, off the main thread, once per batch.
     pub words: HashMap<String, Vec<Span>>,
@@ -40,6 +40,29 @@ pub struct Batch {
     pub contexts: HashMap<String, Vec<ContextRun>>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
+}
+
+/// A deferred file's text and what admission measured of it, so Load
+/// remaining files can count what fits without scanning it again.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    pub text: String,
+    pub lines: usize,
+    pub longest_line: usize,
+}
+
+impl Kept {
+    /// What admission measures, for the file at `path`.
+    pub fn measure<'a>(&self, path: &'a str) -> Measure<'a> {
+        Measure {
+            path,
+            bytes: self.text.len(),
+            lines: self.lines,
+            longest_line: self.longest_line,
+            binary: false,
+            patch_present: true,
+        }
+    }
 }
 
 pub struct Opened {
@@ -263,7 +286,14 @@ fn admit<S: AsRef<str>>(
             Admission::Defer(_) => {
                 if retained + text.len() <= budget.max_total_bytes {
                     retained += text.len();
-                    batch.deferred.insert(entry.path.clone(), text.to_owned());
+                    batch.deferred.insert(
+                        entry.path.clone(),
+                        Kept {
+                            text: text.to_owned(),
+                            lines: file.hunk_lines,
+                            longest_line: file.longest_line,
+                        },
+                    );
                 } else {
                     // Without its text Load file could not load anything.
                     entry.state = FileState::Withheld(admission::Withheld::OverReaderLimit);
@@ -341,6 +371,61 @@ pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFil
     }
 }
 
+/// Files Load remaining files admitted on the main thread, parsed here, off
+/// it: each one's stream file (or why it could not be shown), and the
+/// changed words, line runs and unchanged runs a batch would carry.
+pub struct Prepared {
+    pub files: Vec<(String, Result<DiffFile, FileState>)>,
+    pub words: HashMap<String, Vec<Span>>,
+    pub runs: HashMap<String, Vec<ChangedRange>>,
+    pub contexts: HashMap<String, Vec<ContextRun>>,
+}
+
+/// Parse files already admitted and charged (Load remaining files). The
+/// text is dropped as each file is parsed; only the parsed files stay.
+pub fn prepare_loaded(
+    items: Vec<(String, String)>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Prepared, ReaderError> {
+    let mut prepared = Prepared {
+        files: Vec::with_capacity(items.len()),
+        words: HashMap::new(),
+        runs: HashMap::new(),
+        contexts: HashMap::new(),
+    };
+    for (path, text) in items {
+        if cancelled() {
+            return Err(ReaderError::Cancelled);
+        }
+        let scanned = patch::scan(&text);
+        let parsed = scanned.first().and_then(|file| {
+            let mut parsed = DiffFile::parse_with(&text, options()).ok()?;
+            (parsed.len() == 1).then(|| (file, parsed.remove(0)))
+        });
+        let Some((file, parsed)) = parsed else {
+            prepared.files.push((path, Err(FileState::Unsupported)));
+            continue;
+        };
+        let measure = Measure::of(file);
+        let marked = words_within_bound(&text, &measure, cancelled);
+        if !marked.is_empty() {
+            prepared.words.insert(path.clone(), marked);
+        }
+        let runs = rows::changed_ranges(&text);
+        if !runs.is_empty() {
+            prepared.runs.insert(path.clone(), runs);
+        }
+        let context = rows::context_runs(&text);
+        if !context.is_empty() {
+            prepared.contexts.insert(path.clone(), context);
+        }
+        prepared
+            .files
+            .push((path, Ok(plain_if_large(parsed, &measure))));
+    }
+    Ok(prepared)
+}
+
 /// The admission constants this build applies, for the morning list.
 #[allow(dead_code)]
 pub fn describe(budget: &Budget) -> String {
@@ -381,6 +466,14 @@ impl Generations {
         if let Some(flag) = &self.current {
             flag.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// A generation dropped with its owner stops: a Ready replaced by a reload
+/// stops its Load remaining files at the next file.
+impl Drop for Generations {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -766,8 +859,10 @@ Binary files a/pic.png and b/pic.png differ
         assert!(matches!(batch.entries[2].state, FileState::Withheld(_)));
         // Only the lockfile's text is kept, for Load file.
         assert_eq!(batch.deferred.len(), 1);
-        let text = &batch.deferred["Cargo.lock"];
-        let loaded = load_file(text, &Budget::DEFAULT, &mut used).unwrap();
+        let kept = &batch.deferred["Cargo.lock"];
+        let measured = patch::scan(&kept.text);
+        assert_eq!(kept.measure("Cargo.lock"), Measure::of(&measured[0]));
+        let loaded = load_file(&kept.text, &Budget::DEFAULT, &mut used).unwrap();
         assert_eq!(loaded.additions(), 1);
     }
 
@@ -786,6 +881,35 @@ Binary files a/pic.png and b/pic.png differ
             &|| true,
         );
         assert!(matches!(result, Err(ReaderError::Cancelled)));
+    }
+
+    /// Load remaining files parses off the main thread what the main thread
+    /// admitted: each file in the order given, its runs beside it, and a
+    /// text that is no patch says so instead of vanishing.
+    #[test]
+    fn load_remaining_parses_what_was_admitted_in_order() {
+        let a = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-let x = 1;\n+let x = 2;\n";
+        let items = vec![
+            ("a.rs".to_owned(), a.to_owned()),
+            ("b.rs".to_owned(), "not a patch".to_owned()),
+        ];
+        let prepared = prepare_loaded(items.clone(), &|| false).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
+        assert!(prepared.files[0]
+            .1
+            .as_ref()
+            .is_ok_and(|f| f.path() == "a.rs"));
+        assert_eq!(
+            prepared.files[1].1.as_ref().err(),
+            Some(&FileState::Unsupported)
+        );
+        assert!(prepared.runs.contains_key("a.rs"));
+        assert!(prepared.words.contains_key("a.rs"));
+        assert!(matches!(
+            prepare_loaded(items, &|| true),
+            Err(ReaderError::Cancelled)
+        ));
     }
 }
 

@@ -69,9 +69,23 @@ pub struct Footer {
 }
 
 /// "91 of 93 files shown · 12,006 lines · 2 of 93 viewed" (design 1169 #6);
-/// narrow drops the line count.
+/// narrow drops the line count. The footer draws its parts apart.
+#[cfg(test)]
 pub fn footer_text(footer: Footer, narrow: bool) -> String {
-    let mut parts = vec![format!("{} of {} files shown", footer.shown, footer.of)];
+    let mut parts = vec![footer_shown(footer)];
+    parts.extend(footer_rest(footer, narrow));
+    parts.join(" \u{b7} ")
+}
+
+/// The footer's first part, "91 of 93 files shown": Load remaining files
+/// stands beside it (Amp's review), so it is drawn on its own.
+pub fn footer_shown(footer: Footer) -> String {
+    format!("{} of {} files shown", footer.shown, footer.of)
+}
+
+/// The footer's parts after the shown count.
+pub fn footer_rest(footer: Footer, narrow: bool) -> Vec<String> {
+    let mut parts = Vec::new();
     if !narrow {
         parts.push(format!("{} lines", grouped(footer.lines)));
     }
@@ -81,7 +95,7 @@ pub fn footer_text(footer: Footer, narrow: bool) -> String {
     } else {
         parts.push(copy::viewed_count(footer.viewed, footer.of));
     }
-    parts.join(" \u{b7} ")
+    parts
 }
 
 /// 12006 → "12,006".

@@ -51,7 +51,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizab
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::MAX_FIND_HITS;
-use prmarmot_core::reader::admission::{Budget, Used};
+use prmarmot_core::reader::admission::{self, Admission, Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
@@ -153,7 +153,12 @@ struct Ready {
     /// Each listed file's distinguishing parent, in list order: built when
     /// the listing changes, never per header.
     parents: Rc<Vec<String>>,
-    deferred: HashMap<String, String>,
+    deferred: HashMap<String, load::Kept>,
+    /// Load remaining files in flight: its parse, stopped with this Ready
+    /// (a reload or a new open drops it), and what the last one did.
+    bulk: Option<Task<()>>,
+    bulks: load::Generations,
+    bulk_note: Option<SharedString>,
     /// Changed words by path (hub 1203 A), from the batch that admitted
     /// the file or the background task after Load file.
     words: word_marks::WordMarks,
@@ -618,6 +623,72 @@ impl ReaderView {
                 .top_visible_line(DiffSide::Modified)
                 .map(|p| (p.path().to_string(), p.line())),
             _ => None,
+        }
+    }
+
+    /// Load remaining files: its label and whether it is enabled, and what
+    /// the last one said.
+    pub(crate) fn shots_remaining(&self) -> (Option<(String, bool)>, Option<String>) {
+        let note = match &self.body {
+            Body::Ready(ready) => ready.bulk_note.as_ref().map(|n| n.to_string()),
+            _ => None,
+        };
+        let label = self
+            .remaining_label()
+            .map(|(label, enabled)| (label.to_string(), enabled));
+        (label, note)
+    }
+
+    /// Load remaining files, as its button does.
+    pub(crate) fn shots_load_remaining(&mut self, cx: &mut Context<Self>) {
+        self.load_remaining(cx);
+    }
+
+    /// Each listed file's state, as its header says it, by path.
+    pub(crate) fn shots_file_state(&self, path: &str) -> Option<String> {
+        match &self.body {
+            Body::Ready(ready) => ready
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .map(|e| format!("{:?}", e.state)),
+            _ => None,
+        }
+    }
+
+    /// Whether the code folds `path`.
+    pub(crate) fn shots_collapsed(&self, path: &str, cx: &App) -> bool {
+        match &self.body {
+            Body::Ready(ready) => ready.state.read(cx).is_file_collapsed(path),
+            _ => false,
+        }
+    }
+
+    /// A header's chevron on `path`: fold or unfold it.
+    pub(crate) fn shots_fold_file(&mut self, path: &str, collapsed: bool, cx: &mut Context<Self>) {
+        if let Body::Ready(ready) = &self.body {
+            ready.state.update(cx, |state, cx| {
+                state.set_file_collapsed(path, collapsed, cx)
+            });
+        }
+    }
+
+    /// The header's Viewed checkbox on `path`.
+    pub(crate) fn shots_toggle_viewed(&mut self, path: &str, cx: &mut Context<Self>) {
+        let at = match &self.body {
+            Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+            _ => None,
+        };
+        if let Some(at) = at {
+            self.toggle_viewed(at, cx);
+        }
+    }
+
+    /// What this reader has admitted so far.
+    pub(crate) fn shots_used(&self) -> Used {
+        match &self.body {
+            Body::Ready(ready) => ready.used,
+            _ => Used::default(),
         }
     }
 
@@ -1369,6 +1440,9 @@ impl ReaderView {
             state,
             files,
             deferred: batch.deferred,
+            bulk: None,
+            bulks: load::Generations::default(),
+            bulk_note: None,
             words: word_marks::WordMarks::of(batch.words),
             fills: line_fills::LineFills::of(batch.runs, batch.contexts),
             used,
@@ -2262,7 +2336,12 @@ impl ReaderView {
         let Some(entry) = ready.entries.get(at).cloned() else {
             return;
         };
-        let Some(text) = ready.deferred.remove(&entry.path) else {
+        // Load remaining files charged the usage when it started; its files
+        // are on their way.
+        if ready.bulk.is_some() {
+            return;
+        }
+        let Some(text) = ready.deferred.remove(&entry.path).map(|kept| kept.text) else {
             return;
         };
         let budget = budget();
@@ -2311,6 +2390,161 @@ impl ReaderView {
             self.mark_loaded_words(entry.path.clone(), text, cx);
         }
         // The file's lines are searchable now.
+        self.run_find(false, cx);
+        cx.notify();
+    }
+
+    /// How many kept files one Load remaining files would admit now, in
+    /// diff order against what this reader has left: the N it offers.
+    fn remaining_fit(&self) -> usize {
+        let Body::Ready(ready) = &self.body else {
+            return 0;
+        };
+        let measures = remaining_measures(ready);
+        let measures: Vec<_> = measures
+            .iter()
+            .map(|(_, measure)| measure.clone())
+            .collect();
+        admission::remaining_that_fit(&measures, &budget(), ready.used)
+    }
+
+    /// Load remaining files (Amp's review, "Load only what the reader can
+    /// show"): every kept file that still fits this reader's budget, in diff
+    /// order; one that no longer fits is refused and later, smaller ones are
+    /// tried. Local and read-only: nothing is fetched, no ceiling is raised.
+    /// Admission and its charge happen here; the parse runs off the main
+    /// thread and [`Self::finish_remaining`] puts it in.
+    fn load_remaining(&mut self, cx: &mut Context<Self>) {
+        // A page or a reload was admitted against the usage when it started
+        // (N2): the batch waits for it.
+        if self._refresh.is_some() {
+            return;
+        }
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        if ready.bulk.is_some() {
+            return;
+        }
+        let picked: Vec<(usize, String)> = remaining_measures(ready)
+            .into_iter()
+            .map(|(at, measure)| (at, measure.path.to_owned()))
+            .collect();
+        if picked.is_empty() {
+            return;
+        }
+        let mut used = ready.used;
+        let decisions = {
+            let measures: Vec<_> = picked
+                .iter()
+                .filter_map(|(_, path)| Some(ready.deferred.get(path)?.measure(path)))
+                .collect();
+            admission::admit_remaining(&measures, &budget(), &mut used)
+        };
+        ready.used = used;
+        let mut entries = (*ready.entries).clone();
+        let mut items = Vec::new();
+        let mut refused = 0;
+        for ((at, path), decision) in picked.into_iter().zip(decisions) {
+            let Some(kept) = ready.deferred.remove(&path) else {
+                continue;
+            };
+            match decision {
+                Admission::Admit => items.push((path, kept.text)),
+                // It can never fit now: its text goes, its header keeps the
+                // reason and the browser route.
+                other => {
+                    entries[at].state = other.into();
+                    refused += 1;
+                }
+            }
+        }
+        ready.entries = Rc::new(entries);
+        ready.bulk_note = None;
+        let cancel = ready.bulks.start();
+        ready.bulk = Some(cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_spawn(async move {
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    load::prepare_loaded(items, &cancelled)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(prepared) = prepared {
+                    this.finish_remaining(prepared, refused, cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The batch's files in place of their headers. Not a move: the line at
+    /// the top stays at the top, Viewed files stay folded, and a file the
+    /// person folded stays folded (the kit keeps folds of paths still
+    /// present); the outcome is said where the action was.
+    fn finish_remaining(
+        &mut self,
+        prepared: load::Prepared,
+        refused: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        ready.bulk = None;
+        let (top, current) = {
+            let state = ready.state.read(cx);
+            let top = state
+                .top_visible_line(DiffSide::Modified)
+                .or_else(|| state.top_visible_line(DiffSide::Original));
+            let current = ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|entry| entry.path.clone());
+            (top, current)
+        };
+        let mut entries = (*ready.entries).clone();
+        let mut unfold = Vec::new();
+        let mut loaded = 0;
+        let mut failed = 0;
+        for (path, result) in prepared.files {
+            let Some(&at) = ready.index.get(path.as_str()) else {
+                continue;
+            };
+            match result {
+                Ok(file) => {
+                    if let Some(slot) = ready.files.iter_mut().find(|f| f.path().as_str() == path) {
+                        *slot = file;
+                    }
+                    entries[at].state = FileState::Shown;
+                    loaded += 1;
+                    if !self.viewed.contains(&path) {
+                        unfold.push(SharedString::from(path));
+                    }
+                }
+                Err(state) => {
+                    entries[at].state = state;
+                    failed += 1;
+                }
+            }
+        }
+        ready.words.extend(prepared.words);
+        ready.fills.extend(prepared.runs, prepared.contexts);
+        ready.entries = Rc::new(entries);
+        // Our own rebuild: where it leaves the top line is not a move.
+        own_scroll(ready);
+        let files = ready.files.clone();
+        ready.state.update(cx, |state, cx| {
+            state.set_files(files, cx);
+            state.set_files_collapsed(unfold, false, cx);
+            match (top, current) {
+                (Some(top), _) => state.scroll_to_line(top, cx),
+                (None, Some(path)) => state.scroll_to_file(&path, cx),
+                (None, None) => keep_top(state, cx),
+            }
+        });
+        ready.bulk_note = Some(copy::loaded_remaining(loaded, refused + failed).into());
+        // The loaded lines are searchable now.
         self.run_find(false, cx);
         cx.notify();
     }
@@ -2418,7 +2652,7 @@ impl ReaderView {
         let pull = ready.pull.clone();
         let used = ready.used;
         // The text Load file already keeps counts against this page (P11).
-        let kept: usize = ready.deferred.values().map(String::len).sum();
+        let kept: usize = ready.deferred.values().map(|kept| kept.text.len()).sum();
         let provider = self.provider.clone();
         let cancel = self.loads.start();
         let budget = budget();
@@ -3131,7 +3365,7 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let shown = ready
             .entries
             .iter()
@@ -3146,12 +3380,36 @@ impl ReaderView {
             listed: if ready.paged { ready.entries.len() } else { of },
             viewed: self.viewed.len(),
         };
-        let mut text = more::footer_text(footer, narrow);
+        let shown_text = more::footer_shown(footer);
+        let mut rest = more::footer_rest(footer, narrow);
+        // What the last Load remaining files did, where it was asked for.
+        if let Some(note) = &ready.bulk_note {
+            rest.insert(0, note.to_string());
+        }
         // The provider's marks could not be read: local marks only (1166).
         if self.seed_refused {
-            text.push_str(" \u{b7} ");
-            text.push_str(&copy::viewed_seed_refused(self.provider.display_name()));
+            rest.push(copy::viewed_seed_refused(self.provider.display_name()));
         }
+        let text = format!("\u{b7} {}", rest.join(" \u{b7} "));
+        // Beside the shown count when wide; narrow, the count opens the
+        // Files picker, which offers it at its top (Amp's review).
+        let remaining = self.remaining_button("reader-footer-load-remaining", cx);
+        let shown: AnyElement = if narrow && remaining.is_some() {
+            Button::new("reader-footer-shown")
+                .xsmall()
+                .ghost()
+                .label(shown_text)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.picker_open = true;
+                    this.nav = threads::Nav::Files;
+                    this.filter.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div().flex_none().child(shown_text).into_any_element()
+        };
+        let remaining = remaining.filter(|_| !narrow);
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.
@@ -3178,6 +3436,8 @@ impl ReaderView {
                 .text_color(theme.muted_foreground)
                 .border_t_1()
                 .border_color(theme.border)
+                .child(shown)
+                .children(remaining)
                 .child(div().flex_1().min_w_0().truncate().child(text))
                 // Hide all leaves one control, not a gutter full of marks
                 // (hub 1219 A): it returns to the mode before.
@@ -3195,6 +3455,41 @@ impl ReaderView {
                         )
                 })
                 .children(steps),
+        )
+    }
+
+    /// The batch action's label and whether it can be pressed: its own
+    /// work in flight, a page or reload it waits for, or the files that fit.
+    fn remaining_label(&self) -> Option<(SharedString, bool)> {
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        if ready.bulk.is_some() {
+            return Some((copy::LOADING_FILES.into(), false));
+        }
+        let n = self.remaining_fit();
+        if n == 0 {
+            return None;
+        }
+        Some(if self._refresh.is_some() {
+            (copy::WAITING_FOR_FILES.into(), false)
+        } else {
+            (copy::load_remaining(n).into(), true)
+        })
+    }
+
+    /// Load remaining files, or what it waits for; none when no kept file
+    /// fits. Its tooltip says what it can take before it is used.
+    fn remaining_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+        let (label, enabled) = self.remaining_label()?;
+        Some(
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .label(label)
+                .disabled(!enabled)
+                .tooltip(copy::load_remaining_limit())
+                .on_click(cx.listener(|this, _, _, cx| this.load_remaining(cx))),
         )
     }
 
@@ -3401,6 +3696,12 @@ impl ReaderView {
                     })),
             )
         });
+        // Narrow, the Files picker offers Load remaining files at its top;
+        // the footer's count opens it here (Amp's review).
+        let remaining = picker
+            .then(|| self.remaining_button("reader-picker-load-remaining", cx))
+            .flatten()
+            .map(|button| h_flex().px_2().pt_1().child(button));
         Some(
             v_flex()
                 .id(if picker {
@@ -3421,14 +3722,15 @@ impl ReaderView {
                 .children(close)
                 .child(tabs)
                 .when(!threads_nav, |nav| {
-                    nav.child(
-                        div()
-                            .px_2()
-                            .py_1p5()
-                            .child(Input::new(&self.filter).small().cleanable(true)),
-                    )
-                    .child(filters)
-                    .child(list)
+                    nav.children(remaining)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .child(Input::new(&self.filter).small().cleanable(true)),
+                        )
+                        .child(filters)
+                        .child(list)
                 })
                 .when(threads_nav, |nav| nav.child(self.render_threads(cx)))
                 .into_any_element(),
@@ -3461,7 +3763,8 @@ impl ReaderView {
         let url: SharedString = self.target.url.clone().into();
         // While a reload or a later page is on its way, Load file waits: that
         // batch was admitted against the usage when it started (N2).
-        let paging = self._refresh.is_some();
+        // Load remaining files waits the same way, and Load file waits for it.
+        let paging = self._refresh.is_some() || ready.bulk.is_some();
         let kept: Rc<Vec<bool>> = Rc::new(
             entries
                 .iter()
@@ -3815,6 +4118,20 @@ fn keep_top(state: &mut DiffState, cx: &mut Context<DiffState>) {
     if let Some(first) = first {
         state.scroll_to_file(&first, cx);
     }
+}
+
+/// Each kept (deferred) file in diff order: its entry and what admission
+/// measures of it.
+fn remaining_measures(ready: &Ready) -> Vec<(usize, admission::Measure<'_>)> {
+    ready
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(at, entry)| {
+            let kept = ready.deferred.get(&entry.path)?;
+            Some((at, kept.measure(&entry.path)))
+        })
+        .collect()
 }
 
 /// Widget paths of files that show only a header: held, withheld,
@@ -4535,9 +4852,21 @@ fn no_syntax(_: &str, _: &str) -> Vec<(std::ops::Range<usize>, gpui::HighlightSt
     Vec::new()
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// A scene's own ceilings in place of the reader's (hub 1411, Task 3);
+    /// per thread, so no other test sees them.
+    pub(crate) static SHOTS_BUDGET: std::cell::Cell<Option<Budget>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The ceilings this run applies. A measurement build may switch automatic
 /// admission off with `PRMARMOT_READER_ADMISSION=hard`.
 fn budget() -> Budget {
+    #[cfg(all(test, feature = "shots"))]
+    if let Some(budget) = SHOTS_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
     #[cfg(feature = "perf")]
     if std::env::var("PRMARMOT_READER_ADMISSION").as_deref() == Ok("hard") {
         return Budget::DEFAULT.hard_only();
