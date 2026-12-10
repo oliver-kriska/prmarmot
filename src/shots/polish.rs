@@ -29,6 +29,8 @@ pub(super) enum Scene {
     /// My PRs on a partial board with a place to continue: the header at
     /// its tightest.
     Continue,
+    /// My PRs after a refresh failed with a long reason.
+    Failed,
 }
 
 impl Scene {
@@ -40,12 +42,15 @@ impl Scene {
             Self::Heading => "heading",
             Self::Repos => "repos",
             Self::Continue => "continue",
+            Self::Failed => "failed",
         }
     }
 
     fn view(self) -> &'static str {
         match self {
-            Self::HeaderMine | Self::Heading | Self::Repos | Self::Continue => "authored",
+            Self::HeaderMine | Self::Heading | Self::Repos | Self::Continue | Self::Failed => {
+                "authored"
+            }
             Self::HeaderReview | Self::Footer => "review",
         }
     }
@@ -230,6 +235,15 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
             settle(&mut board.cx, Duration::from_secs(5), |_| true);
             board.draw();
         }
+        Scene::Failed => {
+            let state = board.state.clone();
+            board.cx.update(|cx| {
+                state.update(cx, |board, cx| {
+                    board.error = Some("Couldn't reach GitHub: the connection was reset".into());
+                    cx.notify();
+                })
+            });
+        }
         Scene::Repos => {
             // The first board's discovery has finished before it fails
             // again, so the failure is the last word.
@@ -337,6 +351,21 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             );
         }
     }
+    if which == Scene::Failed {
+        // Item 1c: at 900 pt the state is whole and the reason waits on
+        // hover; at 1440 pt the sentence fits, as before.
+        let drawn = crate::app::chrome::SHOTS_STATUS
+            .with(|slot| slot.borrow().clone())
+            .expect("the status was drawn");
+        let sync = probed("sync-status");
+        println!("shots: {width} failed {drawn:?} {sync:?}");
+        if width < 1440. {
+            assert_eq!(drawn, prmarmot_core::status::REFRESH_FAILED_SHORT);
+        } else {
+            assert!(drawn.starts_with("Couldn't reach GitHub"), "{drawn}");
+        }
+        assert!(sync.right() <= px(width), "{sync:?}");
+    }
     if which == Scene::Heading {
         // Item 2: the heading stays inside its slot, so the buttons after it
         // keep their room; at 900 pt the long title has to give way.
@@ -417,6 +446,7 @@ fn board_polish() {
                 Scene::Heading,
                 Scene::Repos,
                 Scene::Continue,
+                Scene::Failed,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);

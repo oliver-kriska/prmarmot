@@ -4344,6 +4344,22 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_with_no_room_says_its_state_whole() {
+        use chrome::header_status_text;
+        let full = || "Couldn't reach GitHub — retrying in 15s".to_owned();
+        let failed = || Some("Refresh failed".to_owned());
+        // Room for the sentence: the sentence, as before.
+        assert_eq!(header_status_text(full(), failed(), 200., 250.), full());
+        // No room: the state, whole; the reason is on hover.
+        assert_eq!(
+            header_status_text(full(), failed(), 200., 150.),
+            "Refresh failed"
+        );
+        // The sync age has no short form and stays whole anyway.
+        assert_eq!(header_status_text(full(), None, 200., 10.), full());
+    }
+
+    #[test]
     fn read_changes_does_nothing_without_a_row_or_a_provider_that_reads_changes() {
         assert!(reader_target(None, true, None).is_none());
         assert!(reader_target(Some(&row()), false, None).is_none());

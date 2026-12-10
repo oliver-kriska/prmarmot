@@ -570,6 +570,8 @@ values in the code. New features get the next free number in their area.
   far-off reset. _since v0.1.0_ When GitHub refuses a request, the wait is the `retry-after` it asked for, or else
   until a spent budget resets, rather than always the one-minute floor. _since v0.12.1_ Both pauses say when the next
   try is and count down to it ("GitHub API budget low (42 left) — retrying in 3m"). _since v0.15.1_
+  Where the header has no room for the sentence, the state stays whole instead: "Paused · retry in 3m", or
+  "Refresh failed" for a failed refresh, with the whole reason on hover and in the accessible name. _unreleased_
 - **F-refresh-6** Each PR's data is capped: 20 labels, 15 review requests, 60 reviews, 100 review threads (so the
   unresolved count stops at 100), and the latest commit's CI rollup. _since v0.1.0_ The reviews and threads read are
   the newest ones, and a PR with more than 100 threads shows its unresolved count as a minimum ("5+ unresolved

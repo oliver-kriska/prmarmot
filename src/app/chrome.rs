@@ -461,6 +461,9 @@ impl RootView {
         // The queue's sync age is kept whole (Amp, hub 1549 E); an error,
         // a pause or progress may be long and still shortens.
         let mut sync_age = false;
+        // A failure or a pause also has a whole short state for when its
+        // sentence has no room (Amp, hub 1562 1c).
+        let mut short_state: Option<String> = None;
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
             (
                 if github {
@@ -482,8 +485,12 @@ impl RootView {
                 theme.warning,
             )
         } else if let Some(err) = state.error_text() {
+            short_state = Some(prmarmot_core::status::REFRESH_FAILED_SHORT.to_owned());
             (err, theme.danger)
         } else if let Some(paused) = state.pause_text() {
+            short_state = state
+                .backoff_remaining()
+                .map(prmarmot_core::status::paused_short_text);
             (paused, theme.warning)
         } else if let Some(progress) = state.fetch_progress_text() {
             (progress, theme.muted_foreground)
@@ -566,6 +573,21 @@ impl RootView {
             })
             .collect();
         let sep_w = measure(" · ", type_size::BODY, style.font_weight);
+        // The status box is at most 28 % of the window, the budget beside it.
+        let status_full = status_text.clone();
+        let status_text = {
+            let budget_w = state.rate.as_ref().map_or(0., |r| {
+                measure(&r.label(), type_size::SMALL, style.font_weight) + HEADER_GAP
+            });
+            header_status_text(
+                status_text,
+                short_state,
+                measure(&status_full, type_size::SMALL, style.font_weight),
+                self.viewport_width * 0.28 - budget_w,
+            )
+        };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_STATUS.with(|slot| *slot.borrow_mut() = Some(status_text.clone()));
         // A partial board keeps a short "Partial" beside the capsule when
         // the words that said so go (Amp, hub 1562 1a).
         let partial_short = header_counts.is_partial().then(|| {
@@ -748,9 +770,11 @@ impl RootView {
                                 }
                             })
                             .text_color(status_color)
-                            .child(status_text.clone())
+                            // The whole reason, however short the state.
+                            .aria_label(status_full.clone())
+                            .child(status_text)
                             .tooltip(move |window, cx| {
-                                Tooltip::new(format!("{status_text}\n{SYNC_STATUS_NOTE}"))
+                                Tooltip::new(format!("{status_full}\n{SYNC_STATUS_NOTE}"))
                                     .build(window, cx)
                             }),
                     )
@@ -1578,6 +1602,21 @@ pub(crate) const PICKER_FLOOR: f32 = 140.;
 /// The header's gap between its children (`gap_3`).
 const HEADER_GAP: f32 = 12.;
 
+/// The header's status: the whole sentence (`full`, `full_w` wide) where it
+/// fits `room`, else the whole short state when there is one; the sentence
+/// then lives in the tooltip and the accessible name.
+pub(crate) fn header_status_text(
+    full: String,
+    short: Option<String>,
+    full_w: f32,
+    room: f32,
+) -> String {
+    match short {
+        Some(short) if full_w > room => short,
+        _ => full,
+    }
+}
+
 /// Continue's label: "Continue #123", or "Continue" when the header is tight.
 pub(crate) fn continue_label(number: u64, short: bool) -> String {
     if short {
@@ -1953,6 +1992,9 @@ pub(crate) fn selection_button_label(selected: usize) -> Option<String> {
 thread_local! {
     /// The footer's selection button as last drawn, for the headless shots.
     pub(crate) static SHOTS_SELECTION_BUTTON: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// The header's status text as last drawn.
+    pub(crate) static SHOTS_STATUS: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 

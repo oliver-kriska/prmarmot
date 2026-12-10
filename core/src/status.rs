@@ -958,6 +958,17 @@ pub fn paused_text_for(reason: PauseReason, retry_in_secs: u64, provider: &str) 
     }
 }
 
+/// A failed refresh, said whole where its reason (`retrying_text` or the
+/// bare error) has no room: the reason goes to the tooltip and to
+/// assistive technology. The state may not elide; the explanation may.
+pub const REFRESH_FAILED_SHORT: &str = "Refresh failed";
+
+/// A paused refresh, said whole where [`paused_text_for`] has no room:
+/// "Paused · retry in 2m".
+pub fn paused_short_text(retry_in_secs: u64) -> String {
+    format!("Paused \u{b7} retry in {}", human_duration(retry_in_secs))
+}
+
 /// A failed check that will be tried again: `message` is the error.
 pub fn retrying_text(message: &str, retry_in_secs: u64) -> String {
     format!("{message} — retrying in {}", human_duration(retry_in_secs))
@@ -1902,6 +1913,13 @@ mod tests {
             queue_sync_text(Mode::Authored, true, false, Some(120)),
             "synced 2m ago"
         );
+    }
+
+    #[test]
+    fn the_short_states_say_the_state_whole() {
+        assert_eq!(REFRESH_FAILED_SHORT, "Refresh failed");
+        assert_eq!(paused_short_text(120), "Paused · retry in 2m");
+        assert_eq!(paused_short_text(15), "Paused · retry in 15s");
     }
 
     #[test]
