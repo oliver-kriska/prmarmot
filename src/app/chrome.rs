@@ -1782,7 +1782,18 @@ pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
             prmarmot_core::status::selected_count_text(selected),
             "Shift+↑↓ extend".into(),
         ),
-        ("⏎".into(), "open all".into()),
+        // Enter opens at most ten (Amp, hub 1562 4a): never "all" of more.
+        (
+            "⏎".into(),
+            if selected > prmarmot_core::status::MAX_OPEN_TOGETHER {
+                format!(
+                    "open first {} in browser",
+                    prmarmot_core::status::MAX_OPEN_TOGETHER
+                )
+            } else {
+                "open all in browser".into()
+            },
+        ),
         ("y".into(), "copy URLs".into()),
         ("Shift+Y".into(), "copy list".into()),
         ("w".into(), "watch".into()),

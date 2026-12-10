@@ -4024,6 +4024,11 @@ mod tests {
             chrome::selection_button_label(3).as_deref(),
             Some("3 selected")
         );
+        // Enter opens at most ten, and says so (Amp, hub 1562 4a).
+        let enter = |n: usize| chrome::multi_select_hints(n)[1].1.clone();
+        assert_eq!(enter(2), "open all in browser");
+        assert_eq!(enter(10), "open all in browser");
+        assert_eq!(enter(11), "open first 10 in browser");
         use chrome::{reader_footer, Caret, ReaderFooter};
         assert_eq!(
             reader_footer(true, false, Caret::Nothing),
