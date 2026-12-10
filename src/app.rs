@@ -1644,8 +1644,22 @@ impl RootView {
         Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
     }
 
+    fn discovery_can_run(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        repo_list::discovery_can_run(
+            self.onboarding.read(cx).provider(),
+            state
+                .signed_in_via
+                .filter(|_| state.setup == SetupStatus::Ready),
+        )
+    }
+
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discovering_repos {
+            return;
+        }
+        if !self.discovery_can_run(cx) {
+            // Not marked as run: the first board after sign-in runs it.
             return;
         }
         self.repos_discovered = true;
@@ -1712,8 +1726,7 @@ impl RootView {
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
-                // Every provider lists the account's repositories.
-                discovery: true,
+                discovery: self.discovery_can_run(cx),
                 current: self.state.read(cx).scope.repository().map(|repo| {
                     let pinned = self
                         .pinned_repos
