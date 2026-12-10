@@ -1,0 +1,141 @@
+diff --git a/docs/turns.md b/docs/turns.md
+new file mode 100644
+index 0000000..1110000
+--- /dev/null
++++ b/docs/turns.md
+@@ -0,0 +1,4 @@
++# Whose turn is it?
++
++A pull request is on someone's turn: the author's, a reviewer's, or nobody's
++while it is a draft. The board groups rows by that turn.
+diff --git a/lib/atlas/board.ex b/lib/atlas/board.ex
+index 1110010..1110011 100644
+--- a/lib/atlas/board.ex
++++ b/lib/atlas/board.ex
+@@ -1,11 +1,18 @@
+ defmodule Atlas.Board do
+   @moduledoc "Groups pull requests by whose turn it is."
+-  alias Atlas.Pull
+-
+-  def group(pulls) when is_list(pulls) do
+-    Enum.group_by(pulls, &turn/1)
+-  end
+-
+-  defp turn(%Pull{draft: true}), do: :draft
+-  defp turn(%Pull{}), do: :action
+-end
++  alias Atlas.{Pull, Review}
++
++  @spec group([Pull.t()]) :: %{atom() => [Pull.t()]}
++  def group(pulls) when is_list(pulls) do
++    pulls
++    |> Enum.reject(&Pull.closed?/1)
++    |> Enum.group_by(&turn/1)
++  end
++
++  # A draft is nobody's turn yet.
++  defp turn(%Pull{draft: true}), do: :draft
++
++  defp turn(%Pull{reviews: reviews}) do
++    if Review.pending?(reviews), do: :await, else: :action
++  end
++end
+diff --git a/src/board/group.rs b/src/board/group.rs
+index 1110020..1110021 100644
+--- a/src/board/group.rs
++++ b/src/board/group.rs
+@@ -1,9 +1,13 @@
+-use crate::pull::Pull;
+-
+-pub fn group(pulls: &[Pull]) -> Vec<(Turn, Vec<&Pull>)> {
+-    let mut out = Vec::new();
+-    for pull in pulls {
+-        out.push((turn(pull), vec![pull]));
+-    }
+-    out
+-}
++use std::collections::BTreeMap;
++
++use crate::pull::Pull;
++use crate::turns::{turn, Turn};
++
++/// Rows grouped by whose turn it is, in the board's section order.
++pub fn group(pulls: &[Pull]) -> BTreeMap<Turn, Vec<&Pull>> {
++    let mut out: BTreeMap<Turn, Vec<&Pull>> = BTreeMap::new();
++    for pull in pulls.iter().filter(|pull| !pull.closed) {
++        out.entry(turn(pull)).or_default().push(pull);
++    }
++    out
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 1110030..1110031 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ pub mod board;
+ pub mod pull;
++pub mod turns;
+diff --git a/src/turns.rs b/src/turns.rs
+new file mode 100644
+index 0000000..1110040
+--- /dev/null
++++ b/src/turns.rs
+@@ -0,0 +1,39 @@
++use crate::pull::{Pull, ReviewState};
++
++/// Whose move a pull request is waiting for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Turn {
++    /// Someone asked you to review, or a review asked you for changes.
++    Action,
++    /// You are waiting on a reviewer or on CI.
++    Await,
++    /// A draft is nobody's turn yet.
++    Draft,
++}
++
++pub fn turn(pull: &Pull) -> Turn {
++    if pull.draft {
++        return Turn::Draft;
++    }
++    let pending = pull
++        .reviews
++        .iter()
++        .filter(|review| review.state == ReviewState::Requested)
++        .count();
++    if pending > 0 || pull.checks_running {
++        Turn::Await
++    } else {
++        Turn::Action
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_draft_is_nobodys_turn() {
++        let pull = Pull { draft: true, ..Pull::default() };
++        assert_eq!(turn(&pull), Turn::Draft);
++    }
++}
+diff --git a/web/src/board.ts b/web/src/board.ts
+index 1110050..1110051 100644
+--- a/web/src/board.ts
++++ b/web/src/board.ts
+@@ -1,4 +1,13 @@
+ export interface Pull {
+   number: number;
+   title: string;
+-}
++  draft: boolean;
++}
++
++// A draft is nobody's turn yet.
++export function turn(pull: Pull, pending: number): "draft" | "await" | "action" {
++  if (pull.draft) return "draft";
++  return pending > 0 ? "await" : "action";
++}
++
++export const STALE_DAYS = 14;

@@ -1,0 +1,451 @@
+diff --git a/docs/turns.md b/docs/turns.md
+new file mode 100644
+index 0000000..1110000
+--- /dev/null
++++ b/docs/turns.md
+@@ -0,0 +1,4 @@
++# Whose turn is it?
++
++A pull request is on someone's turn: the author's, a reviewer's, or nobody's
++while it is a draft. The board groups rows by that turn.
+diff --git a/lib/atlas/board.ex b/lib/atlas/board.ex
+index 1110010..1110011 100644
+--- a/lib/atlas/board.ex
++++ b/lib/atlas/board.ex
+@@ -1,11 +1,18 @@
+ defmodule Atlas.Board do
+   @moduledoc "Groups pull requests by whose turn it is."
+-  alias Atlas.Pull
+-
+-  def group(pulls) when is_list(pulls) do
+-    Enum.group_by(pulls, &turn/1)
+-  end
+-
+-  defp turn(%Pull{draft: true}), do: :draft
+-  defp turn(%Pull{}), do: :action
+-end
++  alias Atlas.{Pull, Review}
++
++  @spec group([Pull.t()]) :: %{atom() => [Pull.t()]}
++  def group(pulls) when is_list(pulls) do
++    pulls
++    |> Enum.reject(&Pull.closed?/1)
++    |> Enum.group_by(&turn/1)
++  end
++
++  # A draft is nobody's turn yet.
++  defp turn(%Pull{draft: true}), do: :draft
++
++  defp turn(%Pull{reviews: reviews}) do
++    if Review.pending?(reviews), do: :await, else: :action
++  end
++end
+diff --git a/src/board/group.rs b/src/board/group.rs
+index 1110020..1110021 100644
+--- a/src/board/group.rs
++++ b/src/board/group.rs
+@@ -1,9 +1,13 @@
+-use crate::pull::Pull;
+-
+-pub fn group(pulls: &[Pull]) -> Vec<(Turn, Vec<&Pull>)> {
+-    let mut out = Vec::new();
+-    for pull in pulls {
+-        out.push((turn(pull), vec![pull]));
+-    }
+-    out
+-}
++use std::collections::BTreeMap;
++
++use crate::pull::Pull;
++use crate::turns::{turn, Turn};
++
++/// Rows grouped by whose turn it is, in the board's section order.
++pub fn group(pulls: &[Pull]) -> BTreeMap<Turn, Vec<&Pull>> {
++    let mut out: BTreeMap<Turn, Vec<&Pull>> = BTreeMap::new();
++    for pull in pulls.iter().filter(|pull| !pull.closed) {
++        out.entry(turn(pull)).or_default().push(pull);
++    }
++    out
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 1110030..1110031 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ pub mod board;
+ pub mod pull;
++pub mod turns;
+diff --git a/src/turns.rs b/src/turns.rs
+new file mode 100644
+index 0000000..1110040
+--- /dev/null
++++ b/src/turns.rs
+@@ -0,0 +1,39 @@
++use crate::pull::{Pull, ReviewState};
++
++/// Whose move a pull request is waiting for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Turn {
++    /// Someone asked you to review, or a review asked you for changes.
++    Action,
++    /// You are waiting on a reviewer or on CI.
++    Await,
++    /// A draft is nobody's turn yet.
++    Draft,
++}
++
++pub fn turn(pull: &Pull) -> Turn {
++    if pull.draft {
++        return Turn::Draft;
++    }
++    let pending = pull
++        .reviews
++        .iter()
++        .filter(|review| review.state == ReviewState::Requested)
++        .count();
++    if pending > 0 || pull.checks_running {
++        Turn::Await
++    } else {
++        Turn::Action
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_draft_is_nobodys_turn() {
++        let pull = Pull { draft: true, ..Pull::default() };
++        assert_eq!(turn(&pull), Turn::Draft);
++    }
++}
+diff --git a/web/src/board.ts b/web/src/board.ts
+index 1110050..1110051 100644
+--- a/web/src/board.ts
++++ b/web/src/board.ts
+@@ -1,4 +1,13 @@
+ export interface Pull {
+   number: number;
+   title: string;
+-}
++  draft: boolean;
++}
++
++// A draft is nobody's turn yet.
++export function turn(pull: Pull, pending: number): "draft" | "await" | "action" {
++  if (pull.draft) return "draft";
++  return pending > 0 ? "await" : "action";
++}
++
++export const STALE_DAYS = 14;
+diff --git a/Cargo.lock b/Cargo.lock
+index 2220000..2220001 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1,60 +1,60 @@
+-dep-0@1.0.0:
+-dep-1@1.0.0:
+-dep-2@1.0.0:
+-dep-3@1.0.0:
+-dep-4@1.0.0:
+-dep-5@1.0.0:
+-dep-6@1.0.0:
+-dep-7@1.0.0:
+-dep-8@1.0.0:
+-dep-9@1.0.0:
+-dep-10@1.0.0:
+-dep-11@1.0.0:
+-dep-12@1.0.0:
+-dep-13@1.0.0:
+-dep-14@1.0.0:
+-dep-15@1.0.0:
+-dep-16@1.0.0:
+-dep-17@1.0.0:
+-dep-18@1.0.0:
+-dep-19@1.0.0:
+-dep-20@1.0.0:
+-dep-21@1.0.0:
+-dep-22@1.0.0:
+-dep-23@1.0.0:
+-dep-24@1.0.0:
+-dep-25@1.0.0:
+-dep-26@1.0.0:
+-dep-27@1.0.0:
+-dep-28@1.0.0:
+-dep-29@1.0.0:
+-dep-30@1.0.0:
+-dep-31@1.0.0:
+-dep-32@1.0.0:
+-dep-33@1.0.0:
+-dep-34@1.0.0:
+-dep-35@1.0.0:
+-dep-36@1.0.0:
+-dep-37@1.0.0:
+-dep-38@1.0.0:
+-dep-39@1.0.0:
+-dep-40@1.0.0:
+-dep-41@1.0.0:
+-dep-42@1.0.0:
+-dep-43@1.0.0:
+-dep-44@1.0.0:
+-dep-45@1.0.0:
+-dep-46@1.0.0:
+-dep-47@1.0.0:
+-dep-48@1.0.0:
+-dep-49@1.0.0:
+-dep-50@1.0.0:
+-dep-51@1.0.0:
+-dep-52@1.0.0:
+-dep-53@1.0.0:
+-dep-54@1.0.0:
+-dep-55@1.0.0:
+-dep-56@1.0.0:
+-dep-57@1.0.0:
+-dep-58@1.0.0:
+-dep-59@1.0.0:
++dep-0@1.1.0:
++dep-1@1.1.0:
++dep-2@1.1.0:
++dep-3@1.1.0:
++dep-4@1.1.0:
++dep-5@1.1.0:
++dep-6@1.1.0:
++dep-7@1.1.0:
++dep-8@1.1.0:
++dep-9@1.1.0:
++dep-10@1.1.0:
++dep-11@1.1.0:
++dep-12@1.1.0:
++dep-13@1.1.0:
++dep-14@1.1.0:
++dep-15@1.1.0:
++dep-16@1.1.0:
++dep-17@1.1.0:
++dep-18@1.1.0:
++dep-19@1.1.0:
++dep-20@1.1.0:
++dep-21@1.1.0:
++dep-22@1.1.0:
++dep-23@1.1.0:
++dep-24@1.1.0:
++dep-25@1.1.0:
++dep-26@1.1.0:
++dep-27@1.1.0:
++dep-28@1.1.0:
++dep-29@1.1.0:
++dep-30@1.1.0:
++dep-31@1.1.0:
++dep-32@1.1.0:
++dep-33@1.1.0:
++dep-34@1.1.0:
++dep-35@1.1.0:
++dep-36@1.1.0:
++dep-37@1.1.0:
++dep-38@1.1.0:
++dep-39@1.1.0:
++dep-40@1.1.0:
++dep-41@1.1.0:
++dep-42@1.1.0:
++dep-43@1.1.0:
++dep-44@1.1.0:
++dep-45@1.1.0:
++dep-46@1.1.0:
++dep-47@1.1.0:
++dep-48@1.1.0:
++dep-49@1.1.0:
++dep-50@1.1.0:
++dep-51@1.1.0:
++dep-52@1.1.0:
++dep-53@1.1.0:
++dep-54@1.1.0:
++dep-55@1.1.0:
++dep-56@1.1.0:
++dep-57@1.1.0:
++dep-58@1.1.0:
++dep-59@1.1.0:
+diff --git a/web/yarn.lock b/web/yarn.lock
+index 2230000..2230001 100644
+--- a/web/yarn.lock
++++ b/web/yarn.lock
+@@ -1,90 +1,90 @@
+-dep-0@1.0.0:
+-dep-1@1.0.0:
+-dep-2@1.0.0:
+-dep-3@1.0.0:
+-dep-4@1.0.0:
+-dep-5@1.0.0:
+-dep-6@1.0.0:
+-dep-7@1.0.0:
+-dep-8@1.0.0:
+-dep-9@1.0.0:
+-dep-10@1.0.0:
+-dep-11@1.0.0:
+-dep-12@1.0.0:
+-dep-13@1.0.0:
+-dep-14@1.0.0:
+-dep-15@1.0.0:
+-dep-16@1.0.0:
+-dep-17@1.0.0:
+-dep-18@1.0.0:
+-dep-19@1.0.0:
+-dep-20@1.0.0:
+-dep-21@1.0.0:
+-dep-22@1.0.0:
+-dep-23@1.0.0:
+-dep-24@1.0.0:
+-dep-25@1.0.0:
+-dep-26@1.0.0:
+-dep-27@1.0.0:
+-dep-28@1.0.0:
+-dep-29@1.0.0:
+-dep-30@1.0.0:
+-dep-31@1.0.0:
+-dep-32@1.0.0:
+-dep-33@1.0.0:
+-dep-34@1.0.0:
+-dep-35@1.0.0:
+-dep-36@1.0.0:
+-dep-37@1.0.0:
+-dep-38@1.0.0:
+-dep-39@1.0.0:
+-dep-40@1.0.0:
+-dep-41@1.0.0:
+-dep-42@1.0.0:
+-dep-43@1.0.0:
+-dep-44@1.0.0:
+-dep-45@1.0.0:
+-dep-46@1.0.0:
+-dep-47@1.0.0:
+-dep-48@1.0.0:
+-dep-49@1.0.0:
+-dep-50@1.0.0:
+-dep-51@1.0.0:
+-dep-52@1.0.0:
+-dep-53@1.0.0:
+-dep-54@1.0.0:
+-dep-55@1.0.0:
+-dep-56@1.0.0:
+-dep-57@1.0.0:
+-dep-58@1.0.0:
+-dep-59@1.0.0:
+-dep-60@1.0.0:
+-dep-61@1.0.0:
+-dep-62@1.0.0:
+-dep-63@1.0.0:
+-dep-64@1.0.0:
+-dep-65@1.0.0:
+-dep-66@1.0.0:
+-dep-67@1.0.0:
+-dep-68@1.0.0:
+-dep-69@1.0.0:
+-dep-70@1.0.0:
+-dep-71@1.0.0:
+-dep-72@1.0.0:
+-dep-73@1.0.0:
+-dep-74@1.0.0:
+-dep-75@1.0.0:
+-dep-76@1.0.0:
+-dep-77@1.0.0:
+-dep-78@1.0.0:
+-dep-79@1.0.0:
+-dep-80@1.0.0:
+-dep-81@1.0.0:
+-dep-82@1.0.0:
+-dep-83@1.0.0:
+-dep-84@1.0.0:
+-dep-85@1.0.0:
+-dep-86@1.0.0:
+-dep-87@1.0.0:
+-dep-88@1.0.0:
+-dep-89@1.0.0:
++dep-0@1.1.0:
++dep-1@1.1.0:
++dep-2@1.1.0:
++dep-3@1.1.0:
++dep-4@1.1.0:
++dep-5@1.1.0:
++dep-6@1.1.0:
++dep-7@1.1.0:
++dep-8@1.1.0:
++dep-9@1.1.0:
++dep-10@1.1.0:
++dep-11@1.1.0:
++dep-12@1.1.0:
++dep-13@1.1.0:
++dep-14@1.1.0:
++dep-15@1.1.0:
++dep-16@1.1.0:
++dep-17@1.1.0:
++dep-18@1.1.0:
++dep-19@1.1.0:
++dep-20@1.1.0:
++dep-21@1.1.0:
++dep-22@1.1.0:
++dep-23@1.1.0:
++dep-24@1.1.0:
++dep-25@1.1.0:
++dep-26@1.1.0:
++dep-27@1.1.0:
++dep-28@1.1.0:
++dep-29@1.1.0:
++dep-30@1.1.0:
++dep-31@1.1.0:
++dep-32@1.1.0:
++dep-33@1.1.0:
++dep-34@1.1.0:
++dep-35@1.1.0:
++dep-36@1.1.0:
++dep-37@1.1.0:
++dep-38@1.1.0:
++dep-39@1.1.0:
++dep-40@1.1.0:
++dep-41@1.1.0:
++dep-42@1.1.0:
++dep-43@1.1.0:
++dep-44@1.1.0:
++dep-45@1.1.0:
++dep-46@1.1.0:
++dep-47@1.1.0:
++dep-48@1.1.0:
++dep-49@1.1.0:
++dep-50@1.1.0:
++dep-51@1.1.0:
++dep-52@1.1.0:
++dep-53@1.1.0:
++dep-54@1.1.0:
++dep-55@1.1.0:
++dep-56@1.1.0:
++dep-57@1.1.0:
++dep-58@1.1.0:
++dep-59@1.1.0:
++dep-60@1.1.0:
++dep-61@1.1.0:
++dep-62@1.1.0:
++dep-63@1.1.0:
++dep-64@1.1.0:
++dep-65@1.1.0:
++dep-66@1.1.0:
++dep-67@1.1.0:
++dep-68@1.1.0:
++dep-69@1.1.0:
++dep-70@1.1.0:
++dep-71@1.1.0:
++dep-72@1.1.0:
++dep-73@1.1.0:
++dep-74@1.1.0:
++dep-75@1.1.0:
++dep-76@1.1.0:
++dep-77@1.1.0:
++dep-78@1.1.0:
++dep-79@1.1.0:
++dep-80@1.1.0:
++dep-81@1.1.0:
++dep-82@1.1.0:
++dep-83@1.1.0:
++dep-84@1.1.0:
++dep-85@1.1.0:
++dep-86@1.1.0:
++dep-87@1.1.0:
++dep-88@1.1.0:
++dep-89@1.1.0:

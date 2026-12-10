@@ -1,0 +1,28 @@
+{
+ "number": 128,
+ "node_id": "PR_demoAtlas128",
+ "title": "Group the board by whose turn it is",
+ "body": "Adds Turn and groups rows by it.",
+ "html_url": "https://github.com/demo-labs/atlas/pull/128",
+ "state": "open",
+ "draft": false,
+ "merged": false,
+ "merged_at": null,
+ "closed_at": null,
+ "user": {
+  "login": "sam"
+ },
+ "head": {
+  "ref": "board/turns",
+  "label": "demo-labs:board/turns",
+  "sha": "4d3b2a1c0f9e8d7c6b5a49382716051f2e3d4c5b"
+ },
+ "base": {
+  "ref": "main",
+  "label": "demo-labs:main",
+  "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+ },
+ "changed_files": 8,
+ "additions": 241,
+ "deletions": 177
+}
