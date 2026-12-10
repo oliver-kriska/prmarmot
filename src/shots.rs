@@ -342,6 +342,11 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
             assert_eq!(tone_of(n), Some(Tone::Routine), "#{n}");
         }
         assert_eq!(tone_of(534), Some(Tone::Success), "#534");
+        // Hub 1402, X: an agent PR whose threads wait on it says so, grey.
+        assert_eq!(tone_of(535), Some(Tone::Routine), "#535");
+        // Nothing against it and no review: "no human has looked yet",
+        // routine grey (hub 1402, Y).
+        assert_eq!(tone_of(536), Some(Tone::Routine), "#536");
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
@@ -534,6 +539,13 @@ enum Act {
         file: &'static str,
         thread: &'static str,
     },
+    /// Hub 1401, item 4: the holds with no test of their own. `via` reads
+    /// `file`, last in the list and short, which must be held where the
+    /// code clamps short of it.
+    HoldVia {
+        file: &'static str,
+        via: Via,
+    },
     /// Hub 1363 (Amp): open at a saved place on `path`'s header. A file
     /// that resolves is held (`held`); one that does not leaves the
     /// painted top to lead.
@@ -550,6 +562,101 @@ enum Act {
     /// R16 (hub 1296): change steps, `true` forward, each with the notice
     /// it must leave (`None`: an ordinary step says nothing).
     StepChanges(&'static [(bool, Option<&'static str>)]),
+}
+
+/// How a hold scene reaches its file (hub 1401, item 4).
+#[derive(Clone, Copy)]
+pub(crate) enum Via {
+    /// `.` pressed this many times from the start of the code.
+    Next(usize),
+    /// The path field's Enter on this query (the picker's, R12).
+    Picker(&'static str),
+    /// The first Find match for this query.
+    Find(&'static str),
+    /// The header's Load file on a deferred file.
+    Load,
+}
+
+/// What a hold scene reads after each move: the held file, the current
+/// file, and the file whose header the painted top shows.
+struct HoldProbe<'a> {
+    any: AnyWindowHandle,
+    view: &'a gpui::Entity<crate::reader::ReaderView>,
+}
+
+impl HoldProbe<'_> {
+    fn draw(&self, cx: &mut HeadlessAppContext) {
+        for _ in 0..2 {
+            cx.update_window(self.any, |_, window, cx| {
+                window.refresh();
+                let arena = window.draw(cx);
+                arena.clear(cx);
+            })
+            .expect("draw");
+            cx.run_until_parked();
+        }
+    }
+
+    fn state(
+        &self,
+        cx: &mut HeadlessAppContext,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let view = self.view;
+        cx.update_window(self.any, |_, _, cx| {
+            let reader = view.read(cx);
+            (
+                reader.shots_held(),
+                reader.shots_follow(cx).0,
+                painted_top(&reader.shots_headers().1),
+            )
+        })
+        .expect("hold state")
+    }
+
+    /// `how` read `file`: it is held and current where the code could not
+    /// bring it to the top.
+    fn check(&self, cx: &mut HeadlessAppContext, file: &str, name: &str, how: &str) {
+        self.draw(cx);
+        let (held, current, top) = self.state(cx);
+        println!("shots: {how}: held {held:?}, current {current:?}, top header painted {top:?}");
+        shoot(cx, self.any, name);
+        assert_eq!(held.as_deref(), Some(file), "{how} holds its file");
+        assert_eq!(current.as_deref(), Some(file), "{how} makes it current");
+        assert_ne!(
+            top.as_deref(),
+            Some(file),
+            "{how}: the code could not bring it to the top"
+        );
+    }
+}
+
+/// The kinds fixture with a short lockfile added last, which the reader
+/// defers until Load file.
+fn with_lockfile(fixture: &Path) -> PathBuf {
+    let dir = out_dir().join("fixture-kinds-lockfile");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    for name in ["pull.json", "threads.json"] {
+        let from = fixture.join(name);
+        if from.exists() {
+            std::fs::copy(&from, dir.join(name)).expect("copy fixture");
+        }
+    }
+    let mut diff = std::fs::read_to_string(fixture.join("compare.diff")).expect("compare.diff");
+    if !diff.ends_with('\n') {
+        diff.push('\n');
+    }
+    diff.push_str(
+        "diff --git a/src/yarn.lock b/src/yarn.lock\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/yarn.lock\n\
+         +++ b/src/yarn.lock\n\
+         @@ -1,2 +1,2 @@\n\
+         \x20# yarn lockfile v1\n\
+         -left-pad@1.0.0:\n\
+         +left-pad@1.3.0:\n",
+    );
+    std::fs::write(dir.join("compare.diff"), diff).expect("write diff");
+    dir
 }
 
 /// A saved place on `path`'s header at the fixture's own commits, as a
@@ -857,6 +964,53 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             );
             shoot(&mut cx, any, &format!("{}-landed", scene.name));
             assert_eq!(drawn.0.as_deref(), Some(path), "the jump's file is current");
+        }
+        Act::HoldVia { file, via } => {
+            let hold = HoldProbe { any, view: &view };
+            hold.draw(&mut cx);
+            let (held, current, top) = hold.state(&mut cx);
+            assert_eq!(held, None, "nothing held at the start");
+            assert_eq!(current, top, "the top's file leads at the start");
+            let how = match via {
+                Via::Next(times) => {
+                    for _ in 0..times {
+                        cx.update_window(any, |_, window, cx| {
+                            view.update(cx, |reader, cx| reader.shots_press(".", window, cx));
+                        })
+                        .expect(".");
+                        cx.run_until_parked();
+                        hold.draw(&mut cx);
+                    }
+                    "`.`"
+                }
+                Via::Picker(query) => {
+                    cx.update_window(any, |_, window, cx| {
+                        view.update(cx, |reader, cx| {
+                            reader.shots_picker_enter(query, window, cx)
+                        });
+                    })
+                    .expect("picker");
+                    "the picker"
+                }
+                Via::Find(query) => {
+                    cx.update_window(any, |_, window, cx| {
+                        view.update(cx, |reader, cx| reader.shots_find(query, window, cx));
+                    })
+                    .expect("find");
+                    "a Find match"
+                }
+                Via::Load => {
+                    let deferred = cx
+                        .update_window(any, |_, window, cx| {
+                            view.update(cx, |reader, cx| reader.shots_load_file(file, window, cx))
+                        })
+                        .expect("load");
+                    assert!(deferred, "{file} was deferred, with its text kept");
+                    "Load file"
+                }
+            };
+            cx.run_until_parked();
+            hold.check(&mut cx, file, &format!("{}-held", scene.name), how);
         }
         Act::HoldAtEnd { file, before } => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -1907,6 +2061,61 @@ fn a_jump_to_the_last_short_file_holds_it() {
         },
         &fixture,
     );
+}
+
+/// Hub 1401, item 4: one hold scene on the kinds fixture (or, for Load
+/// file, the kinds fixture with a lockfile added last).
+fn hold_via(file: &'static str, via: Via, name: &str) {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; {name} skipped");
+        return;
+    };
+    let fixture = match via {
+        Via::Load => with_lockfile(&fixture),
+        _ => fixture,
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HoldVia { file, via },
+            width: 1200.,
+            height: 640.,
+            name: name.into(),
+        },
+        &fixture,
+    );
+}
+
+/// `.` to the last, short file holds it.
+#[test]
+fn next_file_holds_the_last_short_file() {
+    // docs/guide.md leads; five steps reach src/renamed.rs.
+    hold_via("src/renamed.rs", Via::Next(5), "hold-next-file-light");
+}
+
+/// The picker's Enter on the last, short file holds it.
+#[test]
+fn the_picker_holds_the_last_short_file() {
+    hold_via(
+        "src/renamed.rs",
+        Via::Picker("renamed"),
+        "hold-picker-light",
+    );
+}
+
+/// A Find match in the last, short file holds it.
+#[test]
+fn a_find_match_holds_the_last_short_file() {
+    hold_via("src/renamed.rs", Via::Find("fn renamed"), "hold-find-light");
+}
+
+/// Load file on the last, short file holds it.
+#[test]
+fn load_file_holds_the_last_short_file() {
+    hold_via("src/yarn.lock", Via::Load, "hold-load-file-light");
 }
 
 /// Review 8, finding 1 (Amp, hub 1363): the scrollbar lets a held file go

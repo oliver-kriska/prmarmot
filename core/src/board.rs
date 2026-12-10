@@ -1113,9 +1113,21 @@ fn asks_me_to_review(pr: &RawPr, me: &str) -> bool {
     })
 }
 
+/// One row of Involving me. Your own PR reads as in My PRs. A PR that names
+/// you among its requested reviewers reads as in the review queue while your
+/// review is still owed, as it does in All open, so it is never someone
+/// else's "waits on its author" (review 8, finding 6). A request through a
+/// team is not known here (All open learns it from the queue's own search,
+/// which Involving me does not send). Anyone else's reads as their facts.
 fn derive_involving_row(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow {
     if is_own_pr(pr, me) {
         return derive_row(pr, Mode::Authored, repo, me, cfg);
+    }
+    if !pr.is_draft && asks_me_to_review(pr, me) {
+        let row = derive_review_row(pr, repo, me, cfg, QueueProvenance::Requested);
+        if row.category == Category::Todo {
+            return row;
+        }
     }
 
     let mut row = derive_row(pr, Mode::Authored, repo, me, cfg);
@@ -1185,7 +1197,8 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
     } else {
         Category::Action
     };
-    let authors_alone = facts.is_empty() && (conflict.is_some() || authors_threads.is_some());
+    let threads_wait_on_author = authors_threads.is_some();
+    let authors_alone = facts.is_empty() && (conflict.is_some() || threads_wait_on_author);
     let parts: Vec<String> = conflict
         .into_iter()
         .chain(facts.iter().cloned())
@@ -1208,9 +1221,13 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
     };
     // An agent's PR with nothing against it and no review yet: say that no
     // person has looked, which is the one fact that decides who picks it up.
+    // Threads the turns confirm are its author's to answer say more: the PR
+    // waits on its author, grey, and the sentence is not added (Amp's
+    // option B, hub 1402). Threads of unknown ownership stay a fact.
     let state = if facts.is_empty()
         && !row.conflict
         && !row.blocks_on_rebase()
+        && !threads_wait_on_author
         && row.agent
         && !row.reviewed_by_a_person()
     {
@@ -1225,7 +1242,7 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
 }
 
 /// The Note's state for an agent-authored PR that no person has reviewed and
-/// nothing blocks. A review from a `Bot` account does not count, and a plain
+/// nothing blocks, threads its author owes a reply on included. A review from a `Bot` account does not count, and a plain
 /// comment is not a review.
 pub const NO_HUMAN_LOOKED_NOTE: &str = "no human has looked yet";
 
@@ -1296,7 +1313,9 @@ pub fn carry_forward_conflicts(
         row.conflict = true;
         match mode {
             Mode::Review => row.note = review_note(row, me),
-            Mode::AllOpen if row.category == Category::Todo => row.note = review_note(row, me),
+            Mode::Authored | Mode::AllOpen if row.category == Category::Todo => {
+                row.note = review_note(row, me)
+            }
             Mode::Authored | Mode::AllOpen if row.author.as_deref() == Some(me) => {
                 classify_authored(row, cfg)
             }
@@ -2240,6 +2259,18 @@ impl BoardRow {
                 || (self.unresolved > 0
                     && self.returned() == 0
                     && self.note.ends_with(WAITS_ON_ITS_AUTHOR)))
+    }
+
+    /// Someone else's PR whose whole status is that no person has looked
+    /// at it yet ([`NO_HUMAN_LOOKED_NOTE`]): nothing blocks it and nobody
+    /// was asked of you. Read from the category and the Note alone, as the
+    /// iPad hands rows back without the agent flag or the reviews.
+    pub fn only_no_human_looked(&self) -> bool {
+        self.category == Category::Await
+            && self
+                .note
+                .strip_suffix(NO_HUMAN_LOOKED_NOTE)
+                .is_some_and(|head| head.is_empty() || head.ends_with("'s PR · "))
     }
 
     /// GitHub cannot rebase this branch and the repository allows nothing

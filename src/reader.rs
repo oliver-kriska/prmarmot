@@ -506,6 +506,44 @@ impl ReaderView {
         self.on_key_down(&event, window, cx);
     }
 
+    /// The picker: open it, type `query` in its path field and press Enter,
+    /// as the hand would (hub 1401, item 4).
+    pub(crate) fn shots_picker_enter(
+        &mut self,
+        query: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker_open = true;
+        self.shots_tree(crate::shots::TreeOp::Filter(query), window, cx);
+        let input = self.filter.clone();
+        let enter = InputEvent::PressEnter {
+            secondary: false,
+            shift: false,
+        };
+        self.on_filter_event(&input, &enter, window, cx);
+    }
+
+    /// The header's Load file on `path`, as its button does.
+    pub(crate) fn shots_load_file(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let at = match &self.body {
+            Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+            _ => None,
+        };
+        let Some(at) = at else {
+            return false;
+        };
+        let deferred =
+            matches!(&self.body, Body::Ready(ready) if ready.deferred.contains_key(path));
+        self.load_file(at, window, cx);
+        deferred
+    }
+
     /// Hub 1318: the files marked Viewed, sorted.
     pub(crate) fn shots_viewed(&self) -> Vec<String> {
         let mut viewed: Vec<String> = self.viewed.iter().cloned().collect();

@@ -4372,3 +4372,195 @@ fn a_pr_that_waits_on_its_author_has_a_routine_dot() {
     assert!(!queued.waits_on_its_author());
     assert_eq!(note_presentation(&queued).tone, Tone::Danger);
 }
+
+/// Review 8, finding 6 (hub 1401): a PR that names you as a reviewer reads
+/// in Involving me as it does in All open, under Requested from you, and is
+/// never someone else's grey "waits on its author". One that does not name
+/// you keeps its conflict as its author's.
+#[test]
+fn involving_me_reads_a_review_asked_of_you_as_all_open_does() {
+    use crate::cells::{note_presentation, Tone};
+    let asks_me = json!({"totalCount": 1, "nodes": [
+        {"requestedReviewer": {"__typename": "User", "login": "me"}}
+    ]});
+    let mut asked = someone_elses(8, "alice", "2026-12-09T10:00:00Z");
+    asked["mergeable"] = json!("CONFLICTING");
+    asked["reviewRequests"] = asks_me.clone();
+    let mut unasked = someone_elses(9, "alice", "2026-12-09T11:00:00Z");
+    unasked["mergeable"] = json!("CONFLICTING");
+    let prs = [pr(asked.clone()), pr(unasked)];
+    let involving = derive_involving_rows(&prs, "acme/widgets", "me", &cfg());
+    let all_open = derive_all_open_rows(&prs, "acme/widgets", "me", &cfg(), &[]);
+    let row = |rows: &[BoardRow], n: u64| rows.iter().find(|r| r.number == n).unwrap().clone();
+
+    let (here, there) = (row(&involving, 8), row(&all_open, 8));
+    assert_eq!(here.category, Category::Todo, "{}", here.note);
+    assert_eq!(here.queue_provenance, Some(QueueProvenance::Requested));
+    assert_eq!(
+        (
+            here.category,
+            &here.note,
+            here.queue_provenance,
+            &here.blockers
+        ),
+        (
+            there.category,
+            &there.note,
+            there.queue_provenance,
+            &there.blockers
+        )
+    );
+    assert!(!here.waits_on_its_author(), "{}", here.note);
+    assert_eq!(
+        note_presentation(&here).tone,
+        note_presentation(&there).tone
+    );
+    assert!(crate::status::row_needs_you(&here));
+    assert!(crate::status::needs_you_here(Mode::Authored, here.category));
+    assert_eq!(
+        crate::layout::group_label(Mode::Authored, Category::Todo, true),
+        "Requested from you"
+    );
+
+    let theirs = row(&involving, 9);
+    assert_eq!(theirs.category, Category::Await);
+    assert_eq!(
+        theirs.note,
+        "alice's PR · merge conflict — waits on its author"
+    );
+    assert!(theirs.waits_on_its_author());
+    assert_eq!(note_presentation(&theirs).tone, Tone::Routine);
+    assert!(!crate::status::row_needs_you(&theirs));
+
+    // A draft asks nothing of you yet, and a conflict GitHub is recomputing
+    // is carried forward as the queue's, not as someone else's.
+    let mut draft = asked.clone();
+    draft["isDraft"] = json!(true);
+    let draft = derive_involving_rows(&[pr(draft)], "acme/widgets", "me", &cfg()).remove(0);
+    assert_eq!(draft.category, Category::Draft);
+    let mut recomputing = asked;
+    recomputing["mergeable"] = json!("UNKNOWN");
+    let mut rows = derive_involving_rows(&[pr(recomputing)], "acme/widgets", "me", &cfg());
+    assert_eq!(rows[0].category, Category::Todo);
+    assert_eq!(
+        carry_forward_conflicts(&mut rows, |_| Some(true), Mode::Authored, "me", &cfg()),
+        1
+    );
+    assert_eq!(rows[0].category, Category::Todo);
+    assert_eq!(
+        rows[0].note, here.note,
+        "carried forward as the queue reads it"
+    );
+}
+
+/// Hub 1402, option B: someone else's agent PR that no person reviewed,
+/// whose open threads the turns confirm are its author's to answer, waits on
+/// its author (grey) and does not add "no human has looked yet". Threads of
+/// unknown ownership read as before, and so does a PR with no threads.
+#[test]
+fn an_agent_pr_whose_threads_wait_on_its_author_says_so() {
+    use crate::cells::{note_presentation, Tone};
+    let mut v = base(6);
+    v["id"] = json!("PR_6");
+    v["author"] = json!({"login": "copilot", "__typename": "Bot"});
+    v["reviews"] = json!({"nodes": [{
+        "author": {"__typename": "Bot", "login": "copilot-pull-request-reviewer"},
+        "state": "COMMENTED",
+        "submittedAt": "2026-12-09T08:00:00Z"
+    }]});
+    v["reviewThreads"] = json!({
+        "totalCount": 3,
+        "nodes": (0..3).map(|_| json!({"isResolved": false})).collect::<Vec<_>>()
+    });
+    let involving = |v: &serde_json::Value, turns: Option<Turns>| {
+        let mut row = derive_involving_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg())
+            .pop()
+            .unwrap();
+        if let Some(turns) = turns {
+            apply_turns(&mut row, turns, Mode::Authored, "me", &cfg());
+        }
+        row
+    };
+    let all_open = |v: &serde_json::Value, turns: Option<Turns>| {
+        let mut row = derive_all_open_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg(), &[])
+            .pop()
+            .unwrap();
+        if let Some(turns) = turns {
+            apply_turns(&mut row, turns, Mode::AllOpen, "me", &cfg());
+        }
+        row
+    };
+
+    // Confirmed: every thread is the author's to answer.
+    for (row, note) in [
+        (
+            involving(&v, Some(Turns::default())),
+            "copilot's PR · 3 unresolved comments — waits on its author",
+        ),
+        (
+            all_open(&v, Some(Turns::default())),
+            "3 unresolved comments — waits on its author",
+        ),
+    ] {
+        assert_eq!(row.note, note);
+        assert_eq!(row.category, Category::Await);
+        assert!(row.waits_on_its_author(), "{}", row.note);
+        assert_eq!(note_presentation(&row).tone, Tone::Routine);
+        assert!(!row.note.contains(NO_HUMAN_LOOKED_NOTE));
+    }
+
+    // Unknown ownership (no turns answer): today's fact, today's tone.
+    let unknown = involving(&v, None);
+    assert_eq!(unknown.note, "copilot's PR · 3 unresolved comments");
+    assert_eq!(unknown.category, Category::Action);
+    assert!(!unknown.waits_on_its_author());
+    assert_ne!(note_presentation(&unknown).tone, Tone::Routine);
+
+    // No threads: "no human has looked yet" as before.
+    v["reviewThreads"] = json!({"totalCount": 0, "nodes": []});
+    let none = involving(&v, Some(Turns::default()));
+    assert_eq!(none.note, "copilot's PR · no human has looked yet");
+    assert_eq!(none.category, Category::Await);
+    assert_eq!(all_open(&v, None).note, NO_HUMAN_LOOKED_NOTE);
+}
+
+/// Hub 1402, commit Y (Amp): "no human has looked yet" as the whole status
+/// of someone else's unblocked PR is routine grey, not green. After a review
+/// asked of you ("needs your review · no human has looked yet") the request
+/// decides the tone, as before; an approved PR stays green.
+#[test]
+fn no_human_has_looked_yet_alone_is_routine() {
+    use crate::cells::{note_presentation, Tone};
+    let mut v = base(7);
+    v["id"] = json!("PR_7");
+    v["author"] = json!({"login": "copilot", "__typename": "Bot"});
+    let all_open = derive_all_open_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg(), &[]);
+    let involving = derive_involving_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg());
+    for row in [&all_open[0], &involving[0]] {
+        assert!(row.note.ends_with(NO_HUMAN_LOOKED_NOTE), "{}", row.note);
+        assert!(row.only_no_human_looked(), "{}", row.note);
+        assert_eq!(note_presentation(row).tone, Tone::Routine, "{}", row.note);
+    }
+
+    // Requested of you: the review decides (Warning), in the queue and in
+    // All open.
+    let queue = derive_one(v.clone(), Mode::Review);
+    assert_eq!(queue.note, "🔵 needs your review · no human has looked yet");
+    assert!(!queue.only_no_human_looked());
+    assert_eq!(note_presentation(&queue).tone, Tone::Warning);
+    let mut asked = v.clone();
+    asked["reviewRequests"] = json!({"totalCount": 1, "nodes": [
+        {"requestedReviewer": {"__typename": "User", "login": "me"}}
+    ]});
+    let row = derive_all_open_rows(&[pr(asked)], "acme/widgets", "me", &cfg(), &[]).remove(0);
+    assert_eq!(row.category, Category::Todo);
+    assert_eq!(note_presentation(&row).tone, Tone::Warning);
+
+    // A person's approval: "approved", green as before.
+    let mut approved = v;
+    approved["reviews"] = json!({"nodes": [{"author": {"login": "alice"}, "state": "APPROVED", "submittedAt": "2026-12-09T10:00:00Z"}]});
+    let row = derive_all_open_rows(&[pr(approved)], "acme/widgets", "me", &cfg(), &[]).remove(0);
+    assert_eq!(row.note, "approved");
+    assert!(!row.only_no_human_looked());
+    assert_eq!(note_presentation(&row).tone, Tone::Success);
+}

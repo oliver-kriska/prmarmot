@@ -12,7 +12,10 @@ agent CLI ships inside the same bundle as `Contents/MacOS/prmarmot-cli`
 the cask's `binary` stanza and `install.sh` link it onto `PATH`. Its shell
 completions ship as `Contents/Resources/completions/prmarmot-cli.{bash,zsh,fish}`,
 which the cask's `bash_completion`, `zsh_completion`, and `fish_completion`
-stanzas link. Intel macOS and Linux release assets are intentionally out of scope.
+stanzas link. PR Marmot's `LICENSE` and `THIRD-PARTY-NOTICES.md` ship as
+`Contents/Resources/LICENSE` and `Contents/Resources/THIRD-PARTY-NOTICES.md`, copied by
+`scripts/bundle-app.sh` before signing, so the signature seals them; both workflows check they are
+there after signing. Intel macOS and Linux release assets are intentionally out of scope.
 
 The release pipeline is fail-closed: it will not publish an unsigned,
 unnotarized, unstapled, or Gatekeeper-rejected app. Existing releases and their

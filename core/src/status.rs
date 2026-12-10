@@ -31,13 +31,13 @@ macro_rules! request_text {
 }
 
 /// Whether a row of this category can count toward the header's "need you",
-/// from the category alone: Needs action in My PRs, Requested from you in the
-/// review queue and All open. Available to review never counts: nobody asked
+/// from the category alone: Needs action in My PRs and Involving me,
+/// Requested from you in the review queue, Involving me and All open. Available to review never counts: nobody asked
 /// you. Needs action in Involving me and All open also holds other people's
 /// PRs, which only the row tells apart ([`row_needs_you`]).
 pub fn needs_you_here(mode: Mode, category: Category) -> bool {
     match mode {
-        Mode::Authored => category == Category::Action,
+        Mode::Authored => matches!(category, Category::Action | Category::Todo),
         Mode::Review | Mode::AllOpen => category == Category::Todo,
     }
 }
@@ -192,6 +192,11 @@ impl RequestNoun {
         let todo = group_label(c.mode, Category::Todo, c.all_repos);
         let action = group_label(c.mode, Category::Action, c.all_repos);
         let counted = match c.mode {
+            // Involving me (all repositories, where the forge has it) holds
+            // a review asked of you, as All open does.
+            Mode::Authored if c.all_repos && self == Self::Pull => {
+                format!("{todo} and your own {request}s under {action}")
+            }
             Mode::Authored => format!("your {request}s under {action}"),
             Mode::Review => format!("the {request}s under {todo}"),
             Mode::AllOpen => format!("{todo} and your own {request}s under {action}"),
@@ -1613,9 +1618,19 @@ mod tests {
         );
         let (line, tip) = header_counts(&both_loaded(Mode::Authored, 2), BadgeName::Dock);
         assert_eq!(line, "5 loaded · 2 need you");
-        assert!(tip.contains("2 need you: your PRs under Needs action, not counting"));
+        // Involving me holds a review asked of you, as All open does.
+        assert!(tip.contains(
+            "2 need you: Requested from you and your own PRs under Needs action, not counting"
+        ));
         assert!(tip.contains("The Dock badge shows 3: your PRs"));
         assert!(!tip.contains("so far"));
+        // My PRs, one repository, holds only your own.
+        let mine = HeaderCounts {
+            all_repos: false,
+            ..both_loaded(Mode::Authored, 2)
+        };
+        let (_, tip) = header_counts(&mine, BadgeName::Dock);
+        assert!(tip.contains("2 need you: your PRs under Needs action, not counting"));
     }
 
     #[test]
