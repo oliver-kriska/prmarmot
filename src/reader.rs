@@ -810,7 +810,7 @@ impl ReaderView {
         let noun = provider.noun().choose("pull request", "merge request");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by path"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(copy::FIND_FILE));
         let filter_events = cx.subscribe_in(&filter, window, Self::on_filter_event);
         // A bound key's action stops it before any key listener of ours;
         // observers still hear it, before the scroll it made is looked at.
@@ -2812,8 +2812,7 @@ impl ReaderView {
             return;
         }
         if self.find.is_none() {
-            let input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Find in loaded changes"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(copy::FIND_IN_CHANGES));
             let events = cx.subscribe_in(&input, window, Self::on_find_event);
             self.find = Some(FindBar {
                 input,
@@ -2992,7 +2991,7 @@ impl ReaderView {
                     Button::new("reader-find-prev")
                         .small()
                         .ghost()
-                        .label("Previous match")
+                        .label(copy::PREVIOUS_MATCH)
                         .disabled(none)
                         .on_click(cx.listener(|this, _, _, cx| this.step_match(false, cx))),
                 )
@@ -3000,7 +2999,7 @@ impl ReaderView {
                     Button::new("reader-find-next")
                         .small()
                         .ghost()
-                        .label("Next match")
+                        .label(copy::NEXT_MATCH)
                         .disabled(none)
                         .on_click(cx.listener(|this, _, _, cx| this.step_match(true, cx))),
                 )
@@ -3318,7 +3317,7 @@ impl ReaderView {
                     .child(
                         Button::new("reader-unified")
                             .small()
-                            .label("Unified")
+                            .label(copy::LAYOUT_UNIFIED)
                             .when(mode == DiffMode::Unified, |b| b.primary())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose_mode(DiffMode::Unified, window, cx)
@@ -3327,7 +3326,7 @@ impl ReaderView {
                     .child(
                         Button::new("reader-split")
                             .small()
-                            .label("Split")
+                            .label(copy::LAYOUT_SPLIT)
                             .when(mode == DiffMode::Split, |b| b.primary())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose_mode(DiffMode::Split, window, cx)
@@ -3340,14 +3339,14 @@ impl ReaderView {
                     Button::new("reader-reload")
                         .small()
                         .ghost()
-                        .label("Reload changes")
+                        .label(copy::RELOAD_CHANGES)
                         .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                 )
                 .child(
                     Button::new("reader-browser")
                         .small()
                         .ghost()
-                        .label("Open in browser")
+                        .label(copy::OPEN_IN_BROWSER)
                         .on_click(cx.listener(|this, _, _, cx| {
                             crate::open::open_web_url(cx, &this.target.url);
                         })),
@@ -3361,7 +3360,7 @@ impl ReaderView {
                         Button::new("reader-recent")
                             .small()
                             .ghost()
-                            .label("Recent reads")
+                            .label(copy::RECENT_READS)
                             .dropdown_caret(true)
                             .dropdown_menu(move |menu, window, cx| (recent.menu)(menu, window, cx))
                     }),
@@ -3421,9 +3420,9 @@ impl ReaderView {
         let theme = cx.theme();
         let action = notice.action.map(|action| {
             let label = match action {
-                NoticeAction::TryAgainPage => "Try again",
+                NoticeAction::TryAgainPage => copy::TRY_AGAIN,
                 NoticeAction::LoadLatest => "Load latest changes",
-                NoticeAction::OpenInBrowser => "Open in browser",
+                NoticeAction::OpenInBrowser => copy::OPEN_IN_BROWSER,
             };
             Button::new("reader-notice-action")
                 .small()
@@ -3695,7 +3694,7 @@ impl ReaderView {
         let list = div()
             .id("reader-tree")
             .role(gpui::Role::Tree)
-            .aria_label("Files")
+            .aria_label(copy::FILES)
             .track_focus(&self.tree_focus)
             .flex_1()
             .min_h_0()
@@ -3767,10 +3766,15 @@ impl ReaderView {
             .px_2()
             .pt_1()
             .gap_1()
-            .child(tab("reader-nav-files", "Files", threads::Nav::Files, cx))
+            .child(tab(
+                "reader-nav-files",
+                copy::FILES,
+                threads::Nav::Files,
+                cx,
+            ))
             .child(tab(
                 "reader-nav-threads",
-                "Threads",
+                copy::THREADS,
                 threads::Nav::Threads,
                 cx,
             ));
@@ -4381,7 +4385,7 @@ fn header(
         let view = view.clone();
         Button::new(("reader-load-file", at))
             .xsmall()
-            .label("Load file")
+            .label(copy::LOAD_FILE)
             .disabled(paging)
             .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| this.load_file(at, window, cx));
@@ -4579,7 +4583,7 @@ impl Render for ReaderView {
             Button::new("reader-files")
                 .small()
                 .ghost()
-                .label("Files")
+                .label(copy::FILES)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.picker_open = true;
                     this.nav = threads::Nav::Files;
@@ -4593,7 +4597,7 @@ impl Render for ReaderView {
                 Button::new("reader-threads")
                     .small()
                     .ghost()
-                    .label("Threads")
+                    .label(copy::THREADS)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.picker_open = true;
                         this.nav = threads::Nav::Threads;
@@ -4692,7 +4696,7 @@ impl ReaderView {
         } else {
             Button::new("reader-failed-retry")
                 .small()
-                .label("Try again")
+                .label(copy::TRY_AGAIN)
                 .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
         };
         let url = self.target.url.clone();
@@ -4739,7 +4743,7 @@ impl ReaderView {
                         Button::new("reader-failed-browser")
                             .small()
                             .ghost()
-                            .label("Open in browser")
+                            .label(copy::OPEN_IN_BROWSER)
                             .on_click(move |_, _, cx| {
                                 crate::open::open_web_url(cx, &url);
                             }),
@@ -5616,5 +5620,89 @@ mod change_step_tests {
         // Nothing to compare: the paging notice stands.
         assert_eq!(change_step_notice(true, None, at(0, 1)), None);
         assert_eq!(change_step_notice(false, at(0, 1), None), None);
+    }
+}
+
+/// The reader's chrome labels are core's (hub 1616, c4a): one copy, the
+/// same words the iPad gets through `reader_copy`.
+#[cfg(test)]
+mod chrome_copy_tests {
+    use super::more::MoreItem;
+    use prmarmot_core::reader::copy;
+
+    /// The view's code (everything before its first tests, comments left
+    /// out) quotes none of the labels it reads from core. "More" and
+    /// "Recent reads" inside the More menu follow with c4b.
+    #[test]
+    fn the_view_reads_its_labels_from_core() {
+        let source = include_str!("reader.rs");
+        let code = source
+            .split("#[cfg(test)]\nmod find_status_tests {")
+            .next()
+            .expect("code before the tests");
+        assert!(code.len() < source.len(), "the tests' marker moved");
+        let code: String = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for label in [
+            copy::FIND_FILE,
+            copy::FIND_IN_CHANGES,
+            copy::PREVIOUS_MATCH,
+            copy::NEXT_MATCH,
+            copy::LAYOUT_UNIFIED,
+            copy::LAYOUT_SPLIT,
+            copy::RELOAD_CHANGES,
+            copy::OPEN_IN_BROWSER,
+            copy::TRY_AGAIN,
+            copy::CHECK_SIGN_IN,
+            copy::FILES,
+            copy::THREADS,
+            copy::LOAD_FILE,
+            copy::VIEWED,
+        ] {
+            let quoted = format!("\"{label}\"");
+            assert!(!code.contains(&quoted), "{quoted} is a second copy");
+        }
+    }
+
+    /// More's labels still live in more.rs until c4b; until then they must
+    /// say exactly what core says, so c4b changes no word.
+    #[test]
+    fn more_says_what_core_says() {
+        for (item, core) in [
+            (MoreItem::FindFile, copy::FIND_FILE),
+            (MoreItem::FindInChanges, copy::FIND_IN_CHANGES),
+            (MoreItem::PreviousChange, copy::PREVIOUS_CHANGE),
+            (MoreItem::NextChange, copy::NEXT_CHANGE),
+            (MoreItem::PreviousFile, copy::PREVIOUS_FILE),
+            (MoreItem::NextFile, copy::NEXT_FILE),
+            (MoreItem::PreviousThread, copy::PREVIOUS_THREAD),
+            (MoreItem::NextThread, copy::NEXT_THREAD),
+            (MoreItem::CollapseLoaded, copy::COLLAPSE_LOADED_FILES),
+            (MoreItem::ExpandLoaded, copy::EXPAND_LOADED_FILES),
+            (MoreItem::ExpandComments, copy::EXPAND_ALL_COMMENTS),
+            (MoreItem::CollapseComments, copy::COLLAPSE_ALL_COMMENTS),
+            (MoreItem::HideComments, copy::HIDE_ALL_COMMENTS),
+            (MoreItem::Reload, copy::RELOAD_CHANGES),
+            (MoreItem::OpenInBrowser, copy::OPEN_IN_BROWSER),
+            (MoreItem::ReadingSettings, copy::READING_SETTINGS),
+            (MoreItem::OpenPr, copy::OPEN_PR),
+        ] {
+            assert_eq!(item.label(), core, "{item:?}");
+        }
+        let lines = super::more::shortcut_lines(true);
+        for label in [copy::FIND_FILE, copy::FIND_IN_CHANGES, copy::RELOAD_CHANGES] {
+            assert!(lines.iter().any(|(l, _)| *l == label), "{label}");
+        }
+        let pair = |a: &str, b: &str| format!("{a} / {b}");
+        for want in [
+            pair(copy::PREVIOUS_CHANGE, copy::NEXT_CHANGE),
+            pair(copy::PREVIOUS_FILE, copy::NEXT_FILE),
+            pair(copy::PREVIOUS_THREAD, copy::NEXT_THREAD),
+        ] {
+            assert!(lines.iter().any(|(l, _)| *l == want), "{want}");
+        }
     }
 }

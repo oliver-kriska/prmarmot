@@ -1557,7 +1557,7 @@ impl super::ReaderView {
                     Checkbox::new("reader-include-resolved")
                         .small()
                         .checked(include)
-                        .label("Include resolved")
+                        .label(copy::INCLUDE_RESOLVED)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.set_include_resolved(*checked, cx);
                         })),
@@ -3043,6 +3043,7 @@ mod review_parity {
             copy::TRY_AGAIN,
             copy::OPEN_IN_BROWSER,
             copy::CHECK_SIGN_IN,
+            copy::INCLUDE_RESOLVED,
         ] {
             let quoted = format!("\"{label}\"");
             assert!(!code.contains(&quoted), "{quoted} is a second copy");
