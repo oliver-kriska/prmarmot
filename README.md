@@ -711,6 +711,14 @@ PR you are involved in without leaving the board. It is read-only: you can't
 comment, reply, resolve a thread, approve, or mark a file viewed on GitHub from
 here. **Open in browser** takes you to GitHub for any of that.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/reader-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/reader.png">
+  <img src="assets/screenshots/reader.png" alt="Reading a pull request's changes: the changed files as a tree on the left, a Rust file with syntax colouring on the right, and an unresolved review comment under the line it is about">
+</picture>
+
+*Reading changes. Every repository, person and pull request shown is fictional.*
+
 - **Open it:** hover or select a row and click **Diff** at the end of its title,
   or press `d`. Details and the footer have **Read changes** too. With a saved
   place they read **Resume** and **Continue reading**, and `Shift+D` continues
