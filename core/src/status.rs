@@ -923,6 +923,12 @@ pub fn no_loaded_match_text(filter: &str) -> String {
     RequestNoun::Pull.no_loaded_match_text(filter)
 }
 
+/// [`no_loaded_match_text`], suggesting loading more only when `more`:
+/// there is another page to load. Otherwise it ends at clearing the search.
+pub fn no_loaded_match_text_paged(filter: &str, more: bool) -> String {
+    RequestNoun::Pull.no_loaded_match_text_paged(filter, more)
+}
+
 /// Why fetching waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseReason {
@@ -2101,6 +2107,13 @@ mod tests {
             assert_eq!(
                 noun.no_loaded_match_text_paged("x", true),
                 noun.no_loaded_match_text("x")
+            );
+        }
+        // The free function, the iPad's, is the PR noun's.
+        for more in [true, false] {
+            assert_eq!(
+                no_loaded_match_text_paged("label:bug", more),
+                RequestNoun::Pull.no_loaded_match_text_paged("label:bug", more)
             );
         }
     }

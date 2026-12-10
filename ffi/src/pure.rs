@@ -724,6 +724,14 @@ pub fn no_loaded_match_text(filter: String) -> String {
     core_status::no_loaded_match_text(&filter)
 }
 
+/// [`no_loaded_match_text`], suggesting loading more only when `more`:
+/// there is another page to load. Otherwise it ends at clearing the search,
+/// as the desktop says it.
+#[uniffi::export]
+pub fn no_loaded_match_text_paged(filter: String, more: bool) -> String {
+    core_status::no_loaded_match_text_paged(&filter, more)
+}
+
 /// The view's name: "My PRs", "Involving me" (My PRs across all
 /// repositories), "Review queue", "All open". `authored_only` is the CLI's
 /// `--authored`; the iPad passes `false`.
@@ -1372,4 +1380,30 @@ pub fn stack_layer_hover(
 #[uniffi::export]
 pub fn query_timeout_text() -> String {
     prmarmot_core::status::query_timeout_text().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The paged sentence is core's either way, and the older export still
+    /// offers loading more.
+    #[test]
+    fn the_no_match_sentences_are_cores() {
+        for more in [true, false] {
+            assert_eq!(
+                no_loaded_match_text_paged("label:bug".into(), more),
+                core_status::no_loaded_match_text_paged("label:bug", more)
+            );
+        }
+        assert_eq!(
+            no_loaded_match_text_paged("label:bug".into(), false),
+            "No loaded PRs match label:bug \u{2014} clear the search."
+        );
+        assert_eq!(
+            no_loaded_match_text_paged("label:bug".into(), true),
+            no_loaded_match_text("label:bug".into())
+        );
+        assert!(no_loaded_match_text("x".into()).ends_with("or load more."));
+    }
 }
