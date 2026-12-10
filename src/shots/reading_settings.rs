@@ -130,6 +130,97 @@ pub(super) fn open(
     }
 }
 
+/// Presses `key` in the window, as the keyboard does, and lets it settle.
+fn press(cx: &mut HeadlessAppContext, window: AnyWindowHandle, key: &'static str) {
+    // Down, then up: Space activates a button on its release.
+    cx.update_window(window, |_, window, cx| {
+        let keystroke = gpui::Keystroke::parse(key).expect("key");
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            cx,
+        );
+    })
+    .expect("press");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .expect("draw");
+}
+
+/// The two On/Off settings from the keyboard: each one Tab stop that Space
+/// switches, Tab going on to the next row's control. What went wrong, if
+/// anything.
+fn keyboard(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    view: &Entity<SettingsView>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let focused = |cx: &mut HeadlessAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            view.read(cx).shots_reading_focus(window, cx).0
+        })
+        .expect("focus")
+    };
+    let switches =
+        |cx: &mut HeadlessAppContext| cx.update(|cx| view.read(cx).shots_reading_switches());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |settings, cx| {
+            settings.shots_focus_reading_first(window, cx)
+        });
+    })
+    .expect("first");
+    cx.run_until_parked();
+    let before = switches(cx);
+    press(cx, window, "space");
+    if switches(cx).0 == before.0 {
+        failures.push("Space on Syntax colouring left it as it was".to_owned());
+    }
+    press(cx, window, "tab");
+    if focused(cx) != Some("reading-colours") {
+        failures.push(format!(
+            "Tab from Syntax colouring landed in {:?}, not Diff colours",
+            focused(cx)
+        ));
+    }
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |settings, cx| {
+            settings.shots_focus_reading_row("reading-resolved", window, cx)
+        });
+    })
+    .expect("resolved row");
+    cx.run_until_parked();
+    press(cx, window, "tab");
+    if focused(cx) != Some("reading-resolved") {
+        failures.push(format!(
+            "Tab into Include resolved threads landed in {:?}",
+            focused(cx)
+        ));
+    }
+    press(cx, window, "space");
+    if switches(cx).1 == before.1 {
+        failures.push("Space on Include resolved threads left it as it was".to_owned());
+    }
+    press(cx, window, "tab");
+    if focused(cx) != Some("reading-comments") {
+        failures.push(format!(
+            "Tab from Include resolved threads landed in {:?}, not Comments",
+            focused(cx)
+        ));
+    }
+    failures
+}
+
 fn drawn() -> HashMap<&'static str, Bounds<Pixels>> {
     crate::app::SHOTS_BOUNDS.with(|map| map.borrow().clone())
 }
@@ -173,7 +264,23 @@ fn reading_settings_sample_sits_above_its_controls() {
                     .expect("focus last");
                     let_time_pass(&mut cx, window, Duration::from_millis(100));
                     let _ = shoot(&mut cx, window, &format!("{name}-end"));
+                    // Comments came into view with its one-line help, above
+                    // the footer.
+                    let caption = drawn().get("reading-comments-caption").copied();
+                    let form_bottom = cx.update(|cx| view.read(cx).shots_form_bottom());
+                    match caption {
+                        Some(caption) if f32::from(caption.bottom()) <= form_bottom + 0.5 => {}
+                        _ => failures.push(format!(
+                            "{name}-end: Comments help at {:?}, the form ends at {form_bottom}",
+                            caption.map(|c| f32::from(c.bottom()))
+                        )),
+                    }
                 }
+                failures.extend(
+                    keyboard(&mut cx, window, &view)
+                        .into_iter()
+                        .map(|failure| format!("{name}: {failure}")),
+                );
                 let mut order: Vec<(&str, f32)> = ORDER
                     .iter()
                     .filter_map(|key| bounds.get(key).map(|b| (*key, f32::from(b.top()))))
