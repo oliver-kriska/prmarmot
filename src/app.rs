@@ -42,7 +42,7 @@ use crate::table::{
 use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
-mod chrome;
+pub(crate) mod chrome;
 mod details;
 pub(crate) mod open_pr;
 mod pump;
@@ -1917,6 +1917,9 @@ impl RootView {
     ) {
         use crate::table::SelectionAction;
         use prmarmot_core::status::{SelectionDone, MAX_OPEN_TOGETHER};
+        // From the footer's "N selected" menu too: the keyboard goes back to
+        // the board (a snooze dialog returns it there when it closes).
+        self.table.focus_handle(cx).focus(window, cx);
         let rows = self.table.read(cx).delegate().multi_rows();
         if rows.is_empty() {
             return;
@@ -3972,6 +3975,15 @@ mod tests {
         let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
         // Hub 1241 #2: `d` is the reader control's keycap now, not a hint.
         assert_eq!(keys, ["↑↓", "⏎", "Space", "w", "s", "r"]);
+        // Enter opens the browser, never the reader (Amp, hub 1406).
+        assert_eq!(hints[1].1, "open in browser");
+        // Several rows: the count is the selection menu's button.
+        assert_eq!(chrome::selection_button_label(0), None);
+        assert_eq!(chrome::selection_button_label(1), None);
+        assert_eq!(
+            chrome::selection_button_label(3).as_deref(),
+            Some("3 selected")
+        );
         use chrome::{reader_footer, Caret, ReaderFooter};
         assert_eq!(
             reader_footer(true, false, Caret::Nothing),

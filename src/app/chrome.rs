@@ -926,6 +926,35 @@ impl RootView {
         };
         let mut control = control;
         let split = if selected > 1 { usize::MAX } else { 3 };
+        // The count opens the selection's menu, the right-click one, so the
+        // batch actions are a click away (Amp, hub 1406).
+        let selection_button = selection_button_label(selected);
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_SELECTION_BUTTON.with(|slot| *slot.borrow_mut() = selection_button.clone());
+        let mut selection_button = selection_button.map(|label| {
+            let table = self.table.downgrade();
+            // Extra-small, its caret a character ("3 selected ▾", Amp's
+            // words): about the keycap's footprint, so the batch keys still
+            // fit beside it at 900 pt.
+            Button::new("selection-menu")
+                .xsmall()
+                .map(|button| crate::skin::quiet(button, cx))
+                .label(format!("{label}\u{2009}\u{25be}"))
+                .accessibility_label(label)
+                .dropdown_menu(move |menu, _, cx| match table.upgrade() {
+                    Some(table) => table.read(cx).delegate().selection_menu(menu),
+                    None => menu,
+                })
+        });
+        let mut hint = |key: String, label: String| match selection_button.take() {
+            Some(button) => h_flex().gap_0p5().items_center().child(button).child(
+                div()
+                    .text_size(type_size::SMALL)
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            ),
+            None => hint(key, label),
+        };
         if glacier {
             let mut tray = h_flex()
                 .h(px(crate::skin::CONTROL_HEIGHT))
@@ -1519,7 +1548,21 @@ pub(crate) fn recent_reads_menu(
         )
 }
 
-/// The footer's keys with several rows selected.
+/// The footer's "3 selected" button with several rows selected, which opens
+/// the selection's menu (the right-click one; Amp, hub 1406): its label.
+pub(crate) fn selection_button_label(selected: usize) -> Option<String> {
+    (selected > 1).then(|| prmarmot_core::status::selected_count_text(selected))
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The footer's selection button as last drawn, for the headless shots.
+    pub(crate) static SHOTS_SELECTION_BUTTON: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The footer's keys with several rows selected; the first "key" is the
+/// count, drawn as the selection menu's button.
 pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
     vec![
         (
@@ -1541,7 +1584,8 @@ pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
 pub(crate) fn single_row_hints() -> Vec<(String, String)> {
     vec![
         ("↑↓".into(), "select".into()),
-        ("⏎".into(), "open".into()),
+        // Where it opens (Amp, hub 1406): Enter never opens the reader.
+        ("⏎".into(), "open in browser".into()),
         ("Space".into(), "details".into()),
         ("w".into(), "watch".into()),
         ("s".into(), "snooze".into()),

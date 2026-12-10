@@ -197,6 +197,21 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
     (board, path)
 }
 
+/// What each scene drew, read back as state.
+fn check(which: Scene, board: &mut Board, width: f32) {
+    let table = board.table.clone();
+    if which == Scene::Footer {
+        // Item 4: the count is a button that opens the selection's menu,
+        // the right-click one.
+        let drawn = crate::app::chrome::SHOTS_SELECTION_BUTTON.with(|slot| slot.borrow().clone());
+        assert_eq!(drawn.as_deref(), Some("3 selected"), "at {width} pt");
+        let items = board
+            .cx
+            .update(|cx| table.read(cx).delegate().selection_items());
+        assert_eq!(items[0].1, crate::table::SelectionAction::Open);
+    }
+}
+
 /// Every scene at 900 and 1440 pt, light and dark.
 #[test]
 fn board_polish() {
@@ -208,7 +223,8 @@ fn board_polish() {
                 Scene::Footer,
                 Scene::Heading,
             ] {
-                let (board, _) = scene(which, theme, width);
+                let (mut board, _) = scene(which, theme, width);
+                check(which, &mut board, width);
                 board.finish();
             }
         }

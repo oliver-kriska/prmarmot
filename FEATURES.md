@@ -85,8 +85,8 @@ values in the code. New features get the next free number in their area.
   sent with another scheme is left out at the source, in every front end and the CLI's JSON alike. _since v0.16.2_
 - **F-board-17** Several PRs at once: `Shift`-click selects every PR between the last selected row and the clicked one,
   `⌘`-click (`Ctrl` on Linux) adds or removes one, `Shift+↑` / `Shift+↓` extends by one, and `⌘A` / `Ctrl+A` selects every PR
-  on screen (folded sections stay out). The footer counts them, and the row keys and the right-click menu act on all
-  of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Shift+Y` copies
+  on screen (folded sections stay out). The footer counts them, and the row keys, the right-click menu and the
+  footer's count (**3 selected ▾**, the same menu; _unreleased_) act on all of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Shift+Y` copies
   them as a list, and the menu offers the four copy formats under the heading "Pull requests (N)", **Watch**,
   **Unwatch**, **Snooze…** (one choice for all; "Waiting on" is not offered), and **Cancel snooze**. `Esc` returns to
   one row. The selection survives a refresh; a PR that leaves the board leaves it. Details shows the row the caret
@@ -648,7 +648,7 @@ values in the code. New features get the next free number in their area.
   shows search grammar (`label:`, `is:stale`) as words rather than keycaps, and scrolls inside the window instead
   of running off it. _since v0.20.0_ Choosing a
   repository in the picker gives the keyboard back to the board, and the footer names `Space` for Details.
-  _since v0.15.1_
+  _since v0.15.1_ The footer says `⏎` opens in the browser. _unreleased_
 - **F-settings-7** Quit from the app menu or with `⌘Q` / `Ctrl+Q`, which works everywhere, even in text fields.
   _since v0.5.0_ Plain `q` no longer quits: it was one stray key away from losing the board (critique 2026-10-21).
   _since v0.20.0_ Closing the window (the red button, `⌘W`)

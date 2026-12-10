@@ -1285,12 +1285,27 @@ impl BoardTableDelegate {
         })
     }
 
-    /// The right-click menu of a row that is part of the selection: every
-    /// item acts on all of it, and says how many that is.
-    fn selection_menu(&self, mut menu: PopupMenu) -> PopupMenu {
+    /// The selection's menu: the right-click menu of a row that is part of
+    /// it, and the footer's "N selected" button (Amp, hub 1406). Every item
+    /// acts on all of it, and says how many that is.
+    pub(crate) fn selection_menu(&self, mut menu: PopupMenu) -> PopupMenu {
         let Some(handler) = self.on_selection_action.clone() else {
             return menu;
         };
+        for (index, (label, action)) in self.selection_items().into_iter().enumerate() {
+            if index == 1 || index == 5 {
+                menu = menu.separator();
+            }
+            let handler = handler.clone();
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                handler(action, window, cx);
+            }));
+        }
+        menu
+    }
+
+    /// The selection menu's items in order.
+    pub(crate) fn selection_items(&self) -> Vec<(String, SelectionAction)> {
         let rows = self.multi_rows();
         let n = rows.len();
         let request = self.noun.short();
@@ -1345,16 +1360,7 @@ impl BoardTableDelegate {
                 SelectionAction::CancelSnooze,
             ));
         }
-        for (index, (label, action)) in items.into_iter().enumerate() {
-            if index == 1 || index == 5 {
-                menu = menu.separator();
-            }
-            let handler = handler.clone();
-            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                handler(action, window, cx);
-            }));
-        }
-        menu
+        items
     }
 
     /// The PRs under the caret and the pointer, read while the display and
