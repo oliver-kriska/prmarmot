@@ -157,6 +157,8 @@ pub fn usage(provider: ProviderKind) -> String {
     let name = provider.display_name();
     let reference = pr_reference(provider == ProviderKind::Gitlab);
     let noun = provider.noun().short();
+    // GitLab keeps merge requests in projects; the others in repositories.
+    let place = provider.noun().choose("repository", "project");
     // Both GitLab and Pushin have the standup report.
     let report = "\n  prmarmot-cli report [--since 1d] [options]\n                                         Standup: merged, opened, still needs you";
     format!(
@@ -166,7 +168,7 @@ prmarmot-cli — PR Marmot's views for {name}
 Usage:
   prmarmot-cli mine   [options]          {noun}s you authored
   prmarmot-cli review [options]          Review queue
-  prmarmot-cli all    [options]          Every open {noun} in one repository
+  prmarmot-cli all    [options]          Every open {noun} in one {place}
   prmarmot-cli pr {reference} [options]  One {noun} in full{report}
   prmarmot-cli watch [mine|review] [options]
   prmarmot-cli watch --pr {reference} [--until CONDITION] [--timeout 30m]
@@ -1195,6 +1197,18 @@ mod tests {
             };
             assert!(help.contains(&format!("{noun}s you authored")));
             assert!(help.contains(&format!("One {noun} in full")));
+            // GitLab names a project wherever GitHub and Pushin name a repository.
+            let place = if provider == ProviderKind::Gitlab {
+                "project"
+            } else {
+                "repository"
+            };
+            assert!(help.contains(&format!("Every open {noun} in one {place}\n")));
+            assert_eq!(
+                help.contains("repositor"),
+                provider != ProviderKind::Gitlab,
+                "{provider:?}"
+            );
             // Both have the standup report and neither says it is missing.
             assert!(help.contains("prmarmot-cli report [--since 1d]"));
             assert!(!help.contains("Standup reports are unavailable"));
