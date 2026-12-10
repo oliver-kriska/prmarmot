@@ -1351,6 +1351,61 @@ mod lines_parity {
         );
     }
 
+    /// Where core's Load remaining files differs from the desktop's on
+    /// purpose, with the reason. The test below pins core's side (texts
+    /// kept, charge given back) and the desktop's (the prepared batch
+    /// answers Cancelled); the view's dropping of the batch is glue in
+    /// src/reader.rs that no test here reaches.
+    const LOAD_ON_PURPOSE: &[(&str, &str)] = &[(
+        "Load remaining files cancelled part-way",
+        "core keeps each unread file's text and gives its charge back, so a \
+         later Load remaining files can still bring it in; the desktop view \
+         drops the whole prepared batch (prepare_loaded answers Cancelled) \
+         and the texts it took out of `deferred` are gone (hub 1552)",
+    )];
+
+    #[test]
+    fn a_cancelled_load_remaining_differs_on_purpose() {
+        assert_eq!(LOAD_ON_PURPOSE.len(), 1);
+        let diff = files();
+        let (desktop, desktop_used) = desktop_batch(&diff, &SMALL);
+        let core = core_opened(&diff, &SMALL);
+        assert_eq!(desktop_used, core.used);
+
+        // The desktop: admission charges, then the cancelled parse answers
+        // Cancelled and the view keeps nothing of the batch.
+        let items: Vec<(String, String)> = desktop
+            .deferred
+            .iter()
+            .map(|(path, kept)| (path.clone(), kept.text.clone()))
+            .collect();
+        assert!(!items.is_empty());
+        assert!(matches!(
+            super::prepare_loaded(items, &|| true),
+            Err(prmarmot_core::github::diff::ReaderError::Cancelled)
+        ));
+
+        // Core: nothing loaded, the texts kept, the charge given back.
+        let mut core_used = core.used;
+        let (mut entries, mut shown, mut deferred) =
+            (core.batch.entries, core.batch.shown, core.batch.deferred);
+        let kept_before = deferred.len();
+        let out = prmarmot_core::reader::load::load_remaining(
+            &mut entries,
+            &mut shown,
+            &mut deferred,
+            &SMALL,
+            &mut core_used,
+            &|| true,
+        );
+        assert_eq!(out.loaded, 0);
+        assert_eq!(core_used, core.used, "charge given back");
+        assert!(
+            deferred.len() + out.browser_only >= kept_before,
+            "the admitted files' texts are kept"
+        );
+    }
+
     /// `PRMARMOT_LINES_PARITY=<dir of one-file .patch files>`.
     #[test]
     #[ignore]

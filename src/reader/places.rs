@@ -1477,3 +1477,154 @@ mod tests {
         );
     }
 }
+
+/// The desktop's Viewed rules against core's copy for the iPad
+/// (`prmarmot_core::reader::marks`): the same ticks, notes, folds, seeds
+/// and saved marks over generated scenarios.
+#[cfg(test)]
+mod marks_parity {
+    use std::collections::HashSet;
+
+    use prmarmot_core::reader::files::{FileEntry, FileState};
+    use prmarmot_core::reader::marks;
+    use prmarmot_core::reader::patch::ChangeKind;
+    use prmarmot_core::reader::viewed::{self, MAX_VIEWED_FILES};
+
+    /// A small deterministic generator: the same scenarios every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn chance(&mut self) -> bool {
+            self.next(2) == 0
+        }
+    }
+
+    const PATHS: [&str; 6] = ["a.rs", "b.rs", "c/d.rs", "e.md", "f.toml", "g.lock"];
+    const VERSIONS: [&str; 2] = ["1111111", "2222222"];
+
+    fn entry(path: &str, version: Option<&str>) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version: version.map(str::to_owned),
+        }
+    }
+
+    fn some_mark(rng: &mut Lcg) -> String {
+        let path = PATHS[rng.next(PATHS.len() as u64) as usize];
+        viewed::mark(path, Some(VERSIONS[rng.next(2) as usize])).unwrap()
+    }
+
+    fn subset(rng: &mut Lcg) -> HashSet<String> {
+        PATHS
+            .iter()
+            .filter(|_| rng.next(3) == 0)
+            .map(|p| (*p).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn settle_and_forget_agree() {
+        let mut rng = Lcg(7);
+        for round in 0..2_000 {
+            let mut entries: Vec<FileEntry> = Vec::new();
+            for p in PATHS {
+                if rng.next(4) == 0 {
+                    continue;
+                }
+                let version = match rng.next(3) {
+                    0 => None,
+                    v => Some(VERSIONS[v as usize - 1]),
+                };
+                entries.push(entry(p, version));
+            }
+            let marks: Vec<String> = (0..rng.next(5)).map(|_| some_mark(&mut rng)).collect();
+            let unviewed: Vec<String> = (0..rng.next(3)).map(|_| some_mark(&mut rng)).collect();
+            let before = subset(&mut rng);
+            let changed_before = subset(&mut rng);
+            let on_github: Option<Vec<String>> =
+                rng.chance().then(|| subset(&mut rng).into_iter().collect());
+            let current = rng.chance().then(|| PATHS[rng.next(6) as usize]);
+            let fresh = rng.chance();
+            let complete = rng.chance();
+
+            let (mut d_marks, mut c_marks) = (marks.clone(), marks.clone());
+            let d = super::settle_viewed(
+                &mut d_marks,
+                &unviewed,
+                &entries,
+                &before,
+                &changed_before,
+                on_github.as_deref(),
+                current,
+                fresh,
+            );
+            let c = marks::settle_viewed(
+                &mut c_marks,
+                &unviewed,
+                &entries,
+                &before,
+                &changed_before,
+                on_github.as_deref(),
+                current,
+                fresh,
+            );
+            assert_eq!(
+                (&d.viewed, &d.changed, &d.fold, &d.seeded),
+                (&c.viewed, &c.changed, &c.fold, &c.seeded),
+                "round {round}"
+            );
+            assert_eq!(d_marks, c_marks, "round {round}");
+
+            let (mut dm, mut du) = (marks.clone(), unviewed.clone());
+            let (mut cm, mut cu) = (marks.clone(), unviewed.clone());
+            super::forget_unlisted(&mut dm, &mut du, &entries, complete);
+            marks::forget_unlisted(&mut cm, &mut cu, &entries, complete);
+            assert_eq!((dm, du), (cm, cu), "round {round}");
+        }
+    }
+
+    #[test]
+    fn toggles_agree_up_to_the_cap() {
+        let mut rng = Lcg(11);
+        // Many files, so the cap is reached.
+        let entries: Vec<FileEntry> = (0..MAX_VIEWED_FILES + 20)
+            .map(|i| {
+                let version = (i % 7 != 0).then_some(VERSIONS[i % 2]);
+                entry(&format!("src/f{i:03}.rs"), version)
+            })
+            .collect();
+        let seeded: HashSet<String> = entries.iter().take(3).map(|e| e.path.clone()).collect();
+        let (mut dv, mut dm, mut du) = (HashSet::new(), Vec::new(), Vec::new());
+        let (mut cv, mut cm, mut cu) = (HashSet::new(), Vec::new(), Vec::new());
+        let mut refused = 0;
+        for step in 0..1_500 {
+            let at = rng.next(entries.len() as u64) as usize;
+            let d = super::toggle_mark(&mut dv, &mut dm, &mut du, &seeded, &entries[at]);
+            let c = marks::toggle_mark(&mut cv, &mut cm, &mut cu, &seeded, &entries[at]);
+            let same = matches!(
+                (d, c),
+                (super::Toggle::Marked, marks::Toggle::Marked)
+                    | (super::Toggle::Unmarked, marks::Toggle::Unmarked)
+                    | (super::Toggle::Refused, marks::Toggle::Refused)
+            );
+            assert!(same, "step {step}: {d:?} / {c:?}");
+            refused += usize::from(c == marks::Toggle::Refused);
+            assert_eq!((&dv, &dm, &du), (&cv, &cm, &cu), "step {step}");
+        }
+        assert!(refused > 0, "the cap was reached");
+    }
+}

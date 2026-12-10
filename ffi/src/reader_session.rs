@@ -19,7 +19,11 @@ use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::lines::{self, LineKind};
 use prmarmot_core::reader::load::{self, Kept, Shown};
 use prmarmot_core::reader::place::Side;
-use prmarmot_core::reader::{copy, syntax, viewed};
+use prmarmot_core::reader::viewed as core_viewed;
+use prmarmot_core::reader::{copy, syntax};
+
+mod threads;
+mod viewed;
 
 use crate::error::FfiError;
 use crate::reader::{ReaderClient, ReaderPullIdentity};
@@ -251,6 +255,8 @@ struct State {
     paged: bool,
     stopped: Option<Stopped>,
     evidence: Evidence,
+    marks: viewed::Marks,
+    review: threads::Review,
 }
 
 /// One open reader.
@@ -292,6 +298,8 @@ pub(crate) async fn open(
                     paged: opened.paged,
                     stopped: opened.batch.stopped,
                     evidence: opened.batch.evidence,
+                    marks: viewed::Marks::default(),
+                    review: threads::Review::default(),
                 }),
             }),
         },
@@ -325,7 +333,7 @@ fn file_record(entry: &FileEntry, shown: Option<&Shown>) -> ReaderFile {
         split_rows,
         coloured: shown.is_some_and(|shown| shown.coloured),
         language: syntax::reader_language(&entry.path).map(str::to_owned),
-        viewed_mark: viewed::mark(&entry.path, entry.version.as_deref()),
+        viewed_mark: core_viewed::mark(&entry.path, entry.version.as_deref()),
     }
 }
 
@@ -557,6 +565,8 @@ impl ReaderSession {
         state.deferred.extend(batch.deferred);
         state.stopped = batch.stopped;
         state.evidence = batch.evidence;
+        // New files: their saved marks and GitHub's apply to them too.
+        viewed::settle(&mut state, None, false);
         Ok(ReaderMore::Added { files: added })
     }
 }
@@ -580,15 +590,15 @@ mod tests {
     use crate::reader::tests::{answer, client, Board, Script};
     use futures::executor::block_on;
 
-    fn pull(changed: usize) -> String {
+    pub(super) fn pull(changed: usize) -> String {
         format!(
             r#"{{"number":5,"node_id":"PR_x","title":"Group by turn","html_url":"https://github.com/o/r/pull/5","state":"open","changed_files":{changed},"user":{{"login":"sam"}},"base":{{"ref":"main","sha":"aaaaaaa1"}},"head":{{"ref":"board/turns","sha":"bbbbbbb2"}}}}"#
         )
     }
 
-    const DIFF: &str = "diff --git a/src/turns.rs b/src/turns.rs\nindex 1111111..2222222 100644\n--- a/src/turns.rs\n+++ b/src/turns.rs\n@@ -1,3 +1,3 @@\n fn turns() {\n-    let count = 1;\n+    let count = 2;\n }\ndiff --git a/Cargo.lock b/Cargo.lock\nindex 3333333..4444444 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-a = 1\n+a = 2\ndiff --git a/docs/a.md b/docs/a.md\nindex 5555555..6666666 100644\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,1 @@\n-one\n-two\n+three\n";
+    pub(super) const DIFF: &str = "diff --git a/src/turns.rs b/src/turns.rs\nindex 1111111..2222222 100644\n--- a/src/turns.rs\n+++ b/src/turns.rs\n@@ -1,3 +1,3 @@\n fn turns() {\n-    let count = 1;\n+    let count = 2;\n }\ndiff --git a/Cargo.lock b/Cargo.lock\nindex 3333333..4444444 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-a = 1\n+a = 2\ndiff --git a/docs/a.md b/docs/a.md\nindex 5555555..6666666 100644\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,2 +1,1 @@\n-one\n-two\n+three\n";
 
-    fn opened(script: &Arc<Script>) -> Arc<ReaderSession> {
+    pub(super) fn opened(script: &Arc<Script>) -> Arc<ReaderSession> {
         let board = Arc::new(Board(Mutex::new(0)));
         let out = block_on(client(script, &board).open_session(
             "o/r".into(),
@@ -632,7 +642,7 @@ mod tests {
         );
         assert_eq!(
             turns.viewed_mark,
-            viewed::mark("src/turns.rs", Some("2222222"))
+            core_viewed::mark("src/turns.rs", Some("2222222"))
         );
 
         let rows = session.rows("src/turns.rs".into(), 1, 3).unwrap();
