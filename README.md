@@ -714,8 +714,12 @@ here. **Open in browser** takes you to GitHub for any of that.
   the last PR you read. **Back to board** or `Esc` returns to the row you came
   from. Nothing is fetched until you open it.
 - **Unified or Split:** the toolbar switches between them, and your choice is
-  where the next PR starts. Syntax colouring covers Rust, TOML, Markdown and
-  JSON, and changed words within a line are highlighted.
+  where the next PR starts. Syntax colouring covers Astro, Bash and other shell
+  files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript,
+  JSON, Lua, Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL,
+  Svelte, Swift, TOML, TypeScript (TSX only in part), YAML and Zig; Kotlin, C#,
+  Scala, C++ and GraphQL read as plain text for now. Changed words within a line
+  are highlighted.
 - **Files and Threads:** beside the code, **Files** shows the changed files as a
   folder tree, each with its change letter (**A**dded, **M**odified,
   **D**eleted, **R**enamed, **C**opied) and its unresolved-thread count. The
