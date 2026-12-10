@@ -317,6 +317,95 @@ pub fn read_admitted(text: &str, cancelled: &dyn Fn() -> bool) -> Result<Shown, 
     shown(text, &Measure::of(file), cancelled).ok_or(FileState::Unsupported)
 }
 
+/// Each kept file in list order, as the desktop's `remaining_measures`:
+/// its entry's index and its path.
+fn kept_in_order(entries: &[FileEntry], deferred: &HashMap<String, Kept>) -> Vec<(usize, String)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| deferred.contains_key(&entry.path))
+        .map(|(at, entry)| (at, entry.path.clone()))
+        .collect()
+}
+
+/// How many kept files one Load remaining files would admit now: the N in
+/// "Load remaining files (N)".
+pub fn remaining_fit(
+    entries: &[FileEntry],
+    deferred: &HashMap<String, Kept>,
+    budget: &Budget,
+    used: Used,
+) -> usize {
+    let picked = kept_in_order(entries, deferred);
+    let measures: Vec<_> = picked
+        .iter()
+        .filter_map(|(_, path)| Some(deferred.get(path)?.measure(path)))
+        .collect();
+    admission::remaining_that_fit(&measures, budget, used)
+}
+
+/// What one Load remaining files did, for [`crate::reader::copy::loaded_remaining`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoadedRemaining {
+    pub loaded: usize,
+    /// Refused by admission or unreadable: only the browser shows them.
+    pub browser_only: usize,
+}
+
+/// Load remaining files: every kept file that still fits, in list order;
+/// one that no longer fits is refused and later, smaller ones are tried
+/// (the desktop's rule). A refused file's text goes; its entry keeps the
+/// reason. Cancelled part-way, the files not yet read keep their text.
+pub fn load_remaining(
+    entries: &mut [FileEntry],
+    shown_files: &mut HashMap<String, Shown>,
+    deferred: &mut HashMap<String, Kept>,
+    budget: &Budget,
+    used: &mut Used,
+    cancelled: &dyn Fn() -> bool,
+) -> LoadedRemaining {
+    let picked = kept_in_order(entries, deferred);
+    let decisions = {
+        let measures: Vec<_> = picked
+            .iter()
+            .filter_map(|(_, path)| Some(deferred.get(path)?.measure(path)))
+            .collect();
+        admission::admit_remaining(&measures, budget, used)
+    };
+    let mut out = LoadedRemaining::default();
+    for ((at, path), decision) in picked.into_iter().zip(decisions) {
+        if decision == Admission::Admit && cancelled() {
+            // Charged but not read: give the charge back with the text kept.
+            if let Some(kept) = deferred.get(&path) {
+                used.bytes = used.bytes.saturating_sub(kept.text.len());
+                used.lines = used.lines.saturating_sub(kept.lines);
+            }
+            continue;
+        }
+        let Some(kept) = deferred.remove(&path) else {
+            continue;
+        };
+        match decision {
+            Admission::Admit => match read_admitted(&kept.text, cancelled) {
+                Ok(shown) => {
+                    entries[at].state = FileState::Shown;
+                    shown_files.insert(path, shown);
+                    out.loaded += 1;
+                }
+                Err(state) => {
+                    entries[at].state = state;
+                    out.browser_only += 1;
+                }
+            },
+            other => {
+                entries[at].state = other.into();
+                out.browser_only += 1;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +444,97 @@ mod tests {
         };
         let cancelled = || cancel_after.is_some_and(|n| *calls.borrow() >= n);
         open(&get, "o/r", 7, None, &Budget::DEFAULT, &cancelled)
+    }
+
+    fn opened_with(diff: String, budget: &Budget) -> Opened {
+        let get = |path: &str, _: &[(&str, &str)], _: &str, _: usize| {
+            Ok(TextBody::Complete(if path.contains("/compare/") {
+                diff.clone()
+            } else {
+                PULL.into()
+            }))
+        };
+        open(&get, "o/r", 7, None, budget, &|| false).unwrap()
+    }
+
+    /// Each changed line is two diff lines. Opens with a and b admitted
+    /// (8 lines); c (6), d (12) and e (6) are kept, past 12.
+    const SMALL: Budget = Budget {
+        auto_total_lines: 12,
+        max_total_lines: 24,
+        ..Budget::DEFAULT
+    };
+
+    fn small() -> Opened {
+        opened_with(
+            diff_of(&[("a", 2), ("b", 2), ("c", 3), ("d", 6), ("e", 3)]),
+            &SMALL,
+        )
+    }
+
+    #[test]
+    fn load_remaining_refuses_what_no_longer_fits_and_tries_smaller_ones() {
+        let mut o = small();
+        let kept: Vec<_> = o
+            .batch
+            .entries
+            .iter()
+            .filter(|e| o.batch.deferred.contains_key(&e.path))
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(kept, ["c", "d", "e"]);
+        assert_eq!(
+            remaining_fit(&o.batch.entries, &o.batch.deferred, &SMALL, o.used),
+            2
+        );
+        let out = load_remaining(
+            &mut o.batch.entries,
+            &mut o.batch.shown,
+            &mut o.batch.deferred,
+            &SMALL,
+            &mut o.used,
+            &|| false,
+        );
+        assert_eq!(
+            out,
+            LoadedRemaining {
+                loaded: 2,
+                browser_only: 1
+            }
+        );
+        let state = |path: &str| {
+            o.batch
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state("c"), FileState::Shown);
+        assert!(
+            matches!(state("d"), FileState::Withheld(_)),
+            "d no longer fits"
+        );
+        assert_eq!(state("e"), FileState::Shown, "the smaller e still does");
+        assert!(o.batch.deferred.is_empty());
+        assert_eq!(o.used.lines, 8 + 6 + 6, "a, b, c and e charged");
+    }
+
+    #[test]
+    fn a_cancelled_load_remaining_keeps_the_rest_and_its_charge() {
+        let mut o = small();
+        let before = o.used;
+        let out = load_remaining(
+            &mut o.batch.entries,
+            &mut o.batch.shown,
+            &mut o.batch.deferred,
+            &SMALL,
+            &mut o.used,
+            &|| true,
+        );
+        assert_eq!(out.loaded, 0);
+        assert_eq!(o.used, before, "nothing read, nothing charged");
+        assert!(o.batch.deferred.contains_key("c") && o.batch.deferred.contains_key("e"));
     }
 
     #[test]

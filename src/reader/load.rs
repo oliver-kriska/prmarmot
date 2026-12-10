@@ -1049,20 +1049,84 @@ mod lines_parity {
         }
     }
 
+    /// Hand-written edge cases (hub 1541), each named. Real pull-request
+    /// content is never committed; the corpus run stays outside the repo.
+    const CASES: &[(&str, &str)] = &[
+        (
+            "hunk header with a function suffix, an empty context line",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,5 @@ fn f()\n a\n-b\n+c\n+d\n\n e\n",
+        ),
+        (
+            "no newline at end of file, both sides",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n\\ No newline at end of file\n",
+        ),
+        (
+            "truncated hunk (fewer lines than its counts)",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,10 +1,10 @@\n a\n-b\n+c\n",
+        ),
+        (
+            "new file",
+            "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+a\n+b\n",
+        ),
+        (
+            "deleted file",
+            "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n",
+        ),
+        (
+            "empty new file: no hunk",
+            "diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n",
+        ),
+        (
+            "hunk exceeding its counts (refused by both)",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n a\n b\n",
+        ),
+        (
+            "overlapping hunks (refused by both)",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5,1 +5,1 @@\n a\n@@ -5,1 +5,1 @@\n a\n",
+        ),
+        (
+            "binary file",
+            "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
+        ),
+        (
+            "rename with no hunk",
+            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
+        ),
+        (
+            "rename with a hunk",
+            "diff --git a/a b/b\nsimilarity index 80%\nrename from a\nrename to b\n--- a/a\n+++ b/b\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n",
+        ),
+        (
+            "CRLF line ends in the code",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n a\r\n-b\r\n+c\r\n d\r\n",
+        ),
+        (
+            "invalid UTF-8 already replaced by U+FFFD",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\u{FFFD}\n-b\u{FFFD}c\n+b\n",
+        ),
+        (
+            "two hunks, the second after a gap",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -20,2 +20,3 @@ mod m\n y\n+z\n z\n",
+        ),
+    ];
+
+    /// Cases where core reads a patch differently from the kit on purpose,
+    /// with the reason. Each must still differ: if the two converge, the
+    /// entry goes.
+    const ON_PURPOSE: &[(&str, &str)] = &[];
+
     #[test]
     fn tricky_patches_read_alike() {
-        for patch in [
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,5 @@ fn f()\n a\n-b\n+c\n+d\n\n e\n",
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n\\ No newline at end of file\n",
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,10 +1,10 @@\n a\n-b\n+c\n",
-            "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+a\n+b\n",
-            "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n",
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n a\n b\n",
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5,1 +5,1 @@\n a\n@@ -5,1 +5,1 @@\n a\n",
-            "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
-            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
-        ] {
-            agree(patch).unwrap_or_else(|e| panic!("{e}\n{patch}"));
+        for (name, patch) in CASES {
+            let on_purpose = ON_PURPOSE.iter().find(|(case, _)| case == name);
+            match (agree(patch), on_purpose) {
+                (Ok(()), None) => {}
+                (Err(why), Some(_)) => drop(why),
+                (Err(why), None) => panic!("{name}: core and the kit differ\n{why}"),
+                (Ok(()), Some((_, reason))) => {
+                    panic!("{name}: listed as differing ({reason}) but now agrees")
+                }
+            }
         }
     }
 
@@ -1070,31 +1134,23 @@ mod lines_parity {
 
     type Composed = (Vec<FileEntry>, Used, Vec<String>);
 
-    /// The desktop's composition of a whole diff.
-    fn desktop(diff: &str) -> Composed {
+    /// The desktop's batch of a whole diff, as `open` builds it.
+    fn desktop_batch(diff: &str, budget: &Budget) -> (super::Batch, Used) {
         let mut scanned = patch::scan(diff);
         scanned.sort_by(|a, b| a.path.cmp(&b.path));
         let items = scanned
             .iter()
             .map(|file| (file.clone(), &diff[file.range.clone()]));
         let mut used = Used::default();
-        let batch = super::admit(
-            items,
-            &Budget::DEFAULT,
-            &mut used,
-            0,
-            Evidence::Pinned,
-            None,
-            &|| false,
-        )
+        let batch = super::admit(items, budget, &mut used, 0, Evidence::Pinned, None, &|| {
+            false
+        })
         .unwrap();
-        let mut kept: Vec<_> = batch.deferred.into_keys().collect();
-        kept.sort();
-        (batch.entries, used, kept)
+        (batch, used)
     }
 
-    /// Core's, for the iPad, over the same diff.
-    fn core_composed(diff: &str) -> Composed {
+    /// Core's open, for the iPad, over the same diff.
+    fn core_opened(diff: &str, budget: &Budget) -> prmarmot_core::reader::load::Opened {
         let get = |path: &str, _: &[(&str, &str)], _: &str, _: usize| {
             Ok(prmarmot_core::github::TextBody::Complete(
                 if path.contains("/compare/") {
@@ -1105,9 +1161,18 @@ mod lines_parity {
                 .to_owned(),
             ))
         };
-        let opened =
-            prmarmot_core::reader::load::open(&get, "o/r", 7, None, &Budget::DEFAULT, &|| false)
-                .unwrap();
+        prmarmot_core::reader::load::open(&get, "o/r", 7, None, budget, &|| false).unwrap()
+    }
+
+    fn desktop(diff: &str) -> Composed {
+        let (batch, used) = desktop_batch(diff, &Budget::DEFAULT);
+        let mut kept: Vec<_> = batch.deferred.into_keys().collect();
+        kept.sort();
+        (batch.entries, used, kept)
+    }
+
+    fn core_composed(diff: &str) -> Composed {
+        let opened = core_opened(diff, &Budget::DEFAULT);
         let mut kept: Vec<_> = opened.batch.deferred.into_keys().collect();
         kept.sort();
         (opened.batch.entries, opened.used, kept)
@@ -1115,19 +1180,175 @@ mod lines_parity {
 
     #[test]
     fn the_compositions_agree_on_a_mixed_diff() {
-        let mut diff = String::new();
-        for patch in [
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,5 @@ fn f()\n a\n-b\n+c\n+d\n\n e\n",
-            "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,1 +1,1 @@\n-a\n+b\n",
-            "diff --git a/bad b/bad\n--- a/bad\n+++ b/bad\n@@ -1,1 +1,1 @@\n a\n b\n",
-            "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
-            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
-        ] {
-            diff.push_str(patch);
-        }
+        let diff: String = CASES
+            .iter()
+            .enumerate()
+            .map(|(i, (_, patch))| patch.replace(" a/x", &format!(" a/f{i:02}")).replace(" b/x", &format!(" b/f{i:02}")))
+            .chain([
+                "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,1 +1,1 @@\n-a\n+b\n".to_owned(),
+            ])
+            .collect();
         let (desktop, core) = (desktop(&diff), core_composed(&diff));
         assert_eq!(desktop, core);
         assert!(core.0.iter().any(|e| e.state == FileState::Unsupported));
+        assert!(!core.2.is_empty(), "a file was deferred");
+    }
+
+    /// Files of `n` changed lines each, in path order, plus a lockfile
+    /// whose patch cannot be read (deferred by rule, so read only on Load).
+    fn sized_diff(files: &[(&str, usize)]) -> String {
+        let mut out = String::new();
+        for (path, n) in files {
+            out.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{n} +1,{n} @@\n"
+            ));
+            for i in 0..*n {
+                out.push_str(&format!("-old {i}\n+new {i}\n"));
+            }
+        }
+        out.push_str("diff --git a/z/Cargo.lock b/z/Cargo.lock\n--- a/z/Cargo.lock\n+++ b/z/Cargo.lock\n@@ -1,1 +1,1 @@\n a\n b\n");
+        out
+    }
+
+    /// A budget small enough that the open defers files and Load remaining
+    /// files must refuse one and still take a later, smaller one.
+    const SMALL: Budget = Budget {
+        auto_total_lines: 12,
+        max_total_lines: 40,
+        ..Budget::DEFAULT
+    };
+
+    fn files() -> String {
+        sized_diff(&[("a", 4), ("b", 4), ("c", 6), ("d", 12), ("e", 3), ("f", 2)])
+    }
+
+    #[test]
+    fn load_file_agrees() {
+        let diff = files();
+        let (desktop, mut desktop_used) = desktop_batch(&diff, &SMALL);
+        let core = core_opened(&diff, &SMALL);
+        let mut core_used = core.used;
+        let mut paths: Vec<_> = desktop.deferred.keys().cloned().collect();
+        paths.sort();
+        assert!(paths.len() >= 3, "{paths:?}");
+        for path in paths {
+            let d = super::load_file(&desktop.deferred[&path].text, &SMALL, &mut desktop_used);
+            let c = prmarmot_core::reader::load::load_file(
+                &core.batch.deferred[&path].text,
+                &SMALL,
+                &mut core_used,
+            );
+            match (&d, &c) {
+                (Ok(_), Ok(_)) => {}
+                (Err(d), Err(c)) => assert_eq!(d, c, "{path}"),
+                _ => panic!("{path}: desktop ok {}, core ok {}", d.is_ok(), c.is_ok()),
+            }
+            assert_eq!(desktop_used, core_used, "{path}");
+        }
+    }
+
+    /// The desktop's Load remaining files, from its own building blocks in
+    /// the order `src/reader.rs` composes them (`remaining_measures`,
+    /// `load_remaining`, `finish_remaining`): the view itself needs GPUI.
+    fn desktop_remaining(
+        entries: &mut [FileEntry],
+        deferred: &mut std::collections::HashMap<String, super::Kept>,
+        used: &mut Used,
+    ) -> (Vec<String>, String) {
+        use prmarmot_core::reader::admission::{self, Admission};
+        let picked: Vec<(usize, String)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| deferred.contains_key(&entry.path))
+            .map(|(at, entry)| (at, entry.path.clone()))
+            .collect();
+        let decisions = {
+            let measures: Vec<_> = picked
+                .iter()
+                .filter_map(|(_, path)| Some(deferred.get(path)?.measure(path)))
+                .collect();
+            admission::admit_remaining(&measures, &SMALL, used)
+        };
+        let (mut items, mut refused) = (Vec::new(), 0);
+        for ((at, path), decision) in picked.into_iter().zip(decisions) {
+            let kept = deferred.remove(&path).unwrap();
+            match decision {
+                Admission::Admit => items.push((path, kept.text)),
+                other => {
+                    entries[at].state = other.into();
+                    refused += 1;
+                }
+            }
+        }
+        let prepared = super::prepare_loaded(items, &|| false).unwrap();
+        let (mut loaded, mut failed) = (Vec::new(), 0);
+        for (path, result) in prepared.files {
+            let at = entries.iter().position(|e| e.path == path).unwrap();
+            match result {
+                Ok(_) => {
+                    entries[at].state = FileState::Shown;
+                    loaded.push(path);
+                }
+                Err(state) => {
+                    entries[at].state = state;
+                    failed += 1;
+                }
+            }
+        }
+        let sentence =
+            prmarmot_core::reader::copy::loaded_remaining(loaded.len(), refused + failed);
+        (loaded, sentence)
+    }
+
+    #[test]
+    fn load_remaining_files_agrees() {
+        let diff = files();
+        let (desktop, mut desktop_used) = desktop_batch(&diff, &SMALL);
+        let (mut d_entries, mut d_deferred) = (desktop.entries, desktop.deferred);
+        let core = core_opened(&diff, &SMALL);
+        let mut core_used = core.used;
+        let (mut c_entries, mut c_shown, mut c_deferred) =
+            (core.batch.entries, core.batch.shown, core.batch.deferred);
+        assert_eq!(d_entries, c_entries, "the opens agree first");
+
+        let (d_loaded, d_sentence) =
+            desktop_remaining(&mut d_entries, &mut d_deferred, &mut desktop_used);
+        let out = prmarmot_core::reader::load::load_remaining(
+            &mut c_entries,
+            &mut c_shown,
+            &mut c_deferred,
+            &SMALL,
+            &mut core_used,
+            &|| false,
+        );
+        let c_sentence =
+            prmarmot_core::reader::copy::loaded_remaining(out.loaded, out.browser_only);
+        let c_loaded: Vec<_> = c_entries
+            .iter()
+            .filter(|e| e.state == FileState::Shown && d_loaded.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+
+        assert_eq!(d_entries, c_entries, "states after the batch");
+        assert_eq!(desktop_used, core_used);
+        assert_eq!(d_loaded, c_loaded, "loaded, in list order");
+        assert_eq!(out.loaded, d_loaded.len());
+        assert_eq!(d_sentence, c_sentence);
+        assert!(d_deferred.is_empty() && c_deferred.is_empty());
+        // The scenario covers what it claims: something loaded, something
+        // refused by admission, the unreadable lockfile.
+        assert!(out.loaded > 0 && out.browser_only >= 2, "{out:?}");
+        assert!(c_entries
+            .iter()
+            .any(|e| matches!(e.state, FileState::Withheld(_))));
+        assert_eq!(
+            c_entries
+                .iter()
+                .find(|e| e.path == "z/Cargo.lock")
+                .unwrap()
+                .state,
+            FileState::Unsupported
+        );
     }
 
     /// `PRMARMOT_LINES_PARITY=<dir of one-file .patch files>`.

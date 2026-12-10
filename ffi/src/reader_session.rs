@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prmarmot_core::github::diff::{ReaderError, Stopped};
-use prmarmot_core::reader::admission::{self, Admission, Budget, Used};
+use prmarmot_core::reader::admission::{Budget, Used};
 use prmarmot_core::reader::comparison::{append_sorted, Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::lines::{self, LineKind};
@@ -364,27 +364,8 @@ fn row_record(shown: &Shown, index: usize) -> Option<ReaderRow> {
     })
 }
 
-/// Deferred entries in list order, with their kept text's measure.
-fn remaining(state: &State) -> Vec<(usize, String)> {
-    state
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            matches!(entry.state, FileState::Deferred(_))
-                && state.deferred.contains_key(&entry.path)
-        })
-        .map(|(at, entry)| (at, entry.path.clone()))
-        .collect()
-}
-
 fn remaining_fit(state: &State) -> usize {
-    let picked = remaining(state);
-    let measures: Vec<_> = picked
-        .iter()
-        .filter_map(|(_, path)| Some(state.deferred.get(path)?.measure(path)))
-        .collect();
-    admission::remaining_that_fit(&measures, &BUDGET, state.used)
+    load::remaining_fit(&state.entries, &state.deferred, &BUDGET, state.used)
 }
 
 fn notice(state: &State) -> Option<ReaderNotice> {
@@ -515,44 +496,20 @@ impl ReaderSession {
     /// ones are tried. Nothing is fetched and no ceiling is raised.
     pub fn load_remaining(&self, cancel: Arc<ReaderCancel>) -> ReaderLoaded {
         let cancelled = cancel.checker();
-        let mut state = self.lock();
-        let picked = remaining(&state);
-        let mut used = state.used;
-        let decisions = {
-            let measures: Vec<_> = picked
-                .iter()
-                .filter_map(|(_, path)| Some(state.deferred.get(path)?.measure(path)))
-                .collect();
-            admission::admit_remaining(&measures, &BUDGET, &mut used)
-        };
-        state.used = used;
-        let (mut loaded, mut browser_only) = (0, 0);
-        for ((at, path), decision) in picked.into_iter().zip(decisions) {
-            let Some(kept) = state.deferred.remove(&path) else {
-                continue;
-            };
-            match decision {
-                Admission::Admit => match load::read_admitted(&kept.text, &cancelled) {
-                    Ok(shown) => {
-                        state.entries[at].state = FileState::Shown;
-                        state.shown.insert(path, shown);
-                        loaded += 1;
-                    }
-                    Err(refused) => {
-                        state.entries[at].state = refused;
-                        browser_only += 1;
-                    }
-                },
-                other => {
-                    state.entries[at].state = other.into();
-                    browser_only += 1;
-                }
-            }
-        }
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let out = load::load_remaining(
+            &mut state.entries,
+            &mut state.shown,
+            &mut state.deferred,
+            &BUDGET,
+            &mut state.used,
+            &cancelled,
+        );
         ReaderLoaded {
-            loaded,
-            browser_only,
-            sentence: copy::loaded_remaining(loaded as usize, browser_only as usize),
+            loaded: out.loaded as u32,
+            browser_only: out.browser_only as u32,
+            sentence: copy::loaded_remaining(out.loaded, out.browser_only),
         }
     }
 
