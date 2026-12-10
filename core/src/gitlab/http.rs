@@ -77,6 +77,40 @@ impl HttpTransport {
             rate: Mutex::default(),
         })
     }
+
+    /// One GraphQL POST, its status checked and its budget kept; the body
+    /// is left for the caller to read under its own ceiling.
+    fn send_graphql(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        ids: &[String],
+    ) -> Result<(u16, ureq::http::Response<ureq::Body>), GhError> {
+        check_query(query)?;
+        let mut req = self
+            .agent
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let res = req
+            .send(graphql_body(query, vars, ids).to_string().as_str())
+            .map_err(|e| match e {
+                ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
+                _ => GhError::Network("GitLab request failed".into()),
+            })?;
+        let status = res.status().as_u16();
+        let header = |k: &str| res.headers().get(k)?.to_str().ok();
+        check_status(status, |k| header(k)?.parse().ok())?;
+        *self.rate.lock().unwrap() = budget(
+            self.url
+                .eq_ignore_ascii_case("https://gitlab.com/api/graphql"),
+            header,
+        );
+        Ok((status, res))
+    }
 }
 
 impl GithubTransport for HttpTransport {
@@ -94,29 +128,7 @@ impl GithubTransport for HttpTransport {
         vars: &[(&str, &str)],
         ids: &[String],
     ) -> Result<Value, GhError> {
-        check_query(query)?;
-        let mut req = self
-            .agent
-            .post(&self.url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json");
-        if let Some(token) = &self.token {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
-        let mut res = req
-            .send(graphql_body(query, vars, ids).to_string().as_str())
-            .map_err(|e| match e {
-                ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
-                _ => GhError::Network("GitLab request failed".into()),
-            })?;
-        let status = res.status().as_u16();
-        let header = |k: &str| res.headers().get(k)?.to_str().ok();
-        check_status(status, |k| header(k)?.parse().ok())?;
-        *self.rate.lock().unwrap() = budget(
-            self.url
-                .eq_ignore_ascii_case("https://gitlab.com/api/graphql"),
-            header,
-        );
+        let (status, mut res) = self.send_graphql(query, vars, ids)?;
         let body = res
             .body_mut()
             .with_config()
@@ -124,6 +136,29 @@ impl GithubTransport for HttpTransport {
             .read_to_vec()
             .map_err(|_| GhError::Network("Could not read GitLab response".into()))?;
         response_body(status, &body)
+    }
+
+    /// The reader's follow-up read: the same request, its answer kept only
+    /// up to `max_bytes`; `Ok(None)` when it was longer.
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<Value>, GhError> {
+        let cap = max_bytes.min(MAX_BYTES);
+        let (status, mut res) = self.send_graphql(query, vars, &[])?;
+        let body = match res
+            .body_mut()
+            .with_config()
+            .limit(cap as u64 + 1)
+            .read_to_vec()
+        {
+            Ok(body) if body.len() <= cap => body,
+            Ok(_) | Err(ureq::Error::BodyExceedsLimit(_)) => return Ok(None),
+            Err(_) => return Err(GhError::Network("Could not read GitLab response".into())),
+        };
+        response_body(status, &body).map(Some)
     }
 
     fn rest_text(
@@ -245,23 +280,14 @@ impl GlabTransport {
             .env("GLAB_SEND_TELEMETRY", "false");
         cmd
     }
-}
-
-impl GithubTransport for GlabTransport {
-    fn request_budget(&self) -> Option<RateLimitInfo> {
-        self.rate.lock().unwrap().clone()
-    }
-
-    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
-        self.graphql_with_ids(query, vars, &[])
-    }
-
-    fn graphql_with_ids(
+    /// `glab api graphql` for `query`, with glab's status and headers on
+    /// stdout (`--include`).
+    fn graphql_command(
         &self,
         query: &str,
         vars: &[(&str, &str)],
         ids: &[String],
-    ) -> Result<Value, GhError> {
+    ) -> Result<Command, GhError> {
         check_query(query)?;
         let mut cmd = self.command();
         cmd.args([
@@ -280,17 +306,14 @@ impl GithubTransport for GlabTransport {
             cmd.arg("-F")
                 .arg(format!("tracked={}", serde_json::json!(ids)));
         }
-        let output = crate::process::run_bounded(&mut cmd, TIMEOUT, MAX_BYTES, true)
-            .map_err(|_| {
-                GhError::Network("Could not run glab; check it is installed on PATH".into())
-            })?
-            .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
-        if output.stdout.len() >= MAX_BYTES {
-            return Err(GhError::Parse("glab response exceeds size limit".into()));
-        }
+        Ok(cmd)
+    }
+
+    /// glab's `--include` output read as a GraphQL answer.
+    fn graphql_answer(&self, stdout: &[u8]) -> Result<Value, GhError> {
         // glab --include writes a status line, headers and body to stdout even
         // when it exits 1 for GraphQL field errors. stderr is not a protocol.
-        let text = std::str::from_utf8(&output.stdout)
+        let text = std::str::from_utf8(stdout)
             .map_err(|_| GhError::Parse("invalid glab output".into()))?;
         let (headers, body) = text
             .split_once("\r\n\r\n")
@@ -315,6 +338,56 @@ impl GithubTransport for GlabTransport {
         check_status(status, |key| header(key)?.parse().ok())?;
         *self.rate.lock().unwrap() = budget(self.host.eq_ignore_ascii_case("gitlab.com"), header);
         response_body(status, body.as_bytes())
+    }
+}
+
+impl GithubTransport for GlabTransport {
+    fn request_budget(&self) -> Option<RateLimitInfo> {
+        self.rate.lock().unwrap().clone()
+    }
+
+    fn graphql(&self, query: &str, vars: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.graphql_with_ids(query, vars, &[])
+    }
+
+    fn graphql_with_ids(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        ids: &[String],
+    ) -> Result<Value, GhError> {
+        let mut cmd = self.graphql_command(query, vars, ids)?;
+        let output = crate::process::run_bounded(&mut cmd, TIMEOUT, MAX_BYTES, true)
+            .map_err(|_| {
+                GhError::Network("Could not run glab; check it is installed on PATH".into())
+            })?
+            .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
+        if output.stdout.len() >= MAX_BYTES {
+            return Err(GhError::Parse("glab response exceeds size limit".into()));
+        }
+        self.graphql_answer(&output.stdout)
+    }
+
+    /// The reader's follow-up read: the same request, its answer kept only
+    /// up to `max_bytes` (and glab's status and headers); `Ok(None)` when it
+    /// was longer.
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        vars: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<Value>, GhError> {
+        let limit = max_bytes.min(MAX_BYTES) + REST_HEADER_BYTES + 1;
+        let mut cmd = self.graphql_command(query, vars, &[])?;
+        let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
+            .map_err(|_| {
+                GhError::Network("Could not run glab; check it is installed on PATH".into())
+            })?
+            .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
+        if output.stdout.len() >= limit {
+            return Ok(None);
+        }
+        self.graphql_answer(&output.stdout).map(Some)
     }
 
     fn rest_text(
@@ -636,6 +709,70 @@ mod tests {
             seen
         });
         (host, server)
+    }
+
+    /// One GraphQL POST answered with `reply`; the request line, headers
+    /// and body come back from the thread.
+    fn serve_post(reply: String) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut seen = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                seen.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            seen.push_str(&String::from_utf8(body).unwrap());
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            seen
+        });
+        (host, server)
+    }
+
+    /// The reader's follow-up GraphQL read keeps an answer within its
+    /// ceiling and keeps nothing of a longer one; a mutation is never sent.
+    #[test]
+    fn http_graphql_bounded_keeps_an_answer_within_its_ceiling() {
+        let answer = r#"{"data":{"project":null}}"#;
+        let (host, server) = serve_post(answer.into());
+        let transport = HttpTransport::new(&host, Some("secret".into()), "test").unwrap();
+        let kept = transport
+            .graphql_bounded("query { project { id } }", &[], answer.len())
+            .unwrap();
+        assert_eq!(kept, Some(serde_json::json!({"data": {"project": null}})));
+        let seen = server.join().unwrap();
+        assert!(seen.starts_with("POST /api/graphql "));
+        assert!(
+            seen.contains("Bearer secret") && seen.ends_with(r#""variables":{}}"#),
+            "{seen}"
+        );
+        let (host, server) = serve_post(answer.into());
+        let transport = HttpTransport::new(&host, Some("secret".into()), "test").unwrap();
+        let kept = transport
+            .graphql_bounded("query { project { id } }", &[], answer.len() - 1)
+            .unwrap();
+        assert_eq!(kept, None);
+        server.join().unwrap();
+        assert!(transport
+            .graphql_bounded("mutation { x }", &[], 1024)
+            .is_err());
     }
 
     #[test]
