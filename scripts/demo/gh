@@ -232,12 +232,20 @@ WAITING = [
 #: only with PRMARMOT_DEMO_STACKS set, so the demo board and the iPad's
 #: fixtures do not change. A two-layer native stack whose layers both ask for
 #: your review; two sibling branches on a branch nobody asked you to review;
-#: and your own two-layer stack whose upper layer is approved.
+#: and your own two-layer stack whose upper layer is approved. Long titles and a
+#: long Note show what gives way first at 900 pt.
 STACKS_REQUESTED = [
     pr(542, "Ledger: write entries in batches", author="jordan", repo="demo-labs/stacks",
-       requested=(VIEWER,), stack=(80, 2), stack_size=2, waited=20, size=(140, 22, 6)),
-    pr(541, "Ledger: add the entry schema", author="jordan", repo="demo-labs/stacks",
+       requested=(VIEWER,), stack=(80, 2), stack_size=2, waited=20, size=(140, 22, 6),
+       ci="FAILURE", unresolved=2),
+    pr(541, "Ledger: add the entry schema with per-account sequence numbers and idempotency keys",
+       author="jordan", repo="demo-labs/stacks",
        requested=(VIEWER,), stack=(80, 1), stack_size=2, waited=21, size=(88, 4, 3)),
+    # The same chain with short titles: the cue beside a title that fits.
+    pr(572, "Docs: link the guides", author="casey", repo="demo-labs/stacks",
+       requested=(VIEWER,), stack=(82, 2), stack_size=2, waited=6, size=(30, 2, 2)),
+    pr(571, "Docs: add an index", author="casey", repo="demo-labs/stacks",
+       requested=(VIEWER,), stack=(82, 1), stack_size=2, waited=7, size=(25, 1, 1)),
     pr(552, "Sync: fetch in stages", author="taylor", repo="demo-labs/stacks",
        requested=(VIEWER,), waited=9, head="sync-fetch", base="sync-stages",
        size=(61, 12, 4)),
@@ -252,7 +260,8 @@ STACKS_AVAILABLE = [
 STACKS_AUTHORED = [
     pr(561, "Ledger: add the read model", repo="demo-labs/stacks", requested=("alex",),
        stack=(81, 1), stack_size=2, waited=30),
-    pr(562, "Ledger: expose balances", repo="demo-labs/stacks", decision="APPROVED",
+    pr(562, "Ledger: expose balances per account and currency through the read model",
+       repo="demo-labs/stacks", decision="APPROVED",
        reviews=(("alex", "APPROVED"),), stack=(81, 2), stack_size=2),
 ]
 

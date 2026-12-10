@@ -2060,6 +2060,8 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
         StackScene::Chain => {
             assert!(first(&mut cx, 541), "#541 reads first");
             assert!(!first(&mut cx, 542), "#542 does not");
+            assert!(first(&mut cx, 571), "#571 reads first");
+            assert!(!first(&mut cx, 572), "#572 does not");
         }
         StackScene::Siblings => {
             for number in [551, 552, 553] {
