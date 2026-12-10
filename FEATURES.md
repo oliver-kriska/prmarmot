@@ -875,7 +875,10 @@ values in the code. New features get the next free number in their area.
   moment.", "This sign-in can't read changes for this repository.", …) with **Try again** or **Check sign-in**, and
   **Open in browser**. _unreleased_
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
-  (Rust, TOML, Markdown, JSON) is on by default; Settings → **Reading changes** → **Syntax colouring** or
+  (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
+  Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in
+  part), YAML and Zig; Kotlin, C#, Scala and C++ read as plain text for now; Vue, XML and property lists borrow
+  HTML's colours and Dockerfiles Bash's) is on by default; Settings → **Reading changes** → **Syntax colouring** or
   `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
   within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser move into
   **More**, the file list becomes a picker over the code, and the footer drops its line count. _unreleased_

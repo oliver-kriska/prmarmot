@@ -24,12 +24,43 @@ shots = ["dep:gpui_apple", "gpui/test-support"]
 # tree-sitter backend: it measured lighter than syntect (+15–50 MB reading
 # against +60–90 MB). Its runtime and these grammars compile C through `cc`
 # (already in the build for ring); JSON comes bundled with the widget's
-# tree-sitter feature.
+# tree-sitter feature. Every grammar the kit offers, one per line so one
+# can be dropped alone, except Kotlin, C#, Scala and C++ (Oliver,
+# 2026-12-10), and GraphQL, whose kit highlight query is empty: those
+# files read as plain text. Not the kit's umbrella `tree-sitter-languages`,
+# which would bring those five back.
 default = ["reader-syntax"]
 reader-syntax = [
-    "gpui-component/tree-sitter-rust",
-    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-astro",
+    "gpui-component/tree-sitter-bash",
+    "gpui-component/tree-sitter-c",
+    "gpui-component/tree-sitter-cmake",
+    "gpui-component/tree-sitter-css",
+    "gpui-component/tree-sitter-diff",
+    "gpui-component/tree-sitter-ejs",
+    "gpui-component/tree-sitter-elixir",
+    "gpui-component/tree-sitter-erb",
+    "gpui-component/tree-sitter-go",
+    "gpui-component/tree-sitter-html",
+    "gpui-component/tree-sitter-java",
+    "gpui-component/tree-sitter-javascript",
+    "gpui-component/tree-sitter-jsdoc",
+    "gpui-component/tree-sitter-lua",
+    "gpui-component/tree-sitter-make",
     "gpui-component/tree-sitter-markdown",
+    "gpui-component/tree-sitter-php",
+    "gpui-component/tree-sitter-proto",
+    "gpui-component/tree-sitter-python",
+    "gpui-component/tree-sitter-ruby",
+    "gpui-component/tree-sitter-rust",
+    "gpui-component/tree-sitter-sql",
+    "gpui-component/tree-sitter-svelte",
+    "gpui-component/tree-sitter-swift",
+    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-tsx",
+    "gpui-component/tree-sitter-typescript",
+    "gpui-component/tree-sitter-yaml",
+    "gpui-component/tree-sitter-zig",
 ]
 # Measurement only, never shipped: the same through syntect and two-face's
 # bundled syntaxes (pure Rust, fancy-regex). The widget uses tree-sitter when

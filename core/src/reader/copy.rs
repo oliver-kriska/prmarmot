@@ -547,6 +547,124 @@ pub fn could_not_read(label: &str) -> String {
     format!("Couldn\u{2019}t read {label}. Check the link or your access.")
 }
 
+// What a file was coloured as, said only in its header's full-path
+// description (Oliver's design ruling, 2026-12-10): exactly one sentence
+// per file, never a badge, a menu or a warning.
+
+/// Plain: no grammar for the file's name.
+pub const SYNTAX_NO_LANGUAGE: &str = "Plain text: no supported language detected";
+/// Plain: past the colouring bound ([`syntax_bound`]).
+pub const SYNTAX_OVER_BOUND: &str = "Plain text: file exceeds the syntax colouring limit";
+/// Plain: this build colours nothing.
+pub const SYNTAX_UNAVAILABLE: &str = "Plain text: colouring unavailable";
+/// The Settings switch is off.
+pub const SYNTAX_OFF: &str = "Syntax colouring is off";
+
+/// A grammar's name as a reader knows it: "rust" is "Rust", "tsx" is
+/// "TSX". A name not listed is shown as given.
+pub fn language_display_name(language: &str) -> &str {
+    match language {
+        "astro" => "Astro",
+        "bash" => "Bash",
+        "c" => "C",
+        "cmake" => "CMake",
+        "cpp" => "C++",
+        "csharp" => "C#",
+        "css" => "CSS",
+        "diff" => "Diff",
+        "ejs" => "EJS",
+        "elixir" => "Elixir",
+        "erb" => "ERB",
+        "go" => "Go",
+        "graphql" => "GraphQL",
+        "html" => "HTML",
+        "java" => "Java",
+        "javascript" => "JavaScript",
+        "jsdoc" => "JSDoc",
+        "json" => "JSON",
+        "kotlin" => "Kotlin",
+        "lua" => "Lua",
+        "make" => "Make",
+        "markdown" => "Markdown",
+        "php" => "PHP",
+        "proto" => "Protocol Buffers",
+        "python" => "Python",
+        "ruby" => "Ruby",
+        "rust" => "Rust",
+        "scala" => "Scala",
+        "sql" => "SQL",
+        "svelte" => "Svelte",
+        "swift" => "Swift",
+        "toml" => "TOML",
+        "tsx" => "TSX",
+        "typescript" => "TypeScript",
+        "yaml" => "YAML",
+        "zig" => "Zig",
+        other => other,
+    }
+}
+
+/// The one sentence for a file's colouring: "Syntax: Rust", or why it is
+/// plain.
+pub fn syntax_note(colouring: crate::reader::syntax::Colouring) -> String {
+    use crate::reader::syntax::Colouring;
+    match colouring {
+        Colouring::Coloured(language) => format!("Syntax: {}", language_display_name(language)),
+        Colouring::NoLanguage => SYNTAX_NO_LANGUAGE.to_owned(),
+        Colouring::OverBound => SYNTAX_OVER_BOUND.to_owned(),
+        Colouring::Unavailable => SYNTAX_UNAVAILABLE.to_owned(),
+        Colouring::Off => SYNTAX_OFF.to_owned(),
+    }
+}
+
+/// A file header's description: its full path, then [`syntax_note`] on
+/// a line of its own.
+pub fn header_description(path: &str, colouring: crate::reader::syntax::Colouring) -> String {
+    format!("{path}\n{}", syntax_note(colouring))
+}
+
+#[cfg(test)]
+mod syntax_note_tests {
+    use super::*;
+    use crate::reader::syntax::Colouring;
+
+    #[test]
+    fn each_colouring_has_exactly_its_sentence() {
+        assert_eq!(syntax_note(Colouring::Coloured("rust")), "Syntax: Rust");
+        assert_eq!(syntax_note(Colouring::Coloured("tsx")), "Syntax: TSX");
+        assert_eq!(syntax_note(Colouring::Coloured("sql")), "Syntax: SQL");
+        assert_eq!(
+            syntax_note(Colouring::Coloured("newlang")),
+            "Syntax: newlang"
+        );
+        assert_eq!(
+            syntax_note(Colouring::NoLanguage),
+            "Plain text: no supported language detected"
+        );
+        assert_eq!(
+            syntax_note(Colouring::OverBound),
+            "Plain text: file exceeds the syntax colouring limit"
+        );
+        assert_eq!(
+            syntax_note(Colouring::Unavailable),
+            "Plain text: colouring unavailable"
+        );
+        assert_eq!(syntax_note(Colouring::Off), "Syntax colouring is off");
+    }
+
+    #[test]
+    fn the_description_is_the_path_then_the_sentence() {
+        assert_eq!(
+            header_description("src/lib.rs", Colouring::Coloured("rust")),
+            "src/lib.rs\nSyntax: Rust"
+        );
+        assert_eq!(
+            header_description("src/Main.kt", Colouring::NoLanguage),
+            "src/Main.kt\nPlain text: no supported language detected"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
