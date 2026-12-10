@@ -1,6 +1,7 @@
 //! The board's way into the reader (hub 1241): the words every front end
 //! draws for it, so the iPad can say the same sentences later.
 
+use super::copy::Platform;
 use crate::provider::RequestNoun;
 
 /// The row's inline action at the end of its title: Resume when that pull
@@ -30,15 +31,24 @@ pub fn footer_none(noun: RequestNoun) -> &'static str {
     )
 }
 
-/// The tooltip of both controls.
+/// The tooltip of both controls on the desktop, which names its key.
 pub fn tooltip(saved: bool, noun: RequestNoun) -> &'static str {
-    if saved {
-        noun.choose(
+    tooltip_on(saved, noun, Platform::Desktop)
+}
+
+/// The tooltip of both controls for `platform`: the iPad's names no key
+/// (Amp's iPad reader rulings, 2026-12-10).
+pub fn tooltip_on(saved: bool, noun: RequestNoun, platform: Platform) -> &'static str {
+    match (platform, saved) {
+        (Platform::Desktop, true) => noun.choose(
             "Continue reading this PR (d)",
             "Continue reading this MR (d)",
-        )
-    } else {
-        "Read changes in PR Marmot (d)"
+        ),
+        (Platform::Desktop, false) => "Read changes in PR Marmot (d)",
+        (Platform::Touch, true) => {
+            noun.choose("Continue reading this PR", "Continue reading this MR")
+        }
+        (Platform::Touch, false) => "Read changes in PR Marmot",
     }
 }
 
@@ -82,6 +92,27 @@ mod tests {
         assert_eq!(
             accessible_name(true, "o/r", RequestNoun::Pull, 12),
             "Continue reading o/r #12"
+        );
+    }
+
+    #[test]
+    fn on_the_ipad_no_control_names_a_key() {
+        for saved in [false, true] {
+            let touch = tooltip_on(saved, RequestNoun::Pull, Platform::Touch);
+            let desktop = tooltip_on(saved, RequestNoun::Pull, Platform::Desktop);
+            assert!(!touch.contains('('), "{touch}");
+            assert_eq!(desktop, tooltip(saved, RequestNoun::Pull));
+            assert_eq!(desktop, format!("{touch} (d)"));
+        }
+        assert_eq!(
+            tooltip_on(true, RequestNoun::Pull, Platform::Touch),
+            "Continue reading this PR"
+        );
+        let back = super::super::copy::back_tooltip(Platform::Touch);
+        assert_eq!(back, "Back to board");
+        assert_eq!(
+            super::super::copy::back_tooltip(Platform::Desktop),
+            super::super::copy::BACK_TOOLTIP
         );
     }
 }

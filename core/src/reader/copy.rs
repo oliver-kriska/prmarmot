@@ -322,6 +322,27 @@ pub const VIEWED_CHANGED: &str = "Changed since viewed.";
 
 /// The reader's way out, as its tooltip names it with its key.
 pub const BACK_TOOLTIP: &str = "Back to board (Esc)";
+/// The same control on the iPad, which never names a desktop key on a
+/// control (Amp's iPad reader rulings, 2026-12-10).
+pub const BACK_TO_BOARD: &str = "Back to board";
+
+/// Who a sentence that names a key is drawn for. The iPad is
+/// [`Platform::Touch`] with or without a keyboard attached: its keys are
+/// listed in its own help, never appended to a control's name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Platform {
+    #[default]
+    Desktop,
+    Touch,
+}
+
+/// Back to board's tooltip: "Back to board (Esc)" on the desktop.
+pub fn back_tooltip(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Desktop => BACK_TOOLTIP,
+        Platform::Touch => BACK_TO_BOARD,
+    }
+}
 
 /// The footer, quietly, when the provider's own Viewed marks could not be
 /// read. `provider` is its display name, as the provider gives it.
