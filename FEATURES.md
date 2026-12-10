@@ -65,7 +65,7 @@ values in the code. New features get the next free number in their area.
   selects it on the board as filtered and sorted and unfolds its section if it is folded; when a filter hides it,
   Details says "Outside this filter". "Layer 1 isn't loaded" appears only when the layer below is known to be
   missing. Sort, sections, counts and the Dock badge do not change. `prmarmot-cli` shows the same words, and its
-  JSON carries `review_first`, `builds_on` and `stack.unloaded_below`. _unreleased_
+  JSON carries `review_first`, `builds_on` and `stack.unloaded_below`. _since v0.24.0_
 - **F-board-7** Columns fit the table in three width classes.
   - Below 1,120 px wide the Labels column is hidden; from 1,360 px it gets wider.
   - The width is the table's, so with Details beside it (F-board-16) the columns fit what is left. _since v0.13.0_
@@ -86,7 +86,7 @@ values in the code. New features get the next free number in their area.
 - **F-board-17** Several PRs at once: `Shift`-click selects every PR between the last selected row and the clicked one,
   `⌘`-click (`Ctrl` on Linux) adds or removes one, `Shift+↑` / `Shift+↓` extends by one, and `⌘A` / `Ctrl+A` selects every PR
   on screen (folded sections stay out). The footer counts them, and the row keys, the right-click menu and the
-  footer's count (**3 selected ▾**, the same menu; _unreleased_) act on all of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Shift+Y` copies
+  footer's count (**3 selected ▾**, the same menu; _since v0.24.0_) act on all of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Shift+Y` copies
   them as a list, and the menu offers the four copy formats under the heading "Pull requests (N)", **Watch**,
   **Unwatch**, **Snooze…** (one choice for all; "Waiting on" is not offered), and **Cancel snooze**. `Esc` returns to
   one row. The selection survives a refresh; a PR that leaves the board leaves it. Details shows the row the caret
@@ -148,7 +148,7 @@ values in the code. New features get the next free number in their area.
   the header for View → **Continue Last Read**; without a menu bar it keeps its chevron and only shortens. If the
   row still has no room, the sync time and API budget move together to a quiet line below the header. The "need
   you" capsule (with "Partial" beside it on a partial board), the sync time and the API budget stay whole, and the
-  explanation on hover keeps every number. _unreleased_
+  explanation on hover keeps every number. _since v0.24.0_
 - **F-board-13** Draft rows are dimmed. Statuses show as coloured dots with text, never emoji; the one exception is
   🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.
@@ -185,7 +185,7 @@ values in the code. New features get the next free number in their area.
     Waiting, Size, Issue, Stack), under the PR's title and label chips. Beside the table it is 360 px wide and one
     column; below it keeps 210 px and puts who is involved and how the PR stands in two columns, scrolling inside.
     Below, the title gives way before the buttons (the whole title on hover), and when it must, the label chips
-    leave its line for a **Labels** row of the pane, still filtering on click. _unreleased_
+    leave its line for a **Labels** row of the pane, still filtering on click. _since v0.24.0_
   - Saved as `details_position` = `"auto"`, `"bottom"` or `"right"` in config.toml.
 
   _since v0.13.0_
@@ -193,7 +193,7 @@ values in the code. New features get the next free number in their area.
   and every key still works and is listed under **Shortcuts**: with one row or none selected it drops watch,
   snooze, refresh, details and select, in that order; with several, the "Shift+↑↓ extend" beside the count, then
   copy list, watch, snooze and copy URLs. **Settings**, **Shortcuts**, `Enter`, `Esc`, the reader's button and the
-  selection's count stay. _unreleased_
+  selection's count stay. _since v0.24.0_
 - **F-board-20** An open Search takes the room the filter row's buttons leave, up to its full width; a chip that
   doesn't fit scrolls inside it, so adding one while typing doesn't change the row. Where the buttons don't fit
   beside Search at its least width, the row turns compact, with the search's words, caret and chips as they were:
@@ -203,7 +203,7 @@ values in the code. New features get the next free number in their area.
   **Smallest first**; choosing the order already in force changes nothing, and a chosen order names the button
   where it fits. The pin shortcuts and **Pin** leave the row (the repository picker's **Pinned** group has them),
   and so does **Snoozed**, whose section folds on its own chevron. Once compact, the row needs some room to spare
-  before it turns wide again, so a count changing by a digit never switches it. _unreleased_
+  before it turns wide again, so a count changing by a digit never switches it. _since v0.24.0_
 
 ## Categorization and notes
 
@@ -488,17 +488,17 @@ values in the code. New features get the next free number in their area.
   repositories, read in 10 pages of 100, plus configured, pinned, and current ones. If discovery fails, those three
   still show, and **Retry repositories** beside the footer's error looks again, the whole reason on hover.
   However narrow the footer, "Repo discovery failed" and **Retry repositories** stay whole; the reason after them
-  may elide. _unreleased_
+  may elide. _since v0.24.0_
   Organization SSO and GitHub permissions decide what's visible. _since v0.3.0_
   Discovery starts once the first board has loaded, or when you open the picker, so it never competes with the
   board's first request. _since v0.15.1_ The footer shows discovery's status only while it is working or failed;
   how many repositories it found heads **Refresh repositories** at the end of the picker, which looks again.
-  The footer has no **Repos** button. _unreleased_
+  The footer has no **Repos** button. _since v0.24.0_
 - **F-repo-4** **Pin** adds a repository shortcut to the toolbar, and **Pinned** removes it. Up to 12 pins are kept
   in order. Pins never fetch in the background. _since v0.4.0_ The repository picker lists the pinned repositories under
   **Pinned**, in pin order, right after **All repositories** and before the rest, and offers **Pin current
   repository** / **Unpin current repository** under its count (not in All repositories); at 12 pins it says to
-  unpin one first. _unreleased_
+  unpin one first. _since v0.24.0_
 - **F-repo-5** A repository that doesn't exist, or that the account can't see, gets its own error instead of an
   empty list. _since v0.7.0_
 - **F-repo-6** The starting scope comes from `--repo owner/name` or `--all-repos`, then `PRMARMOT_REPO` /
@@ -593,7 +593,7 @@ values in the code. New features get the next free number in their area.
   until a spent budget resets, rather than always the one-minute floor. _since v0.12.1_ Both pauses say when the next
   try is and count down to it ("GitHub API budget low (42 left) — retrying in 3m"). _since v0.15.1_
   Where the header has no room for the sentence, the state stays whole instead: "Paused · retry in 3m", or
-  "Refresh failed" for a failed refresh, with the whole reason on hover and in the accessible name. _unreleased_
+  "Refresh failed" for a failed refresh, with the whole reason on hover and in the accessible name. _since v0.24.0_
 - **F-refresh-6** Each PR's data is capped: 20 labels, 15 review requests, 60 reviews, 100 review threads (so the
   unresolved count stops at 100), and the latest commit's CI rollup. _since v0.1.0_ The reviews and threads read are
   the newest ones, and a PR with more than 100 threads shows its unresolved count as a minimum ("5+ unresolved
@@ -683,7 +683,7 @@ values in the code. New features get the next free number in their area.
   shows search grammar (`label:`, `is:stale`) as words rather than keycaps, and scrolls inside the window instead
   of running off it. _since v0.20.0_ Choosing a
   repository in the picker gives the keyboard back to the board, and the footer names `Space` for Details.
-  _since v0.15.1_ The footer says `⏎` opens in the browser. _unreleased_
+  _since v0.15.1_ The footer says `⏎` opens in the browser. _since v0.24.0_
 - **F-settings-7** Quit from the app menu or with `⌘Q` / `Ctrl+Q`, which works everywhere, even in text fields.
   _since v0.5.0_ Plain `q` no longer quits: it was one stray key away from losing the board (critique 2026-10-21).
   _since v0.20.0_ Closing the window (the red button, `⌘W`)
@@ -910,10 +910,10 @@ values in the code. New features get the next free number in their area.
   GitHub, and there is no commenting, replying, resolving, approving or Viewed write-back. **Open in browser** opens
   the PR on GitHub. _since v0.23.0_
 - **F-reader-2** Ways in: a **Diff** button at the end of a hovered or selected row's title, `d` with one row
-  selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Selected PR's Changes** (_unreleased_; was **Read Changes**). With a
+  selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Selected PR's Changes** (_since v0.24.0_; was **Read Changes**). With a
   saved place they read **Resume** and **Continue reading**, and a book icon marks the row. With nothing selected the
   footer's button is disabled and says "Select one PR to read its changes." (where the footer is narrow, "Select
-  one PR", the whole sentence on hover; _unreleased_); it is hidden while several rows are selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
+  one PR", the whole sentence on hover; _since v0.24.0_); it is hidden while several rows are selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
   your turn. Opening fetches nothing until you click, and hovering marks nothing. **Back to board** or `Esc` returns
   to the row you came from; `Esc` first closes Find and the file filter. _since v0.23.0_
 - **F-reader-3** Opening asks GitHub for the changes, the first page of review threads and your Viewed marks, all
@@ -936,7 +936,7 @@ values in the code. New features get the next free number in their area.
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at
   its end is greyed out. _since v0.23.0_ The steps sit under a **Navigate** heading and the comment modes under
   **Comments**, in the same menu; **Open PR…** comes before **Reading settings…** and **Keyboard shortcuts**, which
-  are last, and a menu taller than the window scrolls. _unreleased_
+  are last, and a menu taller than the window scrolls. _since v0.24.0_
 - **F-reader-6** **Files** shows the changed files as a tree. Chains of single folders are joined
   (`crates/hir-ty/src`); folders come first, then files, in natural order. Each file has its Viewed mark (or
   "changed since you viewed it"), its name, its unresolved-thread count and its change letter: **A**dded,
@@ -988,7 +988,7 @@ values in the code. New features get the next free number in their area.
   `~/.local/state/prmarmot/`). It holds paths, line numbers, commit ids and Viewed marks, never code, comment text,
   titles or URLs. **Resume** returns to the same line only when the commits prove it, and otherwise says where it
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
-  change in …"). `Shift+D` (View → **Continue Last Read**, _unreleased_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
+  change in …"). `Shift+D` (View → **Continue Last Read**, _since v0.24.0_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
   closed PR's place is forgotten. _since v0.23.0_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
