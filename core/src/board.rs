@@ -2261,6 +2261,18 @@ impl BoardRow {
                     && self.note.ends_with(WAITS_ON_ITS_AUTHOR)))
     }
 
+    /// Someone else's PR whose whole status is that no person has looked
+    /// at it yet ([`NO_HUMAN_LOOKED_NOTE`]): nothing blocks it and nobody
+    /// was asked of you. Read from the category and the Note alone, as the
+    /// iPad hands rows back without the agent flag or the reviews.
+    pub fn only_no_human_looked(&self) -> bool {
+        self.category == Category::Await
+            && self
+                .note
+                .strip_suffix(NO_HUMAN_LOOKED_NOTE)
+                .is_some_and(|head| head.is_empty() || head.ends_with("'s PR · "))
+    }
+
     /// GitHub cannot rebase this branch and the repository allows nothing
     /// else, so it blocks the merge like a conflict does.
     pub fn blocks_on_rebase(&self) -> bool {

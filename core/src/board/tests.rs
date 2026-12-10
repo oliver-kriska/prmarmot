@@ -4523,3 +4523,44 @@ fn an_agent_pr_whose_threads_wait_on_its_author_says_so() {
     assert_eq!(none.category, Category::Await);
     assert_eq!(all_open(&v, None).note, NO_HUMAN_LOOKED_NOTE);
 }
+
+/// Hub 1402, commit Y (Amp): "no human has looked yet" as the whole status
+/// of someone else's unblocked PR is routine grey, not green. After a review
+/// asked of you ("needs your review · no human has looked yet") the request
+/// decides the tone, as before; an approved PR stays green.
+#[test]
+fn no_human_has_looked_yet_alone_is_routine() {
+    use crate::cells::{note_presentation, Tone};
+    let mut v = base(7);
+    v["id"] = json!("PR_7");
+    v["author"] = json!({"login": "copilot", "__typename": "Bot"});
+    let all_open = derive_all_open_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg(), &[]);
+    let involving = derive_involving_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg());
+    for row in [&all_open[0], &involving[0]] {
+        assert!(row.note.ends_with(NO_HUMAN_LOOKED_NOTE), "{}", row.note);
+        assert!(row.only_no_human_looked(), "{}", row.note);
+        assert_eq!(note_presentation(row).tone, Tone::Routine, "{}", row.note);
+    }
+
+    // Requested of you: the review decides (Warning), in the queue and in
+    // All open.
+    let queue = derive_one(v.clone(), Mode::Review);
+    assert_eq!(queue.note, "🔵 needs your review · no human has looked yet");
+    assert!(!queue.only_no_human_looked());
+    assert_eq!(note_presentation(&queue).tone, Tone::Warning);
+    let mut asked = v.clone();
+    asked["reviewRequests"] = json!({"totalCount": 1, "nodes": [
+        {"requestedReviewer": {"__typename": "User", "login": "me"}}
+    ]});
+    let row = derive_all_open_rows(&[pr(asked)], "acme/widgets", "me", &cfg(), &[]).remove(0);
+    assert_eq!(row.category, Category::Todo);
+    assert_eq!(note_presentation(&row).tone, Tone::Warning);
+
+    // A person's approval: "approved", green as before.
+    let mut approved = v;
+    approved["reviews"] = json!({"nodes": [{"author": {"login": "alice"}, "state": "APPROVED", "submittedAt": "2026-12-09T10:00:00Z"}]});
+    let row = derive_all_open_rows(&[pr(approved)], "acme/widgets", "me", &cfg(), &[]).remove(0);
+    assert_eq!(row.note, "approved");
+    assert!(!row.only_no_human_looked());
+    assert_eq!(note_presentation(&row).tone, Tone::Success);
+}

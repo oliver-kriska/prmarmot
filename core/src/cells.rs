@@ -253,6 +253,10 @@ impl RequestNoun {
             // Someone else's PR that waits on its author alone is routine
             // for you, not good news (Oliver, 2026-12-09).
             Category::Await if row.waits_on_its_author() => plain_note(Tone::Routine, tooltip),
+            // A potential first review is neither good news nor a task given
+            // to you: routine (Amp, hub 1402). Where the sentence follows a
+            // review asked of you, that request decides the tone above.
+            Category::Await if row.only_no_human_looked() => plain_note(Tone::Routine, tooltip),
             Category::Await => match tooltip.strip_suffix(&format!(" · {CANNOT_REBASE_NOTE}")) {
                 Some(state) => NotePresentation {
                     tone: Tone::Success,
