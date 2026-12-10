@@ -1592,6 +1592,16 @@ mod tests {
             changed: true,
             changes: vec!["CI passed".into()],
             stale: true,
+            // Every stack-order field, so the event schema covers them.
+            order: prmarmot_core::stack_order::StackOrder {
+                review_before: vec![43],
+                builds_on: Some(prmarmot_core::stack_order::BuildsOn {
+                    number: 41,
+                    kind: prmarmot_core::stack_order::BuildsOnKind::Branch,
+                }),
+                merge_target: Some("feature/base".into()),
+                unloaded_below: Some(1),
+            },
         };
         let pr = pr_json(&row, &marks);
         let seen = Seen {

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Details, under a lower layer the board's filter hides.
+const OUTSIDE_THIS_FILTER: &str = "Outside this filter";
+
 impl RootView {
     /// Details' rows: core's facts as a muted label beside its value (the
     /// Note first, unlabelled), a hairline between them, then the attention
@@ -17,12 +20,27 @@ impl RootView {
     ) -> Vec<AnyElement> {
         let theme = cx.theme();
         let state = self.state.read(cx);
-        let fields = self.noun(cx).detail_fields(
+        let table = self.table.read(cx).delegate();
+        // The stack's reading order, as the table reads it (over every
+        // loaded row, before the filters).
+        let order = table.order_of(&row.id).cloned().unwrap_or_default();
+        let fields = self.noun(cx).detail_fields_ordered(
             row,
             mode,
             Utc::now(),
             crate::table::waiting_offset_secs(row),
+            &order,
         );
+        // The PR this one builds on, when it is loaded: shown on the board
+        // (perhaps in a folded section), or loaded but filtered out.
+        let parent = order.builds_on.and_then(|on| {
+            state
+                .rows
+                .iter()
+                .find(|other| other.repo == row.repo && other.number == on.number)
+                .map(|other| (other.id.clone(), table.row_by_id(&other.id).is_some()))
+        });
+        let mut parent_named = false;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut health: Vec<AnyElement> = Vec::new();
         // Keyed by the PR, so a text selection never carries over to the
@@ -90,6 +108,44 @@ impl RootView {
                     // The pages the value names (a failed check's run) as
                     // chips under the value, each opening in the browser.
                     let links = field.links;
+                    use prmarmot_core::stack_order::{BASED_ON_LABEL, LOWER_LAYER_LABEL};
+                    // The lower layer named first: a chip that selects it
+                    // on the board, or a muted note when a filter hides it.
+                    let reach = (!parent_named
+                        && field.kind == DetailKind::Stack
+                        && matches!(label, LOWER_LAYER_LABEL | BASED_ON_LABEL))
+                    .then(|| parent.clone())
+                    .flatten();
+                    parent_named |= reach.is_some();
+                    let reach = reach.map(|(id, shown)| {
+                        if !shown {
+                            return div()
+                                .text_size(type_size::SMALL)
+                                .text_color(theme.muted_foreground)
+                                .child(OUTSIDE_THIS_FILTER)
+                                .into_any_element();
+                        }
+                        let number = order.builds_on.map_or(0, |on| on.number);
+                        let text = format!("Show {}{number}", self.noun(cx).prefix());
+                        let tip = format!("Select {}{number} on the board", self.noun(cx).prefix());
+                        label_chip(theme, crate::skin::glacier(cx), cx)
+                            .id(("detail-reveal", ix))
+                            .role(gpui::Role::Button)
+                            .aria_label(tip.clone())
+                            .cursor_pointer()
+                            .text_color(theme.secondary_foreground)
+                            .hover(|style| {
+                                style
+                                    .border_color(theme.muted_foreground)
+                                    .text_color(theme.foreground)
+                            })
+                            .child(text)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reveal_pr(&id, window, cx)
+                            }))
+                            .into_any_element()
+                    });
                     group.push(
                         h_flex()
                             .id(("detail-fact", ix))
@@ -143,6 +199,9 @@ impl RootView {
                                                     })
                                             }),
                                         ))
+                                    })
+                                    .when_some(reach, |value, reach| {
+                                        value.child(h_flex().child(reach))
                                     }),
                             )
                             .into_any_element(),

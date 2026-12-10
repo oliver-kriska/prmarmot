@@ -63,7 +63,7 @@ def rollup(state, number):
 def pr(number, title, *, author="demo-user", author_type="User", draft=False,
        decision="REVIEW_REQUIRED", mergeable="MERGEABLE", labels=(), requested=(), teams=(),
        reviews=(), unresolved=0, ci="SUCCESS", stack=None, repo="demo-labs/atlas",
-       waited=None, size=None, updated=None):
+       waited=None, size=None, updated=None, stack_size=3, head=None, base=None):
     reviewers = [{"__typename": "User", "login": login} for login in requested] + [
         {"__typename": "Team", "slug": slug} for slug in teams
     ]
@@ -125,12 +125,19 @@ def pr(number, title, *, author="demo-user", author_type="User", draft=False,
     }
     if stack:
         stack_number, position = stack
-        node["stack"] = {"number": stack_number, "size": 3,
+        node["stack"] = {"number": stack_number, "size": stack_size,
                          "baseRefName": "main"}
         node["stackEntry"] = {"position": position}
     else:
         node["stack"] = None
         node["stackEntry"] = None
+    # A branch of its own repository, and the branch it targets: what a
+    # branch tree is read from. Left out unless given, as before.
+    if head:
+        node["headRefName"] = head
+        node["headRepository"] = {"nameWithOwner": repo}
+    if base:
+        node["baseRefName"] = base
     return node
 
 
@@ -218,6 +225,35 @@ WAITING = [
        repo="demo-labs/waiting", unresolved=3, updated="2026-09-12T10:00:00Z"),
     pr(536, "Bump fixture timestamps", author="copilot", author_type="Bot",
        repo="demo-labs/waiting", updated="2026-09-12T09:00:00Z"),
+]
+
+
+#: Stacks in a repository of their own, for the reading-order scenes. Served
+#: only with PRMARMOT_DEMO_STACKS set, so the demo board and the iPad's
+#: fixtures do not change. A two-layer native stack whose layers both ask for
+#: your review; two sibling branches on a branch nobody asked you to review;
+#: and your own two-layer stack whose upper layer is approved.
+STACKS_REQUESTED = [
+    pr(542, "Ledger: write entries in batches", author="jordan", repo="demo-labs/stacks",
+       requested=(VIEWER,), stack=(80, 2), stack_size=2, waited=20, size=(140, 22, 6)),
+    pr(541, "Ledger: add the entry schema", author="jordan", repo="demo-labs/stacks",
+       requested=(VIEWER,), stack=(80, 1), stack_size=2, waited=21, size=(88, 4, 3)),
+    pr(552, "Sync: fetch in stages", author="taylor", repo="demo-labs/stacks",
+       requested=(VIEWER,), waited=9, head="sync-fetch", base="sync-stages",
+       size=(61, 12, 4)),
+    pr(553, "Sync: apply in stages", author="taylor", repo="demo-labs/stacks",
+       requested=(VIEWER,), waited=8, head="sync-apply", base="sync-stages",
+       size=(74, 19, 5)),
+]
+STACKS_AVAILABLE = [
+    pr(551, "Sync: split the pipeline into stages", author="taylor", repo="demo-labs/stacks",
+       waited=10, head="sync-stages", base="main", size=(203, 40, 8)),
+]
+STACKS_AUTHORED = [
+    pr(561, "Ledger: add the read model", repo="demo-labs/stacks", requested=("alex",),
+       stack=(81, 1), stack_size=2, waited=30),
+    pr(562, "Ledger: expose balances", repo="demo-labs/stacks", decision="APPROVED",
+       reviews=(("alex", "APPROVED"),), stack=(81, 2), stack_size=2),
 ]
 
 
@@ -631,7 +667,12 @@ def graphql(args):
         for i, arg in enumerate(args)
         if i and args[i - 1] == "-F" and arg.startswith("tracked[]=")
     ]
-    all_nodes = AUTHORED + REQUESTED + AVAILABLE
+    authored, requested, available = AUTHORED, REQUESTED, AVAILABLE
+    if os.environ.get("PRMARMOT_DEMO_STACKS"):
+        authored = authored + STACKS_AUTHORED
+        requested = requested + STACKS_REQUESTED
+        available = available + STACKS_AVAILABLE
+    all_nodes = authored + requested + available
     if os.environ.get("PRMARMOT_DEMO_WAITING"):
         all_nodes = all_nodes + WAITING
     tracked = [next((node for node in all_nodes if node["id"] == tracked_id), None)
@@ -666,7 +707,7 @@ def graphql(args):
         everything.sort(key=lambda node: node["updatedAt"], reverse=True)
         data = {
             "search": page(everything),
-            "requested": {"nodes": [{"id": node["id"]} for node in scoped(REQUESTED)]},
+            "requested": {"nodes": [{"id": node["id"]} for node in scoped(requested)]},
             "rateLimit": rate(4),
         }
         if "$tracked" in query:
@@ -676,14 +717,14 @@ def graphql(args):
     if "requested: search" in query or "available: search" in query:
         data = {"rateLimit": rate(5)}
         if "$requested" in query:
-            data["requested"] = page(scoped(REQUESTED))
+            data["requested"] = page(scoped(requested))
         if "$available" in query:
-            data["available"] = page(scoped(AVAILABLE))
+            data["available"] = page(scoped(available))
         if "$tracked" in query:
             data["tracked"] = tracked
         return {"data": data}
     if "search(query:$q" in query:
-        data = {"search": page(scoped(AUTHORED)), "rateLimit": rate(3)}
+        data = {"search": page(scoped(authored)), "rateLimit": rate(3)}
         if "$tracked" in query:
             data["tracked"] = tracked
         return {"data": data}
@@ -739,6 +780,23 @@ class FixtureTests(unittest.TestCase):
         self.assertTrue(numbers.isdisjoint({item["number"] for item in WAITING}))
         self.assertTrue(all(item["repository"]["nameWithOwner"] == "demo-labs/waiting"
                             and item["author"]["login"] != VIEWER for item in WAITING))
+
+    def test_stack_rows_are_their_own_repository_and_served_only_when_asked(self):
+        stacks = STACKS_AUTHORED + STACKS_REQUESTED + STACKS_AVAILABLE
+        numbers = {item["number"] for item in AUTHORED + REQUESTED + AVAILABLE + WAITING}
+        self.assertTrue(numbers.isdisjoint({item["number"] for item in stacks}))
+        self.assertTrue(all(item["repository"]["nameWithOwner"] == "demo-labs/stacks"
+                            for item in stacks))
+        query = "query=query($q:String!){ search(query:$q) }"
+        served = lambda: {node["number"] for node in
+                          graphql(["api", "graphql", "-f", query])["data"]["search"]["nodes"]}
+        os.environ.pop("PRMARMOT_DEMO_STACKS", None)
+        self.assertTrue(served().isdisjoint({561, 562}))
+        os.environ["PRMARMOT_DEMO_STACKS"] = "1"
+        try:
+            self.assertTrue({561, 562} <= served())
+        finally:
+            os.environ.pop("PRMARMOT_DEMO_STACKS", None)
 
     def test_native_stack_has_three_ordered_layers(self):
         layers = [item for item in AUTHORED if item["stack"]]

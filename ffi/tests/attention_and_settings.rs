@@ -1112,3 +1112,63 @@ fn the_snooze_menu_offers_the_desktops_choices() {
         ]
     );
 }
+
+/// The iPad reads the same reading order and sentences as the desktop: the
+/// lower of two requested layers comes first, a snooze takes a layer out,
+/// and an approved upper layer states its open lower layer beside the Note.
+#[test]
+fn stack_order_reaches_the_ipad_with_the_desktops_words() {
+    use prmarmot_ffi::{
+        builds_on_fact, detail_items_ordered, review_first_detail, review_first_label,
+        stack_orders, BuildsOnKind, Category, ReviewState, StackRef,
+    };
+    let layer = |number: u64, position: u64, category: Category| PullRequest {
+        category,
+        draft: false,
+        stack: Some(StackRef {
+            number: 7,
+            size: 2,
+            base_ref: "main".into(),
+            position: Some(position),
+            branch: None,
+        }),
+        ..row(number)
+    };
+    let rows = vec![layer(41, 1, Category::Todo), layer(43, 2, Category::Todo)];
+    let orders = stack_orders(rows.clone(), Mode::Review, Vec::new());
+    assert_eq!(orders[0].review_before, [43]);
+    assert!(orders[1].review_before.is_empty());
+    assert_eq!(review_first_label(), "Review first");
+    assert_eq!(
+        review_first_detail(orders[0].clone()).as_deref(),
+        Some("Review this before #43.")
+    );
+    let lines =
+        detail_items_ordered(rows[0].clone(), Mode::Review, NOW, 0, orders[0].clone()).unwrap();
+    assert!(lines.iter().any(|l| l.text == "Review this before #43."));
+
+    // Snoozing the lower layer leaves neither first.
+    let snoozed = stack_orders(rows.clone(), Mode::Review, vec!["PR_41".into()]);
+    assert!(snoozed.iter().all(|o| o.review_before.is_empty()));
+
+    // An approved upper layer in My PRs.
+    let mut upper = layer(43, 2, Category::Await);
+    upper.review_state = ReviewState::Approved;
+    let mine = vec![layer(41, 1, Category::Action), upper.clone()];
+    let orders = stack_orders(mine, Mode::Authored, Vec::new());
+    assert_eq!(
+        orders[1].builds_on.map(|on| (on.number, on.kind)),
+        Some((41, BuildsOnKind::Native))
+    );
+    assert_eq!(
+        builds_on_fact(upper, Mode::Authored, orders[1].clone()).as_deref(),
+        Some("Lower layer #41 is open")
+    );
+
+    // A branch relation keeps its merge target through the round trip.
+    let mut child = row(50);
+    child.base_pr = Some(41);
+    child.base_ref = Some("feature/base".into());
+    let orders = stack_orders(vec![row(41), child], Mode::Authored, Vec::new());
+    assert_eq!(orders[1].merge_target.as_deref(), Some("feature/base"));
+}

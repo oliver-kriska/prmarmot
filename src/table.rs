@@ -32,6 +32,7 @@ use prmarmot_core::pickup::{is_stale, wait_label, waiting_secs, DEFAULT_STALE_AF
 use prmarmot_core::provider::RequestNoun;
 use prmarmot_core::share::{ShareFormat, SharePayload};
 use prmarmot_core::size::ChangeSize;
+use prmarmot_core::stack_order::{StackOrder, REVIEW_FIRST};
 use prmarmot_core::status::EmptyAction;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -828,6 +829,35 @@ pub struct RowAttention {
     /// Rows with a saved reading place: a neutral book beside the title,
     /// nothing else (R37).
     pub reading: HashSet<String>,
+    /// Where each row stands in its stack's reading order, by PR id; only
+    /// rows with something to say (`StackOrder::is_empty` false). Computed
+    /// over every loaded row before the filters, so a hidden lower layer
+    /// still holds the cue back from the one above it.
+    pub orders: HashMap<String, StackOrder>,
+}
+
+/// The shown rows' places in their stacks' reading order, keyed by PR id,
+/// only where there is something to say. The order is read over `all` (every
+/// loaded row, before the filters), so a lower layer a filter hides still
+/// holds the cue back from the one above it; `shown` only picks the entries
+/// to keep, bounding the map by the rows on the board.
+pub fn shown_orders(
+    all: &[BoardRow],
+    shown: &[BoardRow],
+    mode: Mode,
+    snoozed: impl Fn(&BoardRow) -> bool,
+) -> HashMap<String, StackOrder> {
+    let mut orders: HashMap<&str, StackOrder> =
+        prmarmot_core::stack_order::stack_orders(all, mode, snoozed)
+            .into_iter()
+            .zip(all)
+            .filter(|(order, _)| !order.is_empty())
+            .map(|(order, row)| (row.id.as_str(), order))
+            .collect();
+    shown
+        .iter()
+        .filter_map(|row| Some((row.id.clone(), orders.remove(row.id.as_str())?)))
+        .collect()
 }
 
 #[cfg(all(test, feature = "shots"))]
@@ -879,6 +909,8 @@ pub struct BoardTableDelegate {
     snoozed: HashSet<String>,
     /// Rows with a saved reading place (R37).
     reading: HashSet<String>,
+    /// Each row's place in its stack's reading order (`RowAttention::orders`).
+    orders: HashMap<String, StackOrder>,
     /// Top-level sections whose rows are hidden (Snoozed by default).
     collapsed: Vec<SectionKind>,
     /// A wait this many days long shows as stale.
@@ -945,6 +977,7 @@ impl BoardTableDelegate {
             changed: HashMap::new(),
             watched: HashSet::new(),
             reading: HashSet::new(),
+            orders: HashMap::new(),
             snoozed: HashSet::new(),
             collapsed: vec![SectionKind::Snoozed],
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
@@ -1065,6 +1098,7 @@ impl BoardTableDelegate {
         self.snoozed = attention.snoozed;
         self.collapsed = attention.collapsed;
         self.reading = attention.reading;
+        self.orders = attention.orders;
         self.rebuild_display_with(pins);
         self.prune_multi();
     }
@@ -1406,6 +1440,41 @@ impl BoardTableDelegate {
     /// The shown row with this PR id.
     pub fn row_by_id(&self, pr_id: &str) -> Option<&BoardRow> {
         self.rows.iter().find(|row| row.id == pr_id)
+    }
+
+    /// The row's place in its stack's reading order; `None` when it has
+    /// nothing to say.
+    pub fn order_of(&self, pr_id: &str) -> Option<&StackOrder> {
+        self.orders.get(pr_id)
+    }
+
+    /// Whether the row carries "Review first" beside its title.
+    fn reads_first(&self, row: &BoardRow) -> bool {
+        self.orders
+            .get(&row.id)
+            .is_some_and(StackOrder::review_first)
+    }
+
+    /// The display index of the PR with this id, when it is drawn.
+    pub fn display_index_of_id(&self, pr_id: &str) -> Option<usize> {
+        self.display.iter().position(|d| match d {
+            DisplayRow::Pr(i) => self.rows.get(*i).is_some_and(|r| r.id == pr_id),
+            DisplayRow::Header { .. } => false,
+        })
+    }
+
+    /// The folded section a shown PR is hidden in, if it is.
+    pub fn folded_section_of(&self, pr_id: &str) -> Option<SectionKind> {
+        let at = self.rows.iter().position(|row| row.id == pr_id)?;
+        self.display.iter().find_map(|d| match d {
+            DisplayRow::Header {
+                kind,
+                collapsed: true,
+                members,
+                ..
+            } if members.contains(&at) => Some(*kind),
+            _ => None,
+        })
     }
 
     pub fn row(&self, display_ix: usize) -> Option<&BoardRow> {
@@ -2170,12 +2239,29 @@ impl BoardTableDelegate {
             full.push_str(&self.noun.stack_hover_for(s, self.provider));
             prmarmot_core::cells::stack_prefix(s, self.stack_ends_at(row_ix))
         });
+        // "Review first": quiet text after the layer prefix, never a pill;
+        // its reason is in the tooltip, Details and the cell's spoken text.
+        let first = self.reads_first(row);
+        if let Some(reason) = self
+            .orders
+            .get(&row.id)
+            .and_then(|order| self.noun.review_first_detail(order))
+        {
+            full.push('\n');
+            full.push_str(&reason);
+        }
         // Glacier sets the title a step bolder, and measures it so.
         let title_weight = crate::skin::glacier(cx).then_some(FontWeight::MEDIUM);
+        let first_w = if first {
+            measure_width_weighted(window, REVIEW_FIRST, title_weight) + px(GAP_1)
+        } else {
+            px(0.)
+        };
         let stack_w = stack_prefix
             .as_deref()
             .map(|s| measure_width_weighted(window, s, title_weight) + px(GAP_1))
-            .unwrap_or(px(0.));
+            .unwrap_or(px(0.))
+            + first_w;
         let tag_color = if dim { muted } else { theme.accent_foreground };
         // Elide the title to the width the flexible region actually has
         // (column minus the issue tag, gap and cell padding). A real
@@ -2305,6 +2391,9 @@ impl BoardTableDelegate {
             .when_some(title_weight, |this, weight| this.font_weight(weight))
             .when_some(stack_prefix, |this, prefix| {
                 this.child(div().flex_shrink_0().text_color(muted).child(prefix))
+            })
+            .when(first, |this| {
+                this.child(div().flex_shrink_0().text_color(muted).child(REVIEW_FIRST))
             })
             .when(reading, |this| {
                 this.child(
@@ -2512,6 +2601,22 @@ impl BoardTableDelegate {
             tail.push_str(" · ");
             tail.push_str(fact);
         }
+        // The lower layer an approved PR builds on: a neutral fact after the
+        // Note's own words, muted like them, never its tone or its order.
+        if let Some(fact) = self
+            .orders
+            .get(&row.id)
+            .and_then(|order| self.noun.builds_on_fact(self.mode, row, order))
+        {
+            if !primary.is_empty() || !tail.is_empty() {
+                tail.push_str(" · ");
+            }
+            tail.push_str(&fact);
+            if !tooltip.is_empty() {
+                tooltip.push('\n');
+            }
+            tooltip.push_str(&fact);
+        }
         NoteParts {
             tone,
             primary,
@@ -2549,6 +2654,13 @@ impl BoardTableDelegate {
                 if let Some(stack) = &row.stack {
                     text.push_str(", ");
                     text.push_str(&self.noun.stack_hover_for(stack, self.provider));
+                }
+                if let Some(reason) = self
+                    .orders
+                    .get(&row.id)
+                    .and_then(|order| self.noun.review_first_detail(order))
+                {
+                    text.push_str(&format!(", {REVIEW_FIRST}. {reason}"));
                 }
                 if self.reading.contains(&row.id) {
                     text.push_str(", ");
@@ -2616,7 +2728,12 @@ impl BoardTableDelegate {
                 .as_ref()
                 .map(|s| prmarmot_core::cells::stack_prefix(s, self.stack_ends_at(display_ix)))
                 .map(|prefix| cache.width(window, title_face, &prefix) + GAP_1)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + if self.reads_first(row) {
+                    cache.width(window, title_face, REVIEW_FIRST) + GAP_1
+                } else {
+                    0.0
+                };
             let issue_w = row
                 .issue
                 .as_deref()
@@ -3948,6 +4065,168 @@ mod tests {
             vec![2, 4, 1, 3]
         );
         assert!(matches!(&d.display[1], DisplayRow::Header { label, .. } if label == "Stack #70"));
+    }
+
+    /// A layer of native stack #7 (two layers), for the reading-order tests.
+    fn stack_layer(number: u64, position: u64, category: Category) -> BoardRow {
+        let mut r = row(number, category);
+        r.stack = Some(prmarmot_core::board::StackInfo {
+            number: 7,
+            size: 2,
+            base_ref_name: "main".into(),
+            position: Some(position),
+            branch: None,
+        });
+        r
+    }
+
+    /// The board as `sync_table` lays it out: the order read over `all`,
+    /// `shown` the rows the filter kept, `snoozed` by number.
+    fn ordered_board(
+        mode: Mode,
+        all: &[BoardRow],
+        shown: &[u64],
+        snoozed: &[u64],
+    ) -> BoardTableDelegate {
+        let snoozed: HashSet<String> = all
+            .iter()
+            .filter(|r| snoozed.contains(&r.number))
+            .map(|r| r.id.clone())
+            .collect();
+        let shown: Vec<BoardRow> = all
+            .iter()
+            .filter(|r| shown.contains(&r.number))
+            .cloned()
+            .collect();
+        let orders = shown_orders(all, &shown, mode, |r| snoozed.contains(&r.id));
+        let mut d = BoardTableDelegate::new(mode, false);
+        d.set_rows_and_attention(
+            shown,
+            RowAttention {
+                snoozed,
+                orders,
+                collapsed: vec![SectionKind::Snoozed],
+                ..RowAttention::default()
+            },
+        );
+        d
+    }
+
+    fn spoken(d: &BoardTableDelegate, number: u64, kind: ColumnKind) -> String {
+        let id = row(number, Category::Todo).id;
+        let ix = d.display_index_of_id(&id).expect("the row is drawn");
+        let col = d.kinds.iter().position(|k| *k == Some(kind)).unwrap();
+        d.cell_text(ix, col).unwrap_or_default()
+    }
+
+    fn drawn_numbers(d: &BoardTableDelegate) -> Vec<u64> {
+        (0..d.display_len())
+            .filter_map(|i| d.row(i).map(|r| r.number))
+            .collect()
+    }
+
+    #[test]
+    fn review_first_follows_the_layer_prefix_and_leaves_the_order_alone() {
+        let all = [
+            stack_layer(43, 2, Category::Todo),
+            stack_layer(41, 1, Category::Todo),
+        ];
+        let d = ordered_board(Mode::Review, &all, &[41, 43], &[]);
+        let title = spoken(&d, 41, ColumnKind::Title);
+        assert!(
+            title.contains(", Review first. Review this before #43."),
+            "{title}"
+        );
+        assert!(!spoken(&d, 43, ColumnKind::Title).contains("Review first"));
+        // No fact beside a Review-queue Note.
+        assert!(!spoken(&d, 43, ColumnKind::Note).contains("Lower layer"));
+        // The cue moves nothing: the same rows in the same places.
+        let mut plain = BoardTableDelegate::new(Mode::Review, false);
+        plain.set_rows(all.to_vec());
+        assert_eq!(drawn_numbers(&d), drawn_numbers(&plain));
+    }
+
+    #[test]
+    fn a_filtered_out_lower_layer_still_holds_the_cue_back() {
+        // Three requested layers; the filter hides #41. Read over the shown
+        // rows alone, #43 would read first before #45.
+        let all = [41, 43, 45].map(|number| {
+            let mut layer = stack_layer(number, (number - 39) / 2, Category::Todo);
+            if let Some(stack) = layer.stack.as_mut() {
+                stack.size = 3;
+            }
+            layer
+        });
+        let d = ordered_board(Mode::Review, &all, &[43, 45], &[]);
+        assert!(!spoken(&d, 43, ColumnKind::Title).contains("Review first"));
+        assert!(!spoken(&d, 45, ColumnKind::Title).contains("Review first"));
+        assert!(d.order_of(&all[0].id).is_none(), "only shown rows are kept");
+        // Unfiltered, the cue is #41's.
+        let whole = ordered_board(Mode::Review, &all, &[41, 43, 45], &[]);
+        assert!(spoken(&whole, 41, ColumnKind::Title).contains("Review first"));
+    }
+
+    #[test]
+    fn a_snoozed_lower_layer_leaves_neither_layer_a_cue() {
+        let all = [
+            stack_layer(41, 1, Category::Todo),
+            stack_layer(43, 2, Category::Todo),
+        ];
+        let d = ordered_board(Mode::Review, &all, &[41, 43], &[41]);
+        // #41 sits folded under Snoozed; neither layer reads first.
+        assert!(!d.order_of(&all[0].id).is_some_and(StackOrder::review_first));
+        assert!(!spoken(&d, 43, ColumnKind::Title).contains("Review first"));
+    }
+
+    #[test]
+    fn an_approved_upper_layer_names_its_lower_layer_after_an_unchanged_note() {
+        let mut lower = stack_layer(41, 1, Category::Action);
+        lower.ci = Ci::Fail;
+        let mut upper = stack_layer(42, 2, Category::Await);
+        upper.review_state = ReviewState::Approved;
+        upper.note = "🟢 approved — mergeable".into();
+        let all = [lower, upper];
+        let d = ordered_board(Mode::Authored, &all, &[41, 42], &[]);
+        let mut plain = BoardTableDelegate::new(Mode::Authored, false);
+        plain.set_rows(all.to_vec());
+        let before = {
+            let ix = plain.display_index_of_id(&all[1].id).unwrap();
+            let col = plain
+                .kinds
+                .iter()
+                .position(|k| *k == Some(ColumnKind::Note))
+                .unwrap();
+            plain.cell_text(ix, col).unwrap()
+        };
+        // The Note keeps its words and its tone; the fact trails it.
+        assert_eq!(
+            spoken(&d, 42, ColumnKind::Note),
+            format!("{before} · Lower layer #41 is open")
+        );
+        assert_eq!(
+            note_presentation(&all[1]).tone,
+            note_presentation(&{
+                let mut alone = all[1].clone();
+                alone.stack = None;
+                alone
+            })
+            .tone
+        );
+        assert!(!spoken(&d, 41, ColumnKind::Note).contains("Lower layer"));
+        assert_eq!(drawn_numbers(&d), drawn_numbers(&plain));
+    }
+
+    #[test]
+    fn a_lower_layer_in_a_folded_section_is_found_for_unfolding() {
+        let lower = stack_layer(41, 1, Category::Await);
+        let mut upper = stack_layer(42, 2, Category::Await);
+        upper.review_state = ReviewState::Approved;
+        let all = [lower, upper];
+        let d = ordered_board(Mode::Authored, &all, &[41, 42], &[41]);
+        assert_eq!(d.folded_section_of(&all[0].id), Some(SectionKind::Snoozed));
+        assert_eq!(d.display_index_of_id(&all[0].id), None);
+        assert!(d.display_index_of_id(&all[1].id).is_some());
+        assert_eq!(d.folded_section_of(&all[1].id), None);
     }
 
     #[test]

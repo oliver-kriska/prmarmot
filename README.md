@@ -10,8 +10,10 @@
 is approved but blocked by failing CI and two unresolved comments. PR Marmot is a
 desktop dashboard for GitHub pull requests, for macOS and Linux: the open ones
 that involve you, across your repositories, with a plain-language **Note** on
-each saying where it stands, kept there until that changes. You act on GitHub;
-PR Marmot never changes anything there. Free and open source (MIT).
+each saying where it stands, kept there until that changes. When a PR needs a
+closer look, read its changes in the same window, with the review comments under
+the lines they are about. You act on GitHub; PR Marmot never changes anything
+there. Free and open source (MIT).
 
 Built for leads, maintainers, and anyone whose coding agents open pull requests
 for them.
@@ -79,7 +81,8 @@ store listing, read on 2026-11-03.
 Pick gh-dash if you live in a terminal, Gitify for every kind of GitHub
 notification, RepoBar if you think in repositories, and PR Flow if you want to
 review diffs and get AI help inside one app. PR Marmot is for one window that
-says, in a plain sentence, what each pull request needs from you next.
+says, in a plain sentence, what each pull request needs from you next, and lets
+you read the change there before you act on GitHub.
 
 There is no memory or CPU comparison here, because nobody measured the others
 the same way. PR Marmot's own 37-hour soak is published in
@@ -708,6 +711,14 @@ PR you are involved in without leaving the board. It is read-only: you can't
 comment, reply, resolve a thread, approve, or mark a file viewed on GitHub from
 here. **Open in browser** takes you to GitHub for any of that.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/reader-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/reader.png">
+  <img src="assets/screenshots/reader.png" alt="Reading a pull request's changes: the changed files as a tree on the left, a Rust file with syntax colouring on the right, and an unresolved review comment under the line it is about">
+</picture>
+
+*Reading changes. Every repository, person and pull request shown is fictional.*
+
 - **Open it:** hover or select a row and click **Diff** at the end of its title,
   or press `d`. Details and the footer have **Read changes** too. With a saved
   place they read **Resume** and **Continue reading**, and `Shift+D` continues
@@ -855,7 +866,10 @@ linked PRs. `--json` emits `prmarmot-cli/board@1`:
   you answered last, and `returned_threads` for the ones you opened on someone
   else's PR that they answered), `labels`, `issue`, `stack`, `base_pr` (the unique
   loaded parent PR number, independent of native stack membership, or null),
-  typed `blockers`, and the
+  `builds_on` (the nearest open loaded PR this one builds on: `number`, `kind`
+  `native` or `branch`, and for `branch` the `merge_target` base branch; never
+  a blocker), `review_first` (Review queue: `before` lists the requested
+  reviews that build on this one, or null), typed `blockers`, and the
   plain-text `note`. `waiting_since` is the pickup age's start (null when the
   PR isn't waiting for a reviewer; for a PR its author's reply returned to
   you, the moment of that reply) and `stale` says whether it has waited

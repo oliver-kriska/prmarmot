@@ -14,13 +14,14 @@ use prmarmot_core::pickup;
 use prmarmot_core::search as core_search;
 use prmarmot_core::share as core_share;
 use prmarmot_core::size as core_size;
+use prmarmot_core::stack_order as core_stack_order;
 use prmarmot_core::status as core_status;
 
 use crate::error::FfiError;
 use crate::types::{
     instant, into_rows, BoardItem, ChangeSize, Ci, CiCell, FilterChip, FilterQualifier, Mode,
     NotePresentation, PullRequest, RateLimit, ReviewCell, ReviewState, SectionKind, ShareFormat,
-    SharePayload, SizeBand, Sort, StackRef, Tone,
+    SharePayload, SizeBand, Sort, StackOrder, StackRef, Tone,
 };
 
 /// Lay out a board: section headers in their fixed order, stack sub-groups,
@@ -1053,6 +1054,119 @@ pub fn detail_fields(
             })
             .collect(),
     )
+}
+
+/// Every row's place in its stack, index for index with `rows`: which
+/// requested review to read first, and the open loaded PR each builds on.
+/// `rows` must be every loaded row of the view, before display filters;
+/// `snoozed` holds the snoozed PR ids. Call it again after a refresh, Load
+/// more and a snooze change. Changes no category, count or Note.
+#[uniffi::export]
+pub fn stack_orders(rows: Vec<PullRequest>, mode: Mode, snoozed: Vec<String>) -> Vec<StackOrder> {
+    let rows = into_rows(rows);
+    let snoozed: HashSet<String> = snoozed.into_iter().collect();
+    core_stack_order::stack_orders(&rows, mode.into(), |row| snoozed.contains(&row.id))
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// "Review first": the quiet text after a row's layer prefix when its order
+/// says so (`StackOrder::review_before` is not empty).
+#[uniffi::export]
+pub fn review_first_label() -> String {
+    core_stack_order::REVIEW_FIRST.to_owned()
+}
+
+/// The Details sentence and VoiceOver description behind "Review first":
+/// "Review this before #43." or "Other requested reviews build on this one."
+#[uniffi::export]
+pub fn review_first_detail(order: StackOrder) -> Option<String> {
+    core_stack_order::review_first_detail(&order.into())
+}
+
+/// The neutral fact beside the Note of an approved PR that builds on an
+/// open loaded PR: "Lower layer #41 is open" or "Targets #41’s branch".
+/// `None` outside the Approved band.
+#[uniffi::export]
+pub fn builds_on_fact(row: PullRequest, mode: Mode, order: StackOrder) -> Option<String> {
+    core_stack_order::builds_on_fact(mode.into(), &row.into_row(), &order.into())
+}
+
+/// [`detail_lines`] with the row's `StackOrder` from [`stack_orders`].
+#[uniffi::export]
+pub fn detail_lines_ordered(
+    row: PullRequest,
+    mode: Mode,
+    now_epoch: i64,
+    tz_offset_secs: i32,
+    order: StackOrder,
+) -> Result<Vec<String>, FfiError> {
+    let now = instant(now_epoch)?;
+    Ok(
+        prmarmot_core::provider::RequestNoun::Pull.detail_lines_ordered(
+            &row.into_row(),
+            mode.into(),
+            now,
+            tz_offset_secs,
+            &order.into(),
+        ),
+    )
+}
+
+/// [`detail_items`] with the row's `StackOrder` from [`stack_orders`].
+#[uniffi::export]
+pub fn detail_items_ordered(
+    row: PullRequest,
+    mode: Mode,
+    now_epoch: i64,
+    tz_offset_secs: i32,
+    order: StackOrder,
+) -> Result<Vec<DetailLine>, FfiError> {
+    let now = instant(now_epoch)?;
+    Ok(prmarmot_core::provider::RequestNoun::Pull
+        .detail_items_ordered(
+            &row.into_row(),
+            mode.into(),
+            now,
+            tz_offset_secs,
+            &order.into(),
+        )
+        .into_iter()
+        .map(|item| DetailLine {
+            kind: item.kind.into(),
+            text: item.text,
+            links: item.links.into_iter().map(Into::into).collect(),
+        })
+        .collect())
+}
+
+/// [`detail_fields`] with the row's `StackOrder` from [`stack_orders`].
+#[uniffi::export]
+pub fn detail_fields_ordered(
+    row: PullRequest,
+    mode: Mode,
+    now_epoch: i64,
+    tz_offset_secs: i32,
+    order: StackOrder,
+) -> Result<Vec<DetailField>, FfiError> {
+    let now = instant(now_epoch)?;
+    Ok(prmarmot_core::provider::RequestNoun::Pull
+        .detail_fields_ordered(
+            &row.into_row(),
+            mode.into(),
+            now,
+            tz_offset_secs,
+            &order.into(),
+        )
+        .into_iter()
+        .map(|field| DetailField {
+            kind: field.kind.into(),
+            label: field.label.map(str::to_owned),
+            value: field.value,
+            links: field.links.into_iter().map(Into::into).collect(),
+        })
+        .collect())
 }
 
 /// "Attention: changed · watched", the Details panel's line under core's.

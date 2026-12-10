@@ -1949,6 +1949,198 @@ fn board_waits_on_its_author() {
     }
 }
 
+/// Roadmap item 12: which requested review in a stack to read first, and
+/// what an approved upper layer builds on.
+#[derive(Clone, Copy, PartialEq)]
+enum StackScene {
+    /// Two layers of one native stack, both asking for your review.
+    Chain,
+    /// Two branches on a third nobody asked you to review.
+    Siblings,
+    /// Your own stack, its upper layer approved.
+    Approved,
+    /// The same, with a filter that hides the lower layer.
+    ApprovedFiltered,
+}
+
+/// The stacks board (`PRMARMOT_DEMO_STACKS`) in one view, the scene's PR
+/// selected with Details open. Asserts what the rows and Details say.
+fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
+    let view = match scene {
+        StackScene::Chain | StackScene::Siblings => "review",
+        StackScene::Approved | StackScene::ApprovedFiltered => "authored",
+    };
+    let config = demo_config(theme)
+        .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
+        .replace("scope = \"all\"", "scope = \"repo\"")
+        .replace("view = \"authored\"", &format!("view = \"{view}\""));
+    let home = isolate(&config);
+    std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
+    // Nothing snoozed or marked by the demo's seed.
+    std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(width), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        let board = state.read(cx);
+        !board.rows.is_empty() && board.last_synced.is_some()
+    });
+    let any: gpui::AnyWindowHandle = window.into();
+    let id_of = |cx: &mut HeadlessAppContext, number: u64| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .rows
+                .iter()
+                .find(|row| row.number == number)
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| panic!("#{number} is not loaded"))
+        })
+    };
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    if scene == StackScene::ApprovedFiltered {
+        cx.update_window(any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_search("balances", window, cx))
+        })
+        .expect("search");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+    }
+    let selected = match scene {
+        StackScene::Chain => 541,
+        StackScene::Siblings => 552,
+        StackScene::Approved | StackScene::ApprovedFiltered => 562,
+    };
+    let selected_id = id_of(&mut cx, selected);
+    cx.update_window(any, |_, _, cx| {
+        table.update(cx, |table, cx| {
+            let ix = table
+                .delegate()
+                .display_index_of_id(&selected_id)
+                .expect("the scene's PR is drawn");
+            table.set_selected_row(ix, cx);
+            cx.notify();
+        });
+        root.update(cx, |app, cx| app.shots_open_details(cx));
+    })
+    .expect("select");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    // What the rows say, read as a screen reader reads them.
+    let first = |cx: &mut HeadlessAppContext, number: u64| {
+        let id = id_of(cx, number);
+        cx.update(|cx| {
+            table
+                .read(cx)
+                .delegate()
+                .order_of(&id)
+                .is_some_and(prmarmot_core::stack_order::StackOrder::review_first)
+        })
+    };
+    match scene {
+        StackScene::Chain => {
+            assert!(first(&mut cx, 541), "#541 reads first");
+            assert!(!first(&mut cx, 542), "#542 does not");
+        }
+        StackScene::Siblings => {
+            for number in [551, 552, 553] {
+                assert!(!first(&mut cx, number), "#{number} has no cue");
+            }
+        }
+        StackScene::Approved | StackScene::ApprovedFiltered => {
+            let id = id_of(&mut cx, 562);
+            let order = cx.update(|cx| table.read(cx).delegate().order_of(&id).cloned());
+            assert_eq!(
+                order.and_then(|order| order.builds_on).map(|on| on.number),
+                Some(561),
+                "#562 builds on #561"
+            );
+            let lower_shown = id_of(&mut cx, 561);
+            let shown = cx.update(|cx| table.read(cx).delegate().row_by_id(&lower_shown).is_some());
+            assert_eq!(shown, scene == StackScene::Approved, "#561 on the board");
+        }
+    }
+    // Details' stack lines sit below its fold: draw once so the pane knows
+    // its height, then scroll it to the end.
+    cx.update_window(any, |_, window, cx| {
+        window.refresh();
+        let arena = window.draw(cx);
+        arena.clear(cx);
+        root.update(cx, |app, cx| app.shots_details_to_bottom(cx));
+    })
+    .expect("scroll details");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    let path = shoot(
+        &mut cx,
+        any,
+        &format!(
+            "stack-order-{}-{}-{theme}",
+            match scene {
+                StackScene::Chain => "chain",
+                StackScene::Siblings => "siblings",
+                StackScene::Approved => "approved",
+                StackScene::ApprovedFiltered => "approved-filtered",
+            },
+            width as u32
+        ),
+    );
+    // Details' Show chip: the lower layer becomes the selected row.
+    if scene == StackScene::Approved {
+        let lower = id_of(&mut cx, 561);
+        cx.update_window(any, |_, window, cx| {
+            root.update(cx, |app, cx| app.reveal_pr(&lower, window, cx))
+        })
+        .expect("reveal");
+        settle(&mut cx, Duration::from_secs(5), |_| true);
+        let now = cx.update(|cx| {
+            let table = table.read(cx);
+            table
+                .selected_row()
+                .and_then(|ix| table.delegate().row(ix))
+                .map(|row| row.number)
+        });
+        assert_eq!(now, Some(561), "Show #561 selected the lower layer");
+    }
+    std::env::remove_var("PRMARMOT_DEMO_STACKS");
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn stack_reading_order() {
+    for theme in ["light", "dark"] {
+        for width in [900., 1440.] {
+            for scene in [
+                StackScene::Chain,
+                StackScene::Siblings,
+                StackScene::Approved,
+            ] {
+                stack_scene(scene, theme, width);
+            }
+        }
+        stack_scene(StackScene::ApprovedFiltered, theme, 1440.);
+    }
+}
+
 #[test]
 fn board_light_and_dark() {
     for theme in ["light", "dark"] {
