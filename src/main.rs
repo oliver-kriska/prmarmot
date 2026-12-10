@@ -152,7 +152,8 @@ fn reader_menu_items(
     noun: RequestNoun,
 ) -> [MenuItem; 2] {
     [
-        MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr).disabled(!opens_links),
+        MenuItem::action(prmarmot_core::reader::copy::open_request(noun), app::OpenPr)
+            .disabled(!opens_links),
         MenuItem::action(read_selected_label(noun), app::ReadChanges)
             .disabled(reading || !reads_changes),
     ]
@@ -729,6 +730,13 @@ mod cli_tests {
             assert_eq!(disabled(&read_changes), reading);
         }
         // The provider owns the noun in the menu's name.
+        let name = |item: &MenuItem| match item {
+            MenuItem::Action { name, .. } => name.to_string(),
+            _ => panic!("not an action"),
+        };
+        let [open_mr, _] = reader_menu_items(false, (true, true), RequestNoun::Merge);
+        assert_eq!(name(&open_mr), "Open MR\u{2026}");
+        assert!(!disabled(&open_mr));
         for noun in [RequestNoun::Pull, RequestNoun::Merge] {
             assert_eq!(
                 read_selected_label(noun),

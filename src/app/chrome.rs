@@ -145,8 +145,8 @@ impl RootView {
                     Button::new("open-pr-route")
                         .xsmall()
                         .ghost()
-                        .label(prmarmot_core::reader::copy::OPEN_PR)
-                        .tooltip(prmarmot_core::reader::copy::OPEN_PR_ROUTE)
+                        .label(prmarmot_core::reader::copy::open_request(noun))
+                        .tooltip(prmarmot_core::reader::copy::open_request_route(noun))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_pr_route(window, cx)),
                         ),
@@ -1588,7 +1588,13 @@ impl RootView {
         let caret = "\u{2009}\u{25be}";
         let reads = state.transport.reads_changes();
         let open_pr = if reads {
-            measure(prmarmot_core::reader::copy::OPEN_PR, text_xs, normal) + 10. + gap
+            let noun = state.transport.noun();
+            measure(
+                prmarmot_core::reader::copy::open_request(noun),
+                text_xs,
+                normal,
+            ) + 10.
+                + gap
         } else {
             0.
         };
@@ -1927,9 +1933,10 @@ impl RootView {
                 board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
             // The reader's keys have their own section, first while reading
             // (spec §4: the sheet takes focus ahead of the reader).
-            let mut reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
+            let mut reader_lines =
+                crate::reader::more::shortcut_lines(cfg!(target_os = "macos"), noun);
             // Open PR… only where the provider's links open.
-            let open_pr = prmarmot_core::reader::copy::OPEN_PR;
+            let open_pr = prmarmot_core::reader::copy::open_request(noun);
             lines.retain(|(what, _)| opens_links || *what != open_pr);
             reader_lines.retain(|(what, _)| opens_links || *what != open_pr);
             type Lines<'a> = Vec<(&'a str, &'a str)>;
@@ -3024,7 +3031,7 @@ pub(crate) fn reader_entry_lines(
         ("Continue last read", "Shift+D"),
         // Hub 1411 Task 4: one PR by link or number, from anywhere.
         (
-            prmarmot_core::reader::copy::OPEN_PR,
+            prmarmot_core::reader::copy::open_request(noun),
             if mac { "⌘O" } else { "Ctrl+O" },
         ),
     ]

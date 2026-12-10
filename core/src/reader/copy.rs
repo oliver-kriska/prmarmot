@@ -605,6 +605,49 @@ pub fn open_pr_help(here: Option<&str>) -> String {
     }
 }
 
+/// Open PR…, the route, the field, the help and the refusals in the
+/// provider's noun and reference sign. GitHub's read as above; the other
+/// noun's text is compiled only with the `providers` feature.
+pub fn open_request(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(OPEN_PR, "Open MR\u{2026}")
+}
+
+pub fn open_request_route(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(OPEN_PR_ROUTE, "Open an MR by link or number\u{2026}")
+}
+
+pub fn open_request_field(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(OPEN_PR_FIELD, "MR link or number")
+}
+
+pub fn not_a_request(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(
+        NOT_A_PULL_REQUEST,
+        "That isn\u{2019}t a merge request link or number.",
+    )
+}
+
+pub fn needs_project(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(
+        NEEDS_REPOSITORY,
+        "Add the project, for example group/project!123.",
+    )
+}
+
+/// [`open_pr_help`] in the provider's noun; `here` is what a bare number
+/// means.
+pub fn open_request_help(noun: crate::provider::RequestNoun, here: Option<&str>) -> String {
+    let help = noun.choose(
+        "Paste a GitHub pull request link or enter owner/repo#123.",
+        "Paste a GitLab merge request link or enter group/project!123.",
+    );
+    let sign = noun.prefix();
+    match here {
+        Some(repo) => format!("{help} Here, {sign}123 means {repo}{sign}123."),
+        None => help.to_owned(),
+    }
+}
+
 /// A pull request link for another host than the signed-in one.
 pub fn other_host(host: &str, current: &str) -> String {
     format!("This link is for {host}. You\u{2019}re signed in to {current}.")
@@ -1021,6 +1064,37 @@ mod tests {
         assert_eq!(
             could_not_read("cli/cli#999999999"),
             "Couldn\u{2019}t read cli/cli#999999999. Check the link or your access."
+        );
+    }
+
+    #[test]
+    fn open_request_wording_follows_the_provider_noun() {
+        use crate::provider::RequestNoun::{Merge, Pull};
+        assert_eq!(open_request(Pull), OPEN_PR);
+        assert_eq!(open_request_route(Pull), OPEN_PR_ROUTE);
+        assert_eq!(open_request_field(Pull), OPEN_PR_FIELD);
+        assert_eq!(not_a_request(Pull), NOT_A_PULL_REQUEST);
+        assert_eq!(needs_project(Pull), NEEDS_REPOSITORY);
+        for here in [None, Some("acme/widgets")] {
+            assert_eq!(open_request_help(Pull, here), open_pr_help(here));
+        }
+        assert_eq!(open_request(Merge), "Open MR\u{2026}");
+        assert_eq!(
+            open_request_route(Merge),
+            "Open an MR by link or number\u{2026}"
+        );
+        assert_eq!(open_request_field(Merge), "MR link or number");
+        assert_eq!(
+            not_a_request(Merge),
+            "That isn\u{2019}t a merge request link or number."
+        );
+        assert_eq!(
+            needs_project(Merge),
+            "Add the project, for example group/project!123."
+        );
+        assert_eq!(
+            open_request_help(Merge, Some("team/app")),
+            "Paste a GitLab merge request link or enter group/project!123. Here, !123 means team/app!123."
         );
     }
 }

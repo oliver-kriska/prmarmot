@@ -6,6 +6,7 @@ mod discover;
 #[cfg(feature = "http")]
 pub mod http;
 mod model;
+pub mod open;
 mod query;
 pub mod reader;
 mod report;
@@ -478,10 +479,17 @@ impl Provider for GitlabProvider {
         true
     }
 
-    /// Open PR… reads the existing provider's links and `owner/repo#123`;
-    /// a merge request link is not one of them yet.
     fn opens_links(&self) -> bool {
-        false
+        true
+    }
+
+    fn open_reference(
+        &self,
+        input: &str,
+        host: &str,
+        here: Option<&str>,
+    ) -> Result<crate::reader::open::PullRef, crate::reader::open::Refusal> {
+        open::parse(input, host, here)
     }
 
     fn reader_identity(

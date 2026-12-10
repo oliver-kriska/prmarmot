@@ -3375,6 +3375,7 @@ impl ReaderView {
             )
             .child({
                 let view = cx.entity().downgrade();
+                let noun = self.provider.noun();
                 let recent = self
                     .recent
                     .clone()
@@ -3390,7 +3391,7 @@ impl ReaderView {
                         let view = view.clone();
                         more::fill_menu(
                             menu,
-                            narrow,
+                            (narrow, noun),
                             |item| {
                                 (
                                     bounds.is_some_and(|b| more::enabled(item, b)),
@@ -5689,7 +5690,7 @@ mod chrome_copy_tests {
         ] {
             assert_eq!(item.label(), core, "{item:?}");
         }
-        let lines = super::more::shortcut_lines(true);
+        let lines = super::more::shortcut_lines(true, prmarmot_core::provider::RequestNoun::Pull);
         for label in [copy::FIND_FILE, copy::FIND_IN_CHANGES, copy::RELOAD_CHANGES] {
             assert!(lines.iter().any(|(l, _)| *l == label), "{label}");
         }
