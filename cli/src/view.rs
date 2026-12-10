@@ -485,6 +485,8 @@ pub struct ReportView {
     /// `waiting` and the opened list's statuses come from that page only.
     pub open_truncated: bool,
     pub rate: Option<RateLimitInfo>,
+    /// The forge's word and reference sign for one change.
+    pub noun: RequestNoun,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,6 +540,7 @@ pub fn report_view(
         truncated,
         open_truncated: board.truncated,
         rate: report.rate.or(board.rate),
+        noun: RequestNoun::Pull,
     }
 }
 
