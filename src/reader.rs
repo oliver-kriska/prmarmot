@@ -4701,13 +4701,14 @@ impl ReaderView {
         // A layer switch that failed: Retry, Return to the layer it came
         // from, or the board (R49).
         let came_from = self.target.came_from;
-        let switched =
-            came_from.map(|_| prmarmot_core::reader::layers::could_not_open(self.target.number));
+        let noun = self.provider.noun();
+        let switched = came_from
+            .map(|_| prmarmot_core::reader::layers::could_not_open_for(noun, self.target.number));
         let return_button = came_from.map(|number| {
             Button::new("reader-failed-return")
                 .small()
                 .ghost()
-                .label(prmarmot_core::reader::layers::return_to(number))
+                .label(prmarmot_core::reader::layers::return_to_for(noun, number))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ReaderEvent::OpenLayer(number))))
         });
         let board_button = came_from.map(|_| {

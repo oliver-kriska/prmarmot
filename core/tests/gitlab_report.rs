@@ -268,3 +268,11 @@ fn gitlab_says_it_has_the_report() {
     let (p, _) = provider(|| panic!("no request"));
     assert!(p.capabilities().reports);
 }
+
+/// GitLab documents merge request assignees, and the report reads the merge
+/// requests assigned to you, so it says it has them.
+#[test]
+fn gitlab_says_it_has_assignees() {
+    let (p, _) = provider(|| panic!("no request"));
+    assert!(p.capabilities().assignees);
+}

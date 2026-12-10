@@ -316,6 +316,63 @@ fn gitlab_open_mr_from_the_menu_lands_in_the_reader() {
     board.finish();
 }
 
+/// A saved place whose merge request is no longer on the board (Continue,
+/// Recent reads) reopens on the board's web host at the merge request's
+/// own address, not under the `gitlab/` state key or GitHub's `/pull/`.
+#[test]
+fn gitlab_place_off_the_board_reopens_at_its_merge_request() {
+    let mut board = open_pr_board(&demo("atlas-128"), false);
+    let provider: Arc<dyn prmarmot_core::provider::Provider> =
+        Arc::new(GitlabProvider::new(Arc::new(DemoGitlab)));
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, _| {
+            state.transport = provider.clone();
+            let key = prmarmot_local::config::ProviderKind::Gitlab.state_host("gitlab.example");
+            state.reading = Some(prmarmot_local::reading_state::ReadingState::load(
+                prmarmot_core::attention::SnapshotNamespace::new(key, "demo-user"),
+                chrono::Utc::now(),
+            ));
+        })
+    });
+    let pull = provider
+        .reader_identity("demo-labs/platform/atlas", 7)
+        .expect("the demo merge request");
+    let place = crate::reader::places::checkpoint(
+        &pull,
+        crate::reader::places::header_anchor("lib/atlas/board.ex"),
+        None,
+        chrono::Utc::now(),
+    );
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            root.update(cx, |app, cx| app.open_place(place, window, cx))
+        })
+        .expect("open the place");
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        root.read(cx)
+            .shots_reader()
+            .is_some_and(|reader| reader.read(cx).shown())
+    });
+    let (repo, number, url, row) = board.cx.update(|cx| {
+        let reader = root.read(cx).shots_reader().expect("the reader");
+        let target = reader.read(cx).target();
+        let row = root.read(cx).shots_reading(cx).and_then(|r| r.2);
+        (target.repo.clone(), target.number, target.url.clone(), row)
+    });
+    assert_eq!((repo.as_str(), number), ("demo-labs/platform/atlas", 7));
+    assert_eq!(row, None, "not on the board");
+    assert_eq!(
+        url,
+        "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7"
+    );
+    board.finish();
+}
+
 /// The sheet with the dialog's padding around it.
 struct Padded(gpui::AnyView);
 
