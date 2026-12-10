@@ -33,6 +33,7 @@ mod languages;
 mod more_menu;
 mod polish;
 mod reader_scenes;
+mod reading_settings;
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
@@ -3086,61 +3087,31 @@ fn diff_colours_picker() {
             "settings-diff-sea-glass-dark",
         ),
     ] {
-        let home = isolate(&demo_config(theme));
-        let diffs = home.join("prmarmot/themes/diffs");
-        std::fs::create_dir_all(&diffs).expect("diffs dir");
-        std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
-        let (file, _) = crate::config::ConfigWarnings::load();
-        let look = crate::skin::Look::from_file(&file);
-        let mut cx = headless();
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.set_global(look);
-        });
-        let mut view = None;
-        let window = cx
-            .open_window(size(px(720.), px(900.)), |window, cx| {
-                crate::theme::ThemePref::resolve(Some(theme)).apply(window, cx);
-                let settings = cx.new(|cx| {
-                    crate::settings::SettingsView::new(
-                        None,
-                        crate::theme::ThemePref::resolve(Some(theme)),
-                        window,
-                        cx,
-                    )
-                });
-                view = Some(settings.clone());
-                cx.new(|cx| gpui_component::Root::new(settings, window, cx))
-            })
-            .expect("headless window");
-        let view = view.expect("settings");
-        let any: gpui::AnyWindowHandle = window.into();
-        // The app's LookChanged route (apply_look): the draft's look as the
-        // global, the theme re-applied, so the reader's code colours are
-        // the ones a real picker click previews.
-        let _applies = cx.update(|cx| {
-            cx.subscribe(&view, move |settings, event, cx| {
-                if let crate::settings::SettingsEvent::LookChanged = event {
-                    let (look, theme) = settings.read(cx).preview();
-                    cx.set_global(look);
-                    let _ = any.update(cx, |_, window, cx| theme.apply(window, cx));
-                }
-            })
-        });
-        cx.update_window(any, |_, window, cx| {
-            view.update(cx, |settings, cx| {
+        let reading_settings::Opened {
+            mut cx,
+            window: any,
+            view,
+            home,
+            ..
+        } = reading_settings::open(
+            "classic",
+            theme,
+            1440.,
+            860.,
+            |home| {
+                let diffs = home.join("prmarmot/themes/diffs");
+                std::fs::create_dir_all(&diffs).expect("diffs dir");
+                std::fs::write(diffs.join("sea-glass.json"), SEA_GLASS).expect("scheme");
+            },
+            |settings, window, cx| {
                 settings.shots_pick_diff(label, window, cx);
                 if syntax_off {
                     settings.shots_toggle_syntax(cx);
                 }
-                settings.shots_reading(window, cx);
-            });
-        })
-        .expect("pick");
-        settle(&mut cx, Duration::from_secs(5), |_| true);
-        // The jump lands past the row; draw once, then back up to it.
-        let _ = shoot(&mut cx, any, &format!("{name}-jump"));
-        cx.update(|cx| view.update(cx, |settings, cx| settings.shots_scroll_up(140., cx)));
+            },
+        );
+        // The jump brings the section's heading to the top, the sample and
+        // Diff colours right under it: no scrolling back to them.
         settle(&mut cx, Duration::from_secs(5), |_| true);
         let chosen = cx.update(|cx| view.read(cx).shots_diff().key());
         let expected = if label.starts_with("Sea glass") {

@@ -76,6 +76,50 @@ const RING_MARGIN: f32 = 4.;
 /// The Reading changes section's heading, and its key for `jump`.
 const READING_SECTION: &str = reader_copy::SETTINGS_READING;
 
+/// The Reading changes rows by the name the headless shots read them back
+/// under, in the order they are drawn.
+const READING_ROWS: [(Row, &str); 5] = [
+    (Row::ReaderSyntax, "reading-syntax"),
+    (Row::ReaderColors, "reading-colours"),
+    (Row::ReaderLayout, "reading-layout"),
+    (Row::ReaderResolved, "reading-resolved"),
+    (Row::ReaderComments, "reading-comments"),
+];
+
+fn reading_key(ix: usize) -> Option<&'static str> {
+    READING_ROWS
+        .iter()
+        .find(|(row, _)| *row as usize == ix)
+        .map(|(_, key)| *key)
+}
+
+/// The quiet name over Layout, Include resolved threads and Comments.
+const READER_GROUP: &str = "Reader";
+
+/// A Reading changes row: its label, and its control on the same line at
+/// the right edge, one design row tall. The control is a named group, so
+/// On and Off are read with what they turn on.
+fn reading_row(
+    label: &'static str,
+    probe: &'static str,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    h_flex()
+        .h(px(36.))
+        .justify_between()
+        .items_center()
+        .child(label)
+        .child(
+            div()
+                .id(probe)
+                .relative()
+                .role(gpui::accesskit::Role::Group)
+                .aria_label(label)
+                .child(control)
+                .children(crate::app::shots_probe(probe)),
+        )
+}
+
 /// The rows the four text fields sit in.
 fn field_row(label: &str) -> Row {
     match label {
@@ -851,6 +895,7 @@ impl SettingsView {
             .track_focus(&tracked)
             .child(row)
             .child(probe)
+            .children(reading_key(ix).and_then(crate::app::shots_probe))
             .into_any_element()
     }
 
@@ -1545,134 +1590,111 @@ impl SettingsView {
                 .child(text)
         };
         let reader = self.reader.clone();
+        // On and Off as one choice: the row's state said by which is chosen.
+        let on_off =
+            |id: &'static str, on: bool, first: Option<&FocusHandle>, cx: &mut Context<Self>| {
+                let mut yes = Button::new((id, 0usize)).label("On");
+                if let Some(first) = first {
+                    yes = yes.track_focus(first);
+                }
+                ButtonGroup::new(id)
+                    .small()
+                    .compact()
+                    .child(segment(yes, on, cx))
+                    .child(segment(Button::new((id, 1usize)).label("Off"), !on, cx))
+            };
+        let syntax = on_off(
+            "settings-reader-syntax",
+            reader.syntax,
+            Some(&self.reader_first),
+            cx,
+        )
+        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+            if let Some(&ix) = selected.first() {
+                if this.reader.syntax != (ix == 0) {
+                    this.toggle_syntax(cx);
+                }
+            }
+        }));
+        let resolved = on_off("settings-reader-resolved", reader.resolved, None, cx).on_click(
+            cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                if let Some(&ix) = selected.first() {
+                    this.reader.resolved = ix == 0;
+                    cx.notify();
+                }
+            }),
+        );
+        let layout = ButtonGroup::new("settings-reader-layout")
+            .small()
+            .compact()
+            .child(segment(
+                Button::new("settings-reader-unified").label(reader_copy::LAYOUT_UNIFIED),
+                !reader.split,
+                cx,
+            ))
+            .child(segment(
+                Button::new("settings-reader-split").label(reader_copy::LAYOUT_SPLIT),
+                reader.split,
+                cx,
+            ))
+            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                if let Some(&ix) = selected.first() {
+                    this.reader.split = ix == 1;
+                    cx.notify();
+                }
+            }));
+        let comments = ButtonGroup::new("settings-reader-comments")
+            .small()
+            .compact()
+            .children(
+                ReaderComments::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, mode)| {
+                        segment(
+                            Button::new(("settings-reader-comments", ix)).label(match mode {
+                                ReaderComments::Expanded => reader_copy::COMMENTS_MODE_EXPANDED,
+                                ReaderComments::Collapsed => reader_copy::COMMENTS_MODE_COLLAPSED,
+                                ReaderComments::Hidden => reader_copy::COMMENTS_MODE_HIDDEN,
+                            }),
+                            reader.comments == mode,
+                            cx,
+                        )
+                    }),
+            )
+            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                if let Some(&ix) = selected.first() {
+                    this.reader.comments = ReaderComments::ALL[ix];
+                    cx.notify();
+                }
+            }));
+        let colours = div().w(px(220.)).child(
+            Select::new(&self.diff_select)
+                .small()
+                .accessibility_label(reader_copy::SETTINGS_DIFF_COLOURS),
+        );
         let section = v_flex()
-            .gap_2()
             .child(heading(READING_SECTION))
-            .child(
-                self.follow(
-                    Row::ReaderLayout,
-                    h_flex()
-                        .justify_between()
-                        .child(reader_copy::SETTINGS_LAYOUT)
-                        .child(
-                            ButtonGroup::new("settings-reader-layout")
-                                .small()
-                                .compact()
-                                .child(segment(
-                                    Button::new("settings-reader-unified")
-                                        .label(reader_copy::LAYOUT_UNIFIED)
-                                        .track_focus(&self.reader_first),
-                                    !reader.split,
-                                    cx,
-                                ))
-                                .child(segment(
-                                    Button::new("settings-reader-split")
-                                        .label(reader_copy::LAYOUT_SPLIT),
-                                    reader.split,
-                                    cx,
-                                ))
-                                .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                                    if let Some(&ix) = selected.first() {
-                                        this.reader.split = ix == 1;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+            // The working sample, directly above the two controls that
+            // change it.
+            .child(div().mt(px(10.)).mb(px(14.)).child(self.diff_preview(cx)))
+            .child(self.follow(
+                Row::ReaderSyntax,
+                reading_row(
+                    reader_copy::SETTINGS_SYNTAX,
+                    "reading-syntax-control",
+                    syntax,
                 ),
-            )
-            .child(caption(reader_copy::SETTINGS_LAYOUT_HELP.into()))
-            .child(
-                self.follow(
-                    Row::ReaderSyntax,
-                    h_flex()
-                        .justify_between()
-                        .child(reader_copy::SETTINGS_SYNTAX)
-                        .child(
-                            segment(Button::new("settings-reader-syntax"), reader.syntax, cx)
-                                .small()
-                                .accessibility_label(reader_copy::SETTINGS_SYNTAX)
-                                .label(if reader.syntax { "On" } else { "Off" })
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_syntax(cx))),
-                        ),
-                ),
-            )
+            ))
             .child(caption(prmarmot_core::reader::copy::syntax_bound().into()))
-            .child(
-                self.follow(
-                    Row::ReaderResolved,
-                    h_flex()
-                        .justify_between()
-                        .child(reader_copy::SETTINGS_RESOLVED)
-                        .child(
-                            segment(Button::new("settings-reader-resolved"), reader.resolved, cx)
-                                .small()
-                                .accessibility_label(reader_copy::SETTINGS_RESOLVED)
-                                .label(if reader.resolved { "On" } else { "Off" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reader.resolved = !this.reader.resolved;
-                                    cx.notify();
-                                })),
-                        ),
+            .child(self.follow(
+                Row::ReaderColors,
+                reading_row(
+                    reader_copy::SETTINGS_DIFF_COLOURS,
+                    "reading-colours-control",
+                    colours,
                 ),
-            )
-            .child(
-                self.follow(
-                    Row::ReaderComments,
-                    h_flex()
-                        .justify_between()
-                        .child(reader_copy::SETTINGS_COMMENTS)
-                        .child(
-                            ButtonGroup::new("settings-reader-comments")
-                                .small()
-                                .compact()
-                                .children(ReaderComments::ALL.into_iter().enumerate().map(
-                                    |(ix, mode)| {
-                                        segment(
-                                            Button::new(("settings-reader-comments", ix)).label(
-                                                match mode {
-                                                    ReaderComments::Expanded => {
-                                                        reader_copy::COMMENTS_MODE_EXPANDED
-                                                    }
-                                                    ReaderComments::Collapsed => {
-                                                        reader_copy::COMMENTS_MODE_COLLAPSED
-                                                    }
-                                                    ReaderComments::Hidden => {
-                                                        reader_copy::COMMENTS_MODE_HIDDEN
-                                                    }
-                                                },
-                                            ),
-                                            reader.comments == mode,
-                                            cx,
-                                        )
-                                    },
-                                ))
-                                .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                                    if let Some(&ix) = selected.first() {
-                                        this.reader.comments = ReaderComments::ALL[ix];
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                ),
-            )
-            .child(caption(reader_copy::SETTINGS_COMMENTS_HELP.into()))
-            .child(
-                self.follow(
-                    Row::ReaderColors,
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(reader_copy::SETTINGS_DIFF_COLOURS)
-                        .child(
-                            div().w(px(220.)).child(
-                                Select::new(&self.diff_select)
-                                    .small()
-                                    .accessibility_label(reader_copy::SETTINGS_DIFF_COLOURS),
-                            ),
-                        ),
-                ),
-            )
-            .child(self.diff_preview(cx))
+            ))
             .child(
                 h_flex()
                     .justify_between()
@@ -1710,7 +1732,47 @@ impl SettingsView {
                     .text_size(type_size::CAPTION)
                     .text_color(cx.theme().warning)
                     .child(warning)
-            }));
+            }))
+            // How a reader opens, under a hairline and a quiet name.
+            .child(
+                div()
+                    .relative()
+                    .mt(px(10.))
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_size(type_size::SMALL)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(READER_GROUP)
+                    .children(crate::app::shots_probe("reading-reader-heading")),
+            )
+            .child(self.follow(
+                Row::ReaderLayout,
+                reading_row(
+                    reader_copy::SETTINGS_LAYOUT,
+                    "reading-layout-control",
+                    layout,
+                ),
+            ))
+            .child(caption(reader_copy::SETTINGS_LAYOUT_HELP.into()))
+            .child(self.follow(
+                Row::ReaderResolved,
+                reading_row(
+                    reader_copy::SETTINGS_RESOLVED,
+                    "reading-resolved-control",
+                    resolved,
+                ),
+            ))
+            .child(self.follow(
+                Row::ReaderComments,
+                reading_row(
+                    reader_copy::SETTINGS_COMMENTS,
+                    "reading-comments-control",
+                    comments,
+                ),
+            ))
+            .child(caption(reader_copy::SETTINGS_COMMENTS_HELP.into()));
         self.anchored(READING_SECTION, section)
     }
 }
@@ -1738,7 +1800,7 @@ impl SettingsView {
         assert!(self.choose_diff(label, cx));
     }
 
-    /// Syntax colouring's button, as a click makes it.
+    /// Syntax colouring switched, as a click on its other choice does.
     pub(crate) fn shots_toggle_syntax(&mut self, cx: &mut Context<Self>) {
         self.toggle_syntax(cx);
     }
@@ -1748,11 +1810,23 @@ impl SettingsView {
         self.show_reading(window, cx);
     }
 
-    /// Scroll the form back up by `points` from where it is.
-    pub(crate) fn shots_scroll_up(&mut self, points: f32, cx: &mut Context<Self>) {
-        let offset = self.scroll.offset();
-        self.scroll
-            .set_offset(gpui::point(offset.x, (offset.y + px(points)).min(px(0.))));
+    /// The Reading changes row holding focus, by its readback name, and
+    /// whether that is the section's first control.
+    pub(crate) fn shots_reading_focus(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Option<&'static str>, bool) {
+        let row = READING_ROWS
+            .iter()
+            .find(|(row, _)| self.follow[*row as usize].contains_focused(window, cx))
+            .map(|(_, key)| *key);
+        (row, self.reader_first.is_focused(window))
+    }
+
+    /// Focus on the section's last row, as Tab would put it there.
+    pub(crate) fn shots_focus_reading_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow[Row::ReaderComments as usize].focus(window, cx);
         cx.notify();
     }
 
@@ -1890,45 +1964,86 @@ impl SettingsView {
             let app = &theme.highlight_theme.style.syntax;
             (ink(app.property), ink(app.string))
         };
-        let line = |number: &'static str,
-                    sign: &'static str,
-                    sign_ink: gpui::Hsla,
-                    digit: &'static str,
-                    [row, word, word_ink]: [gpui::Hsla; 3]| {
+        // A row of the sample: its number right-aligned in its column, the
+        // sign in its own, then the code.
+        let line = |number: &'static str, sign: &'static str, sign_ink, row: Option<gpui::Hsla>| {
             h_flex()
-                .bg(row)
-                .px_2()
-                .gap_2()
+                .h(px(20.))
+                .when_some(row, |line, row| line.bg(row))
                 .child(
                     div()
-                        .w(px(24.))
+                        .w(px(40.))
+                        .pr(px(10.))
+                        .flex()
+                        .justify_end()
                         .text_color(theme.muted_foreground)
                         .child(number),
                 )
-                .child(div().text_color(sign_ink).child(sign))
                 .child(
-                    h_flex()
-                        .child(div().text_color(property).child("version"))
-                        .child(div().text_color(theme.foreground).child(" = "))
-                        .child(div().text_color(string).child("\"0.28."))
-                        .child(div().bg(word).text_color(word_ink).child(digit))
-                        .child(div().text_color(string).child("\"")),
+                    div()
+                        .w(px(18.))
+                        .flex()
+                        .justify_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(sign_ink)
+                        .child(sign),
                 )
+        };
+        let changed = |number: &'static str,
+                       sign: &'static str,
+                       sign_ink: gpui::Hsla,
+                       digit: &'static str,
+                       [row, word, word_ink]: [gpui::Hsla; 3]| {
+            line(number, sign, sign_ink, Some(row)).child(
+                h_flex()
+                    .child(div().text_color(property).child("version"))
+                    .child(div().text_color(theme.foreground).child(" = "))
+                    .child(div().text_color(string).child("\"0.28."))
+                    .child(div().bg(word).text_color(word_ink).child(digit))
+                    .child(div().text_color(string).child("\"")),
+            )
+        };
+        let context = |number: &'static str, key: &'static str, value: &'static str| {
+            line(number, "", theme.foreground, None).child(
+                h_flex()
+                    .child(div().text_color(property).child(key))
+                    .child(div().text_color(theme.foreground).child(" = "))
+                    .child(div().text_color(string).child(value)),
+            )
         };
         v_flex()
             .id("diff-colours-preview")
+            .relative()
+            .children(crate::app::shots_probe("reading-sample"))
             .role(gpui::accesskit::Role::Image)
             .aria_label("Preview of one replaced line in these diff colours")
             .w_full()
-            .py_1()
-            .rounded(px(4.))
+            .rounded(theme.radius_lg)
+            .overflow_hidden()
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
             .font_family(theme.mono_font_family.clone())
             .text_size(type_size::CAPTION)
-            .child(line("126", "-", theme.danger, "5", sides[0]))
-            .child(line("126", "+", theme.success, "6", sides[1]))
+            .child(
+                h_flex()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.35))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child("Cargo.toml"),
+            )
+            .child(
+                line("124", "", theme.foreground, None)
+                    .child(div().text_color(theme.foreground).child("[package]")),
+            )
+            .child(context("125", "name", "\"parser\""))
+            .child(changed("126", "-", theme.danger, "5", sides[0]))
+            .child(changed("126", "+", theme.success, "6", sides[1]))
+            .child(context("127", "edition", "\"2021\""))
             .into_any_element()
     }
 }
