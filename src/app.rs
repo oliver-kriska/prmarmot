@@ -559,6 +559,22 @@ impl RootView {
     }
 
     /// The repository picker's rows, by section heading.
+    /// Choose one of the picker's actions, as its row does.
+    pub(crate) fn shots_repo_action(
+        &mut self,
+        action: RepoAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_repo_action(action, window, cx);
+        cx.notify();
+    }
+
+    /// Whether discovery is running, and why it last failed.
+    pub(crate) fn shots_discovery(&self) -> (bool, Option<String>) {
+        (self.discovering_repos, self.repo_error.clone())
+    }
+
     pub(crate) fn shots_repo_outline(&self, cx: &App) -> Vec<(Option<String>, Vec<String>)> {
         self.repo_list(cx).outline()
     }
@@ -1634,6 +1650,14 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    /// One of the picker's actions, chosen.
+    fn run_repo_action(&mut self, action: RepoAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            RepoAction::Refresh => self.discover_repos(window, cx),
+            RepoAction::TogglePin => self.pin_from_picker(cx),
+        }
     }
 
     /// A failed discovery: the footer says so and offers Retry repositories,
@@ -3474,10 +3498,7 @@ impl RootView {
             |this: &mut Self, _, event: &SelectEvent<RepoList>, window, cx| {
                 let SelectEvent::Confirm(chosen) = event;
                 if let Some(action) = this.repo_action.take() {
-                    match action {
-                        RepoAction::Refresh => this.discover_repos(window, cx),
-                        RepoAction::TogglePin => this.pin_from_picker(cx),
-                    }
+                    this.run_repo_action(action, window, cx);
                     cx.defer_in(window, |this, window, cx| {
                         this.table.focus_handle(cx).focus(window, cx);
                     });

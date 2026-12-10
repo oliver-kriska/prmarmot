@@ -694,6 +694,51 @@ fn check(which: Scene, board: &mut Board, width: f32) {
                 .as_slice()
             )
         );
+        // Item 4b: a failure keeps every repository the picker had:
+        // configured and discovered (demo-labs/atlas, demo-labs/mobile, also
+        // pinned) and the current one (demo-labs/stacks).
+        for repo in ["demo-labs/atlas", "demo-labs/mobile", "demo-labs/stacks"] {
+            assert!(
+                outline
+                    .iter()
+                    .any(|(_, rows)| rows.iter().any(|row| row == repo)),
+                "{repo} in {outline:?}"
+            );
+        }
+        let (running, error) = board.cx.update(|cx| root.read(cx).shots_discovery());
+        assert!(!running && error.is_some(), "{running} {error:?}");
+        // Refresh repositories runs discovery again: it starts at once and,
+        // answered, clears the failure and Retry repositories with it, and
+        // the picker lists what it listed during the failure.
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.shots_repo_action(crate::app::repo_list::RepoAction::Refresh, window, cx)
+                });
+            })
+            .expect("refresh repositories");
+        let (running, error) = board.cx.update(|cx| root.read(cx).shots_discovery());
+        assert!(running && error.is_none(), "{running} {error:?}");
+        let root_read = root.clone();
+        settle(&mut board.cx, Duration::from_secs(10), |cx| {
+            !root_read.read(cx).shots_discovery().0
+        });
+        let (running, error) = board.cx.update(|cx| root.read(cx).shots_discovery());
+        assert!(!running && error.is_none(), "{running} {error:?}");
+        let after = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
+        assert_eq!(after, outline);
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        board.draw();
+        board.rest();
+        assert!(
+            probed("footer-settings").right() > px(0.),
+            "the footer redrew"
+        );
+        assert!(
+            crate::app::SHOTS_BOUNDS.with(|bounds| !bounds.borrow().contains_key("retry-repos")),
+            "Retry repositories outlived the failure"
+        );
     }
 }
 
