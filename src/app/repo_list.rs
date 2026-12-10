@@ -568,6 +568,10 @@ mod tests {
                 (Some(BOARD_SCOPE.into()), names(&["All projects"]))
             );
             assert_eq!(
+                outline[1],
+                (Some("Projects".into()), names(&["acme/api", "acme/web"]))
+            );
+            assert_eq!(
                 outline.last(),
                 Some(&(Some("2 projects".into()), names(&["Refresh projects", pin])))
             );

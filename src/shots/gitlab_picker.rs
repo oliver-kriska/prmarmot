@@ -218,3 +218,26 @@ fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui
         cx.run_until_parked();
     }
 }
+
+/// The picker's group headings on a GitLab board, measured as
+/// `picker_headings` measures them: no heading over the first row under
+/// it, unfiltered and with the All row filtered out.
+#[test]
+fn gitlab_picker_headings_do_not_overlap() {
+    let mut overlaps = Vec::new();
+    for theme in ["light", "dark"] {
+        let config =
+            config(theme).replace("[auth]", "pinned_repos = [\"demo-labs/docs\"]\n\n[auth]");
+        for (query, case) in [("", "all"), (super::picker_headings::HIDES_ALL, "filtered")] {
+            overlaps.extend(super::picker_headings::measure(
+                &config,
+                query,
+                &format!("gitlab-picker-headings-{case}-{theme}"),
+            ));
+        }
+    }
+    assert!(
+        overlaps.is_empty(),
+        "headings drawn over their first row: {overlaps:#?}"
+    );
+}
