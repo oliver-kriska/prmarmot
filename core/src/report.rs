@@ -81,11 +81,22 @@ pub struct ReportFetch {
     pub merged_total: usize,
     pub opened_total: usize,
     pub rate: Option<RateLimitInfo>,
+    /// Merged rows whose reviews were never read because the provider's
+    /// review-read cap was spent (Pushin; zero where reviews come with the
+    /// search). Counted in `merged_total` too.
+    pub skipped_review_reads: usize,
 }
 
 impl ReportFetch {
     pub fn truncated(&self) -> bool {
         self.merged_total > self.merged.len() || self.opened_total > self.opened.len()
+    }
+
+    /// Truncated by a page limit, leaving out what only the review-read cap
+    /// left unread: that has its own reason and its own note.
+    pub fn page_truncated(&self) -> bool {
+        self.merged_total.saturating_sub(self.skipped_review_reads) > self.merged.len()
+            || self.opened_total > self.opened.len()
     }
 }
 
@@ -150,6 +161,7 @@ pub fn parse_report(body: &Value) -> Result<ReportFetch, GhError> {
         merged_total,
         opened_total,
         rate: parse_rate(body),
+        skipped_review_reads: 0,
     })
 }
 

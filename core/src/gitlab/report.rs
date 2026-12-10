@@ -136,6 +136,7 @@ pub(super) fn parse(
         merged,
         opened,
         rate: None,
+        skipped_review_reads: 0,
     })
 }
 

@@ -212,6 +212,14 @@ pub trait Provider: Send + Sync {
     fn viewer_login(&self, cached: bool) -> Result<String, GhError>;
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError>;
 
+    /// Whether `error` means the provider gave up on a board request even at
+    /// the last step of its ladder, so the view keeps that step for its next
+    /// refresh rather than starting full again. GitHub's time limit by
+    /// default; a provider whose own refusal looks different says so.
+    fn gave_up(&self, error: &GhError) -> bool {
+        error.is_query_timeout()
+    }
+
     /// Whether the diff reader can open this provider's requests. Only a
     /// provider that says so is offered Read changes.
     fn reads_changes(&self) -> bool {

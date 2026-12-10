@@ -18,8 +18,18 @@ use crate::github::GhError;
 use crate::report::{ReportFetch, ReportPr};
 
 /// Merged pull requests by someone else whose reviews the report reads.
-/// Past this the report says it is truncated.
+/// Past this the report says it is truncated, and [`review_cap_note`] why.
 pub const MAX_REPORT_REVIEW_READS: usize = 30;
+
+/// The report's note when [`MAX_REPORT_REVIEW_READS`] left a merged pull
+/// request's reviews unread, so Merged may be missing one you reviewed.
+#[cfg(feature = "providers")]
+pub fn review_cap_note() -> String {
+    format!(
+        "Merged may omit PRs you reviewed. Apart from PRs you opened or were assigned, the \
+         report checked only the first {MAX_REPORT_REVIEW_READS} merged PRs for your reviews."
+    )
+}
 
 impl PushinProvider {
     pub(super) fn report(
@@ -61,11 +71,13 @@ impl PushinProvider {
         }
         let mut merged = Vec::new();
         let mut reads = 0;
+        let mut skipped = 0;
         for pr in rows {
             let involved = if authored_by(&pr, me) || assigned.contains(&pr.number) {
                 true
             } else if reads == MAX_REPORT_REVIEW_READS {
                 unknown += 1;
+                skipped += 1;
                 false
             } else {
                 reads += 1;
@@ -98,6 +110,7 @@ impl PushinProvider {
             merged,
             opened,
             rate: state.rate.clone(),
+            skipped_review_reads: skipped,
         })
     }
 }

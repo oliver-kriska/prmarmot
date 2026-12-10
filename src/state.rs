@@ -59,9 +59,13 @@ impl AttentionPreferences {
 /// limit is not.
 pub(crate) fn signed_out(error: &GhError) -> Option<String> {
     match error {
-        GhError::NotAuthenticated
-        | GhError::GitlabNotAuthenticated
-        | GhError::GlabNotAuthenticated(_) => Some(error.to_string()),
+        GhError::NotAuthenticated => Some(error.to_string()),
+        // GitLab's sentences as the CLI prints them, less the literal
+        // backticks, which plain on-screen text does not show.
+        GhError::GitlabNotAuthenticated => {
+            Some(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned())
+        }
+        GhError::GlabNotAuthenticated(host) => Some(prmarmot_core::gitlab::sign_in_glab(host)),
         GhError::PushinTokenRejected => {
             Some(prmarmot_core::pushin::SIGN_IN_TOKEN_REJECTED.to_owned())
         }
@@ -1569,9 +1573,10 @@ impl AppState {
                 self.setup = SetupStatus::NotAuthenticated(signed_out(error).unwrap_or_default())
             }
             error => {
-                if error.is_query_timeout() {
-                    // GitHub gave up even on the 15-row page, the last step:
-                    // the next try starts there rather than full again.
+                if self.transport.gave_up(&error) {
+                    // The provider gave up even on its last step (GitHub's
+                    // 15-row page, GitLab's 30 without `stack`): the next
+                    // try starts there rather than full again.
                     let tiny = prmarmot_core::board::PageSize::Tiny;
                     if current {
                         self.pagination.mark_pages(tiny);
@@ -2281,9 +2286,39 @@ impl AppState {
 #[cfg(test)]
 mod tests {
 
+    /// GitLab's sign-in screen shows the CLI's sentences with the commands
+    /// unchanged but without literal backticks; the CLI keeps its own text.
+    #[test]
+    fn gitlab_sign_in_drops_the_backticks_and_keeps_the_commands() {
+        for gitlab in [
+            GhError::GitlabNotAuthenticated,
+            GhError::GlabNotAuthenticated("gitlab.example".into()),
+        ] {
+            let shown = super::signed_out(&gitlab).unwrap();
+            assert!(!shown.contains('`'), "{shown}");
+            assert_eq!(shown, gitlab.to_string().replace('`', ""));
+        }
+        assert_eq!(
+            super::signed_out(&GhError::GitlabNotAuthenticated).as_deref(),
+            Some(
+                "Not signed in to GitLab. Use a read_api token (set PRMARMOT_GITLAB_TOKEN or run \
+                 prmarmot-cli auth login --with-token). In auto mode, you can also sign in to \
+                 this host with glab auth login."
+            )
+        );
+        assert_eq!(
+            super::signed_out(&GhError::GlabNotAuthenticated("gitlab.example".into())).as_deref(),
+            Some("glab is not signed in to gitlab.example — run glab auth login --hostname gitlab.example")
+        );
+        // The CLI prints the error's own text, unchanged.
+        assert!(GhError::GitlabNotAuthenticated
+            .to_string()
+            .contains("`prmarmot-cli auth login --with-token`"));
+    }
+
     /// Pushin's missing token and refused token read as sign-in problems,
     /// each with its own step; network failures, a 403 and rate limits do
-    /// not, and GitHub's and GitLab's sentences are what they were.
+    /// not, and GitHub's sentence is what it was.
     #[test]
     fn a_missing_or_refused_pushin_token_asks_for_a_sign_in() {
         use prmarmot_core::pushin::{SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED};
@@ -2313,13 +2348,10 @@ mod tests {
                 "on-screen text without backticks: {plain}"
             );
         }
-        for unchanged in [
-            GhError::NotAuthenticated,
-            GhError::GitlabNotAuthenticated,
-            GhError::GlabNotAuthenticated("gitlab.example".into()),
-        ] {
-            assert_eq!(super::signed_out(&unchanged), Some(unchanged.to_string()));
-        }
+        assert_eq!(
+            super::signed_out(&GhError::NotAuthenticated),
+            Some(GhError::NotAuthenticated.to_string())
+        );
         for not_a_sign_in in [
             GhError::Network("connection refused".into()),
             GhError::Network("Pushin supports token authentication only".into()),

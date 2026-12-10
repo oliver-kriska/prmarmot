@@ -322,12 +322,13 @@ pub fn fetch(
 }
 
 /// The page size to remember for a view after `fetched`: what answered, or
-/// 15 rows when GitHub gave up even on those (the last step of the ladder),
-/// or full pages after any other failure.
-pub fn gave_up(fetched: &Result<BoardFetch, GhError>) -> PageSize {
+/// the last step of the ladder when `provider` gave up even on that
+/// (GitHub's 15 rows, GitLab's 30 without `stack`), or full pages after any
+/// other failure.
+pub fn gave_up(provider: &dyn Provider, fetched: &Result<BoardFetch, GhError>) -> PageSize {
     match fetched {
         Ok(fetch) => fetch.pagination.pages(),
-        Err(error) if error.is_query_timeout() => PageSize::Tiny,
+        Err(error) if provider.gave_up(error) => PageSize::Tiny,
         Err(_) => PageSize::Full,
     }
 }
@@ -479,8 +480,13 @@ pub struct ReportView {
     pub waiting: Vec<(BoardRow, Marks)>,
     /// Every open PR the board fetch returned, for the opened list's status.
     pub open_rows: Vec<BoardRow>,
-    /// A search matched more than the 100 rows its list holds.
+    /// A search matched more than the 100 rows its list holds, or the
+    /// review-read cap left rows unread: the lists are not all of it.
     pub truncated: bool,
+    /// Truncated by a page limit, the reason the page-limit note gives.
+    pub page_truncated: bool,
+    /// Merged rows whose reviews the provider's cap left unread (Pushin).
+    pub skipped_review_reads: usize,
     /// Your open PRs filled more than the one page read, so `blocked`,
     /// `waiting` and the opened list's statuses come from that page only.
     pub open_truncated: bool,
@@ -527,6 +533,8 @@ pub fn report_view(
     let blocked = in_category(prmarmot_core::board::Category::Action);
     let waiting = in_category(prmarmot_core::board::Category::Await);
     let truncated = report.truncated();
+    let page_truncated = report.page_truncated();
+    let skipped_review_reads = report.skipped_review_reads;
     ReportView {
         since,
         scope,
@@ -538,6 +546,8 @@ pub fn report_view(
         waiting,
         open_rows: board.rows,
         truncated,
+        page_truncated,
+        skipped_review_reads,
         open_truncated: board.truncated,
         rate: report.rate.or(board.rate),
         noun: RequestNoun::Pull,

@@ -255,7 +255,11 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         },
     );
     if !anonymous {
-        prmarmot_local::small_pages::remember(&small_pages_key, now, view::gave_up(&fetched));
+        prmarmot_local::small_pages::remember(
+            &small_pages_key,
+            now,
+            view::gave_up(session.provider(), &fetched),
+        );
     }
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
@@ -481,7 +485,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     prmarmot_local::small_pages::remember(
         &small_pages_key,
         now.timestamp(),
-        view::gave_up(&fetched),
+        view::gave_up(transport, &fetched),
     );
     let mut board = match fetched {
         Ok(fetch) => fetch,

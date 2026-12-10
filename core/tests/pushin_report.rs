@@ -214,6 +214,7 @@ fn a_merged_row_without_a_merge_time_is_kept() {
         ]
     );
     assert!(!report.truncated());
+    assert_eq!(report.skipped_review_reads, 0);
 }
 
 /// Forty merged rows by someone else: thirty review reads, and the ten left
@@ -247,6 +248,10 @@ fn review_reads_are_bounded_and_a_longer_list_is_truncated() {
             40 - cap + usize::from(next_page),
             "next page: {next_page}"
         );
+        // The reason is carried apart: the cap skipped ten lookups, and a
+        // page limit is truncation only when there was a next page.
+        assert_eq!(report.skipped_review_reads, 40 - cap);
+        assert_eq!(report.page_truncated(), next_page);
         let calls = fake.1.lock().unwrap();
         let reviews = calls
             .iter()
