@@ -10,8 +10,10 @@
 is approved but blocked by failing CI and two unresolved comments. PR Marmot is a
 desktop dashboard for GitHub pull requests, for macOS and Linux: the open ones
 that involve you, across your repositories, with a plain-language **Note** on
-each saying where it stands, kept there until that changes. You act on GitHub;
-PR Marmot never changes anything there. Free and open source (MIT).
+each saying where it stands, kept there until that changes. When a PR needs a
+closer look, read its changes in the same window, with the review comments under
+the lines they are about. You act on GitHub; PR Marmot never changes anything
+there. Free and open source (MIT).
 
 Built for leads, maintainers, and anyone whose coding agents open pull requests
 for them.
@@ -79,7 +81,8 @@ store listing, read on 2026-11-03.
 Pick gh-dash if you live in a terminal, Gitify for every kind of GitHub
 notification, RepoBar if you think in repositories, and PR Flow if you want to
 review diffs and get AI help inside one app. PR Marmot is for one window that
-says, in a plain sentence, what each pull request needs from you next.
+says, in a plain sentence, what each pull request needs from you next, and lets
+you read the change there before you act on GitHub.
 
 There is no memory or CPU comparison here, because nobody measured the others
 the same way. PR Marmot's own 37-hour soak is published in
