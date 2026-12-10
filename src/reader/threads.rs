@@ -1177,6 +1177,9 @@ impl super::ReaderView {
                     }
                     state.scroll_to_line(position, cx)
                 });
+                // The thread's file is held (Amp, hub 1363): where the code
+                // clamps short of it, it stays current for `v` and the tree.
+                ready.hold_path(&file);
                 // Our own scroll: not a move away from the thread (P10).
                 super::own_scroll(ready);
                 ready.state.focus_handle(cx).focus(window, cx);
@@ -1186,6 +1189,7 @@ impl super::ReaderView {
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_file(&path, cx));
+                ready.hold_path(&path);
                 super::own_scroll(ready);
                 ready.state.focus_handle(cx).focus(window, cx);
                 self.picker_open = false;
@@ -1337,6 +1341,8 @@ impl super::ReaderView {
                 .state
                 .update(cx, |state, cx| state.scroll_to_file(&thread.path, cx)),
         }
+        // Where the thread is, its file is held (Amp, hub 1363).
+        ready.hold_path(&thread.path);
         // Not a move away from the place being read (P10).
         super::own_scroll(ready);
     }

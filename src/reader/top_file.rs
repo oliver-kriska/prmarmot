@@ -13,16 +13,19 @@
 //! draws in every header row and in the pinned copy, measures itself and the
 //! clip it is painted in.
 //!
-//! An explicit move (a file, thread or match jump) holds the chosen file
-//! until the reader's next scroll that actually moves the code; a wheel at
-//! the end stop or a redraw does not release it.
+//! An explicit move (a file, thread or match jump, a resumed place) holds
+//! the chosen file until the reader's next scroll that actually moves the
+//! code, by the wheel, a key, or a scrollbar drag or track click; a wheel at
+//! the end stop, a press alone or a redraw does not release it.
 
 use std::collections::VecDeque;
 
-use gpui::{Bounds, Pixels};
+use gpui::{Bounds, Pixels, SharedString};
 
 /// Header instances recorded per frame: the visible rows plus the pinned
-/// copy are far fewer; past this the oldest give way (FIFO).
+/// copy are far fewer. Past this the rows painted after the first ones give
+/// way, never the top-most rows or the pinned copy painted last: those are
+/// the ones [`top_header`] reads (review 8, nit 3).
 pub(crate) const MAX_PAINTED_HEADERS: usize = 64;
 
 /// One file header as painted: its bounds and the part its clip shows.
@@ -54,9 +57,12 @@ impl Painted {
         self.headers.clear();
     }
 
+    /// Rows are painted top first and the pinned copy last: when full,
+    /// the newest replaces the last recorded, so the top-most rows and the
+    /// last painted instance stay.
     pub fn record(&mut self, header: PaintedHeader) {
         if self.headers.len() >= MAX_PAINTED_HEADERS {
-            self.headers.pop_front();
+            self.headers.pop_back();
         }
         self.headers.push_back(header);
     }
@@ -114,16 +120,43 @@ pub(crate) fn top_header<'a>(
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Hold {
     pub file: usize,
-    /// Reader input (a wheel packet, a code key, a scrollbar drag) not yet
-    /// resolved: the painted layout when it came.
+    /// Reader input (a wheel packet, a code key) not yet resolved: the
+    /// painted layout when it came.
     pub input: Option<Vec<(usize, i32)>>,
+    /// A press in the code pane (on the scrollbar or the code) while held.
+    pub press: Option<Press>,
+}
+
+/// Where the code stood: the line the kit reads at the top, and the file of
+/// the top readable header as painted. A drag or a track click on the
+/// scrollbar changes one of them; a comment card opening below does not.
+pub(crate) type Spot = (Option<(SharedString, usize)>, Option<usize>);
+
+/// A press in the code pane: the kit's scrollbar moves the list itself and
+/// stops the press there, so where the code stood when it began is kept
+/// until the press ends and the next frame shows where it went.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Press {
+    pub at: Spot,
+    /// The button is up: the next frame resolves it.
+    pub up: bool,
 }
 
 /// What a frame does to a hold: release it when the reader's input moved
-/// the painted code; keep it otherwise (a wheel at the end stop, a redraw),
-/// the input then resolved. Our own scrolls clear the input before they
-/// move anything, so a fold or a jump never releases it.
-pub(crate) fn release(hold: &mut Hold, now: &[(usize, i32)]) -> bool {
+/// the painted code, or a press has moved the code from where it began
+/// (a scrollbar drag, a track click); keep it otherwise (a wheel at the end
+/// stop, a press alone, a redraw), the input then resolved. Our own scrolls
+/// clear the input and the press before they move anything, so a fold or a
+/// jump never releases it.
+pub(crate) fn release(hold: &mut Hold, now: &[(usize, i32)], spot: &Spot) -> bool {
+    if let Some(press) = &hold.press {
+        if press.at != *spot {
+            return true;
+        }
+        if press.up {
+            hold.press = None;
+        }
+    }
     match hold.input.take() {
         Some(before) => before.as_slice() != now,
         None => false,
@@ -183,24 +216,66 @@ mod tests {
         let mut hold = Hold {
             file: 7,
             input: None,
+            press: None,
         };
         let at = vec![(6, 120), (7, 300)];
+        let spot: Spot = (Some(("src/a.rs".into(), 40)), Some(6));
         // A redraw without input keeps it.
-        assert!(!release(&mut hold, &at));
+        assert!(!release(&mut hold, &at, &spot));
         // A wheel at the end stop: the paint after it is where it was.
         hold.input = Some(at.clone());
-        assert!(!release(&mut hold, &at));
+        assert!(!release(&mut hold, &at, &spot));
         assert_eq!(
             hold.input, None,
             "resolved: the next wheel is looked at again"
         );
         assert!(
-            !release(&mut hold, &[(6, 0), (7, 180)]),
+            !release(&mut hold, &[(6, 0), (7, 180)], &spot),
             "no input, no release"
         );
         // A wheel that moved the code.
         hold.input = Some(at.clone());
-        assert!(release(&mut hold, &[(6, 114), (7, 294)]));
+        assert!(release(&mut hold, &[(6, 114), (7, 294)], &spot));
+    }
+
+    #[test]
+    fn a_press_releases_a_hold_only_when_the_code_moved_under_it() {
+        let held = |press| Hold {
+            file: 7,
+            input: None,
+            press,
+        };
+        let at: Spot = (Some(("src/z.rs".into(), 3)), Some(6));
+        let layout = vec![(6, 120), (7, 300)];
+        // A press alone: frames during it and the one after it keep the
+        // hold, and the press is resolved once the button is up.
+        let mut hold = held(Some(Press {
+            at: at.clone(),
+            up: false,
+        }));
+        assert!(!release(&mut hold, &layout, &at));
+        assert!(hold.press.is_some(), "still pressed");
+        hold.press.as_mut().unwrap().up = true;
+        assert!(!release(&mut hold, &layout, &at));
+        assert_eq!(hold.press, None, "resolved");
+        // A drag or a track click that moved the top line or the top file,
+        // during the press or in the frame after it ends.
+        for moved in [
+            (Some(("src/y.rs".into(), 12)), Some(6)),
+            (Some(("src/z.rs".into(), 3)), Some(5)),
+            (None, Some(6)),
+        ] {
+            for up in [false, true] {
+                let mut hold = held(Some(Press { at: at.clone(), up }));
+                assert!(release(&mut hold, &layout, &moved), "{moved:?} up {up}");
+            }
+        }
+        // A card opening below the top moves later headers, not the spot.
+        let mut hold = held(Some(Press {
+            at: at.clone(),
+            up: true,
+        }));
+        assert!(!release(&mut hold, &[(6, 120), (7, 420)], &at));
     }
 
     #[test]
@@ -211,6 +286,35 @@ mod tests {
             painted.record(header(file, 0., 10., (0., 10.)));
         }
         assert_eq!(painted.headers.len(), MAX_PAINTED_HEADERS);
-        assert_eq!(painted.headers.front().map(|h| h.file), Some(5));
+        // The top-most rows stay, and the instance painted last.
+        assert_eq!(painted.headers.front().map(|h| h.file), Some(0));
+        assert_eq!(
+            painted.headers.back().map(|h| h.file),
+            Some(MAX_PAINTED_HEADERS + 4)
+        );
+    }
+
+    #[test]
+    fn a_full_record_still_names_the_top_file() {
+        // 70 folded headers of 30 pt from the pane's top at 0, then the
+        // pinned copy of file 0 painted last over the top slot.
+        let mut painted = Painted::default();
+        painted.begin(px(0.));
+        for file in 0..70 {
+            let y = file as f32 * 30.;
+            painted.record(header(file, y, 30., (0., 2100.)));
+        }
+        painted.record(header(0, 0., 30., (0., 30.)));
+        assert_eq!(painted.headers.len(), MAX_PAINTED_HEADERS);
+        assert_eq!(painted.top_file(), Some(0));
+        // A pane scrolled by 15 pt with no pinned copy: file 0's row shows
+        // half, file 1 below. The top-most rows were not evicted.
+        let mut painted = Painted::default();
+        painted.begin(px(0.));
+        for file in 0..70 {
+            let y = file as f32 * 30. - 16.;
+            painted.record(header(file, y, 30., (0., 2100.)));
+        }
+        assert_eq!(painted.top_file(), Some(1));
     }
 }
