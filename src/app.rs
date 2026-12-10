@@ -607,6 +607,11 @@ impl RootView {
         cx.notify();
     }
 
+    /// The empty board's sentence when the search matches nothing.
+    pub(crate) fn shots_no_match_text(&self, cx: &App) -> String {
+        self.no_match_text(cx)
+    }
+
     /// Remove search chip `index`, as its own × does.
     pub(crate) fn shots_remove_chip(
         &mut self,
@@ -1623,7 +1628,11 @@ impl RootView {
         if exact {
             noun.all_open_no_match_text(&self.filter_summary())
         } else {
-            noun.no_loaded_match_text(&self.filter_summary())
+            // "or load more" only while GitHub has another page.
+            noun.no_loaded_match_text_paged(
+                &self.filter_summary(),
+                s.truncated && s.pagination_can_load_more(),
+            )
         }
     }
 

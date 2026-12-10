@@ -1035,6 +1035,17 @@ impl RequestNoun {
         format!("No loaded {request}s match {filter} — clear the search or load more.")
     }
 
+    /// [`Self::no_loaded_match_text`], suggesting loading more only when
+    /// there is another page to load; otherwise it ends at clearing the
+    /// search.
+    pub fn no_loaded_match_text_paged(self, filter: &str, more: bool) -> String {
+        if more {
+            return self.no_loaded_match_text(filter);
+        }
+        let request = self.short();
+        format!("No loaded {request}s match {filter} — clear the search.")
+    }
+
     pub fn all_open_no_match_text(self, filter: &str) -> String {
         let request = self.short();
         format!("No open {request}s in this repository match {filter}.")
@@ -2073,6 +2084,25 @@ mod tests {
             no_loaded_match_text("label:bug"),
             "No loaded PRs match label:bug — clear the search or load more."
         );
+    }
+
+    #[test]
+    fn no_match_suggests_loading_more_only_when_there_is_more() {
+        let noun = RequestNoun::Pull;
+        assert_eq!(
+            noun.no_loaded_match_text_paged("label:bug", true),
+            "No loaded PRs match label:bug — clear the search or load more."
+        );
+        assert_eq!(
+            noun.no_loaded_match_text_paged("label:bug", false),
+            "No loaded PRs match label:bug — clear the search."
+        );
+        for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+            assert_eq!(
+                noun.no_loaded_match_text_paged("x", true),
+                noun.no_loaded_match_text("x")
+            );
+        }
     }
 
     #[test]

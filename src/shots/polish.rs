@@ -630,6 +630,20 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             let root = board.root.clone();
             let on = board.cx.update(|cx| root.read(cx).shots_filters_on());
             assert_eq!(on, 2);
+            // Nothing matches and GitHub has no other page: the sentence
+            // ends at clearing the search.
+            let state = board.state.clone();
+            let (more, text) = board.cx.update(|cx| {
+                (
+                    state.read(cx).pagination_can_load_more() && state.read(cx).truncated,
+                    root.read(cx).shots_no_match_text(cx),
+                )
+            });
+            assert!(!more);
+            assert_eq!(
+                text,
+                "No loaded PRs match is:stale state:approved — clear the search."
+            );
             let search = probed("search-box");
             println!("shots: {width} search box {search:?}");
             assert!(f32::from(search.size.width) >= 240., "{search:?}");
