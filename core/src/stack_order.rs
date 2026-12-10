@@ -32,6 +32,10 @@ pub const REVIEW_FIRST: &str = "Review first";
 /// The Details label of a lower native layer: "Lower layer: #41 · Open".
 pub const LOWER_LAYER_LABEL: &str = "Lower layer";
 
+/// The Details label of the PR whose branch this one targets: "Based on
+/// #41 · Open. Merge target: feature/base."
+pub const BASED_ON_LABEL: &str = "Based on";
+
 /// How a PR builds on another loaded PR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildsOnKind {

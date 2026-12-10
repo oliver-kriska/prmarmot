@@ -16,7 +16,7 @@ use crate::board::{BoardRow, CheckCounts, Mode, ReviewVerdict};
 use crate::pickup::{wait_label, waiting_secs};
 use crate::provider::RequestNoun;
 use crate::size::ChangeSize;
-use crate::stack_order::{BuildsOn, BuildsOnKind, StackOrder, LOWER_LAYER_LABEL};
+use crate::stack_order::{BuildsOn, BuildsOnKind, StackOrder, BASED_ON_LABEL, LOWER_LAYER_LABEL};
 
 /// "Small · 42 changed lines in 3 files (+40 −2)".
 pub fn size_text(size: ChangeSize) -> String {
@@ -472,7 +472,7 @@ impl RequestNoun {
                 kind: BuildsOnKind::Branch,
             }) => fields.push(field(
                 DetailKind::Stack,
-                Some("Based on"),
+                Some(BASED_ON_LABEL),
                 match order.and_then(|order| order.merge_target.as_deref()) {
                     Some(target) => format!("{prefix}{number} · Open. Merge target: {target}."),
                     None => format!("{prefix}{number} · Open."),
@@ -494,7 +494,7 @@ impl RequestNoun {
         }) {
             fields.push(field(
                 DetailKind::Stack,
-                Some("Based on"),
+                Some(BASED_ON_LABEL),
                 format!("{prefix}{parent}"),
             ));
         }
