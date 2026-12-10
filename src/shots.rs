@@ -562,7 +562,22 @@ enum Act {
     /// R16 (hub 1296): change steps, `true` forward, each with the notice
     /// it must leave (`None`: an ordinary step says nothing).
     StepChanges(&'static [(bool, Option<&'static str>)]),
+    /// Hub 1411, Task 3: Load remaining files on [`with_kept_files`], with
+    /// room for 60 more lines, read from line 150 of src/zz_long.rs.
+    LoadRemaining,
+    /// Hub 1411, Task 3: this process's resident memory before and after
+    /// one Load remaining files at the reader's own ceilings. A debug,
+    /// headless figure: only comparable with itself.
+    MeasureRemaining,
 }
+
+/// Hub 1411, Task 3: the kinds fixture with three lockfiles kept for
+/// Load file (30, 400 and 20 changed lines) and a 200-line file after them.
+const KEPT_LOCKFILES: [(&str, usize); 3] = [
+    ("pkg/a/yarn.lock", 30),
+    ("pkg/b/yarn.lock", 400),
+    ("pkg/c/yarn.lock", 20),
+];
 
 /// How a hold scene reaches its file (hub 1401, item 4).
 #[derive(Clone, Copy)]
@@ -655,6 +670,43 @@ fn with_lockfile(fixture: &Path) -> PathBuf {
          -left-pad@1.0.0:\n\
          +left-pad@1.3.0:\n",
     );
+    std::fs::write(dir.join("compare.diff"), diff).expect("write diff");
+    dir
+}
+
+/// The kinds fixture plus [`KEPT_LOCKFILES`] and `src/zz_long.rs`, whose
+/// 200 added lines put the reading position below the kept files.
+fn with_kept_files(fixture: &Path) -> PathBuf {
+    let dir = out_dir().join("fixture-kinds-kept");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    for name in ["pull.json", "threads.json"] {
+        let from = fixture.join(name);
+        if from.exists() {
+            std::fs::copy(&from, dir.join(name)).expect("copy fixture");
+        }
+    }
+    let mut diff = std::fs::read_to_string(fixture.join("compare.diff")).expect("compare.diff");
+    if !diff.ends_with('\n') {
+        diff.push('\n');
+    }
+    for (path, lines) in KEPT_LOCKFILES {
+        let half = lines / 2;
+        diff.push_str(&format!(
+            "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,{half} +1,{half} @@\n"
+        ));
+        for i in 0..half {
+            diff.push_str(&format!("-dep-{i}@1.0.0:\n"));
+        }
+        for i in 0..half {
+            diff.push_str(&format!("+dep-{i}@1.1.0:\n"));
+        }
+    }
+    diff.push_str(
+        "diff --git a/src/zz_long.rs b/src/zz_long.rs\nnew file mode 100644\nindex 0000000..3333333\n--- /dev/null\n+++ b/src/zz_long.rs\n@@ -0,0 +1,200 @@\n",
+    );
+    for i in 1..=200 {
+        diff.push_str(&format!("+// line {i}\n"));
+    }
     std::fs::write(dir.join("compare.diff"), diff).expect("write diff");
     dir
 }
@@ -1011,6 +1063,157 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             };
             cx.run_until_parked();
             hold.check(&mut cx, file, &format!("{}-held", scene.name), how);
+        }
+        Act::LoadRemaining => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let state = |cx: &mut HeadlessAppContext, path: &str| {
+                cx.update(|cx| view.read(cx).shots_file_state(path))
+                    .unwrap_or_default()
+            };
+            // Room for 60 more lines: pkg/a (30) fits, pkg/b (400) does not,
+            // and pkg/c (20), after it, still does.
+            let used = cx.update(|cx| view.read(cx).shots_used());
+            crate::reader::SHOTS_BUDGET.with(|budget| {
+                budget.set(Some(prmarmot_core::reader::admission::Budget {
+                    max_total_lines: used.lines + 60,
+                    ..prmarmot_core::reader::admission::Budget::DEFAULT
+                }))
+            });
+            for (path, _) in KEPT_LOCKFILES {
+                assert!(
+                    state(&mut cx, path).starts_with("Deferred"),
+                    "{path} is kept for Load file"
+                );
+            }
+            // The person folds one loaded file and marks a kept one Viewed.
+            view.update(&mut cx, |reader, cx| {
+                reader.shots_fold_file("docs/guide.md", true, cx);
+                reader.shots_toggle_viewed("pkg/c/yarn.lock", cx);
+            });
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_find("// line 150", window, cx)
+                });
+            })
+            .expect("find");
+            draw(&mut cx);
+            let (label, note) = cx.update(|cx| view.read(cx).shots_remaining());
+            assert_eq!(
+                label,
+                Some(("Load remaining files (2)".to_owned(), true)),
+                "N counts what fits, not what is left"
+            );
+            assert_eq!(note, None);
+            let top = cx.update(|cx| view.read(cx).shots_top_line(cx));
+            let viewed = cx.update(|cx| view.read(cx).shots_viewed());
+            println!("shots: load remaining: top before {top:?}, viewed {viewed:?}");
+            let (path, line) = top.clone().expect("a top line");
+            assert_eq!(path, "src/zz_long.rs", "reading src/zz_long.rs");
+            shoot(&mut cx, any, &format!("{}-before", scene.name));
+            view.update(&mut cx, |reader, cx| reader.shots_load_remaining(cx));
+            cx.run_until_parked();
+            draw(&mut cx);
+            crate::reader::SHOTS_BUDGET.with(|budget| budget.set(None));
+            assert_eq!(state(&mut cx, "pkg/a/yarn.lock"), "Shown");
+            assert_eq!(
+                state(&mut cx, "pkg/b/yarn.lock"),
+                "Withheld(OverReaderLimit)",
+                "a file that cannot fit says so and keeps the browser route"
+            );
+            assert_eq!(
+                state(&mut cx, "pkg/c/yarn.lock"),
+                "Shown",
+                "a later, smaller file is still tried"
+            );
+            let (label, note) = cx.update(|cx| view.read(cx).shots_remaining());
+            assert_eq!(label, None, "no action once nothing fits");
+            assert_eq!(
+                note.as_deref(),
+                Some("Loaded 2 files. 1 can only be opened in the browser.")
+            );
+            let after = cx.update(|cx| view.read(cx).shots_top_line(cx));
+            println!("shots: load remaining: top after {after:?}");
+            let (after_path, after_line) = after.expect("a top line after");
+            assert_eq!(after_path, path, "the reading position stays in its file");
+            assert!(
+                after_line <= line && line - after_line <= 3,
+                "the line read stays at the top: {line} before, {after_line} after"
+            );
+            assert_eq!(
+                cx.update(|cx| view.read(cx).shots_viewed()),
+                viewed,
+                "no Viewed mark changes"
+            );
+            let folded = |cx: &mut HeadlessAppContext, path: &str| {
+                cx.update(|cx| view.read(cx).shots_collapsed(path, cx))
+            };
+            assert!(!folded(&mut cx, "pkg/a/yarn.lock"), "a loaded file opens");
+            assert!(
+                folded(&mut cx, "pkg/c/yarn.lock"),
+                "a Viewed file stays folded"
+            );
+            assert!(
+                folded(&mut cx, "docs/guide.md"),
+                "a file the person folded stays folded"
+            );
+            shoot(&mut cx, any, &format!("{}-after", scene.name));
+        }
+        Act::MeasureRemaining => {
+            let rss = || -> u64 {
+                let out = std::process::Command::new("/bin/ps")
+                    .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                    .output()
+                    .expect("ps");
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    * 1024
+            };
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            draw(&mut cx);
+            let before = rss();
+            let used = cx.update(|cx| view.read(cx).shots_used());
+            let (label, _) = cx.update(|cx| view.read(cx).shots_remaining());
+            println!(
+                "shots: rss before {:.1} MB; used {} B / {} lines; action {label:?}",
+                before as f64 / 1_048_576.0,
+                used.bytes,
+                used.lines
+            );
+            view.update(&mut cx, |reader, cx| reader.shots_load_remaining(cx));
+            cx.run_until_parked();
+            draw(&mut cx);
+            let after = rss();
+            let used = cx.update(|cx| view.read(cx).shots_used());
+            let (label, note) = cx.update(|cx| view.read(cx).shots_remaining());
+            println!(
+                "shots: rss after {:.1} MB; used {} B / {} lines; action {label:?}; {note:?}",
+                after as f64 / 1_048_576.0,
+                used.bytes,
+                used.lines
+            );
+            shoot(&mut cx, any, &format!("{}-after", scene.name));
         }
         Act::HoldAtEnd { file, before } => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -2110,6 +2313,54 @@ fn the_picker_holds_the_last_short_file() {
 #[test]
 fn a_find_match_holds_the_last_short_file() {
     hold_via("src/renamed.rs", Via::Find("fn renamed"), "hold-find-light");
+}
+
+/// Hub 1411, Task 3: Load remaining files loads what fits, in diff order,
+/// skips what does not and tries later smaller files, keeps the reading
+/// position, the Viewed marks and the person's folds, and says what it did.
+#[test]
+fn load_remaining_files_loads_what_fits_and_keeps_the_place() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; load remaining skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::LoadRemaining,
+            width: 1200.,
+            height: 640.,
+            name: "load-remaining-light".into(),
+        },
+        &with_kept_files(&fixture),
+    );
+}
+
+/// Hub 1411, Task 3: resident memory around one Load remaining files on
+/// `PRMARMOT_SHOTS_RSS` (a fixture with files kept for Load file). Debug and
+/// headless: a figure to compare with itself, not a claim.
+#[test]
+fn load_remaining_files_rss() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_RSS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_RSS unset; load remaining RSS skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::MeasureRemaining,
+            width: 1440.,
+            height: 1000.,
+            name: "load-remaining-rss-light".into(),
+        },
+        &fixture,
+    );
 }
 
 /// Load file on the last, short file holds it.
