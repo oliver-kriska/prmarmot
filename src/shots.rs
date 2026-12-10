@@ -2105,6 +2105,74 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
             width as u32
         ),
     );
+    // What the cells drew (hub 1549), read back from the last frame.
+    let drawn = |cx: &mut HeadlessAppContext, number: u64| {
+        let id = id_of(cx, number);
+        cx.update(|cx| {
+            table
+                .read(cx)
+                .delegate()
+                .shots_drawn
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    let narrow = width < 1000.;
+    match scene {
+        StackScene::Chain => {
+            let (add, write) = (drawn(&mut cx, 541), drawn(&mut cx, 542));
+            println!(
+                "shots: {width} #541 cue={} {:?}; #542 {:?}",
+                add.cue, add.title, write.title
+            );
+            // The board tells the two layers apart by their own words.
+            assert!(add.title.starts_with("Ledger: add t"), "{:?}", add.title);
+            assert!(
+                write.title.starts_with("Ledger: write"),
+                "{:?}",
+                write.title
+            );
+            assert_eq!(add.cue, !narrow, "#541's cue at {width} pt");
+            assert!(
+                drawn(&mut cx, 571).cue || narrow,
+                "#571's cue at {width} pt"
+            );
+            // Hover and selection never flip it: move both off #541, redraw.
+            let other = id_of(&mut cx, 552);
+            cx.update_window(any, |_, window, cx| {
+                table.update(cx, |table, cx| {
+                    let ix = table.delegate().display_index_of_id(&other).expect("#552");
+                    table.set_selected_row(ix, cx);
+                    table.delegate_mut().shots_hover(None);
+                    cx.notify();
+                });
+                window.refresh();
+                let arena = window.draw(cx);
+                arena.clear(cx);
+            })
+            .expect("move the selection");
+            assert_eq!(
+                drawn(&mut cx, 541).cue,
+                add.cue,
+                "selection moved the cue at {width} pt"
+            );
+        }
+        StackScene::Approved => {
+            let fact = drawn(&mut cx, 562).fact;
+            println!("shots: {width} #562 fact {fact:?}");
+            // Whole or absent, never cut; whole when there is room.
+            assert!(
+                fact.as_deref()
+                    .is_none_or(|f| f == " · Lower layer #561 is open"),
+                "{fact:?}"
+            );
+            if !narrow {
+                assert!(fact.is_some(), "the fact returns at {width} pt");
+            }
+        }
+        StackScene::Siblings | StackScene::ApprovedFiltered => {}
+    }
     // Details' Show chip: the lower layer becomes the selected row.
     if scene == StackScene::Approved {
         let lower = id_of(&mut cx, 561);

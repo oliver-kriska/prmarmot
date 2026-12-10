@@ -203,6 +203,15 @@ def rebase_only(node):
     return node
 
 
+def cannot_rebase(node):
+    """A branch GitHub cannot rebase, in a repository that also merges and
+    squashes: the approved Note gains "can't rebase" without a blocker."""
+    node["canBeRebased"] = False
+    node["repository"].update({"mergeCommitAllowed": True, "squashMergeAllowed": True,
+                               "rebaseMergeAllowed": True})
+    return node
+
+
 #: Someone else's PRs that wait on their author alone, beside an ordinary
 #: approved one and two agent PRs, in a repository of their own. Served only with
 #: PRMARMOT_DEMO_WAITING set, so the demo board itself does not change.
@@ -260,9 +269,11 @@ STACKS_AVAILABLE = [
 STACKS_AUTHORED = [
     pr(561, "Ledger: add the read model", repo="demo-labs/stacks", requested=("alex",),
        stack=(81, 1), stack_size=2, waited=30),
-    pr(562, "Ledger: expose balances per account and currency through the read model",
-       repo="demo-labs/stacks", decision="APPROVED",
-       reviews=(("alex", "APPROVED"),), stack=(81, 2), stack_size=2),
+    # A longer Note of its own: a branch GitHub cannot rebase, in a repository
+    # that allows the other methods too.
+    cannot_rebase(pr(562, "Ledger: expose balances per account and currency through the read model",
+                     repo="demo-labs/stacks", decision="APPROVED",
+                     reviews=(("alex", "APPROVED"),), stack=(81, 2), stack_size=2)),
 ]
 
 
