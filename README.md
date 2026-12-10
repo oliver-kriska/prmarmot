@@ -713,6 +713,11 @@ here. **Open in browser** takes you to GitHub for any of that.
   place they read **Resume** and **Continue reading**, and `Shift+D` continues
   the last PR you read. **Back to board** or `Esc` returns to the row you came
   from. Nothing is fetched until you open it.
+- **Any PR by link:** **View → Open PR…** (`⌘O` / `Ctrl+O`, also at Search
+  and in the reader's **More**) takes a pull request link, a `/files` link, or
+  `owner/repo#123` (`#123` in a one-repository board or inside a PR) and opens
+  it in the reader without changing the board, even when it is in a repository
+  the board doesn't show.
 - **Unified or Split:** the toolbar switches between them, and your choice is
   where the next PR starts. Syntax colouring covers Rust, TOML, Markdown and
   JSON, and changed words within a line are highlighted.

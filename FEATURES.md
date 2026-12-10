@@ -952,6 +952,16 @@ values in the code. New features get the next free number in their area.
   them: a file that no longer fits is skipped for later, smaller ones, the line at the top stays at the top, and
   Viewed or folded files stay folded. It says the outcome ("Loaded 8 files. 3 can only be opened in the
   browser."), fetches nothing, and is gone when nothing more fits. _unreleased_
+- **F-reader-19** **View → Open PR…** (`⌘O` / `Ctrl+O`), from the board or the reader, opens one pull request by
+  link or reference: a link on the signed-in GitHub host (a `/files` link or one with a fragment too),
+  `owner/repo#123`, or `#123` when one repository is named (the board's single repository, or the PR on screen).
+  Search offers the same as **Open a PR by link or number…**, prefilled when what you typed is already one PR, and
+  the reader's **More** has it beside **Recent reads**. **Open** stays off until the text is one PR on this host,
+  with the reason under the field; the PR is read once, by name ("Loading owner/repo#123…"), and opens without
+  changing the board, its repository or its refresh. When it can't be read the sheet says so and offers **Edit
+  link**, **Check sign-in**, **Open in browser** (and **Try again** after a timeout); nothing else changes. A
+  closed or merged PR says **Closed** or **Merged** beside its name, and **Back to board** returns where the first
+  reader came from. Nothing reads the clipboard. GitHub only. _unreleased_
 
 ## Platform notes
 
