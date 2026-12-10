@@ -4,7 +4,11 @@
 use super::*;
 
 impl RootView {
-    pub(super) fn render_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tools(&self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
+        let fit = self.fit_tools(window, cx);
+        let compact = fit.compact;
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TOOLS.with(|slot| *slot.borrow_mut() = Some(fit));
         let state = self.state.read(cx);
         let noun = self.noun(cx);
         // The pill and the Snoozed header's chevron are one switch.
@@ -23,7 +27,7 @@ impl RootView {
             .border_b_1()
             .border_color(cx.theme().border)
             // The app root paints Glacier's chrome once, including its tint.
-            .when(!self.search_open, |bar| {
+            .when(!self.search_open && !compact, |bar| {
                 bar.child(
                     h_flex()
                         .id("pinned-repos")
@@ -102,7 +106,9 @@ impl RootView {
                             })),
                     )
                 })
-                .child(
+            })
+            .when(!self.search_open, |bar| {
+                bar.child(
                     Button::new("open-search")
                         .small()
                         // The key as a keycap beside the word, in both skins
@@ -124,7 +130,7 @@ impl RootView {
                 )
             })
             .when(self.search_open, |bar| {
-                bar.child(self.render_search_box(cx))
+                bar.child(self.render_search_box(fit.search, cx))
             })
             // Open PR…'s pointer route, beside Search and apart from what it
             // filters (hub 1411, Task 4). Typing here never fetches; the
@@ -188,7 +194,13 @@ impl RootView {
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
             )
-            .child({
+            // Compact (Amp, hub 1562 3b–3d): Stale, Agents and Approved under
+            // Filters, the orders under Sort, and Snoozed's own chevron.
+            .when(compact, |bar| {
+                bar.child(self.render_filters_menu(cx))
+                    .child(self.render_sort_menu(fit.sort_named, cx))
+            })
+            .when(!compact, |bar| bar.child({
                 let stale_on = self.stale_filtering();
                 view_toggle(
                     "stale-filter",
@@ -206,8 +218,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_stale_filter(window, cx);
                 }))
-            })
-            .child({
+            }))
+            .when(!compact, |bar| bar.child({
                 let agent_on = self.agent_filtering();
                 view_toggle(
                     "agent-filter",
@@ -221,8 +233,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_agent_filter(window, cx);
                 }))
-            })
-            .child({
+            }))
+            .when(!compact, |bar| bar.child({
                 let approved_on = self.approved_filtering();
                 view_toggle(
                     "approved-filter",
@@ -236,8 +248,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_approved_filter(window, cx);
                 }))
-            })
-            .child(
+            }))
+            .when(!compact, |bar| bar.child(
                 view_toggle(
                     "snoozed-toggle",
                     "Snoozed",
@@ -251,8 +263,8 @@ impl RootView {
                     this.toggle_section(SectionKind::Snoozed, cx);
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
-            )
-            .child(
+            ))
+            .when(!compact, |bar| bar.child(
                 view_toggle(
                     "recent-first",
                     RECENT_FIRST_TOGGLE_LABEL,
@@ -266,12 +278,12 @@ impl RootView {
                     this.toggle_sort(Sort::Updated, cx);
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
-            )
-            .when(state.mode == Mode::Review, |bar| {
+            ))
+            .when(state.mode == Mode::Review && !compact, |bar| {
                 bar.child(
                     view_toggle(
                         "smallest-first",
-                        "Smallest first",
+                        SMALLEST_FIRST,
                         0,
                         sort == Sort::Smallest,
                         None,
@@ -288,7 +300,7 @@ impl RootView {
                     })),
                 )
             })
-            .when(self.search_open, |bar| bar.child(div().flex_1()))
+            .when(self.search_open || compact, |bar| bar.child(div().flex_1()))
             .when(state.truncated, |bar| {
                 bar.child(
                     Button::new("load-more")
@@ -329,6 +341,11 @@ impl RootView {
                     .bg(cx.theme().border),
             )
             .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(crate::app::shots_probe("tools-details"))
+                    .child(
                 Button::new("show-details")
                     .small()
                     .when(glacier, |button| button.outline())
@@ -346,6 +363,7 @@ impl RootView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_details(window, cx);
                     })),
+                    ),
             )
     }
 
@@ -1523,7 +1541,270 @@ impl RootView {
 
     /// One search box: a search glyph, the label tokens (each removable),
     /// the typed words, and one × that clears everything and closes it.
-    pub(super) fn render_search_box(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The filter row measured as drawn and fitted (Amp, hub 1562 3a).
+    fn fit_tools(&self, window: &mut Window, cx: &Context<Self>) -> ToolsFit {
+        let state = self.state.read(cx);
+        let style = window.text_style();
+        let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+            let mut run_style = style.clone();
+            run_style.font_weight = weight;
+            let run = run_style.to_run(text.len());
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, size, &[run], None)
+                    .width,
+            )
+        };
+        let rem = window.rem_size();
+        let text_sm = gpui::rems(0.875).to_pixels(rem);
+        let text_xs = gpui::rems(0.75).to_pixels(rem);
+        let normal = style.font_weight;
+        let pad = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+        let gap = 8.;
+        let button = |label: &str| measure(label, text_sm, normal) + pad;
+        let key = |key: &str| measure(key, type_size::CAPTION, FontWeight::MEDIUM) + 10.;
+        let check = measure("✓", type_size::CAPTION, normal) + 6.;
+        // A pill as `view_toggle` draws it. A count that changes by a digit
+        // is absorbed by the row's hysteresis, not reserved.
+        let pill = |label: &str, count: usize, on: bool, dot: bool| {
+            pad + if on { check } else { 0. }
+                + measure(label, text_sm, normal)
+                + if dot && count > 0 {
+                    crate::design::STATUS_DOT + 6.
+                } else {
+                    0.
+                }
+                + if count > 0 {
+                    6. + measure(&count.to_string(), type_size::CAPTION, normal)
+                } else {
+                    0.
+                }
+        };
+        let caret = "\u{2009}\u{25be}";
+        let reads = state.transport.reads_changes();
+        let open_pr = if reads {
+            measure(prmarmot_core::reader::copy::OPEN_PR, text_xs, normal) + 10. + gap
+        } else {
+            0.
+        };
+        let search_button = pad + measure("Search", text_sm, normal) + 6. + key("/") + gap;
+        let rows = state.rows.len();
+        // "N of M loaded" while anything filters; with Search open it may at
+        // any keystroke, so the open row always counts it.
+        let loaded_w = measure(
+            &format!("{rows} of {rows} loaded"),
+            type_size::SMALL,
+            normal,
+        ) + gap;
+        let loaded = if self.filtering() || self.changed_only || self.needs_you_only {
+            loaded_w
+        } else {
+            0.
+        };
+        let sep = 1. + gap;
+        // Paging while GitHub has more, at its widest everyday label, so a
+        // refresh's "Loading…" never changes the row.
+        let paging = if state.truncated {
+            let mut labels = vec!["Load more", "Loading\u{2026}", "Refresh to retry"];
+            if state.page_limit_reached() {
+                labels.push("Page limit reached");
+            }
+            labels.into_iter().map(button).fold(0., f32::max) + gap
+        } else {
+            0.
+        };
+        let details = button("Hide details")
+            .max(pad + measure("Details", text_sm, normal) + 6. + key("Space"));
+        let box_wide = search_box_width(self.filter_chips.len());
+        // The wide row, with Search open or not, whichever is wider; the pin
+        // shortcuts are not counted.
+        let pinned = state.scope.repository().is_some_and(|repo| {
+            self.pinned_repos
+                .iter()
+                .any(|pin| pin.eq_ignore_ascii_case(repo))
+        });
+        let closed = if state.scope.repository().is_some() {
+            pad + if pinned { check } else { 0. }
+                + measure(if pinned { "Pinned" } else { "Pin" }, text_sm, normal)
+                + gap
+        } else {
+            0.
+        } + search_button
+            + loaded;
+        let open = box_wide + gap + open_pr + loaded_w;
+        let sort = self.sort_here(state);
+        let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
+        let changed = pill("Changed", self.counts.changed, self.changed_only, true) + gap;
+        let mut wide = closed.max(open) + sep + sep + paging + details + 8. + changed;
+        for (label, count, on) in [
+            (
+                STALE_TOGGLE_LABEL,
+                self.counts.stale,
+                self.stale_filtering(),
+            ),
+            (
+                AGENT_TOGGLE_LABEL,
+                self.counts.agent,
+                self.agent_filtering(),
+            ),
+            (
+                APPROVED_TOGGLE_LABEL,
+                self.counts.approved,
+                self.approved_filtering(),
+            ),
+            ("Snoozed", self.counts.snoozed, snoozed_shown),
+        ] {
+            wide += pill(label, count, on, false) + gap;
+        }
+        wide += pill(RECENT_FIRST_TOGGLE_LABEL, 0, sort == Sort::Updated, false) + gap;
+        if state.mode == Mode::Review {
+            wide += pill(SMALLEST_FIRST, 0, sort == Sort::Smallest, false) + gap;
+        }
+        // The compact row: Search (its box apart), Changed, Filters, Sort,
+        // the spacer, paging and Details.
+        let sort_w = |label: &str| button(&format!("{label}{caret}"));
+        let compact = if self.search_open {
+            open_pr + loaded_w
+        } else {
+            search_button + loaded
+        } + sep
+            + changed
+            + button(&format!("{}{caret}", filters_label(3)))
+            + gap
+            + sort_w(SORT)
+            + gap
+            + gap
+            + paging
+            + sep
+            + details
+            + 8.;
+        let sort_name = sort_choices(state.mode)
+            .into_iter()
+            .find(|(choice, _)| *choice == sort && sort != Sort::Wait)
+            .map_or(0., |(_, name)| sort_w(name) - sort_w(SORT));
+        let fit = fit_tools(
+            self.viewport_width - 32.,
+            &ToolsParts {
+                wide,
+                compact,
+                sort_name,
+                search: self
+                    .search_open
+                    .then(|| (box_wide, (search_box_width(0) - 60.).min(box_wide))),
+            },
+            self.tools_compact.get(),
+        );
+        self.tools_compact.set(fit.compact);
+        fit
+    }
+
+    /// Compact: Stale, Agents and Approved as checked choices under one
+    /// trigger that counts those on (Amp, hub 1562 3b). The search's chips
+    /// stay the one place they are removed from the row.
+    fn render_filters_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let choices = [
+            (
+                STALE_TOGGLE_LABEL,
+                self.counts.stale,
+                self.stale_filtering(),
+                QuickFilter::Stale,
+            ),
+            (
+                AGENT_TOGGLE_LABEL,
+                self.counts.agent,
+                self.agent_filtering(),
+                QuickFilter::Agent,
+            ),
+            (
+                APPROVED_TOGGLE_LABEL,
+                self.counts.approved,
+                self.approved_filtering(),
+                QuickFilter::Approved,
+            ),
+        ];
+        let on = crate::app::quick_filters_on(&self.filter_chips);
+        let label = filters_label(on);
+        let view = cx.entity().downgrade();
+        Button::new("filters-menu")
+            .small()
+            .toggled(on > 0)
+            .map(|button| crate::skin::on_control(button, on > 0, cx))
+            .label(format!("{label}\u{2009}\u{25be}"))
+            .accessibility_label(label)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (name, count, checked, filter) in choices {
+                    // As the pill's own accessible name: "Stale (3)".
+                    let text = if count > 0 {
+                        format!("{name} ({count})")
+                    } else {
+                        name.to_owned()
+                    };
+                    let view = view.clone();
+                    menu = menu.item(
+                        gpui_component::menu::PopupMenuItem::new(text)
+                            .checked(checked)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.toggle_quick_filter(filter, window, cx)
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    /// Compact: the orders as one choice under Sort (Amp, hub 1562 3c),
+    /// named on the trigger where it fits.
+    fn render_sort_menu(&self, named: bool, cx: &Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let sort = self.sort_here(state);
+        let choices = sort_choices(state.mode);
+        let name = choices
+            .iter()
+            .find(|(choice, _)| *choice == sort)
+            .map_or(DEFAULT_ORDER, |(_, name)| name);
+        let label = if named && sort != Sort::Wait {
+            name
+        } else {
+            SORT
+        };
+        let view = cx.entity().downgrade();
+        Button::new("sort-menu")
+            .small()
+            .toggled(sort != Sort::Wait)
+            .map(|button| crate::skin::on_control(button, sort != Sort::Wait, cx))
+            .label(format!("{label}\u{2009}\u{25be}"))
+            .accessibility_label(if label == SORT {
+                format!("{SORT}, {name}")
+            } else {
+                name.to_owned()
+            })
+            .dropdown_menu(move |mut menu, _, _| {
+                for (choice, name) in choices.clone() {
+                    let view = view.clone();
+                    menu = menu.item(
+                        gpui_component::menu::PopupMenuItem::new(name)
+                            .checked(choice == sort)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.set_sort(choice, cx);
+                                    this.table.focus_handle(cx).focus(window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    /// `width` is the box's width as the filter row fits it.
+    pub(super) fn render_search_box(
+        &self,
+        width: Option<f32>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, hover_bg, hover_text) =
             (theme.muted_foreground, theme.secondary, theme.foreground);
@@ -1534,9 +1815,17 @@ impl RootView {
                 .flex_shrink_0()
                 .text_color(muted)
         };
+        let width = width.unwrap_or_else(|| search_box_width(self.filter_chips.len()));
         let tokens = h_flex()
             .id("filter-chips")
-            .max_w(px(360.))
+            // The chips scroll; the words keep a usable typing area.
+            // On the wide row as before; narrower, the words keep a usable
+            // typing area.
+            .max_w(px(if width >= search_box_width(self.filter_chips.len()) {
+                360.
+            } else {
+                360f32.min(width - SEARCH_TYPING - 40.).max(0.)
+            }))
             .overflow_x_scroll()
             .gap_1()
             .children(self.filter_chips.iter().enumerate().map(|(ix, chip)| {
@@ -1587,9 +1876,12 @@ impl RootView {
             .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx)));
         // Nothing to clear in an empty box; leaving it closes it.
         let has_content = self.filtering() || !self.search.read(cx).value().is_empty();
-        // Wider with tokens, so the words keep room to type.
-        let width = 300. + 110. * self.filter_chips.len().min(3) as f32;
-        div().w(px(width)).flex_shrink_0().child(
+        let frame = div()
+            .w(px(width))
+            .flex_shrink_0()
+            .relative()
+            .children(crate::app::shots_probe("search-box"));
+        frame.child(
             Input::new(&self.search)
                 .small()
                 .aria_label(
@@ -2318,9 +2610,114 @@ thread_local! {
     /// Draw the header as on a host without a visible menu bar.
     pub(crate) static SHOTS_NO_MENU_BAR: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The filter row's fit as last drawn.
+    pub(crate) static SHOTS_TOOLS: std::cell::RefCell<Option<ToolsFit>> =
+        const { std::cell::RefCell::new(None) };
     /// The header's status text as last drawn.
     pub(crate) static SHOTS_STATUS: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The open search box's width on the wide row: wider with tokens, so the
+/// words keep room to type.
+pub(crate) fn search_box_width(chips: usize) -> f32 {
+    300. + 110. * chips.min(3) as f32
+}
+
+/// The least a search box leaves for typing.
+pub(crate) const SEARCH_TYPING: f32 = 120.;
+
+/// The filter row's trigger for Stale, Agents and Approved (Amp, hub 1562
+/// 3b): "Filters", or "Filters 2" with two of them on. Changed, Needs you
+/// and other search terms are not counted.
+pub(crate) fn filters_label(on: usize) -> String {
+    if on == 0 {
+        "Filters".to_owned()
+    } else {
+        format!("Filters {on}")
+    }
+}
+
+/// The Sort menu's choices for a view (Amp, hub 1562 3c): Smallest first
+/// in the Review queue only.
+pub(crate) fn sort_choices(mode: Mode) -> Vec<(Sort, &'static str)> {
+    let mut choices = vec![
+        (Sort::Wait, DEFAULT_ORDER),
+        (Sort::Updated, RECENT_FIRST_TOGGLE_LABEL),
+    ];
+    if mode == Mode::Review {
+        choices.push((Sort::Smallest, SMALLEST_FIRST));
+    }
+    choices
+}
+
+/// The Sort menu's first choice: each section's own order.
+pub(crate) const DEFAULT_ORDER: &str = "Default order";
+/// The Review queue's size order, as its toggle and menu choice say.
+pub(crate) const SMALLEST_FIRST: &str = "Smallest first";
+/// The filter row's Sort trigger at the default order, or when the
+/// choice's name has no room.
+pub(crate) const SORT: &str = "Sort";
+
+/// The filter row measured (Amp, hub 1562 3a): what the wide row needs
+/// with Search expanded, and what the compact one needs without its
+/// optional parts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ToolsParts {
+    /// The wide row: every pill, Search expanded with Open PR…, paging and
+    /// Details, counts reserved so a refresh changing one does not change
+    /// it. The pin shortcuts are not counted.
+    pub wide: f32,
+    /// The compact row with the Sort trigger reading "Sort" and, while
+    /// Search is open, without the search box.
+    pub compact: f32,
+    /// What naming a chosen order on the Sort trigger adds.
+    pub sort_name: f32,
+    /// The open search box: its wide width, and the least that leaves a
+    /// usable typing area.
+    pub search: Option<(f32, f32)>,
+}
+
+/// How the filter row is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ToolsFit {
+    pub compact: bool,
+    /// Whether the Sort trigger names a chosen order.
+    pub sort_named: bool,
+    /// The open search box's width.
+    pub search: Option<f32>,
+}
+
+/// How much more room the wide row needs to come back once compact, so a
+/// count that grows or shrinks by a digit never toggles the row.
+const TOOLS_HYSTERESIS: f32 = 24.;
+
+/// Fits the filter row into `room`: wide where it fits, else compact, its
+/// Sort trigger named and its search box widened where there is room.
+pub(crate) fn fit_tools(room: f32, parts: &ToolsParts, was_compact: bool) -> ToolsFit {
+    let margin = if was_compact { TOOLS_HYSTERESIS } else { 0. };
+    if parts.wide + margin <= room {
+        return ToolsFit {
+            compact: false,
+            sort_named: false,
+            search: parts.search.map(|(wide, _)| wide),
+        };
+    }
+    let mut left = room - parts.compact;
+    if let Some((_, least)) = parts.search {
+        left -= least;
+    }
+    let sort_named = parts.sort_name > 0. && parts.sort_name <= left;
+    if sort_named {
+        left -= parts.sort_name;
+    }
+    ToolsFit {
+        compact: true,
+        sort_named,
+        search: parts
+            .search
+            .map(|(wide, least)| (least + left.max(0.)).min(wide.max(least))),
+    }
 }
 
 /// What the footer gives up, in order, when its row doesn't fit (Amp, hub

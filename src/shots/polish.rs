@@ -44,6 +44,11 @@ pub(super) enum Scene {
     /// Eleven selected across all repositories after repository discovery
     /// failed: the footer at its fullest.
     FooterMany,
+    /// The Review queue with Stale and Approved on: Search open with two
+    /// filters.
+    SearchFilters,
+    /// The Review queue in Recent first.
+    SortRecent,
 }
 
 impl Scene {
@@ -62,6 +67,8 @@ impl Scene {
             Self::ContinueAll => "continue-all",
             Self::ContinueGlacier => "continue-glacier",
             Self::FooterMany => "footer-many",
+            Self::SearchFilters => "search-filters",
+            Self::SortRecent => "sort-recent",
         }
     }
 
@@ -77,7 +84,11 @@ impl Scene {
             | Self::ContinueAll
             | Self::ContinueGlacier
             | Self::FooterMany => "authored",
-            Self::HeaderReview | Self::Footer | Self::ContinueReview => "review",
+            Self::HeaderReview
+            | Self::Footer
+            | Self::ContinueReview
+            | Self::SearchFilters
+            | Self::SortRecent => "review",
         }
     }
 
@@ -330,6 +341,33 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                 })
             });
         }
+        Scene::SearchFilters => {
+            board
+                .cx
+                .update_window(board.any, |_, window, cx| {
+                    root.update(cx, |app, cx| {
+                        app.shots_quick_filters(
+                            &[
+                                crate::app::QuickFilter::Stale,
+                                crate::app::QuickFilter::Approved,
+                            ],
+                            window,
+                            cx,
+                        )
+                    });
+                })
+                .expect("two filters");
+        }
+        Scene::SortRecent => {
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    root.update(cx, |app, cx| {
+                        app.shots_sort(prmarmot_core::layout::Sort::Updated, cx)
+                    });
+                })
+                .expect("recent first");
+        }
         Scene::FooterMany => {
             let ids: Vec<String> = board.cx.update(|cx| {
                 board
@@ -570,6 +608,38 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             );
         }
     }
+    {
+        // Item 3a: the filter row is wide where it fits and compact
+        // otherwise, its last control inside the window either way.
+        let fit = crate::app::chrome::SHOTS_TOOLS
+            .with(|slot| *slot.borrow())
+            .expect("the filter row was drawn");
+        let details = probed("tools-details");
+        println!(
+            "shots: {width} {} tools {fit:?} details {details:?}",
+            which.name()
+        );
+        assert!(
+            details.right() <= px(width - 15.5),
+            "{details:?} at {width} pt"
+        );
+        assert_eq!(fit.compact, width < 1440., "{fit:?} at {width} pt");
+        if which == Scene::SearchFilters {
+            // Item 3b: Search is open with both tokens; Filters counts two;
+            // the box keeps a usable typing area inside the row.
+            let root = board.root.clone();
+            let on = board.cx.update(|cx| root.read(cx).shots_filters_on());
+            assert_eq!(on, 2);
+            let search = probed("search-box");
+            println!("shots: {width} search box {search:?}");
+            assert!(f32::from(search.size.width) >= 240., "{search:?}");
+            assert!(search.right() <= details.left(), "{search:?}");
+        }
+        if which == Scene::SortRecent && width < 1440. {
+            // Item 3c: the chosen order is named on Sort where it fits.
+            assert!(fit.sort_named, "{fit:?}");
+        }
+    }
     if which == Scene::FooterMany {
         // Eleven selected: Enter promises the first ten, never all.
         let drawn = crate::app::chrome::SHOTS_SELECTION_BUTTON.with(|slot| slot.borrow().clone());
@@ -605,9 +675,24 @@ fn check(which: Scene, board: &mut Board, width: f32) {
         assert!(outline
             .iter()
             .any(|(_, rows)| rows.iter().any(|row| row == "demo-labs/stacks")));
+        // Item 3e: the pins under Pinned after All repositories, and one
+        // pin action for the open repository beside Refresh repositories.
+        assert_eq!(
+            outline.get(1),
+            Some(&(
+                Some(crate::app::repo_list::PINNED.to_owned()),
+                vec!["demo-labs/atlas".to_owned(), "demo-labs/mobile".to_owned()]
+            ))
+        );
         assert_eq!(
             outline.last().map(|(_, rows)| rows.as_slice()),
-            Some([crate::app::repo_list::REFRESH_REPOS.to_owned()].as_slice())
+            Some(
+                [
+                    crate::app::repo_list::REFRESH_REPOS.to_owned(),
+                    crate::app::repo_list::pin_label(false).to_owned()
+                ]
+                .as_slice()
+            )
         );
     }
 }
@@ -638,6 +723,8 @@ fn board_polish() {
                 Scene::ContinueAll,
                 Scene::ContinueGlacier,
                 Scene::FooterMany,
+                Scene::SearchFilters,
+                Scene::SortRecent,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);

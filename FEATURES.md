@@ -194,6 +194,14 @@ values in the code. New features get the next free number in their area.
   snooze, refresh, details and select, in that order; with several, the "Shift+↑↓ extend" beside the count, then
   copy list, watch, snooze and copy URLs. **Settings**, **Shortcuts**, `Enter`, `Esc`, the reader's button and the
   selection's count stay. _unreleased_
+- **F-board-20** Where the filter row's buttons don't all fit beside an open Search, the row turns compact:
+  **Search**, **Changed**, **Filters**, **Sort**, Load more and **Details** stay. **Filters** holds **Stale**,
+  **Agents** and **Approved** as checked choices and says how many are on ("Filters 2"); the search's chips remain
+  the place to remove them. **Sort** offers **Default order**, **Recent first** and, in the Review queue,
+  **Smallest first**; choosing the order already in force changes nothing, and a chosen order names the button
+  where it fits. The pin shortcuts and **Pin** leave the row (the repository picker's **Pinned** group has them),
+  and so does **Snoozed**, whose section folds on its own chevron. Once compact, the row needs some room to spare
+  before it turns wide again, so a count changing by a digit never switches it. _unreleased_
 
 ## Categorization and notes
 

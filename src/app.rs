@@ -404,6 +404,9 @@ pub struct RootView {
     /// The header count slot's width with the picker at full width, as the
     /// last layout found it (`chrome::fit_header`).
     header_room: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// Whether the filter row was compact when last drawn (it comes back
+    /// wide only with room to spare).
+    tools_compact: Cell<bool>,
     /// The bottom Details bar's title slot, as the last layout found it.
     detail_bar_room: Rc<Cell<Option<f32>>>,
     /// Whether the bottom Details bar has room for the heading and its label
@@ -517,6 +520,30 @@ impl RootView {
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);
         cx.notify();
+    }
+
+    /// Turn Filters' choices on, as their menu does.
+    pub(crate) fn shots_quick_filters(
+        &mut self,
+        filters: &[QuickFilter],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for filter in filters {
+            self.toggle_quick_filter(*filter, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Choose an order, as Sort's menu does.
+    pub(crate) fn shots_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.set_sort(sort, cx);
+        cx.notify();
+    }
+
+    /// How many of Filters' choices are on.
+    pub(crate) fn shots_filters_on(&self) -> usize {
+        quick_filters_on(&self.filter_chips)
     }
 
     /// Whether the bottom Details bar drew the label chips beside the
@@ -790,6 +817,7 @@ impl RootView {
             width_class: initial_class,
             viewport_width: initial_width,
             header_room: Default::default(),
+            tools_compact: Cell::new(false),
             detail_bar_room: Default::default(),
             detail_chips_in_bar: true,
             detail_title_whole: true,
@@ -935,6 +963,33 @@ impl RootView {
     /// Turn `sort` on for the view on screen, or off (back to the longest
     /// wait) when it is already on, and remember it in `[sort]`. One sort is
     /// on at a time, so Recent first and Smallest first turn each other off.
+    /// Sort's choice (Amp, hub 1562 3c): `sort` for the view on screen,
+    /// remembered; choosing the order already in force does nothing.
+    pub(super) fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if self.sort_here(state) == sort {
+            return;
+        }
+        let view = collapse_view(state.mode, state.scope.is_all());
+        self.sorts.insert(view, sort);
+        crate::config::persist_sort(view, sort);
+        self.sync_table(cx);
+    }
+
+    /// One of Filters' choices, as its pill would.
+    pub(super) fn toggle_quick_filter(
+        &mut self,
+        filter: QuickFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match filter {
+            QuickFilter::Stale => self.toggle_stale_filter(window, cx),
+            QuickFilter::Agent => self.toggle_agent_filter(window, cx),
+            QuickFilter::Approved => self.toggle_approved_filter(window, cx),
+        }
+    }
+
     pub(super) fn toggle_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let view = collapse_view(state.mode, state.scope.is_all());
@@ -3278,6 +3333,23 @@ use prmarmot_core::status::{
 };
 
 /// The `is:stale` chip the Stale quick filter adds and removes.
+/// Filters' three choices, each a search token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickFilter {
+    Stale,
+    Agent,
+    Approved,
+}
+
+/// How many of Filters' choices the search holds (Amp, hub 1562 3b): its
+/// tokens are the one record of them; other terms are not counted.
+pub(crate) fn quick_filters_on(chips: &[FilterChip]) -> usize {
+    [stale_chip(), agent_chip(), approved_chip()]
+        .iter()
+        .filter(|chip| chips.iter().any(|held| held.same_as(chip)))
+        .count()
+}
+
 fn stale_chip() -> FilterChip {
     FilterChip::new(Qualifier::Is, "stale")
 }
@@ -3938,7 +4010,7 @@ impl Render for RootView {
                 .children(status_line)
             })
             .child(self.render_update_banners(cx))
-            .child(self.render_tools(cx))
+            .child(self.render_tools(window, cx))
             .children(self.render_freshness_notice(cx))
             // Full-bleed table (spec §5): the window IS the table; 13 px
             // cells at Size::Small density. A right-hand Details panel sits
@@ -4488,6 +4560,67 @@ mod tests {
             .collect();
         assert_eq!(kept, ["11 selected", "⏎", "Esc"]);
         assert_eq!(footer_gives(true)[0], FooterGive::Legend);
+    }
+
+    /// Amp, hub 1562 3a–3c: the wide filter row where it fits, else the
+    /// compact one; a count that changes by a digit never toggles it back;
+    /// the Sort trigger is named and the search box widens where there is
+    /// room; Filters counts only its three choices.
+    #[test]
+    fn the_filter_row_is_wide_where_it_fits_and_compact_otherwise() {
+        use crate::app::{approved_chip, quick_filters_on, stale_chip, FilterChip, Qualifier};
+        use chrome::{filters_label, fit_tools, sort_choices, ToolsParts};
+        use prmarmot_core::board::Mode;
+        let parts = ToolsParts {
+            wide: 1200.,
+            compact: 600.,
+            sort_name: 40.,
+            search: None,
+        };
+        assert!(!fit_tools(1408., &parts, false).compact);
+        assert!(!fit_tools(1200., &parts, false).compact);
+        let fit = fit_tools(868., &parts, false);
+        assert!(fit.compact && fit.sort_named);
+        assert!(!fit_tools(630., &parts, false).sort_named);
+        // Once compact, a few points more are not enough to come back.
+        assert!(fit_tools(1210., &parts, true).compact);
+        assert!(!fit_tools(1230., &parts, true).compact);
+        // An open search box takes what is left, between its usable least
+        // and its wide width.
+        let open = ToolsParts {
+            search: Some((520., 240.)),
+            ..parts
+        };
+        let fit = fit_tools(868., &open, false);
+        assert_eq!((fit.sort_named, fit.search), (false, Some(268.)));
+        let fit = fit_tools(600. + 240. + 40. + 100., &open, false);
+        assert_eq!((fit.sort_named, fit.search), (true, Some(340.)));
+        assert_eq!(fit_tools(700., &open, false).search, Some(240.));
+        assert_eq!(fit_tools(1408., &open, false).search, Some(520.));
+        // Filters counts its three choices only.
+        let chips = [
+            stale_chip(),
+            FilterChip::new(Qualifier::Label, "bug"),
+            approved_chip(),
+        ];
+        assert_eq!(quick_filters_on(&chips), 2);
+        assert_eq!(filters_label(quick_filters_on(&chips)), "Filters 2");
+        assert_eq!(filters_label(0), "Filters");
+        assert_eq!(
+            quick_filters_on(&[FilterChip::new(Qualifier::Is, "draft")]),
+            0
+        );
+        let names = |mode| -> Vec<&str> {
+            sort_choices(mode)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        };
+        assert_eq!(names(Mode::Authored), ["Default order", "Recent first"]);
+        assert_eq!(
+            names(Mode::Review),
+            ["Default order", "Recent first", "Smallest first"]
+        );
     }
 
     #[test]
