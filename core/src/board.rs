@@ -1197,7 +1197,8 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
     } else {
         Category::Action
     };
-    let authors_alone = facts.is_empty() && (conflict.is_some() || authors_threads.is_some());
+    let threads_wait_on_author = authors_threads.is_some();
+    let authors_alone = facts.is_empty() && (conflict.is_some() || threads_wait_on_author);
     let parts: Vec<String> = conflict
         .into_iter()
         .chain(facts.iter().cloned())
@@ -1220,9 +1221,13 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
     };
     // An agent's PR with nothing against it and no review yet: say that no
     // person has looked, which is the one fact that decides who picks it up.
+    // Threads the turns confirm are its author's to answer say more: the PR
+    // waits on its author, grey, and the sentence is not added (Amp's
+    // option B, hub 1402). Threads of unknown ownership stay a fact.
     let state = if facts.is_empty()
         && !row.conflict
         && !row.blocks_on_rebase()
+        && !threads_wait_on_author
         && row.agent
         && !row.reviewed_by_a_person()
     {
@@ -1237,7 +1242,7 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
 }
 
 /// The Note's state for an agent-authored PR that no person has reviewed and
-/// nothing blocks. A review from a `Bot` account does not count, and a plain
+/// nothing blocks, threads its author owes a reply on included. A review from a `Bot` account does not count, and a plain
 /// comment is not a review.
 pub const NO_HUMAN_LOOKED_NOTE: &str = "no human has looked yet";
 

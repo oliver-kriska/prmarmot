@@ -4452,3 +4452,74 @@ fn involving_me_reads_a_review_asked_of_you_as_all_open_does() {
         "carried forward as the queue reads it"
     );
 }
+
+/// Hub 1402, option B: someone else's agent PR that no person reviewed,
+/// whose open threads the turns confirm are its author's to answer, waits on
+/// its author (grey) and does not add "no human has looked yet". Threads of
+/// unknown ownership read as before, and so does a PR with no threads.
+#[test]
+fn an_agent_pr_whose_threads_wait_on_its_author_says_so() {
+    use crate::cells::{note_presentation, Tone};
+    let mut v = base(6);
+    v["id"] = json!("PR_6");
+    v["author"] = json!({"login": "copilot", "__typename": "Bot"});
+    v["reviews"] = json!({"nodes": [{
+        "author": {"__typename": "Bot", "login": "copilot-pull-request-reviewer"},
+        "state": "COMMENTED",
+        "submittedAt": "2026-12-09T08:00:00Z"
+    }]});
+    v["reviewThreads"] = json!({
+        "totalCount": 3,
+        "nodes": (0..3).map(|_| json!({"isResolved": false})).collect::<Vec<_>>()
+    });
+    let involving = |v: &serde_json::Value, turns: Option<Turns>| {
+        let mut row = derive_involving_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg())
+            .pop()
+            .unwrap();
+        if let Some(turns) = turns {
+            apply_turns(&mut row, turns, Mode::Authored, "me", &cfg());
+        }
+        row
+    };
+    let all_open = |v: &serde_json::Value, turns: Option<Turns>| {
+        let mut row = derive_all_open_rows(&[pr(v.clone())], "acme/widgets", "me", &cfg(), &[])
+            .pop()
+            .unwrap();
+        if let Some(turns) = turns {
+            apply_turns(&mut row, turns, Mode::AllOpen, "me", &cfg());
+        }
+        row
+    };
+
+    // Confirmed: every thread is the author's to answer.
+    for (row, note) in [
+        (
+            involving(&v, Some(Turns::default())),
+            "copilot's PR · 3 unresolved comments — waits on its author",
+        ),
+        (
+            all_open(&v, Some(Turns::default())),
+            "3 unresolved comments — waits on its author",
+        ),
+    ] {
+        assert_eq!(row.note, note);
+        assert_eq!(row.category, Category::Await);
+        assert!(row.waits_on_its_author(), "{}", row.note);
+        assert_eq!(note_presentation(&row).tone, Tone::Routine);
+        assert!(!row.note.contains(NO_HUMAN_LOOKED_NOTE));
+    }
+
+    // Unknown ownership (no turns answer): today's fact, today's tone.
+    let unknown = involving(&v, None);
+    assert_eq!(unknown.note, "copilot's PR · 3 unresolved comments");
+    assert_eq!(unknown.category, Category::Action);
+    assert!(!unknown.waits_on_its_author());
+    assert_ne!(note_presentation(&unknown).tone, Tone::Routine);
+
+    // No threads: "no human has looked yet" as before.
+    v["reviewThreads"] = json!({"totalCount": 0, "nodes": []});
+    let none = involving(&v, Some(Turns::default()));
+    assert_eq!(none.note, "copilot's PR · no human has looked yet");
+    assert_eq!(none.category, Category::Await);
+    assert_eq!(all_open(&v, None).note, NO_HUMAN_LOOKED_NOTE);
+}
