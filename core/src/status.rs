@@ -90,6 +90,21 @@ pub struct HeaderCounts {
     pub filtered: bool,
 }
 
+/// The header's short mark of a board that is not complete, kept beside the
+/// attention phrase when a narrow header gives up the count that said so
+/// ("60 of 119 open"). "Nothing needs you" reads differently on such a board.
+pub const HEADER_PARTIAL_SHORT: &str = "Partial";
+
+impl HeaderCounts {
+    /// Whether the board shows less than the view holds: GitHub has more
+    /// (`truncated`), or All open has loaded fewer than it found.
+    pub fn is_partial(&self) -> bool {
+        self.truncated
+            || (self.mode == Mode::AllOpen
+                && self.total.is_some_and(|total| (self.loaded as u64) < total))
+    }
+}
+
 /// What the badge is called where the reader is looking: the desktop has a
 /// Dock, the iPad has an app icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1626,6 +1641,31 @@ mod tests {
         };
         let (_, tip) = header_counts(&mine, BadgeName::Dock);
         assert!(tip.contains("2 need you: your PRs under Needs action, not counting"));
+    }
+
+    #[test]
+    fn a_board_is_partial_while_the_view_holds_more_than_it_loaded() {
+        let counts = |mode, loaded, total, truncated| HeaderCounts {
+            loaded,
+            truncated,
+            mode,
+            all_repos: false,
+            need_you: 0,
+            badge: 0,
+            badge_complete: true,
+            followed: 0,
+            tracked_loaded: 0,
+            tracked_total: 0,
+            total,
+            filtered: false,
+        };
+        assert!(counts(Mode::Authored, 60, None, true).is_partial());
+        assert!(!counts(Mode::Authored, 4, None, false).is_partial());
+        assert!(counts(Mode::AllOpen, 60, Some(119), false).is_partial());
+        assert!(!counts(Mode::AllOpen, 119, Some(119), false).is_partial());
+        // A total only All open asks for counts nowhere else.
+        assert!(!counts(Mode::Review, 7, Some(119), false).is_partial());
+        assert_eq!(HEADER_PARTIAL_SHORT, "Partial");
     }
 
     #[test]

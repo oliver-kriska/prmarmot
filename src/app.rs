@@ -4222,50 +4222,120 @@ mod tests {
     /// to its floor, and the attention capsule is never given up.
     #[test]
     fn the_header_gives_way_loaded_count_first_and_never_the_capsule() {
-        use chrome::{fit_header, Segment, HEADER_GIVES, PICKER_FLOOR, PICKER_WIDTH};
+        use chrome::{
+            fit_header, header_gives, ContinueWidths, Give, HeaderParts, Segment, PICKER_FLOOR,
+            PICKER_WIDTH,
+        };
         let sep = 10.;
+        let gives = header_gives(true);
+        let parts = |segments| HeaderParts {
+            segments,
+            sep,
+            partial_short: None,
+            cont: None,
+        };
         let line = [(Segment::Count, 50.), (Segment::NeedYou, 75.)];
         // Before the first layout, and with room: everything, as before.
         for room in [None, Some(500.)] {
-            let fit = fit_header(room, &line, sep, HEADER_GIVES);
+            let fit = fit_header(room, &parts(&line), &gives);
             assert_eq!(fit.keep, [true, true]);
             assert_eq!(fit.picker, PICKER_WIDTH);
         }
         // 900 pt: the count goes with its separator, then the picker gives
         // what the capsule still needs, plus a point to spare.
-        let fit = fit_header(Some(41.), &line, sep, HEADER_GIVES);
+        let fit = fit_header(Some(41.), &parts(&line), &gives);
         assert_eq!(fit.keep, [false, true]);
         assert_eq!(fit.picker, PICKER_WIDTH - (75. + 1. - 41.));
         // Room for the capsule alone: the count goes, the picker stays.
-        let fit = fit_header(Some(80.), &line, sep, HEADER_GIVES);
+        let fit = fit_header(Some(80.), &parts(&line), &gives);
         assert_eq!(
             (fit.keep.as_slice(), fit.picker),
             (&[false, true][..], PICKER_WIDTH)
         );
-        // The order is the list's: count, partial results, watched.
+        // The order (Amp, hub 1562 1a): the count, then "partial results"
+        // for a short "Partial" by the capsule, then watched/snoozed.
         let long = [
             (Segment::Count, 50.),
             (Segment::Partial, 90.),
             (Segment::NeedYou, 75.),
             (Segment::Followed, 110.),
         ];
-        let fit = fit_header(
-            Some(75. + 90. + 110. + 2. * sep + 1.),
-            &long,
-            sep,
-            HEADER_GIVES,
-        );
+        let partial = HeaderParts {
+            partial_short: Some(40.),
+            ..parts(&long)
+        };
+        let fit = fit_header(Some(90. + 75. + 110. + 2. * sep + 1.), &partial, &gives);
         assert_eq!(fit.keep, [false, true, true, true]);
-        let fit = fit_header(Some(75. + 110. + sep + 1.), &long, sep, HEADER_GIVES);
+        assert!(!fit.partial_short);
+        let fit = fit_header(Some(40. + 75. + 110. + 2. * sep + 1.), &partial, &gives);
         assert_eq!(fit.keep, [false, false, true, true]);
+        assert!(fit.partial_short);
+        let fit = fit_header(Some(40. + 75. + sep + 1.), &partial, &gives);
+        assert_eq!(fit.keep, [false, false, true, false]);
+        assert!(fit.partial_short);
+        assert_eq!(fit.picker, PICKER_WIDTH);
         // Nothing left to give but the picker, down to its floor; the
-        // capsule stays even when it is then clipped.
-        let fit = fit_header(Some(0.), &long, sep, HEADER_GIVES);
+        // capsule and "Partial" stay even when then clipped.
+        let fit = fit_header(Some(-100.), &partial, &gives);
         assert_eq!(fit.keep, [false, false, true, false]);
-        assert_eq!(fit.picker, PICKER_WIDTH - 76.);
-        let fit = fit_header(Some(-100.), &long, sep, HEADER_GIVES);
-        assert_eq!(fit.keep, [false, false, true, false]);
+        assert!(fit.partial_short);
         assert_eq!(fit.picker, PICKER_FLOOR);
+        // All open's "60 of 119 open" is its only sign of a partial board:
+        // when it goes, a short "Partial" takes its place by the capsule.
+        let all_open = HeaderParts {
+            partial_short: Some(40.),
+            ..parts(&line)
+        };
+        let fit = fit_header(Some(40. + sep + 75. + 1.), &all_open, &gives);
+        assert_eq!(
+            (fit.keep.as_slice(), fit.partial_short),
+            (&[false, true][..], true)
+        );
+        assert_eq!(fit.picker, PICKER_WIDTH);
+        // Continue (hub 1562 1b) gives way only past the picker's floor:
+        // the chevron, then "Continue", then the header; without a menu bar
+        // the chevron stays and Continue only shortens.
+        let cont = Some(ContinueWidths {
+            full: 100.,
+            short: 70.,
+            chevron: 24.,
+        });
+        let with = |room| {
+            fit_header(
+                Some(room),
+                &HeaderParts {
+                    cont,
+                    ..parts(&line)
+                },
+                &gives,
+            )
+        };
+        let floor = -(PICKER_WIDTH - PICKER_FLOOR);
+        let fit = with(75. + 1. + floor);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        assert!(fit.cont.shown && fit.cont.chevron && !fit.cont.short);
+        let fit = with(75. + 1. + floor - 24.);
+        assert!(fit.cont.shown && !fit.cont.chevron && !fit.cont.short);
+        let fit = with(75. + 1. + floor - 54.);
+        assert!(fit.cont.shown && !fit.cont.chevron && fit.cont.short);
+        let fit = with(75. + 1. + floor - 55.);
+        assert!(!fit.cont.shown);
+        let bare = header_gives(false);
+        assert!(!bare.contains(&Give::Chevron) && !bare.contains(&Give::DropContinue));
+        let fit = fit_header(
+            Some(-500.),
+            &HeaderParts {
+                cont,
+                ..parts(&line)
+            },
+            &bare,
+        );
+        assert!(fit.cont.shown && fit.cont.chevron && fit.cont.short);
+        // The room the next frame starts from undoes this fit's giving.
+        assert_eq!(
+            fit.room_from(10., cont),
+            10. + PICKER_FLOOR - PICKER_WIDTH - 30.
+        );
         assert_eq!(Segment::of("4 loaded"), Segment::Count);
         assert_eq!(Segment::of("60 of 759 open"), Segment::Count);
         assert_eq!(Segment::of("partial results"), Segment::Partial);

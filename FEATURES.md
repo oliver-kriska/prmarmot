@@ -140,9 +140,13 @@ values in the code. New features get the next free number in their area.
   while it is on; with nothing needing you it is plain text, still clickable while the filter is on so it can be
   cleared. The toolbar no longer repeats the number as a third button. _since v0.20.0_ In All open the header says how many of GitHub's total are loaded ("60 of 759 open"), and "40
   match" while a label or author filter narrows the search. _since v0.12.0_ In a narrow window the header gives up
-  the loaded count first, then "partial results" and the watched count, each whole with its separator, and then
-  narrows the repository picker; the "need you" capsule, the sync time and the API budget stay whole, and the
-  explanation on hover keeps every number. _unreleased_
+  the loaded count first, then "partial results" (a short "Partial" stays beside the capsule, so an incomplete
+  board still says so, All open's "60 of 759" included), then the watched count, each whole with its separator;
+  then it narrows the repository picker to 140 points (the whole name on hover and in its accessible name); then
+  **Continue #N** gives way: on macOS the Recent reads chevron goes first (View → **Recent reads** has them), then
+  it reads **Continue**, then it leaves the header for View → **Continue Last Read**; without a menu bar it only
+  shortens. The "need you" capsule, the sync time and the API budget stay whole, and the explanation on hover keeps
+  every number. _unreleased_
 - **F-board-13** Draft rows are dimmed. Statuses show as coloured dots with text, never emoji; the one exception is
   🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.

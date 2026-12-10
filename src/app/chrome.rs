@@ -432,21 +432,22 @@ impl RootView {
         // redundant and truncates at narrow widths (design review). This frees
         // titlebar room. "Loaded", not "shown": search, Changed, and a
         // collapsed Snoozed group hide rows; the tools bar says how many.
+        let header_counts = HeaderCounts {
+            loaded: state.rows.len(),
+            truncated: state.truncated,
+            mode: state.mode,
+            all_repos: state.scope.is_all(),
+            need_you: self.counts.needs_you,
+            badge: state.badge_count,
+            badge_complete: state.badge_coverage_complete,
+            followed: self.counts.followed,
+            tracked_loaded: state.tracked_loaded,
+            tracked_total: state.tracked_total,
+            total: state.total,
+            filtered: !state.rows_filter.is_empty(),
+        };
         let (counts, counts_tip) = noun.header_counts_for(
-            &HeaderCounts {
-                loaded: state.rows.len(),
-                truncated: state.truncated,
-                mode: state.mode,
-                all_repos: state.scope.is_all(),
-                need_you: self.counts.needs_you,
-                badge: state.badge_count,
-                badge_complete: state.badge_coverage_complete,
-                followed: self.counts.followed,
-                tracked_loaded: state.tracked_loaded,
-                tracked_total: state.tracked_total,
-                total: state.total,
-                filtered: !state.rows_filter.is_empty(),
-            },
+            &header_counts,
             BadgeName::Dock,
             state.transport.display_name(),
             state.pagination_can_load_more(),
@@ -565,18 +566,70 @@ impl RootView {
             })
             .collect();
         let sep_w = measure(" · ", type_size::BODY, style.font_weight);
-        let fit = fit_header(self.header_room.get(), &segments, sep_w, HEADER_GIVES);
+        // A partial board keeps a short "Partial" beside the capsule when
+        // the words that said so go (Amp, hub 1562 1a).
+        let partial_short = header_counts.is_partial().then(|| {
+            measure(
+                prmarmot_core::status::HEADER_PARTIAL_SHORT,
+                type_size::BODY,
+                style.font_weight,
+            )
+        });
+        // Continue as a small button draws it: the label at text_sm, its
+        // padding and border; the chevron a square small icon button.
+        let cont = state.recent_places().first().map(|last| {
+            let rem = window.rem_size();
+            let text = gpui::rems(0.875).to_pixels(rem);
+            let chrome = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+            ContinueWidths {
+                full: measure(&continue_label(last.number, false), text, style.font_weight)
+                    + chrome,
+                short: measure(&continue_label(last.number, true), text, style.font_weight)
+                    + chrome,
+                chevron: f32::from(gpui::rems(1.5).to_pixels(rem)),
+            }
+        });
+        let fit = fit_header(
+            self.header_room.get(),
+            &HeaderParts {
+                segments: &segments,
+                sep: sep_w,
+                partial_short,
+                cont,
+            },
+            &header_gives(MENU_BAR),
+        );
         #[cfg(all(test, feature = "shots"))]
         SHOTS_HEADER.with(|slot| *slot.borrow_mut() = Some((counts.clone(), fit.clone())));
-        // The slot's laid-out width, with the picker at full width, for
-        // the next frame's fit; a change redraws the header once.
+        // The line as drawn: the kept parts, and "Partial" before the
+        // capsule when the count that said so went.
+        let drawn: Vec<String> = {
+            let mut drawn = Vec::new();
+            for (text, keep) in counts.split(" · ").zip(&fit.keep) {
+                if fit.partial_short && is_need_you_segment(text) {
+                    drawn.push(prmarmot_core::status::HEADER_PARTIAL_SHORT.to_owned());
+                }
+                if *keep {
+                    drawn.push(text.to_owned());
+                }
+            }
+            drawn
+        };
+        // Whatever the line gave up is still in its tooltip.
+        let counts_tip = if fit.keep.iter().all(|keep| *keep) {
+            counts_tip
+        } else {
+            format!("{counts}\n{counts_tip}")
+        };
+        // The slot's laid-out width, with the picker and Continue at full
+        // size, for the next frame's fit; a change redraws the header once.
         let room_probe = {
             let room = self.header_room.clone();
             let view = cx.entity().downgrade();
-            let picker = fit.picker;
+            let laid = fit.clone();
             gpui::canvas(
                 move |bounds, _, cx| {
-                    let now = f32::from(bounds.size.width) + picker - PICKER_WIDTH;
+                    let now = laid.room_from(f32::from(bounds.size.width), cont);
                     if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
                         room.set(Some(now));
                         cx.defer(move |cx| {
@@ -616,6 +669,7 @@ impl RootView {
             .items_center()
             .child(
                 div()
+                    .id("repo-picker")
                     .w(px(fit.picker))
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -624,11 +678,21 @@ impl RootView {
                             .small()
                             .menu_width(px(420.))
                             .search_placeholder("Search accessible repositories…")
-                            .accessibility_label("Repository"),
-                    ),
+                            .accessibility_label(if fit.picker < PICKER_WIDTH {
+                                format!("Repository, {}", scope_label(&state.scope))
+                            } else {
+                                "Repository".to_owned()
+                            }),
+                    )
+                    // A narrowed picker may cut the name: whole on hover.
+                    .when(fit.picker < PICKER_WIDTH, |picker| {
+                        let name = scope_label(&state.scope);
+                        picker
+                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                    }),
             )
             .child(view_switcher)
-            .children(self.render_continue(cx))
+            .children(self.render_continue(fit.cont, cx))
             .child(
                 div()
                     .id("header-counts")
@@ -642,8 +706,7 @@ impl RootView {
                     .font_features(crate::design::tabular_numbers())
                     .children(crate::app::shots_probe("header-counts"))
                     .child(counts_line(
-                        &counts,
-                        &fit.keep,
+                        &drawn,
                         needs_you_control(
                             self.counts.needs_you,
                             self.needs_you_only,
@@ -698,15 +761,14 @@ impl RootView {
     /// Continue and Recent reads (spec §2 slot D, R35-R36, R45): the last
     /// deliberately visited place of this account, and the menu of every
     /// saved one. Hidden while there is none.
-    fn render_continue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn render_continue(&self, fit: ContinueFit, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if !fit.shown {
+            return None;
+        }
         let recent = self.state.read(cx).recent_places();
         let last = recent.first()?.clone();
-        let narrow = self.viewport_width < 1100.;
-        let label = if narrow {
-            "Continue".to_owned()
-        } else {
-            format!("Continue #{}", last.number)
-        };
+        let label = continue_label(last.number, fit.short);
+        // The whole destination, however short the label.
         let name = format!("Continue reading {} #{}", last.repo, last.number);
         let view = cx.entity().downgrade();
         let open_last = {
@@ -725,19 +787,22 @@ impl RootView {
                     Button::new("continue-reading")
                         .small()
                         .label(label)
+                        .accessibility_label(name.clone())
                         .tooltip(name.clone())
                         .on_click(open_last),
                 )
-                .child(
-                    Button::new("recent-reads")
-                        .small()
-                        .ghost()
-                        .icon(gpui_component::IconName::ChevronDown)
-                        .tooltip("Recent reads")
-                        .dropdown_menu(move |menu, window, cx| {
-                            recent_reads_menu(menu_view.clone(), menu, window, cx)
-                        }),
-                ),
+                .when(fit.chevron, |cont| {
+                    cont.child(
+                        Button::new("recent-reads")
+                            .small()
+                            .ghost()
+                            .icon(gpui_component::IconName::ChevronDown)
+                            .tooltip("Recent reads")
+                            .dropdown_menu(move |menu, window, cx| {
+                                recent_reads_menu(menu_view.clone(), menu, window, cx)
+                            }),
+                    )
+                }),
         )
     }
 
@@ -1462,69 +1527,172 @@ impl Segment {
 }
 
 /// What the header gives up, in order, when its line doesn't fit (Amp, hub
-/// 1549 E and hub 1406): a count segment with its separator, or room from
-/// the repository picker down to [`PICKER_FLOOR`]. The attention capsule,
-/// the sync age and the API budget are never on it.
+/// 1549 E, hub 1406 and hub 1562 1a/1b): a count segment with its
+/// separator, room from the repository picker down to [`PICKER_FLOOR`], then
+/// Continue step by step. The attention capsule, the sync age and the API
+/// budget are never on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Give {
     Segment(Segment),
     Picker,
+    /// Continue's separate Recent reads chevron (View → Recent Reads has
+    /// them too).
+    Chevron,
+    /// "Continue #123" becomes "Continue", the PR in its tooltip and name.
+    ShortContinue,
+    /// Continue leaves the header for View → Continue Last Read.
+    DropContinue,
 }
 
-/// The order the header gives way in. The loaded count goes first (Amp's
-/// ruling); the rest of the order and the floor wait on Amp (hub 1562 1a)
-/// and are data here.
-pub(crate) const HEADER_GIVES: &[Give] = &[
-    Give::Segment(Segment::Count),
-    Give::Segment(Segment::Partial),
-    Give::Segment(Segment::Followed),
-    Give::Picker,
-];
+/// The order the header gives way in (Amp, hub 1562 1a/1b): the loaded
+/// count, and with it "partial results" (a short "Partial" stays by the
+/// capsule), then watched/snoozed, then the picker down to its floor, then
+/// Continue, which keeps "Continue #123" longest. Without a visible menu bar
+/// Recent reads and Continue have no other pointer route, so the chevron
+/// stays and Continue only shortens.
+pub(crate) fn header_gives(menu_bar: bool) -> Vec<Give> {
+    let mut gives = vec![
+        Give::Segment(Segment::Count),
+        Give::Segment(Segment::Partial),
+        Give::Segment(Segment::Followed),
+        Give::Picker,
+    ];
+    if menu_bar {
+        gives.push(Give::Chevron);
+    }
+    gives.push(Give::ShortContinue);
+    if menu_bar {
+        gives.push(Give::DropContinue);
+    }
+    gives
+}
+
+/// Whether this platform shows the app's menu bar (macOS does; elsewhere the
+/// View menu is not on screen).
+pub(crate) const MENU_BAR: bool = cfg!(target_os = "macos");
+
 /// The repository picker's width when there is room.
-/// The footer's way back after repository discovery failed.
-pub(crate) const RETRY_REPOS: &str = "Retry repositories";
 pub(crate) const PICKER_WIDTH: f32 = 220.;
 /// The narrowest the picker gets.
 pub(crate) const PICKER_FLOOR: f32 = 140.;
+/// The header's gap between its children (`gap_3`).
+const HEADER_GAP: f32 = 12.;
 
-/// The header's count line as it is drawn.
+/// Continue's label: "Continue #123", or "Continue" when the header is tight.
+pub(crate) fn continue_label(number: u64, short: bool) -> String {
+    if short {
+        "Continue".to_owned()
+    } else {
+        format!("Continue #{number}")
+    }
+}
+
+/// The footer's way back after repository discovery failed.
+pub(crate) const RETRY_REPOS: &str = "Retry repositories";
+
+/// Continue's widths as drawn: its button with "Continue #123", with
+/// "Continue", and the Recent reads chevron beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContinueWidths {
+    pub full: f32,
+    pub short: f32,
+    pub chevron: f32,
+}
+
+/// How Continue is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContinueFit {
+    pub shown: bool,
+    pub short: bool,
+    pub chevron: bool,
+}
+
+impl ContinueFit {
+    const FULL: Self = Self {
+        shown: true,
+        short: false,
+        chevron: true,
+    };
+
+    /// The room Continue takes in the header, its gap included.
+    fn width(self, widths: Option<ContinueWidths>) -> f32 {
+        let Some(w) = widths.filter(|_| self.shown) else {
+            return 0.;
+        };
+        HEADER_GAP
+            + if self.short { w.short } else { w.full }
+            + if self.chevron { w.chevron } else { 0. }
+    }
+}
+
+/// What the count line holds and what sits beside it.
+pub(crate) struct HeaderParts<'a> {
+    /// The line's parts with their widths.
+    pub segments: &'a [(Segment, f32)],
+    /// The " · " between two drawn parts.
+    pub sep: f32,
+    /// The short "Partial" mark's width, on a partial board: it stays
+    /// beside the capsule when the line's sign of it goes ("partial
+    /// results", or All open's "60 of 119 open" when that is the only one).
+    pub partial_short: Option<f32>,
+    /// Continue, when there is a place to continue.
+    pub cont: Option<ContinueWidths>,
+}
+
+/// The header as it is drawn.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct HeaderFit {
     /// The repository picker's width.
     pub picker: f32,
     /// Per segment of the line, whether it is drawn.
     pub keep: Vec<bool>,
+    /// Whether the short "Partial" mark is drawn before the capsule.
+    pub partial_short: bool,
+    pub cont: ContinueFit,
 }
 
-/// Fits the count line into `room`, the width its slot would have with the
-/// picker at [`PICKER_WIDTH`] (`None` before the first layout: everything,
-/// as before). `segments` are the line's parts with their widths, `sep_w`
-/// the " · " between two drawn ones. Whole segments are dropped, never cut;
-/// what still doesn't fit is clipped by the slot as before.
-pub(crate) fn fit_header(
-    room: Option<f32>,
-    segments: &[(Segment, f32)],
-    sep_w: f32,
-    gives: &[Give],
-) -> HeaderFit {
+impl HeaderFit {
+    /// The counts slot's width with the picker and Continue at full size,
+    /// from `slot`, its width as laid out with this fit.
+    pub(crate) fn room_from(&self, slot: f32, cont: Option<ContinueWidths>) -> f32 {
+        slot + self.picker - PICKER_WIDTH + self.cont.width(cont) - ContinueFit::FULL.width(cont)
+    }
+}
+
+/// Fits the header into `room`, the width the count line's slot would have
+/// with the picker at [`PICKER_WIDTH`] and Continue whole (`None` before the
+/// first layout: everything, as before). Whole segments are dropped, never
+/// cut; what still doesn't fit is clipped by the slot as before.
+pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give]) -> HeaderFit {
+    let segments = parts.segments;
     let mut fit = HeaderFit {
         picker: PICKER_WIDTH,
         keep: vec![true; segments.len()],
+        partial_short: false,
+        cont: ContinueFit::FULL,
     };
     let Some(room) = room else {
         return fit;
     };
-    let need = |keep: &[bool]| -> f32 {
-        let drawn: Vec<f32> = segments
+    let need = |fit: &HeaderFit| -> f32 {
+        let mut drawn: Vec<f32> = segments
             .iter()
-            .zip(keep)
+            .zip(&fit.keep)
             .filter(|(_, keep)| **keep)
             .map(|((_, w), _)| *w)
             .collect();
-        drawn.iter().sum::<f32>() + sep_w * drawn.len().saturating_sub(1) as f32
+        if fit.partial_short {
+            drawn.extend(parts.partial_short);
+        }
+        drawn.iter().sum::<f32>() + parts.sep * drawn.len().saturating_sub(1) as f32
     };
-    // A point to spare for rounding between measuring and layout.
-    let short = |fit: &HeaderFit| need(&fit.keep) + 1. - (room + PICKER_WIDTH - fit.picker);
+    // The slot's width under `fit`, a point spared for rounding between
+    // measuring and layout.
+    let short = |fit: &HeaderFit| {
+        need(fit) + 1.
+            - (room + PICKER_WIDTH - fit.picker + ContinueFit::FULL.width(parts.cont)
+                - fit.cont.width(parts.cont))
+    };
     for give in gives {
         if short(&fit) <= 0. {
             break;
@@ -1536,10 +1704,22 @@ pub(crate) fn fit_header(
                         *keep = false;
                     }
                 }
+                let said_partial = *kind == Segment::Partial
+                    || (*kind == Segment::Count
+                        && !segments
+                            .iter()
+                            .any(|(segment, _)| *segment == Segment::Partial));
+                if said_partial && parts.partial_short.is_some() {
+                    fit.partial_short = true;
+                }
             }
             Give::Picker => {
                 fit.picker = (fit.picker - short(&fit).max(0.)).max(PICKER_FLOOR);
             }
+            Give::Chevron if parts.cont.is_some() => fit.cont.chevron = false,
+            Give::ShortContinue if parts.cont.is_some() => fit.cont.short = true,
+            Give::DropContinue if parts.cont.is_some() => fit.cont.shown = false,
+            Give::Chevron | Give::ShortContinue | Give::DropContinue => {}
         }
     }
     fit
@@ -1616,9 +1796,8 @@ pub(super) fn needs_you_control(
 /// control that filters to those rows, the other counts as text around it.
 /// The control keeps its width; the words around it shorten with an
 /// ellipsis.
-fn counts_line(counts: &str, keep: &[bool], control: impl IntoElement, cx: &App) -> Div {
+fn counts_line(segments: &[String], control: impl IntoElement, cx: &App) -> Div {
     let _ = cx;
-    let segments: Vec<&str> = counts.split(" · ").collect();
     let control_at = segments
         .iter()
         .position(|segment| is_need_you_segment(segment));
@@ -1628,16 +1807,10 @@ fn counts_line(counts: &str, keep: &[bool], control: impl IntoElement, cx: &App)
         .min_w_0()
         .items_center()
         .whitespace_nowrap();
-    let mut drawn = 0;
     for (ix, segment) in segments.iter().enumerate() {
-        // A segment the header gave up goes with its separator.
-        if !keep.get(ix).copied().unwrap_or(true) {
-            continue;
-        }
-        if drawn > 0 {
+        if ix > 0 {
             line = line.child(div().flex_shrink_0().child(" · "));
         }
-        drawn += 1;
         // The control is taken only at its own segment: taking it for every
         // segment would drop it on the first and leave the words in its place.
         let control_here = (control_at == Some(ix)).then(|| control.take()).flatten();

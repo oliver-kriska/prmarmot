@@ -26,6 +26,9 @@ pub(super) enum Scene {
     Heading,
     /// My PRs after repository discovery failed: the footer's way back.
     Repos,
+    /// My PRs on a partial board with a place to continue: the header at
+    /// its tightest.
+    Continue,
 }
 
 impl Scene {
@@ -36,12 +39,13 @@ impl Scene {
             Self::Footer => "footer",
             Self::Heading => "heading",
             Self::Repos => "repos",
+            Self::Continue => "continue",
         }
     }
 
     fn view(self) -> &'static str {
         match self {
-            Self::HeaderMine | Self::Heading | Self::Repos => "authored",
+            Self::HeaderMine | Self::Heading | Self::Repos | Self::Continue => "authored",
             Self::HeaderReview | Self::Footer => "review",
         }
     }
@@ -189,6 +193,43 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                 })
                 .expect("select #562");
         }
+        Scene::Continue => {
+            // GitHub had more than the first page (partial results), and
+            // #562 was being read.
+            let id = board.id_of(562);
+            let state = board.state.clone();
+            board.cx.update(|cx| {
+                state.update(cx, |board, cx| {
+                    board.truncated = true;
+                    let row = board
+                        .rows
+                        .iter()
+                        .find(|row| row.id == id)
+                        .expect("#562 is loaded")
+                        .clone();
+                    let account = board.reading_account().expect("a places store");
+                    let place = prmarmot_core::reader::place::Place {
+                        pr_id: row.id.clone(),
+                        repo: row.repo.clone(),
+                        number: row.number,
+                        inserted: 0,
+                        visited_at: chrono::Utc::now(),
+                        base_ref: row.base_ref_name.clone().unwrap_or_else(|| "main".into()),
+                        base_oid: None,
+                        head_oid: None,
+                        anchor: crate::reader::places::header_anchor("src/ledger.rs"),
+                        threads_visit_cutoff: None,
+                        viewed: Vec::new(),
+                        unviewed: Vec::new(),
+                    };
+                    board.save_place(&account, place, cx);
+                    cx.notify();
+                })
+            });
+            // Two frames: the first lays the header out, the second fits it.
+            settle(&mut board.cx, Duration::from_secs(5), |_| true);
+            board.draw();
+        }
         Scene::Repos => {
             // The first board's discovery has finished before it fails
             // again, so the failure is the last word.
@@ -247,6 +288,52 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             assert!(
                 !fit.keep[0],
                 "the loaded count stays at {width} pt: {fit:?}"
+            );
+        }
+    }
+    if which == Scene::Continue {
+        // Item 1a/1b: the board still says it is partial; the picker keeps
+        // its floor; Continue gives way after it, in its order.
+        let (counts, fit) = crate::app::chrome::SHOTS_HEADER
+            .with(|slot| slot.borrow().clone())
+            .expect("the header was drawn");
+        let (slot, capsule, sync) = (
+            probed("header-counts"),
+            probed("need-you"),
+            probed("sync-status"),
+        );
+        println!("shots: {width} continue {counts:?} {fit:?} slot {slot:?} capsule {capsule:?}");
+        assert!(counts.contains("partial results"), "{counts}");
+        assert!(sync.right() <= px(width), "{sync:?}");
+        assert!(fit.picker >= crate::app::chrome::PICKER_FLOOR);
+        // In full or as "Partial".
+        let partial = counts
+            .split(" · ")
+            .zip(&fit.keep)
+            .any(|(text, keep)| *keep && text == "partial results");
+        assert!(partial || fit.partial_short, "{fit:?}");
+        if !fit.cont.chevron {
+            assert_eq!(fit.picker, crate::app::chrome::PICKER_FLOOR, "{fit:?}");
+        }
+        if !fit.cont.shown {
+            assert!(fit.cont.short && !fit.cont.chevron, "{fit:?}");
+        }
+        if width >= 1440. {
+            assert!(
+                capsule.right() <= slot.right() + px(0.5),
+                "{capsule:?} in {slot:?}"
+            );
+            assert!(fit.keep.iter().all(|keep| *keep), "{fit:?}");
+            assert!(
+                fit.cont.shown && fit.cont.chevron && !fit.cont.short,
+                "{fit:?}"
+            );
+        } else {
+            // A question for Amp: at 900 pt a partial My PRs is short of
+            // room even with everything ruled given up.
+            println!(
+                "shots: {width} continue short by {}",
+                f32::from(capsule.right() - slot.right()).max(0.)
             );
         }
     }
@@ -329,6 +416,7 @@ fn board_polish() {
                 Scene::Footer,
                 Scene::Heading,
                 Scene::Repos,
+                Scene::Continue,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);
