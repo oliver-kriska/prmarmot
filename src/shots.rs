@@ -30,6 +30,7 @@ use std::time::Duration;
 use gpui::{px, size, AnyWindowHandle, AppContext as _, HeadlessAppContext};
 
 mod gitlab_board;
+mod gitlab_connecting;
 mod gitlab_picker;
 mod gitlab_reader;
 mod languages;

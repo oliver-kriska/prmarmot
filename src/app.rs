@@ -514,6 +514,36 @@ impl RootView {
             .update(cx, |onboarding, _| onboarding.shots_set_provider(provider));
     }
 
+    /// [`Self::shots_set_provider`], then the words a board built for that
+    /// provider starts with, which the app sets once at boot: the picker's
+    /// name for the scope and the search field's placeholder. In the app the
+    /// provider never changes after boot, so nothing else redraws them.
+    pub(crate) fn shots_boot_as(
+        &mut self,
+        provider: prmarmot_local::config::ProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shots_set_provider(provider, cx);
+        self.sync_repo_list(window, cx);
+        let (mode, noun) = (self.placeholder_mode, self.noun(cx));
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder(search_placeholder(mode, noun), window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Whether the menu bar was last built with Open PR… enabled: the
+    /// value `set_app_menus` received, since a headless run draws no menu.
+    pub(crate) fn shots_menu_offers_open(&self) -> Option<bool> {
+        self.menus_for.as_ref().map(|menus| menus.4 .1)
+    }
+
+    /// Whether Open PR… is offered now, at every entry point.
+    pub(crate) fn shots_opens_links(&self, cx: &App) -> bool {
+        self.opens_links(cx)
+    }
+
     /// Open Details beside or below the board, as Space does.
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);

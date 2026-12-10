@@ -1,7 +1,9 @@
-//! Pushin's signed-out screen: a missing token and a token Pushin refused
-//! (HTTP 401) both read "Sign-in required", each with its own step. The
-//! screen is set from the error the session would return; nothing reads a
-//! token store or reaches a network. Light and dark at 1100×600:
+//! The signed-out screen of a Pushin or GitLab configuration. Pushin: a
+//! missing token and a token Pushin refused (HTTP 401). GitLab: no usable
+//! sign-in, and `glab` not signed in to the host. Each reads "Sign-in
+//! required" with its own step, the commands without backticks. The screen
+//! is set from the error the session would return; nothing reads a token
+//! store or reaches a network. Light and dark at 1100×600:
 //!
 //!     cargo test -p prmarmot --features shots shots::pushin_setup -- --test-threads=1
 
@@ -11,7 +13,12 @@ use prmarmot_core::github::GhError;
 
 use super::*;
 
-fn signed_out(theme: &str, error: GhError, name: &str) -> PathBuf {
+fn signed_out(
+    theme: &str,
+    provider: prmarmot_local::config::ProviderKind,
+    error: GhError,
+    name: &str,
+) -> PathBuf {
     let home = isolate(&demo_config(theme));
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
@@ -39,10 +46,9 @@ fn signed_out(theme: &str, error: GhError, name: &str) -> PathBuf {
         .and_then(|weak| weak.upgrade())
         .expect("the board's view");
     let detail = crate::state::signed_out(&error).expect("a sign-in problem");
+    assert!(!detail.contains('`'), "{detail}");
     cx.update_window(any, |_, window, cx| {
-        root.update(cx, |app, cx| {
-            app.shots_set_provider(prmarmot_local::config::ProviderKind::Pushin, cx)
-        });
+        root.update(cx, |app, cx| app.shots_boot_as(provider, window, cx));
         state.update(cx, |state, cx| {
             state.setup = crate::state::SetupStatus::NotAuthenticated(detail);
             cx.notify();
@@ -58,9 +64,32 @@ fn signed_out(theme: &str, error: GhError, name: &str) -> PathBuf {
 
 #[test]
 fn pushin_signed_out() {
+    use prmarmot_local::config::ProviderKind::Pushin;
     let missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
     for theme in ["light", "dark"] {
-        assert!(signed_out(theme, missing.clone(), "pushin-no-token").exists());
-        assert!(signed_out(theme, GhError::PushinTokenRejected, "pushin-token-rejected").exists());
+        assert!(signed_out(theme, Pushin, missing.clone(), "pushin-no-token").exists());
+        assert!(signed_out(
+            theme,
+            Pushin,
+            GhError::PushinTokenRejected,
+            "pushin-token-rejected"
+        )
+        .exists());
+    }
+}
+
+#[test]
+fn gitlab_signed_out() {
+    use prmarmot_local::config::ProviderKind::Gitlab;
+    let glab = GhError::GlabNotAuthenticated("gitlab.example".into());
+    for theme in ["light", "dark"] {
+        assert!(signed_out(
+            theme,
+            Gitlab,
+            GhError::GitlabNotAuthenticated,
+            "gitlab-not-signed-in"
+        )
+        .exists());
+        assert!(signed_out(theme, Gitlab, glab.clone(), "gitlab-glab-not-signed-in").exists());
     }
 }

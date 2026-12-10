@@ -587,6 +587,15 @@ impl ReaderView {
         }
     }
 
+    /// The sentence a failed open draws, and whether its first button is
+    /// Check sign-in (else Try again).
+    pub(crate) fn shots_failed(&self) -> Option<(String, bool)> {
+        match &self.body {
+            Body::Failed(text, sign_in) => Some((text.to_string(), *sign_in)),
+            _ => None,
+        }
+    }
+
     /// Whether the first read has answered (code, empty, or a failure).
     pub(crate) fn shots_settled(&self) -> bool {
         !matches!(self.body, Body::Loading)
