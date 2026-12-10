@@ -2869,3 +2869,244 @@ mod tests {
         assert!(review.expanded.is_empty());
     }
 }
+
+/// The desktop's review paging and card words against core's copy for the
+/// iPad (`prmarmot_core::reader::review_state`), over generated threads and
+/// generated sequences of pages, replies and refusals.
+#[cfg(test)]
+mod review_parity {
+    use chrono::{TimeZone, Utc};
+    use prmarmot_core::github::diff::ReaderError;
+    use prmarmot_core::github::review_threads::{ReplyPage, ThreadPage};
+    use prmarmot_core::github::GhError;
+    use prmarmot_core::reader::place::Side;
+    use prmarmot_core::reader::review::{Comment, Subject, Thread};
+    use prmarmot_core::reader::review_state as core;
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+        fn chance(&mut self) -> bool {
+            self.next(2) == 0
+        }
+        fn line(&mut self) -> Option<u32> {
+            (self.next(4) != 0).then(|| 1 + self.next(300) as u32)
+        }
+    }
+
+    fn comment(rng: &mut Lcg, id: String) -> Comment {
+        let bodies = [
+            String::new(),
+            "Looks good.".to_owned(),
+            "\n\n   \nSecond line first.\nmore".to_owned(),
+            "x".repeat(170),
+            format!("{}é", "ü".repeat(159)),
+        ];
+        Comment {
+            id,
+            author: rng.chance().then(|| "sam".to_owned()),
+            created_at: Utc
+                .timestamp_opt(1_765_000_000 + rng.next(9_999) as i64, 0)
+                .single(),
+            body: bodies[rng.next(bodies.len() as u64) as usize].clone(),
+            body_truncated: rng.chance(),
+            original_commit: None,
+            permalink: None,
+        }
+    }
+
+    fn thread(rng: &mut Lcg, id: usize) -> Thread {
+        let side = match rng.next(3) {
+            0 => None,
+            1 => Some(Side::Old),
+            _ => Some(Side::New),
+        };
+        let replies: Vec<Comment> = (0..rng.next(3))
+            .map(|r| comment(rng, format!("c{id}-{r}")))
+            .collect();
+        Thread {
+            id: format!("t{id:03}"),
+            path: ["src/a.rs", "src/b.rs", "docs/c.md"][rng.next(3) as usize].to_owned(),
+            subject: if rng.next(5) == 0 {
+                Subject::File
+            } else {
+                Subject::Line
+            },
+            resolved: rng.next(3) == 0,
+            outdated: rng.next(4) == 0,
+            side,
+            line: rng.line(),
+            start_side: side,
+            start_line: rng.line(),
+            original_line: rng.line(),
+            original_start_line: rng.line(),
+            excerpt: None,
+            root: rng.chance().then(|| comment(rng, format!("c{id}-root"))),
+            latest: None,
+            total_comments: rng.chance().then(|| rng.next(8) as usize),
+            replies,
+            replies_complete: rng.chance(),
+            replies_cursor: rng.chance().then(|| format!("cur{id}")),
+        }
+    }
+
+    #[test]
+    fn card_words_agree() {
+        let mut rng = Lcg(3);
+        for id in 0..3_000 {
+            let t = thread(&mut rng, id);
+            assert_eq!(super::location(&t), core::location(&t), "{t:?}");
+            assert_eq!(super::place_text(&t), core::place_text(&t), "{t:?}");
+            assert_eq!(
+                super::conversation_cap(&t),
+                core::conversation_cap(&t),
+                "{t:?}"
+            );
+            assert_eq!(super::more_replies(&t), core::more_replies(&t), "{t:?}");
+            for c in t.root.iter().chain(t.replies.iter()) {
+                assert_eq!(super::author_text(c), core::author_text(c));
+                assert_eq!(super::first_line(&c.body), core::first_line(&c.body));
+            }
+        }
+    }
+
+    fn error(rng: &mut Lcg) -> ReaderError {
+        match rng.next(4) {
+            0 => ReaderError::TooLarge,
+            1 => ReaderError::Gh(GhError::Http {
+                status: 403,
+                message: "Forbidden".into(),
+            }),
+            2 => ReaderError::Gh(GhError::Timeout("slow".into())),
+            _ => ReaderError::Gh(GhError::Http {
+                status: 502,
+                message: "Bad gateway".into(),
+            }),
+        }
+    }
+
+    fn paging(p: Option<super::Paging>) -> Option<&'static str> {
+        p.map(|p| match p {
+            super::Paging::Loading => "loading",
+            super::Paging::Failed => "failed",
+            super::Paging::Refused => "refused",
+            super::Paging::Denied => "denied",
+        })
+    }
+
+    fn core_paging(p: Option<core::Paging>) -> Option<&'static str> {
+        p.map(|p| match p {
+            core::Paging::Loading => "loading",
+            core::Paging::Failed => "failed",
+            core::Paging::Refused => "refused",
+            core::Paging::Denied => "denied",
+        })
+    }
+
+    fn status(s: &super::Status) -> String {
+        format!("{s:?}")
+    }
+
+    #[test]
+    fn paging_agrees() {
+        let mut rng = Lcg(5);
+        for round in 0..400 {
+            let mut desktop = super::Review::default();
+            let mut ours = core::ReviewState::default();
+            let resolved = rng.chance();
+            desktop.include_resolved = resolved;
+            ours.include_resolved = resolved;
+            let mut next_id = 0;
+            for step in 0..6 {
+                let first = step == 0 || rng.next(5) == 0;
+                if rng.next(3) == 0 {
+                    // A replies page or refusal for a held thread.
+                    let held: Vec<String> =
+                        ours.index.threads().iter().map(|t| t.id.clone()).collect();
+                    if let Some(id) = held.get(rng.next(held.len().max(1) as u64) as usize) {
+                        let page = if rng.chance() {
+                            Ok(ReplyPage {
+                                replies: (0..rng.next(3))
+                                    .map(|r| comment(&mut rng, format!("{id}-r{step}-{r}")))
+                                    .collect(),
+                                next: rng.chance().then(|| "more".to_owned()),
+                                partial: rng.next(4) == 0,
+                            })
+                        } else {
+                            Err(error(&mut rng))
+                        };
+                        desktop.add_replies(id, clone_reply(&page));
+                        ours.add_replies(id, page);
+                    }
+                } else {
+                    let page = if rng.next(4) == 0 {
+                        Err(error(&mut rng))
+                    } else {
+                        let threads = (0..rng.next(4))
+                            .map(|_| {
+                                next_id += 1;
+                                thread(&mut rng, round * 100 + next_id)
+                            })
+                            .collect();
+                        Ok(ThreadPage {
+                            threads,
+                            total: None,
+                            next: rng.chance().then(|| format!("p{step}")),
+                            head_oid: Some(if rng.next(5) == 0 { "other" } else { "head" }.into()),
+                            partial: rng.next(5) == 0,
+                        })
+                    };
+                    desktop.add_page(clone_page(&page), first);
+                    ours.add_page(page, first);
+                }
+                let at = format!("round {round} step {step}");
+                assert_eq!(
+                    status(&desktop.status),
+                    format!("{:?}", ours.status),
+                    "{at}"
+                );
+                assert_eq!(desktop.next, ours.next, "{at}");
+                assert_eq!(desktop.answered_head, ours.answered_head, "{at}");
+                assert_eq!(paging(desktop.more), core_paging(ours.more), "{at}");
+                let mut d: Vec<_> = desktop
+                    .replies
+                    .iter()
+                    .map(|(k, v)| (k.clone(), paging(Some(*v))))
+                    .collect();
+                let mut c: Vec<_> = ours
+                    .replies
+                    .iter()
+                    .map(|(k, v)| (k.clone(), core_paging(Some(*v))))
+                    .collect();
+                d.sort();
+                c.sort();
+                assert_eq!(d, c, "{at}");
+                assert_eq!(desktop.index.threads(), ours.index.threads(), "{at}");
+                assert_eq!(desktop.index.complete, ours.index.complete, "{at}");
+                assert_eq!(desktop.counts(), ours.counts(), "{at}");
+                assert_eq!(desktop.coverage_text(), ours.coverage_text(), "{at}");
+            }
+        }
+    }
+
+    fn clone_page(page: &Result<ThreadPage, ReaderError>) -> Result<ThreadPage, ReaderError> {
+        match page {
+            Ok(page) => Ok(page.clone()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    fn clone_reply(page: &Result<ReplyPage, ReaderError>) -> Result<ReplyPage, ReaderError> {
+        match page {
+            Ok(page) => Ok(page.clone()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+}

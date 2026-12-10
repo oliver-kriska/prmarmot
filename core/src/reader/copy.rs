@@ -168,6 +168,11 @@ pub const MORE_THREADS: &str = "More threads are available.";
 /// GitHub answered the last page only in part: the list is not all of them.
 pub const PARTIAL_THREADS: &str = "Some review threads couldn\u{2019}t be loaded.";
 pub const MORE_REPLIES: &str = "More replies are available.";
+/// The Threads list's and a card's actions (the desktop's labels).
+pub const LOAD_MORE_THREADS: &str = "Load more threads";
+pub const LOAD_MORE_REPLIES: &str = "Load more replies";
+pub const TRY_AGAIN: &str = "Try again";
+pub const OPEN_IN_BROWSER: &str = "Open in browser";
 pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// A suggested-change block's label, and its words when it removes lines
 /// (spec §5: an empty replacement needs words).

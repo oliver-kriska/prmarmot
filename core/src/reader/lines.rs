@@ -246,6 +246,19 @@ pub fn parse(patch: &str) -> Result<Vec<Line>, Malformed> {
     Ok(rows)
 }
 
+/// Whether `rows` carry source line `line` on `side`, as the desktop kit's
+/// `has_line` reads its files: an unchanged line is on both sides, a
+/// removed one only on the old side, an added one only on the new.
+pub fn has_line(rows: &[Line], side: super::place::Side, line: u32) -> bool {
+    use super::place::Side;
+    line != 0
+        && rows.iter().any(|row| match (side, row.kind) {
+            (Side::Old, LineKind::Context | LineKind::Removed) => row.old == line,
+            (Side::New, LineKind::Context | LineKind::Added) => row.new == line,
+            _ => false,
+        })
+}
+
 /// One Split row: the old line on the left, the new one on the right, as
 /// indices into the rows [`parse`] returned. A hunk header and an unchanged
 /// line are the same row on both sides; removed and added lines are paired

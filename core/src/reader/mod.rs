@@ -20,6 +20,7 @@ pub mod patch;
 pub mod place;
 pub mod resume;
 pub mod review;
+pub mod review_state;
 pub mod rows;
 pub mod syntax;
 pub mod tree;

@@ -22,6 +22,7 @@ use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::viewed as core_viewed;
 use prmarmot_core::reader::{copy, syntax};
 
+mod threads;
 mod viewed;
 
 use crate::error::FfiError;
@@ -255,6 +256,7 @@ struct State {
     stopped: Option<Stopped>,
     evidence: Evidence,
     marks: viewed::Marks,
+    review: threads::Review,
 }
 
 /// One open reader.
@@ -297,6 +299,7 @@ pub(crate) async fn open(
                     stopped: opened.batch.stopped,
                     evidence: opened.batch.evidence,
                     marks: viewed::Marks::default(),
+                    review: threads::Review::default(),
                 }),
             }),
         },
