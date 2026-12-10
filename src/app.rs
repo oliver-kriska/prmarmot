@@ -4525,6 +4525,37 @@ mod tests {
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
     }
 
+    /// The sheet lists the reader's keys only where a reader can open: a
+    /// provider without one (Pushin) gets the board's keys alone, as its
+    /// board lines already leave out Read changes and Continue last read.
+    #[test]
+    fn the_sheet_lists_reader_keys_only_where_a_reader_opens() {
+        let board = || {
+            chrome::board_sheet_lines(
+                prmarmot_core::provider::RequestNoun::Pull,
+                true,
+                "views",
+                false,
+            )
+        };
+        let reader = || {
+            crate::reader::more::shortcut_lines(true, prmarmot_core::provider::RequestNoun::Pull)
+        };
+        let headings = |reading, reads_changes| {
+            chrome::sheet_sections(reading, reads_changes, board(), reader())
+                .into_iter()
+                .map(|(heading, lines)| (heading, lines.len()))
+                .collect::<Vec<_>>()
+        };
+        let (b, r) = (board().len(), reader().len());
+        assert_eq!(headings(false, true), [(None, b), (Some("Reader"), r)]);
+        assert_eq!(
+            headings(true, true),
+            [(Some("Reader"), r), (Some("Board"), b)]
+        );
+        assert_eq!(headings(false, false), [(None, b)]);
+    }
+
     /// Amp, hub 1549 E: at narrow widths the header gives up the loaded
     /// count and its separator first, segments go whole, the picker shrinks
     /// to its floor, and the attention capsule is never given up.

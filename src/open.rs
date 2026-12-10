@@ -11,8 +11,18 @@ pub fn open_web_url(cx: &App, url: &str) -> bool {
     if !is_web_url(url) {
         return false;
     }
+    #[cfg(all(test, feature = "shots"))]
+    SHOTS_OPENED.with(|opened| opened.borrow_mut().push(url.to_owned()));
     cx.open_url(url);
     true
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Every address a scene's app handed to the browser, in order. The
+    /// headless platform opens nothing.
+    pub(crate) static SHOTS_OPENED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Show a folder of the app's own (the themes folder) in the file manager.
