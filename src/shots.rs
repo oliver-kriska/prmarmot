@@ -342,6 +342,10 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
             assert_eq!(tone_of(n), Some(Tone::Routine), "#{n}");
         }
         assert_eq!(tone_of(534), Some(Tone::Success), "#534");
+        // Hub 1402, X: an agent PR whose threads wait on it says so, grey.
+        assert_eq!(tone_of(535), Some(Tone::Routine), "#535");
+        // Nothing against it and no review: "no human has looked yet".
+        assert_eq!(tone_of(536), Some(Tone::Success), "#536");
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}

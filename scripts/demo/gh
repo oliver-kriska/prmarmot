@@ -197,7 +197,7 @@ def rebase_only(node):
 
 
 #: Someone else's PRs that wait on their author alone, beside an ordinary
-#: approved one, in a repository of their own. Served only with
+#: approved one and two agent PRs, in a repository of their own. Served only with
 #: PRMARMOT_DEMO_WAITING set, so the demo board itself does not change.
 WAITING = [
     pr(531, "Rework atlas tile cache", author="jordan", repo="demo-labs/waiting",
@@ -212,6 +212,12 @@ WAITING = [
     pr(534, "Trim atlas export logging", author="morgan", repo="demo-labs/waiting",
        decision="APPROVED", reviews=(("alex", "APPROVED"),),
        updated="2026-09-12T11:00:00Z"),
+    # An agent's PRs nobody has reviewed (hub 1402): one whose open threads
+    # wait on it, one with nothing against it.
+    pr(535, "Retry tile uploads on timeout", author="copilot", author_type="Bot",
+       repo="demo-labs/waiting", unresolved=3, updated="2026-09-12T10:00:00Z"),
+    pr(536, "Bump fixture timestamps", author="copilot", author_type="Bot",
+       repo="demo-labs/waiting", updated="2026-09-12T09:00:00Z"),
 ]
 
 
