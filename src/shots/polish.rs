@@ -1,0 +1,216 @@
+//! Amp's board polish pass (hub 1406, 1549, 1555): the header, the Details
+//! heading and the footer at 900 and 1440 pt, light and dark, on the stacks
+//! board, whose titles are long. `PRMARMOT_SHOTS_TAG` names the set (say
+//! `before` or `after`), so two runs sit side by side.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::{px, size, AnyWindowHandle, Entity, HeadlessAppContext};
+
+use super::{demo_config, headless, isolate, settle, shoot};
+use crate::app::RootView;
+use crate::state::AppState;
+use crate::table::BoardTableDelegate;
+
+/// One picture of the pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scene {
+    /// The header over My PRs, nothing selected.
+    HeaderMine,
+    /// The header over the Review queue, nothing selected.
+    HeaderReview,
+    /// Three rows selected in the Review queue: the footer's batch.
+    Footer,
+    /// The approved upper layer selected, Details open: a long heading.
+    Heading,
+}
+
+impl Scene {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HeaderMine => "header-mine",
+            Self::HeaderReview => "header-review",
+            Self::Footer => "footer",
+            Self::Heading => "heading",
+        }
+    }
+
+    fn view(self) -> &'static str {
+        match self {
+            Self::HeaderMine | Self::Heading => "authored",
+            Self::HeaderReview | Self::Footer => "review",
+        }
+    }
+}
+
+/// A board drawn headless, and what a scene needs to drive it.
+pub(super) struct Board {
+    pub cx: HeadlessAppContext,
+    pub any: AnyWindowHandle,
+    pub state: Entity<AppState>,
+    pub table: Entity<gpui_component::table::TableState<BoardTableDelegate>>,
+    pub root: Entity<RootView>,
+    home: PathBuf,
+}
+
+impl Board {
+    /// The PR's id on this board.
+    pub fn id_of(&mut self, number: u64) -> String {
+        let state = self.state.clone();
+        self.cx.update(|cx| {
+            state
+                .read(cx)
+                .rows
+                .iter()
+                .find(|row| row.number == number)
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| panic!("#{number} is not loaded"))
+        })
+    }
+
+    /// One drawn frame.
+    pub fn draw(&mut self) {
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                window.refresh();
+                let arena = window.draw(cx);
+                arena.clear(cx);
+            })
+            .expect("draw");
+    }
+
+    pub fn finish(self) {
+        std::env::remove_var("PRMARMOT_DEMO_STACKS");
+        let _ = std::fs::remove_dir_all(self.home);
+    }
+}
+
+/// The stacks board in `view`, `width` pt wide.
+pub(super) fn open(view: &str, theme: &str, width: f32) -> Board {
+    let config = demo_config(theme)
+        .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
+        .replace("scope = \"all\"", "scope = \"repo\"")
+        .replace("view = \"authored\"", &format!("view = \"{view}\""));
+    let home = isolate(&config);
+    std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
+    std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(width), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        let board = state.read(cx);
+        !board.rows.is_empty() && board.last_synced.is_some()
+    });
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    Board {
+        cx,
+        any: window.into(),
+        state,
+        table,
+        root,
+        home,
+    }
+}
+
+/// The scene set up and drawn; the board stays open for its assertions.
+pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
+    let mut board = open(scene.view(), theme, width);
+    let (table, root) = (board.table.clone(), board.root.clone());
+    match scene {
+        Scene::HeaderMine | Scene::HeaderReview => {}
+        Scene::Footer => {
+            let ids = [541, 542, 552].map(|number| board.id_of(number));
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    table.update(cx, |table, cx| {
+                        let ix = table
+                            .delegate()
+                            .display_index_of_id(&ids[0])
+                            .expect("#541 is drawn");
+                        table.set_selected_row(ix, cx);
+                        cx.notify();
+                    });
+                })
+                .expect("select #541");
+            // After the select has run: a plain select clears the rest.
+            settle(&mut board.cx, Duration::from_secs(5), |_| true);
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    table.update(cx, |table, cx| {
+                        table.delegate_mut().set_multi(ids.clone());
+                        cx.notify();
+                    });
+                    root.update(cx, |_, cx| cx.notify());
+                })
+                .expect("select three");
+        }
+        Scene::Heading => {
+            let id = board.id_of(562);
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    table.update(cx, |table, cx| {
+                        let ix = table
+                            .delegate()
+                            .display_index_of_id(&id)
+                            .expect("#562 is drawn");
+                        table.set_selected_row(ix, cx);
+                        cx.notify();
+                    });
+                    root.update(cx, |app, cx| app.shots_open_details(cx));
+                })
+                .expect("select #562");
+        }
+    }
+    settle(&mut board.cx, Duration::from_secs(5), |_| true);
+    board.draw();
+    let tag = std::env::var("PRMARMOT_SHOTS_TAG").unwrap_or_else(|_| "now".into());
+    let path = shoot(
+        &mut board.cx,
+        board.any,
+        &format!("polish-{}-{}-{theme}-{tag}", scene.name(), width as u32),
+    );
+    (board, path)
+}
+
+/// Every scene at 900 and 1440 pt, light and dark.
+#[test]
+fn board_polish() {
+    for theme in ["light", "dark"] {
+        for width in [900., 1440.] {
+            for which in [
+                Scene::HeaderMine,
+                Scene::HeaderReview,
+                Scene::Footer,
+                Scene::Heading,
+            ] {
+                let (board, _) = scene(which, theme, width);
+                board.finish();
+            }
+        }
+    }
+}
