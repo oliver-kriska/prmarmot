@@ -67,7 +67,7 @@ fn view(
         &BoardConfig::default(),
         &Default::default(),
         Tracked::default(),
-        false,
+        prmarmot_core::board::PageSize::Full,
     )
 }
 fn note(thread: &str, first: &str, last: &str, at: &str) -> Value {
@@ -556,7 +556,7 @@ fn paging_stops_at_300_per_search_even_when_a_later_page_switches_to_30() {
             &Default::default(),
             &Default::default(),
             Tracked::default(),
-            false,
+            prmarmot_core::board::PageSize::Full,
             &mut |_| {},
         )
         .unwrap();

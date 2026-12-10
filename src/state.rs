@@ -1293,12 +1293,13 @@ impl AppState {
         // A view GitHub could not answer in time keeps its smaller pages; the
         // flag lives in the view's pagination, so it lasts until a scope
         // change resets it or the app quits.
-        let small_pages = if current {
-            self.pagination.small_pages()
+        let page_size = if current {
+            self.pagination.pages()
         } else {
             self.cache
                 .get_mut(&key)
-                .is_some_and(|queue| queue.pagination.small_pages())
+                .map(|queue| queue.pagination.pages())
+                .unwrap_or_default()
         };
 
         // The seconds in the progress line: one repaint a second while this
@@ -1342,7 +1343,7 @@ impl AppState {
                     &config,
                     &filter,
                     tracked,
-                    small_pages,
+                    page_size,
                     &mut report,
                 )
             });
@@ -1555,12 +1556,13 @@ impl AppState {
             }
             error => {
                 if error.is_query_timeout() {
-                    // GitHub gave up even on the small page: the next try
-                    // starts small rather than full again.
+                    // GitHub gave up even on the 15-row page, the last step:
+                    // the next try starts there rather than full again.
+                    let tiny = prmarmot_core::board::PageSize::Tiny;
                     if current {
-                        self.pagination.mark_small_pages();
+                        self.pagination.mark_pages(tiny);
                     } else if let Some(queue) = self.cache.get_mut(&key) {
-                        queue.pagination.mark_small_pages();
+                        queue.pagination.mark_pages(tiny);
                     }
                 }
                 if current {

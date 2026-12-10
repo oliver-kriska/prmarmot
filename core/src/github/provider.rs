@@ -123,7 +123,7 @@ impl Provider for GithubProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
     ) -> Result<BoardFetch, GhError> {
         board::fetch_view(
             self.transport.as_ref(),
@@ -133,7 +133,7 @@ impl Provider for GithubProvider {
             cfg,
             filter,
             tracked,
-            small_pages,
+            pages,
         )
     }
 
@@ -145,7 +145,7 @@ impl Provider for GithubProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<BoardFetch, GhError> {
         board::fetch_view_with_progress(
@@ -156,7 +156,7 @@ impl Provider for GithubProvider {
             cfg,
             filter,
             tracked,
-            small_pages,
+            pages,
             progress,
         )
     }

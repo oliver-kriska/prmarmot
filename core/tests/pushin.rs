@@ -161,7 +161,7 @@ fn fetch(provider: &dyn Provider, mode: Mode) -> Result<BoardFetch, GhError> {
         &BoardConfig::default(),
         &RemoteFilter::default(),
         Tracked::default(),
-        false,
+        prmarmot_core::board::PageSize::Full,
     )
 }
 
@@ -386,7 +386,7 @@ fn paging_stops_at_cap_keeps_detail_gaps_and_deduplicates_moving_rows() {
             &BoardConfig::default(),
             &RemoteFilter::default(),
             Tracked::default(),
-            false,
+            prmarmot_core::board::PageSize::Full,
             &mut |event| progress.push(event),
         )
         .unwrap();
@@ -444,7 +444,7 @@ fn detail_fanout_returns_a_truncated_board_before_the_request_budget_is_exhauste
             &BoardConfig::default(),
             &RemoteFilter::default(),
             Tracked::default(),
-            false,
+            prmarmot_core::board::PageSize::Full,
             &mut |_| {},
         )
         .unwrap();
@@ -516,7 +516,7 @@ fn board_404_surfaces_while_tracked_404_is_inaccessible() {
             &BoardConfig::default(),
             &RemoteFilter::default(),
             Tracked::default(),
-            false
+            prmarmot_core::board::PageSize::Full
         )
         .is_err());
 }

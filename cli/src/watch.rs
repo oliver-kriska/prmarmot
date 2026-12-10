@@ -12,7 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use prmarmot_core::attention::{NoticeKind, Observation, SnapshotNamespace, SnapshotStore};
 use prmarmot_core::board::{
     carry_forward_conflicts, BoardConfig, BoardFetch, BoardPagination, BoardRow, BoardScope, Mode,
-    TrackedPrStatus,
+    PageSize, TrackedPrStatus,
 };
 use prmarmot_core::github::rate_limit::{
     backoff_secs, rate_limited_wait_secs, should_back_off, RateLimitInfo, MIN_REFRESH_SECS,
@@ -864,8 +864,11 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
         session.mode,
         session.board.authored_only,
     );
-    let mut small_pages =
-        followed.is_none() && small_pages::remembered(&small_pages_key, Utc::now().timestamp());
+    let mut pages = if followed.is_none() {
+        small_pages::remembered(&small_pages_key, Utc::now().timestamp())
+    } else {
+        PageSize::Full
+    };
     let mut attention = view::attention(&state_host, &session.viewer);
     let mut attention_stamp = view::attention_stamp(&state_host, &session.viewer);
     loop {
@@ -888,22 +891,23 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
                 // Watch follows My PRs or the review queue, never All open.
                 &Default::default(),
                 1,
-                small_pages,
+                pages,
             )
             .map(|fetch| {
-                small_pages |= fetch.pagination.small_pages();
+                pages = pages.max(fetch.pagination.pages());
                 (fetch, None)
             }),
         };
         if followed.is_none() {
-            // GitHub giving up even on the small page still means small next.
+            // GitHub giving up even on the 15-row page still means 15 next.
             let gave_up = match &fetched {
-                Ok((fetch, _)) => fetch.pagination.small_pages(),
-                Err(error) => error.is_query_timeout(),
+                Ok((fetch, _)) => fetch.pagination.pages(),
+                Err(error) if error.is_query_timeout() => PageSize::Tiny,
+                Err(_) => PageSize::Full,
             };
-            if gave_up {
-                small_pages = true;
-                small_pages::remember(&small_pages_key, now.timestamp());
+            if gave_up.is_reduced() {
+                pages = pages.max(gave_up);
+                small_pages::remember(&small_pages_key, now.timestamp(), gave_up);
             }
         }
         let mut finish = None;

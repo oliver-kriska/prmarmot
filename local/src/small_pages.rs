@@ -1,12 +1,20 @@
 //! Views GitHub could not answer at full pages, remembered between
 //! `prmarmot-cli` runs. GitHub cuts a GraphQL request off at about ten
-//! seconds; a view that hit that once is asked again at 30 rows, and the app
-//! keeps asking small for as long as it runs. A one-shot CLI run would start
-//! at 60 rows every time and pay the timeout before the retry, so it reads and
-//! records the fallback here, for an hour.
+//! seconds; a view that hit that once is asked again at 30 rows, then at 15
+//! (Oliver, 2026-12-10), and the app keeps asking small for as long as it
+//! runs. A one-shot CLI run would start at 60 rows every time and pay the
+//! timeout before the retry, so it reads and records the fallback here, for
+//! an hour.
+//!
+//! The file maps a view's key to when GitHub last gave up on it: 30 rows. A
+//! view that needed 15 has a second entry under its key and [`TINY_SUFFIX`],
+//! so a file written before the 15-row step reads as it did, and an older
+//! CLI reading a newer file still finds the 30-row entry it knows.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use prmarmot_core::board::PageSize;
 
 /// How long a view stays on small pages after GitHub last gave up on it.
 pub const REMEMBER_SECS: i64 = 60 * 60;
@@ -15,21 +23,25 @@ pub const REMEMBER_SECS: i64 = 60 * 60;
 const MAX_VIEWS: usize = 64;
 /// A file larger than this is not ours to read; it is ignored and replaced.
 const MAX_BYTES: u64 = 64 * 1024;
+/// Appended to a view's key for the entry that says it needed 15 rows.
+pub const TINY_SUFFIX: &str = "|15";
 
 /// Which view of whose board: host, account, scope and view name.
 pub fn key(host: &str, account: &str, scope: &str, view: &str) -> String {
     format!("{host}|{account}|{scope}|{view}")
 }
 
-/// Whether GitHub gave up on `key`'s full pages within the last hour.
-pub fn remembered(key: &str, now: i64) -> bool {
+/// The page size GitHub last answered `key` at within the last hour:
+/// [`PageSize::Full`] when it has not given up on it.
+pub fn remembered(key: &str, now: i64) -> PageSize {
     remembered_at(&path(), key, now)
 }
 
-/// Record that GitHub gave up on `key`'s full pages at `now`. Best effort: a
-/// failed write only costs the next run its first, full-size request.
-pub fn remember(key: &str, now: i64) {
-    let _ = remember_at(&path(), key, now);
+/// Record that GitHub answered `key` only at `pages` at `now` (nothing for
+/// full pages). Best effort: a failed write only costs the next run its
+/// first, larger request.
+pub fn remember(key: &str, now: i64, pages: PageSize) {
+    let _ = remember_at(&path(), key, now, pages);
 }
 
 fn path() -> PathBuf {
@@ -47,16 +59,32 @@ fn read(path: &Path) -> BTreeMap<String, i64> {
         .unwrap_or_default()
 }
 
-fn remembered_at(path: &Path, key: &str, now: i64) -> bool {
-    read(path)
-        .get(key)
-        .is_some_and(|since| now - since < REMEMBER_SECS)
+fn remembered_at(path: &Path, key: &str, now: i64) -> PageSize {
+    let views = read(path);
+    let recent = |key: &str| {
+        views
+            .get(key)
+            .is_some_and(|since| now - since < REMEMBER_SECS)
+    };
+    if recent(&format!("{key}{TINY_SUFFIX}")) {
+        PageSize::Tiny
+    } else if recent(key) {
+        PageSize::Small
+    } else {
+        PageSize::Full
+    }
 }
 
-fn remember_at(path: &Path, key: &str, now: i64) -> std::io::Result<()> {
+fn remember_at(path: &Path, key: &str, now: i64, pages: PageSize) -> std::io::Result<()> {
+    if !pages.is_reduced() {
+        return Ok(());
+    }
     let mut views = read(path);
     views.retain(|_, since| now - *since < REMEMBER_SECS);
     views.insert(key.to_owned(), now);
+    if pages == PageSize::Tiny {
+        views.insert(format!("{key}{TINY_SUFFIX}"), now);
+    }
     while views.len() > MAX_VIEWS {
         let oldest = views
             .iter()
@@ -88,11 +116,17 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mine = key("github.com", "octocat", "all", "authored");
         let review = key("github.com", "octocat", "all", "review");
-        assert!(!remembered_at(&path, &mine, 1_000));
-        remember_at(&path, &mine, 1_000).unwrap();
-        assert!(remembered_at(&path, &mine, 1_000 + REMEMBER_SECS - 1));
-        assert!(!remembered_at(&path, &mine, 1_000 + REMEMBER_SECS));
-        assert!(!remembered_at(&path, &review, 1_000));
+        assert_eq!(remembered_at(&path, &mine, 1_000), PageSize::Full);
+        remember_at(&path, &mine, 1_000, PageSize::Small).unwrap();
+        assert_eq!(
+            remembered_at(&path, &mine, 1_000 + REMEMBER_SECS - 1),
+            PageSize::Small
+        );
+        assert_eq!(
+            remembered_at(&path, &mine, 1_000 + REMEMBER_SECS),
+            PageSize::Full
+        );
+        assert_eq!(remembered_at(&path, &review, 1_000), PageSize::Full);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -101,7 +135,13 @@ mod tests {
         let path = temp("bounded");
         std::fs::write(&path, "not json").unwrap();
         for n in 0..(MAX_VIEWS as i64 + 10) {
-            remember_at(&path, &key("h", "a", &n.to_string(), "v"), 5_000 + n).unwrap();
+            remember_at(
+                &path,
+                &key("h", "a", &n.to_string(), "v"),
+                5_000 + n,
+                PageSize::Small,
+            )
+            .unwrap();
         }
         let views = read(&path);
         assert_eq!(views.len(), MAX_VIEWS);
@@ -110,6 +150,31 @@ mod tests {
             "oldest goes first"
         );
         assert!(views.contains_key(&key("h", "a", &(MAX_VIEWS as i64 + 9).to_string(), "v")));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Oliver, 2026-12-10: a view that needed 15 rows is remembered as 15,
+    /// a file from before the 15-row step still reads as 30, and the newer
+    /// file keeps the entry an older CLI looks for.
+    #[test]
+    fn fifteen_rows_round_trip_and_an_older_file_still_reads() {
+        let path = temp("tiny");
+        let mine = key("github.com", "octocat", "rust-lang/rust", "all-open");
+        std::fs::write(&path, format!(r#"{{"{mine}":1000}}"#)).unwrap();
+        assert_eq!(remembered_at(&path, &mine, 1_100), PageSize::Small);
+
+        remember_at(&path, &mine, 1_200, PageSize::Tiny).unwrap();
+        assert_eq!(remembered_at(&path, &mine, 1_300), PageSize::Tiny);
+        let views = read(&path);
+        assert_eq!(views.get(&mine), Some(&1_200), "what an older CLI reads");
+        assert_eq!(views.get(&format!("{mine}{TINY_SUFFIX}")), Some(&1_200));
+
+        remember_at(&path, &mine, 1_400, PageSize::Full).unwrap();
+        assert_eq!(remembered_at(&path, &mine, 1_500), PageSize::Tiny);
+        assert_eq!(
+            remembered_at(&path, &mine, 1_200 + REMEMBER_SECS),
+            PageSize::Full
+        );
         std::fs::remove_file(path).unwrap();
     }
 }

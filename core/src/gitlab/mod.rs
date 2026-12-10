@@ -498,7 +498,7 @@ impl Provider for GitlabProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
     ) -> Result<BoardFetch, GhError> {
         if mode == Mode::AllOpen && scope.is_all() {
             return Err(GhError::NeedsRepository);
@@ -544,7 +544,7 @@ impl Provider for GitlabProvider {
                 .collect(),
             filter: filter.clone(),
         });
-        if small_pages {
+        if pages.is_reduced() {
             pagination.mark_small_pages();
         }
         let mut board = BoardFetch {
@@ -580,10 +580,10 @@ impl Provider for GitlabProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<BoardFetch, GhError> {
-        let mut board = self.fetch_view(mode, scope, me, cfg, filter, tracked, small_pages)?;
+        let mut board = self.fetch_view(mode, scope, me, cfg, filter, tracked, pages)?;
         while board.pagination.can_load_more(mode) {
             progress(FetchProgress::Rows(Box::new(board.clone())));
             match self.fetch_more(mode, scope, me, cfg, &board) {

@@ -10,7 +10,6 @@
 
 use crate::board::{BoardRow, Category, FetchStep, Mode};
 use crate::github::access::AccessGaps;
-use crate::github::query::SMALL_PAGE_SIZE;
 use crate::layout::group_label;
 use crate::provider::RequestNoun;
 
@@ -1127,13 +1126,9 @@ impl RequestNoun {
             FetchStep::Search | FetchStep::ReviewRequested | FetchStep::MorePages { .. }
                 if retry =>
             {
-                if provider == crate::provider::GITHUB_NAME {
-                    format!(
-                        "GitHub took too long; asking for {SMALL_PAGE_SIZE} {request}s at a time"
-                    )
-                } else {
-                    format!("{provider} took too long; asking for fewer {request}s at a time")
-                }
+                // GitHub steps down twice, 30 rows and then 15 (Oliver,
+                // 2026-12-10), so the sentence names no number.
+                format!("{provider} took too long; asking for fewer {request}s at a time")
             }
             FetchStep::Search => {
                 let what = match (mode, all_repos) {
@@ -2106,7 +2101,7 @@ mod tests {
         );
         assert_eq!(
             fetch_progress_text(Mode::Authored, true, FetchStep::Search, true, 11, None),
-            "GitHub took too long; asking for 30 PRs at a time… 11 s"
+            "GitHub took too long; asking for fewer PRs at a time… 11 s"
         );
         assert_eq!(
             fetch_progress_text(Mode::Review, false, FetchStep::Turns, false, 12, None),
@@ -2123,7 +2118,7 @@ mod tests {
         );
         assert_eq!(
             fetch_progress_text(Mode::AllOpen, false, more(Some(119)), true, 9, None),
-            "GitHub took too long; asking for 30 PRs at a time… 9 s"
+            "GitHub took too long; asking for fewer PRs at a time… 9 s"
         );
     }
 }

@@ -24,7 +24,9 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use chrono::Utc;
-use prmarmot_core::board::{carry_forward_conflicts, Mode, TrackedFetch, TrackedPrStatus};
+use prmarmot_core::board::{
+    carry_forward_conflicts, Mode, PageSize, TrackedFetch, TrackedPrStatus,
+};
 use prmarmot_core::github::GhError;
 use prmarmot_local::config;
 use prmarmot_local::session::Session;
@@ -246,14 +248,14 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         &setup.board,
         &filters.remote(args.mode),
         args.pages,
-        !anonymous && prmarmot_local::small_pages::remembered(&small_pages_key, now),
+        if anonymous {
+            PageSize::Full
+        } else {
+            prmarmot_local::small_pages::remembered(&small_pages_key, now)
+        },
     );
-    let gave_up = match &fetched {
-        Ok(fetch) => fetch.pagination.small_pages(),
-        Err(error) => error.is_query_timeout(),
-    };
-    if gave_up && !anonymous {
-        prmarmot_local::small_pages::remember(&small_pages_key, now);
+    if !anonymous {
+        prmarmot_local::small_pages::remember(&small_pages_key, now, view::gave_up(&fetched));
     }
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
@@ -476,13 +478,11 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
         1,
         prmarmot_local::small_pages::remembered(&small_pages_key, now.timestamp()),
     );
-    let gave_up = match &fetched {
-        Ok(fetch) => fetch.pagination.small_pages(),
-        Err(error) => error.is_query_timeout(),
-    };
-    if gave_up {
-        prmarmot_local::small_pages::remember(&small_pages_key, now.timestamp());
-    }
+    prmarmot_local::small_pages::remember(
+        &small_pages_key,
+        now.timestamp(),
+        view::gave_up(&fetched),
+    );
     let mut board = match fetched {
         Ok(fetch) => fetch,
         Err(error) => return fail(&error, transport.display_name()),

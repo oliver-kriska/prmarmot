@@ -751,6 +751,68 @@ pub struct FailedCheck {
 pub const MAX_EXPANDED_BOARD_ROWS: usize = 120;
 pub const MAX_PAGES_PER_ALIAS: u8 = 5;
 
+/// Rows a search asks for once GitHub gave up on [`SMALL_PAGE_SIZE`] twice
+/// in a row (Oliver, 2026-12-10): rust-lang/rust's All open took 7.9-10.9 s
+/// at 30 rows, about 0.2-0.3 s a PR, so half the rows is the last step that
+/// still fits GitHub's ~10 s cut-off. Asked once, never resent.
+pub const TINY_PAGE_SIZE: u8 = 15;
+
+/// How many rows a view's search asks for at a time. A view steps down when
+/// GitHub gives up on a request (60, then 30 sent twice, then 15 once) and
+/// stays there, Load more included, until its scope changes or the app
+/// quits (the CLI remembers it for an hour).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PageSize {
+    /// [`PAGE_SIZE`] rows.
+    #[default]
+    Full,
+    /// [`SMALL_PAGE_SIZE`] rows: GitHub gave up on a full page.
+    Small,
+    /// [`TINY_PAGE_SIZE`] rows: GitHub gave up on a small page twice.
+    Tiny,
+}
+
+impl PageSize {
+    /// The rows one request asks for.
+    pub fn rows(self) -> u8 {
+        match self {
+            Self::Full => PAGE_SIZE,
+            Self::Small => SMALL_PAGE_SIZE,
+            Self::Tiny => TINY_PAGE_SIZE,
+        }
+    }
+
+    /// The next step down, if there is one.
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Full => Some(Self::Small),
+            Self::Small => Some(Self::Tiny),
+            Self::Tiny => None,
+        }
+    }
+
+    /// Whether GitHub gave up on this view's full pages.
+    pub fn is_reduced(self) -> bool {
+        self != Self::Full
+    }
+
+    /// How many pages a search may hold, Load more included: as many as
+    /// hold [`MAX_PAGES_PER_ALIAS`] full pages' 300 rows. A view GitHub
+    /// answers only in small pages must not stop at 150 (Involving me across
+    /// all repositories did, at 150 of 161, on 2026-11-10).
+    fn page_cap(self) -> u8 {
+        MAX_PAGES_PER_ALIAS * (PAGE_SIZE / self.rows())
+    }
+
+    /// How many pages one window refresh sends by itself: never more
+    /// requests than a [`Self::Small`] view's refresh, so stepping down to
+    /// 15 rows does not grow a refresh. At 15 rows that is 10 pages, 150
+    /// rows a search; Load more goes on to 300 one page at a time.
+    fn refresh_cap(self) -> u8 {
+        self.page_cap().min(Self::Small.page_cap())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct AliasCursor {
     end_cursor: Option<String>,
@@ -799,9 +861,9 @@ pub struct BoardPagination {
     /// more page reads them the same way. At most
     /// [`crate::github::query::MAX_ALL_OPEN_REQUESTED`].
     requested_ids: Vec<String>,
-    /// GitHub gave up on a full page for this view, so its pages ask for
-    /// [`SMALL_PAGE_SIZE`] rows, Load more included.
-    small_pages: bool,
+    /// How many rows this view's pages ask for, Load more included: fewer
+    /// once GitHub gave up on a request.
+    pages: PageSize,
 }
 
 impl BoardPagination {
@@ -812,57 +874,61 @@ impl BoardPagination {
         }
     }
 
-    /// Whether this view fell back to [`SMALL_PAGE_SIZE`] pages. A front end
-    /// passes it back to the next refresh of the same view, so a view GitHub
-    /// could not answer in time stops asking for full pages until it quits.
+    /// The rows this view's pages ask for. A front end passes it back to the
+    /// next refresh of the same view, so a view GitHub could not answer in
+    /// time keeps its smaller pages until it quits.
+    pub fn pages(&self) -> PageSize {
+        self.pages
+    }
+
+    /// Whether this view fell back from full pages (to 30 rows or 15).
     pub fn small_pages(&self) -> bool {
-        self.small_pages
+        self.pages.is_reduced()
     }
 
     /// Cursors for a new search of the same view (All open's filter changed),
-    /// keeping [`Self::small_pages`]: the repository GitHub could not answer
-    /// in time is the same one.
+    /// keeping [`Self::pages`]: the repository GitHub could not answer in
+    /// time is the same one.
     pub fn restarted(&self) -> Self {
         Self {
-            small_pages: self.small_pages,
+            pages: self.pages,
             ..Self::default()
         }
     }
 
-    /// GitHub gave up on this view even at [`SMALL_PAGE_SIZE`] rows; keep
-    /// asking for small pages rather than starting at full ones again.
+    /// GitHub gave up on this view; keep asking for small pages rather than
+    /// starting at full ones again.
     pub fn mark_small_pages(&mut self) {
-        self.small_pages = true;
+        self.mark_pages(PageSize::Small);
     }
 
-    fn page_size(&self) -> u8 {
-        if self.small_pages {
-            SMALL_PAGE_SIZE
-        } else {
-            PAGE_SIZE
-        }
+    /// GitHub gave up on this view at `pages` or above: never ask for more
+    /// rows than that again. A view only ever steps down.
+    pub fn mark_pages(&mut self, pages: PageSize) {
+        self.pages = self.pages.max(pages);
     }
 
-    /// How many pages a search may hold: [`MAX_PAGES_PER_ALIAS`] full ones,
-    /// or as many [`SMALL_PAGE_SIZE`] ones as hold the same 300 rows — a view
-    /// GitHub answers only in small pages must not stop at 150 (Involving me
-    /// across all repositories did, at 150 of 161, on 2026-11-10).
     fn page_cap(&self) -> u8 {
-        if self.small_pages {
-            MAX_PAGES_PER_ALIAS * (PAGE_SIZE / SMALL_PAGE_SIZE)
-        } else {
-            MAX_PAGES_PER_ALIAS
-        }
+        self.pages.page_cap()
     }
 
     pub fn can_load_more(&self, mode: Mode) -> bool {
+        self.can_load_within(mode, self.page_cap())
+    }
+
+    /// Whether a window refresh goes on to another page by itself
+    /// ([`PageSize::refresh_cap`]); past it, Load more still can.
+    pub(crate) fn can_refresh_more(&self, mode: Mode) -> bool {
+        self.can_load_within(mode, self.pages.refresh_cap())
+    }
+
+    fn can_load_within(&self, mode: Mode, cap: u8) -> bool {
         if let Some(rest) = &self.rest {
             return rest.has_next && !rest.capped;
         }
         if let Some(page) = &self.gitlab {
             return page.can_load_more();
         }
-        let cap = self.page_cap();
         match mode {
             Mode::Authored => self.authored.can_load(cap),
             Mode::Review => self.requested.can_load(cap) || self.available.can_load(cap),
@@ -945,7 +1011,8 @@ impl<'a> Tracked<'a> {
     }
 }
 
-/// At most this many followed PRs ride a [`SMALL_PAGE_SIZE`] request with
+/// At most this many followed PRs ride a [`SMALL_PAGE_SIZE`] or
+/// [`TINY_PAGE_SIZE`] request with
 /// their full rows; the rest are asked for their state only, and the rotation
 /// brings their rows back on a later refresh. Without it, a view GitHub could
 /// not answer at 60 rows could carry 30 search results plus 50 full tracked
