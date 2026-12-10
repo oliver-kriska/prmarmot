@@ -336,7 +336,13 @@ impl RequestNoun {
     /// never teach two different grammars.
     pub const fn search_help(self) -> [(&'static str, &'static str); 6] {
         [
-            ("Search one label, author, or repo", "label: author: repo:"),
+            (
+                self.choose(
+                    "Search one label, author, or repo",
+                    "Filter by label, author, or project",
+                ),
+                "label: author: repo:",
+            ),
             (
                 self.choose(
                     "Search PRs waiting too long for a reviewer",
@@ -765,7 +771,12 @@ mod tests {
             .zip(RequestNoun::Merge.search_help().iter())
         {
             assert_eq!(pull_syntax, merge_syntax);
-            assert_eq!(pull.replace("PRs", "MRs"), *merge);
+            // GitLab's first line names a project; the syntax stays `repo:`.
+            let expected = match *pull {
+                "Search one label, author, or repo" => "Filter by label, author, or project".into(),
+                pull => pull.replace("PRs", "MRs"),
+            };
+            assert_eq!(expected, *merge);
         }
         // Every syntax line is grammar this module reads.
         for (_, syntax) in SEARCH_HELP {

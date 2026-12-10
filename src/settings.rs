@@ -1337,7 +1337,7 @@ impl Render for SettingsView {
                         ),
                     )
                     .child(div().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
-                        .child("Comma-separated usernames, a hint only — no assignments or CODEOWNERS. Used where no [repo_reviewers] entry in config.toml matches the owner or repository. Leave empty for generic hints."))
+                        .child(default_reviewers_help(self.auth.provider)))
                     .child(self.field(
                         "Refresh interval",
                         &self.refresh,
@@ -2156,8 +2156,37 @@ fn validate_issue_link(pattern: &str, url: &str) -> Result<Option<(String, Strin
     }
 }
 
+/// Settings' Default reviewers help. GitLab's lookup is the full project
+/// path, then its top-level namespace (`BoardConfig::suggested_reviewers`:
+/// the whole key, then its first segment; never a subgroup in between).
+fn default_reviewers_help(provider: prmarmot_local::config::ProviderKind) -> &'static str {
+    if provider == prmarmot_local::config::ProviderKind::Gitlab {
+        "Comma-separated usernames, a hint only — no assignments or CODEOWNERS. Used when no \
+         [repo_reviewers] entry in config.toml matches the full project path or its top-level \
+         namespace. Leave empty for generic hints."
+    } else {
+        "Comma-separated usernames, a hint only — no assignments or CODEOWNERS. Used where no \
+         [repo_reviewers] entry in config.toml matches the owner or repository. Leave empty for \
+         generic hints."
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// GitHub's help is what it was; GitLab's states its lookup: the full
+    /// project path, then its top-level namespace.
+    #[test]
+    fn default_reviewers_help_states_the_forges_lookup() {
+        use prmarmot_local::config::ProviderKind;
+        let github = "Comma-separated usernames, a hint only — no assignments or CODEOWNERS. Used where no [repo_reviewers] entry in config.toml matches the owner or repository. Leave empty for generic hints.";
+        assert_eq!(super::default_reviewers_help(ProviderKind::Github), github);
+        assert_eq!(super::default_reviewers_help(ProviderKind::Pushin), github);
+        assert_eq!(
+            super::default_reviewers_help(ProviderKind::Gitlab),
+            "Comma-separated usernames, a hint only — no assignments or CODEOWNERS. Used when no [repo_reviewers] entry in config.toml matches the full project path or its top-level namespace. Leave empty for generic hints."
+        );
+    }
     use super::*;
 
     /// Hub 1203 C: Tab scrolls just enough to show the focused control and

@@ -5,6 +5,9 @@ pub const LOADING: &str = "Loading changes…";
 pub const COULD_NOT_LOAD: &str = "Couldn’t load changes.";
 pub const TIMED_OUT: &str = "The request timed out. Try again in a moment.";
 pub const NO_ACCESS: &str = "This sign-in can’t read changes for this repository.";
+/// [`NO_ACCESS`] on GitLab, whose unit is a project.
+#[cfg(feature = "providers")]
+const NO_ACCESS_PROJECT: &str = "This sign-in can’t read changes for this project.";
 pub const NO_FILE_CHANGES: &str = "No file changes in this comparison.";
 pub const TOO_LARGE_ALL: &str = "These changes are too large to load here.";
 pub const TOO_LARGE_REST: &str = "The remaining changes are too large to load here.";
@@ -124,6 +127,23 @@ pub fn failure(error: &crate::github::diff::ReaderError, noun: &str) -> String {
         ReaderError::Gh(GhError::Http { status: 403, .. }) => NO_ACCESS.to_owned(),
         _ => COULD_NOT_LOAD.to_owned(),
     }
+}
+
+/// [`failure`] in the provider's words: on GitLab a denied read names the
+/// project; every other sentence is [`failure`]'s, with the provider's noun.
+pub fn failure_for(
+    error: &crate::github::diff::ReaderError,
+    noun: crate::provider::RequestNoun,
+) -> String {
+    #[cfg(feature = "providers")]
+    if noun == crate::provider::RequestNoun::Merge {
+        use crate::github::diff::ReaderError;
+        use crate::github::GhError;
+        if let ReaderError::Gh(GhError::Http { status: 403, .. }) = error {
+            return NO_ACCESS_PROJECT.to_owned();
+        }
+    }
+    failure(error, noun.long())
 }
 
 /// Whether a failed open is about what this sign-in may read (spec §5 row
@@ -804,6 +824,35 @@ mod syntax_note_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A denied read names GitLab's project; GitHub's sentence and every
+    /// other failure read as [`failure`] gives them.
+    #[test]
+    fn a_denied_read_on_gitlab_names_the_project() {
+        use crate::github::diff::ReaderError;
+        use crate::github::GhError;
+        use crate::provider::RequestNoun;
+        let denied = || {
+            ReaderError::Gh(GhError::Http {
+                status: 403,
+                message: "forbidden".into(),
+            })
+        };
+        assert_eq!(
+            failure_for(&denied(), RequestNoun::Merge),
+            "This sign-in can\u{2019}t read changes for this project."
+        );
+        assert_eq!(failure_for(&denied(), RequestNoun::Pull), NO_ACCESS);
+        assert_eq!(failure(&denied(), "pull request"), NO_ACCESS);
+        let missing = ReaderError::Gh(GhError::Http {
+            status: 404,
+            message: "gone".into(),
+        });
+        assert_eq!(
+            failure_for(&missing, RequestNoun::Merge),
+            failure(&missing, "merge request")
+        );
+    }
     #[test]
     fn the_colouring_bound_is_worded_from_its_limits() {
         assert_eq!(

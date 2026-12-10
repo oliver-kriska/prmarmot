@@ -117,15 +117,11 @@ impl RootView {
                         .child(hinted_label("Search", "/", cx))
                         .accessibility_label("Search")
                         .map(|button| crate::skin::quiet(button, cx))
-                        .tooltip({
-                            let request = noun.short();
-                            let key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
-                            if state.mode == Mode::AllOpen {
-                                format!("Filter open {request}s (/ or {key}). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded {request}s.")
-                            } else {
-                                format!("Filter loaded {request}s (/ or {key}). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or repository.")
-                            }
-                        })
+                        .tooltip(search_tooltip(
+                            noun,
+                            state.mode == Mode::AllOpen,
+                            if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" },
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
                 )
             })
@@ -1936,9 +1932,12 @@ impl RootView {
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
-            let mut rows = v_flex().id("shortcut-list").overflow_y_scroll()
+            let mut rows = v_flex()
+                .id("shortcut-list")
+                .overflow_y_scroll()
                 .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
-                .gap_2().text_size(type_size::BODY);
+                .gap_2()
+                .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
             let mut lines =
                 board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
@@ -1957,38 +1956,66 @@ impl RootView {
                 vec![(None, lines), (Some("Reader"), reader_lines)]
             };
             for (heading, lines) in sections {
-            if let Some(heading) = heading {
-                rows = rows.child(
-                    div().pt_1().text_size(type_size::SMALL).font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground).child(heading),
-                );
-            }
-            for (label, keys) in lines {
-                // A key is drawn as the footer's keycap; search grammar is
-                // typed, not pressed, so it is drawn as text (Amp,
-                // 2026-10-21: `is:agent is:human` is syntax, not a chord).
-                let grammar = keys.contains(':');
-                let keys: String = keys.to_owned();
-                rows = rows.child(
-                    h_flex().justify_between().gap_3()
-                        .child(div().min_w_0().truncate().child(label.to_owned()))
-                        .child(if grammar {
-                            div().flex_shrink_0().text_size(type_size::SMALL)
-                                .text_color(cx.theme().muted_foreground).child(keys)
-                        } else {
-                            keycap(keys, cx).flex_shrink_0()
-                        }),
-                );
-            }
+                if let Some(heading) = heading {
+                    rows = rows.child(
+                        div()
+                            .pt_1()
+                            .text_size(type_size::SMALL)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(heading),
+                    );
+                }
+                for (label, keys) in lines {
+                    // A key is drawn as the footer's keycap; search grammar is
+                    // typed, not pressed, so it is drawn as text (Amp,
+                    // 2026-10-21: `is:agent is:human` is syntax, not a chord).
+                    let grammar = keys.contains(':');
+                    let keys: String = keys.to_owned();
+                    rows = rows.child(
+                        h_flex()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().min_w_0().truncate().child(label.to_owned()))
+                            .child(if grammar {
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(type_size::SMALL)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(keys)
+                            } else {
+                                keycap(keys, cx).flex_shrink_0()
+                            }),
+                    );
+                }
             }
             let focus = focus.clone();
-            dialog.title("Keyboard shortcuts").w(px(460.)).close_button(false).child(rows)
-                .child(div().mt_3().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
-                    .child("Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\"."))
-                .child(div().mt_2().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
-                    .child("Typing in search, the repository picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control."))
-                .child(h_flex().mt_3().justify_end().child(crate::skin::quiet(Button::new("close-shortcuts"), cx)
-                    .label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
+            dialog
+                .title("Keyboard shortcuts")
+                .w(px(460.))
+                .close_button(false)
+                .child(rows)
+                .child(
+                    div()
+                        .mt_3()
+                        .text_size(type_size::SMALL)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(shortcut_notes(noun)[0]),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(type_size::SMALL)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(shortcut_notes(noun)[1]),
+                )
+                .child(
+                    h_flex().mt_3().justify_end().child(
+                        crate::skin::quiet(Button::new("close-shortcuts"), cx)
+                            .label("Done")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
                 .on_close(move |_, window, cx| focus.focus(window, cx))
         });
     }
@@ -3047,4 +3074,68 @@ pub(crate) fn reader_entry_lines(
             if mac { "⌘O" } else { "Ctrl+O" },
         ),
     ]
+}
+
+/// The Search button's tooltip. GitLab's unit is a project; the grammar
+/// keeps `repo:`.
+pub(crate) fn search_tooltip(noun: RequestNoun, all_open: bool, key: &str) -> String {
+    let request = noun.short();
+    let place = noun.choose("repository", "project");
+    if all_open {
+        format!("Filter open {request}s (/ or {key}). Click a label or author, or type label: or author:, to search the whole {place}; other words filter the loaded {request}s.")
+    } else {
+        format!("Filter loaded {request}s (/ or {key}). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or {place}.")
+    }
+}
+
+/// The two notes under the Shortcuts list, in the provider's words.
+pub(crate) fn shortcut_notes(noun: RequestNoun) -> [&'static str; 2] {
+    [
+        noun.choose(
+            "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
+            "Clicking a label, author, or project in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
+        ),
+        noun.choose(
+            "Typing in search, the repository picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
+            "Typing in search, the project picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod project_word_tests {
+    use super::{search_tooltip, shortcut_notes};
+    use prmarmot_core::provider::RequestNoun;
+
+    /// GitHub's (and Pushin's) words are what they were; GitLab's name a
+    /// project. The `repo:` syntax is the same on both.
+    #[test]
+    fn gitlab_tooltips_and_notes_name_the_project() {
+        assert_eq!(
+            search_tooltip(RequestNoun::Pull, true, "⌘F"),
+            "Filter open PRs (/ or ⌘F). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded PRs."
+        );
+        assert_eq!(
+            search_tooltip(RequestNoun::Pull, false, "⌘F"),
+            "Filter loaded PRs (/ or ⌘F). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or repository."
+        );
+        assert_eq!(
+            search_tooltip(RequestNoun::Merge, true, "⌘F"),
+            "Filter open MRs (/ or ⌘F). Click a label or author, or type label: or author:, to search the whole project; other words filter the loaded MRs."
+        );
+        assert_eq!(
+            search_tooltip(RequestNoun::Merge, false, "⌘F"),
+            "Filter loaded MRs (/ or ⌘F). Type label:, author:, repo:, is:, state:approved, or ci:fail, or click a label, author, or project."
+        );
+        assert_eq!(
+            shortcut_notes(RequestNoun::Pull),
+            [
+                "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
+                "Typing in search, the repository picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
+            ]
+        );
+        let gitlab = shortcut_notes(RequestNoun::Merge);
+        assert!(gitlab[0].starts_with("Clicking a label, author, or project in the table"));
+        assert!(gitlab[1].starts_with("Typing in search, the project picker, or Settings"));
+    }
 }

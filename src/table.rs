@@ -555,6 +555,16 @@ impl ColumnKind {
     fn column(self, width: f32) -> Column {
         Column::new(self.key(), self.header()).width(px(width))
     }
+
+    /// The heading in the provider's words, where it differs from
+    /// [`Self::header`]: the request column's noun, and GitLab's "Project".
+    fn heading_for(self, noun: RequestNoun) -> Option<&'static str> {
+        match self {
+            Self::Pr => Some(noun.short()),
+            Self::Repo => Some(noun.choose("Repo", "Project")),
+            _ => None,
+        }
+    }
 }
 
 /// The responsive column set for a mode at a given width class and viewport.
@@ -928,6 +938,21 @@ impl BoardTableDelegate {
     pub(crate) fn shots_pr_rows(&self) -> Vec<usize> {
         (0..self.display.len())
             .filter(|&i| self.row(i).is_some())
+            .collect()
+    }
+
+    /// What an empty board says, and its button's label if it offers one.
+    pub(crate) fn shots_empty(&self) -> (String, Option<&'static str>) {
+        (
+            self.empty.text.to_owned(),
+            self.empty.action.map(|action| action.label_for(self.noun)),
+        )
+    }
+
+    /// Every column heading as drawn, in order.
+    pub(crate) fn shots_column_names(&self, cx: &App) -> Vec<String> {
+        (0..self.columns.len())
+            .map(|ix| self.column(ix, cx).name.to_string())
             .collect()
     }
 
@@ -3060,8 +3085,8 @@ impl TableDelegate for BoardTableDelegate {
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         let mut column = self.columns[col_ix].clone();
-        if self.kinds[col_ix] == Some(ColumnKind::Pr) {
-            column.name = self.noun.short().into();
+        if let Some(name) = self.kinds[col_ix].and_then(|kind| kind.heading_for(self.noun)) {
+            column.name = name.into();
         }
         column
     }
@@ -3454,7 +3479,7 @@ impl TableDelegate for BoardTableDelegate {
                 body.child(
                     Button::new("empty-action")
                         .small()
-                        .label(action.label())
+                        .label(action.label_for(self.noun))
                         .on_click(move |_, window, cx| handler(action, window, cx)),
                 )
             })
@@ -3463,6 +3488,7 @@ impl TableDelegate for BoardTableDelegate {
 
 #[cfg(test)]
 mod tests {
+
     //! Pure display-model tests — no GPUI context. These guard the section
     //! grouping and the URL-identity selection the design review flagged.
     //! They run under `cargo test` (which compiles the GPUI binary), not the
@@ -3485,6 +3511,24 @@ mod tests {
     /// The search at a fixed time, with the default stale rule.
     fn filtered(row: &BoardRow, query: &str) -> bool {
         matches_filter(row, query, rule())
+    }
+
+    /// The request and repository columns take the provider's words: MR and
+    /// "Project" on GitLab; GitHub's (and Pushin's) stay PR and "Repo".
+    #[test]
+    fn gitlab_columns_name_the_merge_request_and_the_project() {
+        assert_eq!(ColumnKind::Pr.heading_for(RequestNoun::Pull), Some("PR"));
+        assert_eq!(
+            ColumnKind::Repo.heading_for(RequestNoun::Pull),
+            Some("Repo")
+        );
+        assert_eq!(ColumnKind::Pr.heading_for(RequestNoun::Merge), Some("MR"));
+        assert_eq!(
+            ColumnKind::Repo.heading_for(RequestNoun::Merge),
+            Some("Project")
+        );
+        assert_eq!(ColumnKind::Title.heading_for(RequestNoun::Merge), None);
+        assert_eq!(ColumnKind::Repo.header(), "Repo");
     }
 
     #[test]

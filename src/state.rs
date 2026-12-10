@@ -52,6 +52,26 @@ impl AttentionPreferences {
     }
 }
 
+/// The sign-in screen's sentence when `error` means nobody usable is signed
+/// in, `None` for every other failure. Pushin's missing token and refused
+/// token (401) are sign-in problems too, each with its own step: supply a
+/// token, or replace the refused one. A network failure, a 403 or a rate
+/// limit is not.
+pub(crate) fn signed_out(error: &GhError) -> Option<String> {
+    match error {
+        GhError::NotAuthenticated
+        | GhError::GitlabNotAuthenticated
+        | GhError::GlabNotAuthenticated(_) => Some(error.to_string()),
+        GhError::PushinTokenRejected => {
+            Some(prmarmot_core::pushin::SIGN_IN_TOKEN_REJECTED.to_owned())
+        }
+        GhError::Network(message) if message == prmarmot_local::session::PUSHIN_NEEDS_TOKEN => {
+            Some(prmarmot_core::pushin::SIGN_IN_NO_TOKEN.to_owned())
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupStatus {
     Checking,
@@ -744,11 +764,10 @@ impl AppState {
                         }
                     }
                     Err(GhError::NotInstalled) => state.setup = SetupStatus::MissingGh,
-                    Err(
-                        error @ (GhError::NotAuthenticated
-                        | GhError::GitlabNotAuthenticated
-                        | GhError::GlabNotAuthenticated(_)),
-                    ) => state.setup = SetupStatus::NotAuthenticated(error.to_string()),
+                    Err(error) if signed_out(&error).is_some() => {
+                        state.setup =
+                            SetupStatus::NotAuthenticated(signed_out(&error).unwrap_or_default())
+                    }
                     Err(
                         GhError::Network(message)
                         | GhError::Timeout(message)
@@ -906,12 +925,9 @@ impl AppState {
                         state.cache.clear();
                         state.reset_and_refetch(cx);
                     }
-                    Err(
-                        error @ (GhError::NotAuthenticated
-                        | GhError::GitlabNotAuthenticated
-                        | GhError::GlabNotAuthenticated(_)),
-                    ) => {
-                        state.setup = SetupStatus::NotAuthenticated(error.to_string());
+                    Err(error) if signed_out(&error).is_some() => {
+                        state.setup =
+                            SetupStatus::NotAuthenticated(signed_out(&error).unwrap_or_default());
                         cx.notify();
                     }
                     _ => {}
@@ -1549,10 +1565,8 @@ impl AppState {
                         PauseReason::ProviderRateLimited { provider }
                     });
             }
-            error @ (GhError::NotAuthenticated
-            | GhError::GitlabNotAuthenticated
-            | GhError::GlabNotAuthenticated(_)) => {
-                self.setup = SetupStatus::NotAuthenticated(error.to_string())
+            ref error if signed_out(error).is_some() => {
+                self.setup = SetupStatus::NotAuthenticated(signed_out(error).unwrap_or_default())
             }
             error => {
                 if error.is_query_timeout() {
@@ -2266,6 +2280,61 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+
+    /// Pushin's missing token and refused token read as sign-in problems,
+    /// each with its own step; network failures, a 403 and rate limits do
+    /// not, and GitHub's and GitLab's sentences are what they were.
+    #[test]
+    fn a_missing_or_refused_pushin_token_asks_for_a_sign_in() {
+        use prmarmot_core::pushin::{SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED};
+        let missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
+        assert_eq!(
+            super::signed_out(&missing).as_deref(),
+            Some(SIGN_IN_NO_TOKEN)
+        );
+        assert_eq!(
+            super::signed_out(&GhError::PushinTokenRejected).as_deref(),
+            Some(SIGN_IN_TOKEN_REJECTED)
+        );
+        assert_eq!(
+            SIGN_IN_NO_TOKEN,
+            "Not signed in to Pushin. Add a Pushin token: set PRMARMOT_PUSHIN_TOKEN, or run \
+             `prmarmot-cli auth login --with-token`, then choose Retry."
+        );
+        assert_eq!(
+            SIGN_IN_TOKEN_REJECTED,
+            "Pushin rejected the token (HTTP 401): it may be invalid, expired, or revoked. \
+             Replace it with a new token: update PRMARMOT_PUSHIN_TOKEN if it is set, otherwise \
+             run `prmarmot-cli auth login --with-token` again, then choose Retry."
+        );
+        for unchanged in [
+            GhError::NotAuthenticated,
+            GhError::GitlabNotAuthenticated,
+            GhError::GlabNotAuthenticated("gitlab.example".into()),
+        ] {
+            assert_eq!(super::signed_out(&unchanged), Some(unchanged.to_string()));
+        }
+        for not_a_sign_in in [
+            GhError::Network("connection refused".into()),
+            GhError::Network("Pushin supports token authentication only".into()),
+            GhError::Timeout("timed out".into()),
+            GhError::Http {
+                status: 403,
+                message: "forbidden".into(),
+            },
+            GhError::RateLimited {
+                reset_epoch: None,
+                retry_after_secs: Some(60),
+            },
+            GhError::ProviderRateLimited {
+                provider: "Pushin",
+                reset_epoch: None,
+                retry_after_secs: Some(60),
+            },
+        ] {
+            assert_eq!(super::signed_out(&not_a_sign_in), None, "{not_a_sign_in:?}");
+        }
+    }
     use super::*;
 
     #[test]

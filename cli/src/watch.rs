@@ -24,7 +24,7 @@ use prmarmot_local::attention_state::AttentionState;
 use serde_json::{json, Value};
 
 use crate::args::PrRef;
-use crate::render::{mode_key, pr_json, scope_json, scope_label, view_title};
+use crate::render::{mode_key, pr_json, scope_json, scope_label_for, view_title};
 use crate::term::{clean, Paint, Tone};
 use crate::until::{self, Condition, Outcome};
 use crate::view::{self, BoardView, Filters};
@@ -450,7 +450,7 @@ pub fn event_text(
                 None => format!(
                     "Watching {} · {} · {count} {}{} · every {every}{budget}",
                     ctx.title(noun),
-                    scope_label(ctx.scope),
+                    scope_label_for(ctx.scope, noun),
                     noun.short(),
                     if *count == 1 { "" } else { "s" },
                 ),
@@ -1282,6 +1282,47 @@ mod tests {
         assert_eq!(kinds(&next.events), ["changed"]);
         let next = engine.observe(&board(vec![], &attention));
         assert_eq!(next.removed.len(), 1, "only the watched PR's departure");
+    }
+
+    /// Watching every repository reads "all projects" on GitLab; GitHub's
+    /// line and both JSON scopes are unchanged.
+    #[test]
+    fn watching_every_project_says_so_on_gitlab() {
+        let scope = BoardScope::AllRepositories;
+        let line = |noun: RequestNoun| {
+            let ctx = Context {
+                mode: Mode::Authored,
+                scope: &scope,
+                noun,
+                authored_only: true,
+                pr: None,
+                viewer: "me",
+                interval: Duration::from_secs(300),
+                until: &[],
+                timeout: None,
+            };
+            let at = Utc::now();
+            let json = event_json(&Event::Ready { count: 3 }, &ctx, at, None);
+            let text = event_text(
+                &Event::Ready { count: 3 },
+                &ctx,
+                at,
+                None,
+                Paint::new(false),
+            );
+            (text, json["scope"].clone())
+        };
+        let (github, github_scope) = line(RequestNoun::Pull);
+        let (gitlab, gitlab_scope) = line(RequestNoun::Merge);
+        assert!(
+            github.contains(" · all repositories · 3 PRs · every 5m"),
+            "{github}"
+        );
+        assert!(
+            gitlab.contains(" · all projects · 3 MRs · every 5m"),
+            "{gitlab}"
+        );
+        assert_eq!(github_scope, gitlab_scope);
     }
 
     #[test]

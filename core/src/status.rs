@@ -185,7 +185,7 @@ impl RequestNoun {
                 let which = if c.filtered {
                     "match the filter"
                 } else {
-                    "are open in this repository"
+                    self.choose("are open in this repository", "are open in this project")
                 };
                 format!(
                     "{} of the {total} {request}s that {which} are loaded",
@@ -722,7 +722,10 @@ pub fn all_open_local_filter_notice(
 
 impl RequestNoun {
     pub fn all_open_needs_repository(self) -> &'static str {
-        request_text!(self, "Pick a repository to see all of its open ", "s.")
+        self.choose(
+            "Pick a repository to see all of its open PRs.",
+            "Pick a project to see all of its open MRs.",
+        )
     }
 
     pub fn all_open_local_filter_notice(
@@ -781,8 +784,14 @@ pub enum EmptyAction {
 impl EmptyAction {
     /// The button's label.
     pub fn label(self) -> &'static str {
+        self.label_for(RequestNoun::Pull)
+    }
+
+    /// [`Self::label`] in the provider's words: GitLab's picker names
+    /// projects, so its button does too.
+    pub fn label_for(self, noun: RequestNoun) -> &'static str {
         match self {
-            Self::ShowAllRepositories => "Show all repositories",
+            Self::ShowAllRepositories => noun.choose("Show all repositories", "Show all projects"),
             Self::LoadMore => "Load more",
         }
     }
@@ -908,9 +917,10 @@ impl RequestNoun {
             (Mode::Authored, true) => request_text!(self, long, "No open ", "s involve you"),
             (Mode::Authored, false) => authored_empty,
             (Mode::AllOpen, true) => self.all_open_needs_repository(),
-            (Mode::AllOpen, false) => {
-                request_text!(self, "No open ", "s in this repository")
-            }
+            (Mode::AllOpen, false) => self.choose(
+                "No open PRs in this repository",
+                "No open MRs in this project",
+            ),
         };
         QueueEmpty { text, action: None }
     }
@@ -1054,7 +1064,8 @@ impl RequestNoun {
 
     pub fn all_open_no_match_text(self, filter: &str) -> String {
         let request = self.short();
-        format!("No open {request}s in this repository match {filter}.")
+        let place = self.choose("repository", "project");
+        format!("No open {request}s in this {place} match {filter}.")
     }
 
     pub fn queue_sync_text(
@@ -1329,13 +1340,82 @@ mod tests {
         );
     }
 
+    /// GitLab's unit is a project: the All open texts, the empty-queue
+    /// button and the count tooltip name one; GitHub's (and Pushin's, which
+    /// reads as a pull request) say what they always said.
+    #[test]
+    fn gitlab_names_the_project_where_github_names_the_repository() {
+        let all_open = |total: Option<u64>, filtered: bool| HeaderCounts {
+            mode: Mode::AllOpen,
+            total,
+            filtered,
+            truncated: false,
+            loaded: 60,
+            ..counts(0, true, 0, (0, 0))
+        };
+        let tip = |noun: RequestNoun, filtered: bool| {
+            noun.header_counts_for(
+                &all_open(Some(119), filtered),
+                BadgeName::Dock,
+                "GitLab",
+                true,
+            )
+            .1
+        };
+        for (noun, place, request) in [
+            (RequestNoun::Pull, "repository", "PR"),
+            (RequestNoun::Merge, "project", "MR"),
+        ] {
+            assert_eq!(
+                noun.all_open_needs_repository(),
+                format!("Pick a {place} to see all of its open {request}s.")
+            );
+            assert_eq!(
+                noun.queue_empty(Mode::AllOpen, false, false).text,
+                format!("No open {request}s in this {place}")
+            );
+            assert_eq!(
+                noun.all_open_no_match_text("label:x"),
+                format!("No open {request}s in this {place} match label:x.")
+            );
+            assert!(
+                tip(noun, false).starts_with(&format!(
+                    "60 of the 119 {request}s that are open in this {place} are loaded"
+                )),
+                "{}",
+                tip(noun, false)
+            );
+            // The loaded/total distinction stays: a filtered total counts
+            // matches, not the project.
+            assert!(tip(noun, true).starts_with(&format!(
+                "60 of the 119 {request}s that match the filter are loaded"
+            )));
+        }
+        assert_eq!(
+            EmptyAction::ShowAllRepositories.label(),
+            "Show all repositories"
+        );
+        assert_eq!(
+            EmptyAction::ShowAllRepositories.label_for(RequestNoun::Pull),
+            "Show all repositories"
+        );
+        assert_eq!(
+            EmptyAction::ShowAllRepositories.label_for(RequestNoun::Merge),
+            "Show all projects"
+        );
+        assert_eq!(
+            EmptyAction::LoadMore.label_for(RequestNoun::Merge),
+            "Load more"
+        );
+    }
+
     #[test]
     fn merge_request_copy_does_not_rewrite_interpolated_text() {
         let noun = RequestNoun::Merge;
         let filter = "label:PRs \"pull request #23\"";
         assert_eq!(
             noun.all_open_no_match_text(filter),
-            "No open MRs in this repository match label:PRs \"pull request #23\"."
+            "No open MRs in this project match label:PRs \"pull request #23\"."
         );
         assert_eq!(
             noun.changed_marker_tooltip_for(&["New PRs from #23".into()], GITLAB_NAME),

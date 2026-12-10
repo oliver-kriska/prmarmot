@@ -35,6 +35,7 @@ mod gitlab_reader;
 mod languages;
 mod more_menu;
 mod polish;
+mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
 
