@@ -880,7 +880,7 @@ values in the code. New features get the next free number in their area.
   GitHub, and there is no commenting, replying, resolving, approving or Viewed write-back. **Open in browser** opens
   the PR on GitHub. _since v0.23.0_
 - **F-reader-2** Ways in: a **Diff** button at the end of a hovered or selected row's title, `d` with one row
-  selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Changes**. With a
+  selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Selected PR's Changes** (_unreleased_; was **Read Changes**). With a
   saved place they read **Resume** and **Continue reading**, and a book icon marks the row. With nothing selected the
   footer's button is disabled and says "Select one PR to read its changes."; it is hidden while several rows are
   selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
@@ -956,7 +956,7 @@ values in the code. New features get the next free number in their area.
   `~/.local/state/prmarmot/`). It holds paths, line numbers, commit ids and Viewed marks, never code, comment text,
   titles or URLs. **Resume** returns to the same line only when the commits prove it, and otherwise says where it
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
-  change in …"). `Shift+D` continues the last place. View → **Recent reads** and the header's **Continue #N** list
+  change in …"). `Shift+D` (View → **Continue Last Read**, _unreleased_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
   closed PR's place is forgotten. _since v0.23.0_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**

@@ -1952,7 +1952,8 @@ pub(crate) fn reader_entry_lines(
             ),
             if mac { "d / ⌘⏎" } else { "d / Ctrl+Enter" },
         ),
-        ("Continue reading", "Shift+D"),
+        // The command's name, as View → Continue Last Read (Amp, hub 1562 6a).
+        ("Continue last read", "Shift+D"),
         // Hub 1411 Task 4: one PR by link or number, from anywhere.
         (
             prmarmot_core::reader::copy::OPEN_PR,

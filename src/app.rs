@@ -2382,7 +2382,7 @@ impl RootView {
         }
     }
 
-    /// View → Read Changes: the selected row's changes, on the board only,
+    /// View → Read Selected PR's Changes: the selected row's changes, on the board only,
     /// never for several rows. It has no key of its own (S2).
     fn read_changes_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.read_changes_from(false, window, cx);
@@ -2726,7 +2726,7 @@ impl RootView {
         self.show_reader(target, window, cx);
     }
 
-    /// View → Continue reading (`None`) or a Recent reads entry by position.
+    /// View → Continue Last Read (`None`) or a Recent reads entry by position.
     fn continue_reading(
         &mut self,
         index: Option<usize>,
@@ -2887,10 +2887,13 @@ impl RootView {
             reading,
             recent,
             reads_changes,
+            self.noun(cx),
         );
         if self.menus_for.as_ref() != Some(&menus) {
             let first_view = self.first_view_title(menus.1, cx);
-            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4);
+            crate::set_app_menus(
+                cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4, menus.5,
+            );
             self.menus_for = Some(menus);
         }
     }
@@ -3948,6 +3951,7 @@ type MenuKey = (
     Option<(bool, crate::reader::Comments)>,
     Vec<String>,
     bool,
+    RequestNoun,
 );
 
 /// Whether Mod-Enter (⌘⏎, Ctrl+Enter elsewhere) reads the selected row's
@@ -3955,7 +3959,7 @@ type MenuKey = (
 /// the board, not while typing; several selected rows keep Enter's open-all
 /// and this does nothing. Plain Enter still opens the row in the browser.
 /// The key context Mod-Enter is bound in: the board's table, so the key
-/// reads changes only with a row focused, while View → Read Changes works
+/// reads changes only with a row focused, while View → Read Selected PR's Changes works
 /// from anywhere on the board (Q12).
 pub(crate) const READ_CHANGES_KEY_CONTEXT: &str = "DataTable";
 
@@ -4128,7 +4132,7 @@ mod tests {
             mac,
             [
                 ("Read the selected PR's changes", "d / ⌘⏎"),
-                ("Continue reading", "Shift+D"),
+                ("Continue last read", "Shift+D"),
                 ("Open PR\u{2026}", "⌘O"),
             ]
         );
@@ -4177,7 +4181,7 @@ mod tests {
             check(&what, &keys, true);
         }
         let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true);
-        assert!(board.contains(&("Continue reading", "Shift+D")));
+        assert!(board.contains(&("Continue last read", "Shift+D")));
         assert!(board.contains(&("Open PR\u{2026}", "⌘O")));
         assert!(
             !chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)

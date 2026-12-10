@@ -134,6 +134,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         None,
         &[],
         false,
+        noun,
     );
 }
 
@@ -141,15 +142,26 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
-/// View → Open PR… and Read Changes: offered only where the provider reads
-/// changes; Read Changes not while a reader is open (Open PR… is).
-fn reader_menu_items(reading: bool, reads_changes: bool) -> [MenuItem; 2] {
+/// View → Open PR… and Read Selected PR's Changes: offered only where the
+/// provider reads changes; reading the selected PR not while a reader is
+/// open (Open PR… is). The name says the selected PR, against Continue Last
+/// Read across PRs (Amp, hub 1562 6a).
+fn reader_menu_items(reading: bool, reads_changes: bool, noun: RequestNoun) -> [MenuItem; 2] {
     [
         MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
             .disabled(!reads_changes),
-        MenuItem::action("Read Changes", app::ReadChanges).disabled(reading || !reads_changes),
+        MenuItem::action(read_selected_label(noun), app::ReadChanges)
+            .disabled(reading || !reads_changes),
     ]
 }
+
+/// View → Read Selected PR's Changes, in the provider's noun.
+fn read_selected_label(noun: RequestNoun) -> String {
+    format!("Read Selected {}'s Changes", noun.short())
+}
+
+/// View → Continue Last Read: the last place across PRs (`Shift+D`).
+const CONTINUE_LAST_READ: &str = "Continue Last Read";
 
 pub(crate) fn set_app_menus(
     cx: &mut App,
@@ -162,6 +174,7 @@ pub(crate) fn set_app_menus(
     recent: &[String],
     // Whether this provider has a reader at all.
     reads_changes: bool,
+    noun: RequestNoun,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus(vec![
@@ -196,7 +209,15 @@ pub(crate) fn set_app_menus(
         },
         Menu {
             name: "View".into(),
-            items: view_menu_items(mode, all_repos, first_view, reading, recent, reads_changes),
+            items: view_menu_items(
+                mode,
+                all_repos,
+                first_view,
+                reading,
+                recent,
+                reads_changes,
+                noun,
+            ),
             disabled: false,
         },
         Menu {
@@ -514,8 +535,9 @@ fn view_menu_items(
     reading: Option<(bool, reader::Comments)>,
     recent: &[String],
     reads_changes: bool,
+    noun: RequestNoun,
 ) -> Vec<MenuItem> {
-    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes);
+    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes, noun);
     let mut items = vec![
         MenuItem::action(first_view, app::ShowFirstView).checked(mode == Mode::Authored),
         MenuItem::action("Review queue", app::ShowReviewQueue).checked(mode == Mode::Review),
@@ -529,7 +551,7 @@ fn view_menu_items(
         MenuItem::separator(),
         open_pr,
         read_changes,
-        MenuItem::action("Continue reading", app::ContinueReading).disabled(recent.is_empty()),
+        MenuItem::action(CONTINUE_LAST_READ, app::ContinueReading).disabled(recent.is_empty()),
         MenuItem::submenu(Menu {
             name: "Recent reads".into(),
             items: recent_reads_items(recent),
@@ -630,7 +652,15 @@ mod cli_tests {
                 .collect()
         };
         let recent = vec!["tools/demo #41".to_owned()];
-        let board = view_menu_items(Mode::Review, false, "My PRs", None, &recent, true);
+        let board = view_menu_items(
+            Mode::Review,
+            false,
+            "My PRs",
+            None,
+            &recent,
+            true,
+            RequestNoun::Pull,
+        );
         let refresh = app::RootView::refresh_menu_label(false);
         assert_eq!(
             names(&board),
@@ -641,8 +671,8 @@ mod cli_tests {
                 refresh,
                 "--",
                 "Open PR\u{2026}",
-                "Read Changes",
-                "Continue reading",
+                "Read Selected PR's Changes",
+                "Continue Last Read",
                 "Recent reads >",
             ]
         );
@@ -653,6 +683,7 @@ mod cli_tests {
             Some((false, reader::Comments::Expanded)),
             &recent,
             true,
+            RequestNoun::Pull,
         );
         let tail: Vec<String> = names(&reading).split_off(9);
         assert_eq!(
@@ -676,11 +707,18 @@ mod cli_tests {
             _ => panic!("not an action"),
         };
         for reading in [false, true] {
-            let [open_pr, read_changes] = reader_menu_items(reading, true);
+            let [open_pr, read_changes] = reader_menu_items(reading, true, RequestNoun::Pull);
             assert!(!disabled(&open_pr), "reading: {reading}");
             assert_eq!(disabled(&read_changes), reading);
-            let [open_pr, read_changes] = reader_menu_items(reading, false);
+            let [open_pr, read_changes] = reader_menu_items(reading, false, RequestNoun::Pull);
             assert!(disabled(&open_pr) && disabled(&read_changes));
+        }
+        // The provider owns the noun in the menu's name.
+        for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+            assert_eq!(
+                read_selected_label(noun),
+                format!("Read Selected {}'s Changes", noun.short())
+            );
         }
     }
 
@@ -751,7 +789,7 @@ mod key_tests {
                 !bindings
                     .iter()
                     .any(|b| b.action().partial_eq(&app::ReadChanges)),
-                "View > Read Changes would show and fire this key from anywhere"
+                "View > Read Selected PR's Changes would show and fire this key from anywhere"
             );
             let keys: Vec<_> = bindings
                 .iter()
