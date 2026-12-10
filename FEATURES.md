@@ -52,6 +52,18 @@ values in the code. New features get the next free number in their area.
   Sections and filters still apply. _since v0.17.0_
   A dependency can cross a native-stack boundary: Details says **Based on #N**, and `base_pr` in the CLI's
   JSON carries that loaded parent, without changing GitHub's stack size, order or membership. _since v0.20.0_
+- **F-board-18** Which requested review in a stack to read first. In the Review queue, when two or more layers of one
+  stack or branch tree ask for your review, the lowest of them reads **Review first** after its layer marker, in
+  muted text; Details says "Review this before #43." (or "Other requested reviews build on this one."), and the
+  hover and a screen reader say the same. Only layers requested from you count: a snoozed layer, one Available to
+  review, one you reviewed and a draft take no part, siblings get no cue, and a layer a filter hides still holds the
+  cue back from the one above it. In My PRs and All open, an approved upper layer's Note ends with "Lower layer #41
+  is open" (a native stack) or "Targets #41’s branch" (a branch tree), muted, its tone unchanged. Details names that
+  layer ("Lower layer: #41 · Open", or "Based on #41 · Open. Merge target: feature/base.") with **Show #41**, which
+  selects it on the board as filtered and sorted and unfolds its section if it is folded; when a filter hides it,
+  Details says "Outside this filter". "Layer 1 isn’t loaded" appears only when the layer below is known to be
+  missing. Sort, sections, counts and the Dock badge do not change. `prmarmot-cli` shows the same words, and its
+  JSON carries `review_first`, `builds_on` and `stack.unloaded_below`. _unreleased_
 - **F-board-7** Columns fit the table in three width classes.
   - Below 1,120 px wide the Labels column is hidden; from 1,360 px it gets wider.
   - The width is the table's, so with Details beside it (F-board-16) the columns fit what is left. _since v0.13.0_

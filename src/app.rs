@@ -445,7 +445,26 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The board window's view, for the headless shots.
+    pub(crate) static SHOTS_ROOT: std::cell::RefCell<Option<gpui::WeakEntity<RootView>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// Open Details beside or below the board, as Space does.
+    pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
+        self.set_details_open(true, cx);
+        cx.notify();
+    }
+
+    /// Scroll Details to its last line, as the pane's own scrolling does.
+    pub(crate) fn shots_details_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.details_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
     /// Open board Search and type `text` into it, as a person would.
     pub(crate) fn shots_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);
@@ -1015,8 +1034,14 @@ impl RootView {
                 && noun.note_presentation(row).tone == prmarmot_core::cells::Tone::Danger
         });
         let rows: Vec<BoardRow> = shown.into_iter().cloned().collect();
+        // A stack's reading order is read over every loaded row, before the
+        // filters and after the turns follow-up. A refresh, Load more, the
+        // turns and a snooze all land here.
         let mut attention = RowAttention {
             collapsed: self.collapsed_here(state).to_vec(),
+            orders: crate::table::shown_orders(&state.rows, &rows, state.mode, |row| {
+                marks.is_snoozed(&row.id)
+            }),
             ..RowAttention::default()
         };
         for row in &rows {
@@ -3045,6 +3070,23 @@ impl RootView {
         self.notification_clicks.push_back(wait);
     }
 
+    /// Details' lower-layer chip: select that PR on the board as it is
+    /// filtered and sorted. A folded section holding it unfolds, as its
+    /// header's own click would: the chip is the explicit ask.
+    pub(crate) fn reveal_pr(&mut self, pr_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(kind) = self.table.read(cx).delegate().folded_section_of(pr_id) {
+            self.toggle_section(kind, cx);
+        }
+        if let Some(ix) = self.table.read(cx).delegate().display_index_of_id(pr_id) {
+            self.table.update(cx, |table, cx| {
+                table.set_selected_row(ix, cx);
+                table.scroll_to_row(ix, cx);
+            });
+            self.table.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn select_notification_pr(&mut self, pr_id: String, url: String, cx: &mut Context<Self>) {
         self.sync_table(cx);
         if let Some(index) = self.table.read(cx).delegate().display_index_of_url(&url) {
@@ -3179,6 +3221,8 @@ impl RootView {
         });
         #[cfg(all(test, feature = "shots"))]
         crate::table::SHOTS_TABLE.with(|slot| *slot.borrow_mut() = Some(table.downgrade()));
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_ROOT.with(|slot| *slot.borrow_mut() = Some(cx.entity().downgrade()));
         table
     }
 
