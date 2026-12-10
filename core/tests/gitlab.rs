@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use prmarmot_core::board::{
-    BoardConfig, BoardFetch, BoardScope, Category, Ci, MergeState, Mode, QueueProvenance,
+    BoardConfig, BoardFetch, BoardScope, Category, Ci, MergeState, Mode, PageSize, QueueProvenance,
     ReviewDecision, Tracked, TrackedPrStatus,
 };
 use prmarmot_core::github::{GhError, GithubTransport};
@@ -691,5 +691,115 @@ fn anonymous_access_is_not_a_personal_board_and_groups_are_never_all_open_projec
     ] {
         assert!(!valid_group_path(bad));
         assert!(!valid_project_path(bad));
+    }
+}
+
+/// What `gitlab::http` returns when GitLab ran past its time limit.
+fn timed_out() -> GhError {
+    GhError::Http {
+        status: 503,
+        message: "GitLab did not complete this request — try again in a moment".into(),
+    }
+}
+
+/// A large project's candidates: GitLab gives up on every page that asks for
+/// `stack` (measured at 60, 30 and 15 rows) and answers the same rows without
+/// it. One more request, 30 rows without `stack`, and the view keeps that step.
+#[test]
+fn a_page_gitlab_gives_up_on_is_asked_once_more_without_stack_and_the_view_keeps_it() {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let p = provider(move |q, _| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabSize") || q.contains("GitlabTurns") {
+            return Ok(json!({"data":{"project":null}}));
+        }
+        let first = if q.contains("first: 60") { 60 } else { 30 };
+        let stack = q.contains(" stack {");
+        if q.contains("GitlabRequested") {
+            seen.lock().unwrap().push(("requested", first, stack));
+            return Ok(page(vec![], None));
+        }
+        assert!(q.contains("GitlabAvailable"));
+        seen.lock().unwrap().push(("available", first, stack));
+        if stack {
+            return Err(timed_out());
+        }
+        Ok(page(vec![project_mr(3)], None))
+    });
+    let b = view(&p, Mode::Review, &project(), "lee").unwrap();
+    assert_eq!(b.rows.len(), 1);
+    assert_eq!(b.pagination.pages(), PageSize::Tiny);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [
+            ("requested", 60, true),
+            ("available", 60, true),
+            ("available", 30, false)
+        ]
+    );
+
+    // The next refresh of this view starts at the step that answered.
+    sent.lock().unwrap().clear();
+    let again = p
+        .fetch_view(
+            Mode::Review,
+            &project(),
+            "lee",
+            &BoardConfig::default(),
+            &Default::default(),
+            Tracked::default(),
+            b.pagination.pages(),
+        )
+        .unwrap();
+    assert_eq!(again.rows.len(), 1);
+    assert_eq!(again.pagination.pages(), PageSize::Tiny);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [("requested", 30, false), ("available", 30, false)]
+    );
+}
+
+/// Never a third request, and never the same request twice: a page refused
+/// at the last step, or at 30 rows where the server has no `stack`, is the
+/// error, worded as GitLab's.
+#[test]
+fn a_refused_last_step_is_the_error_after_one_request() {
+    for (version, pages) in [
+        (version(), PageSize::Tiny),
+        (
+            json!({"data":{"metadata":{"version":"18.4.0","enterprise":true}}}),
+            PageSize::Small,
+        ),
+    ] {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = sent.clone();
+        let p = provider(move |q, _| {
+            if q.contains("GitlabVersion") {
+                return Ok(version.clone());
+            }
+            assert!(q.contains("GitlabAllOpen") && q.contains("first: 30"));
+            assert!(!q.contains(" stack {"));
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(timed_out())
+        });
+        let error = p
+            .fetch_view(
+                Mode::AllOpen,
+                &project(),
+                "",
+                &BoardConfig::default(),
+                &Default::default(),
+                Tracked::default(),
+                pages,
+            )
+            .unwrap_err();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            error.message_for("GitLab"),
+            "GitLab did not complete this request — try again in a moment"
+        );
     }
 }
