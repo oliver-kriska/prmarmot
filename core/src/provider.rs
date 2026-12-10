@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     BoardConfig, BoardFetch, BoardScope, FetchProgress, Mode, Tracked, TrackedFetch,
 };
+use crate::github::diff::{self, Fetched, ReaderError, Stopped};
+use crate::github::review_threads::{self, ReplyPage, ThreadPage};
 use crate::github::{gh_cli::RepoDiscovery, GhError};
+use crate::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use crate::reader::comparison::{Evidence, ManifestFile, PullIdentity};
 use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 
@@ -177,6 +181,10 @@ pub struct RestPagination {
     pub details_truncated: bool,
 }
 
+/// Later pages of a paged comparison, why paging stopped if it did, and how
+/// the reader knows they describe one revision.
+pub type ReaderPages = (Vec<ManifestFile>, Option<Stopped>, Evidence);
+
 pub trait Provider: Send + Sync {
     /// Product name for user-facing copy, independent of host or loaded rows.
     fn display_name(&self) -> &'static str;
@@ -227,6 +235,77 @@ pub trait Provider: Send + Sync {
         _max_bytes: usize,
     ) -> Result<Option<serde_json::Value>, GhError> {
         Err(GhError::Parse("this provider cannot read reviews".into()))
+    }
+
+    /// The reader's identity read: the request and its current revision.
+    /// The default is GitHub's own read through [`Provider::get_text`].
+    fn reader_identity(&self, repo: &str, number: u64) -> Result<PullIdentity, ReaderError> {
+        let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+            self.get_text(path, query, accept, max)
+        };
+        diff::fetch_identity(&get, repo, number)
+    }
+
+    /// The reader's first open: one whole diff, or the paged files list.
+    /// `known` is an identity read moments ago for the same request, used
+    /// instead of a second read. The default is GitHub's comparison through
+    /// [`Provider::get_text`], request for request.
+    fn reader_comparison(
+        &self,
+        repo: &str,
+        number: u64,
+        known: Option<PullIdentity>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Fetched, ReaderError> {
+        let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+            self.get_text(path, query, accept, max)
+        };
+        match known {
+            Some(pull) if pull.repo == repo && pull.number == number => {
+                diff::fetch_comparison_from(&get, pull, cancelled)
+            }
+            _ => diff::fetch_comparison(&get, repo, number, cancelled),
+        }
+    }
+
+    /// Try again after a failed page: the pages from `page` on, and how the
+    /// reader knows they describe `pull`'s revision.
+    fn reader_more(
+        &self,
+        pull: &PullIdentity,
+        page: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ReaderPages, ReaderError> {
+        let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+            self.get_text(path, query, accept, max)
+        };
+        diff::fetch_more(&get, pull, page, cancelled)
+    }
+
+    /// One page of the request's review threads; `after` continues from the
+    /// previous page. `web_url` is the request's own page, for providers
+    /// whose comments carry no link of their own. The default is GitHub's
+    /// review-thread query through [`Provider::reader_graphql`].
+    fn reader_threads(
+        &self,
+        repo: &str,
+        number: u64,
+        web_url: &str,
+        after: Option<&str>,
+    ) -> Result<ThreadPage, ReaderError> {
+        let _ = web_url;
+        let graphql = |query: &str, vars: &[(&str, &str)]| {
+            self.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
+        };
+        review_threads::fetch_threads(&graphql, repo, number, after)
+    }
+
+    /// The next replies of one thread after `after`.
+    fn reader_replies(&self, thread_id: &str, after: &str) -> Result<ReplyPage, ReaderError> {
+        let graphql = |query: &str, vars: &[(&str, &str)]| {
+            self.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
+        };
+        review_threads::fetch_replies(&graphql, thread_id, after)
     }
 
     #[allow(clippy::too_many_arguments)]

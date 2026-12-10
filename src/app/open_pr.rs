@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, WindowExt};
-use prmarmot_core::github::diff::{self, ReaderError};
+use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::comparison::PullIdentity;
 use prmarmot_core::reader::copy;
@@ -123,12 +123,7 @@ impl OpenPrSheet {
         let (repo, number) = (reference.repo.clone(), reference.number);
         self._read = Some(cx.spawn_in(window, async move |this, cx| {
             let read = cx
-                .background_spawn(async move {
-                    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
-                        provider.get_text(path, query, accept, max)
-                    };
-                    diff::fetch_identity(&get, &repo, number)
-                })
+                .background_spawn(async move { provider.reader_identity(&repo, number) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this._read = None;
