@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::github::review_threads;
 use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use prmarmot_core::reader::comment_view;
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::lines;
 use prmarmot_core::reader::place::Side;
@@ -96,8 +97,12 @@ pub struct ReaderComment {
     pub body: String,
     /// "Only part of this comment is shown." applies.
     pub body_truncated: bool,
-    /// The first non-blank line, at most 160 characters, for a compact card.
+    /// The first non-blank line of the comment's text without markup, at
+    /// most 160 characters, for a compact card.
     pub first_line: String,
+    /// The first line says it all (one plain one-line paragraph, no link,
+    /// nothing cut): a closed card need not offer to open.
+    pub whole: bool,
     pub permalink: Option<String>,
 }
 
@@ -176,13 +181,16 @@ fn side(side: Side) -> ReadingSide {
 }
 
 fn comment(c: &Comment) -> ReaderComment {
+    let blocks = prmarmot_core::reader::comment::parse(&c.body, c.body_truncated);
+    let (first_line, whole) = comment_view::first_line_of(&blocks, c.body_truncated);
     ReaderComment {
         id: c.id.clone(),
         author: review_state::author_text(c),
         created_at_epoch: epoch(c.created_at),
         body: c.body.clone(),
         body_truncated: c.body_truncated,
-        first_line: review_state::first_line(&c.body),
+        first_line,
+        whole,
         permalink: c.permalink.clone(),
     }
 }
@@ -630,7 +638,9 @@ pub(super) mod tests {
         assert_eq!(by("T1").status, "Unresolved");
         let root = by("T1").root.unwrap();
         assert_eq!(root.author, "mae");
-        assert_eq!(root.first_line, " Does this time out?");
+        // From the text without markup, as the desktop's card reads it.
+        assert_eq!(root.first_line, "Does this time out?");
+        assert!(!root.whole, "two lines");
         assert_eq!(root.created_at_epoch, Some(1_796_724_000));
         assert_eq!(
             by("T1").more_replies,

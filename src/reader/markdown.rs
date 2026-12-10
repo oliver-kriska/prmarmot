@@ -395,6 +395,126 @@ mod tests {
         assert!(!format!("{flat:?}").contains("t.example"));
     }
 
+    /// Bodies for the parity test: the ones these tests use, every block
+    /// and inline kind, links that disguise their host, images, breaks,
+    /// cut fences and nesting.
+    const BODIES: &[&str] = &[
+        "a **b _c_ d** `e`",
+        "[https://github.com/a](https://evil.example/x) and [docs](https://e.org)",
+        "see [the docs](https://e.org/x) and ![chart](https://t.example/p.png)",
+        "# Title *em*\n\nPara with  \nhard break and\\\nbackslash break.",
+        "> quote **strong**\n> > nested `code`\n\n- a\n- b\n  - c\n\n3. three\n4. four",
+        "```rust\nfn main() {\n\tlet x = 1;\n\n}\n```",
+        "```suggestion\nlet x = 2;\n```\n\n```suggestion\n```",
+        "```suggestion\nlet x = 2;",
+        "***\n\n---\n\n___",
+        "<img src=\"https://x.example/a.png\" alt=\"shot\"> and [javascript](javascript:alert(1))",
+        "**[bold link](https://e.org/b)** _[em link](http://e.org/e)_ `[not](https://e.org)`",
+        "[www.github.com](https://github.com.evil.example) [e.org](https://e.org/)",
+        "unclosed **strong and _em",
+        "",
+        "\n\n  \n",
+        "ü*é*ñ **日本** `語`",
+        "**bold  \nbroken** and _em\\\nbreak_",
+        "[link  \nover two lines](https://e.org/l)",
+    ];
+
+    fn core_marks(m: prmarmot_core::reader::comment_view::Marks) -> Marks {
+        Marks {
+            strong: m.strong,
+            emphasis: m.emphasis,
+            code: m.code,
+            link: m.link,
+            image: m.image,
+        }
+    }
+
+    fn flats(blocks: &[Block], out: &mut Vec<(Vec<Inline>, bool)>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(i) => out.push((i.clone(), false)),
+                Block::Heading(i) => out.push((i.clone(), true)),
+                Block::Quote(inner) => flats(inner, out),
+                Block::List { items, .. } => items.iter().for_each(|item| flats(item, out)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Core's copy for the iPad (`comment_view`) draws what this file
+    /// draws: the same text, stretches and links for every paragraph and
+    /// heading, the same suggestion labels.
+    #[test]
+    fn core_flattens_alike() {
+        use prmarmot_core::reader::comment_view as core;
+        let mut checked = 0;
+        for body in BODIES {
+            for truncated in [false, true] {
+                let mut paragraphs = Vec::new();
+                flats(&parse(body, truncated), &mut paragraphs);
+                for (inlines, heading) in paragraphs {
+                    let (base, core_base) = if heading {
+                        (
+                            Marks {
+                                strong: true,
+                                ..Marks::default()
+                            },
+                            core::HEADING,
+                        )
+                    } else {
+                        (Marks::default(), core::Marks::default())
+                    };
+                    let desktop = flatten(&inlines, base);
+                    let ours = core::flatten(&inlines, core_base);
+                    assert_eq!(desktop.text, ours.text, "{body:?}");
+                    assert_eq!(desktop.links, ours.links, "{body:?}");
+                    let spans: Vec<_> = ours
+                        .spans
+                        .iter()
+                        .map(|(r, m)| (r.clone(), core_marks(*m)))
+                        .collect();
+                    assert_eq!(desktop.spans, spans, "{body:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 30, "{checked}");
+        // Shapes the parser does not make today (a break inside a mark, a
+        // link inside a link's words), built by hand so the rules hold
+        // for any tree.
+        let t = |s: &str| Inline::Text(s.into());
+        let built = [
+            vec![Inline::Strong(vec![t("a"), Inline::Break, t("b")])],
+            vec![Inline::Emphasis(vec![Inline::Link {
+                label: vec![t("x"), Inline::Code("y".into())],
+                url: "https://e.org".into(),
+            }])],
+            vec![Inline::Link {
+                label: vec![],
+                url: "https://e.org".into(),
+            }],
+            vec![
+                Inline::Image { alt: String::new() },
+                Inline::Code(String::new()),
+            ],
+        ];
+        for inlines in built {
+            let desktop = flatten(&inlines, Marks::default());
+            let ours = core::flatten(&inlines, core::Marks::default());
+            assert_eq!(desktop.text, ours.text);
+            assert_eq!(desktop.links, ours.links);
+            let spans: Vec<_> = ours
+                .spans
+                .iter()
+                .map(|(r, m)| (r.clone(), core_marks(*m)))
+                .collect();
+            assert_eq!(desktop.spans, spans, "{inlines:?}");
+        }
+        for text in ["", "x", "\n", "  "] {
+            assert_eq!(suggestion_label(text), core::suggestion_label(text));
+        }
+    }
+
     #[test]
     fn a_heading_is_bold_throughout() {
         let flat = flatten(

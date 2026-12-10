@@ -22,6 +22,7 @@ use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::viewed as core_viewed;
 use prmarmot_core::reader::{copy, syntax};
 
+mod markdown;
 mod navigate;
 mod threads;
 mod viewed;
