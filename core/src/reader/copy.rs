@@ -548,6 +548,44 @@ pub const NO_PULL_REQUEST_CHANGES: &str = "This pull request has no file changes
 pub const CLOSED: &str = "Closed";
 pub const MERGED: &str = "Merged";
 
+// The reader's chrome, drawn by both front ends (hub 1616; Amp's iPad
+// reader rulings, 2026-12-10). Plain labels: a front end that names a key
+// adds it around them, never inside.
+/// The file header's action for a file kept closed.
+pub const LOAD_FILE: &str = "Load file";
+pub const RELOAD_CHANGES: &str = "Reload changes";
+/// The reader's overflow menu.
+pub const MORE: &str = "More";
+pub const READING_SETTINGS: &str = "Reading settings\u{2026}";
+/// More's group of the six steps below (the iPad's More → Navigate).
+pub const NAVIGATE: &str = "Navigate";
+pub const PREVIOUS_CHANGE: &str = "Previous change";
+pub const NEXT_CHANGE: &str = "Next change";
+pub const PREVIOUS_FILE: &str = "Previous file";
+pub const NEXT_FILE: &str = "Next file";
+pub const PREVIOUS_THREAD: &str = "Previous thread";
+pub const NEXT_THREAD: &str = "Next thread";
+/// The Files path filter, and the action that focuses it.
+pub const FIND_FILE: &str = "Find file by path";
+/// The find bar over the code, and the action that opens it: its scope is
+/// in its name (R19).
+pub const FIND_IN_CHANGES: &str = "Find in loaded changes";
+pub const PREVIOUS_MATCH: &str = "Previous match";
+pub const NEXT_MATCH: &str = "Next match";
+/// The two lists beside the code.
+pub const FILES: &str = "Files";
+pub const THREADS: &str = "Threads";
+/// The Threads list's switch for resolved threads.
+pub const INCLUDE_RESOLVED: &str = "Include resolved";
+pub const RECENT_READS: &str = "Recent reads";
+/// More → Comments: the visit's three modes.
+pub const EXPAND_ALL_COMMENTS: &str = "Expand all comments";
+pub const COLLAPSE_ALL_COMMENTS: &str = "Collapse all comments";
+pub const HIDE_ALL_COMMENTS: &str = "Hide all comments";
+/// More: fold or open every loaded file.
+pub const COLLAPSE_LOADED_FILES: &str = "Collapse loaded files";
+pub const EXPAND_LOADED_FILES: &str = "Expand loaded files";
+
 /// The help under the field; `here` is the repository a bare `#123` means.
 pub fn open_pr_help(here: Option<&str>) -> String {
     let help = "Paste a GitHub pull request link or enter owner/repo#123.";

@@ -31,6 +31,7 @@ pub mod error;
 pub mod places;
 pub mod pure;
 pub mod reader;
+pub mod reader_copy;
 pub mod reader_session;
 pub mod reader_settings;
 pub mod reader_words;
