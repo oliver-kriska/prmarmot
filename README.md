@@ -505,9 +505,9 @@ Every feature, with its limits and the version it shipped in, is listed in
   repository, so its tab is disabled while **All repositories** is selected.
 - **Navigate:** `↑` / `↓` selects; `Enter` or `o` opens the PR; `y` copies its
   URL with a brief footer confirmation; double-clicking a row opens it.
-- **Select several:** `⇧`-click a range, `⌘`-click (`Ctrl` on Linux) to add or
-  remove one, `⇧↑` / `⇧↓` to extend, `⌘A` for every PR on screen. The footer
-  counts them; `Enter` opens them (up to 10), `y` copies their URLs, `Y` copies
+- **Select several:** `Shift`-click a range, `⌘`-click (`Ctrl` on Linux) to add or
+  remove one, `Shift+↑` / `Shift+↓` to extend, `⌘A` (`Ctrl+A`) for every PR on screen. The footer
+  counts them; `Enter` opens them (up to 10), `y` copies their URLs, `Shift+Y` copies
   them as a list, `w` and `s` watch or snooze them all, and the right-click menu
   has the same with the four copy formats. `Esc` goes back to one row.
 - **Inspect:** press `Space` or click **Details**; `Esc` closes the panel.
@@ -517,7 +517,7 @@ Every feature, with its limits and the version it shipped in, is listed in
   **Copy**, or right-click the header. **Copy list for Slack & docs** pastes titled
   links into Slack, Teams, Google Docs, email, Notion, Linear, and Jira; **Copy
   Markdown for GitHub** is plain Markdown for GitHub, Discord, and editors; **Copy
-  as table** suits docs and slides; **Copy URLs** is one link per line. Press `Y`
+  as table** suits docs and slides; **Copy URLs** is one link per line. Press `Shift+Y`
   to copy the selected PR's group as a list. Copies respect the active search.
   On Linux the list and table copy as plain text.
 - **Pickup age:** the Note ends with how long a PR has waited for a reviewer

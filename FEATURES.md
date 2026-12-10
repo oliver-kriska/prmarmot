@@ -69,10 +69,10 @@ values in the code. New features get the next free number in their area.
 
   _since v0.1.0; single-click links since v0.2.0_ Only a web address is ever opened: a PR or check link GitHub
   sent with another scheme is left out at the source, in every front end and the CLI's JSON alike. _since v0.16.2_
-- **F-board-17** Several PRs at once: `⇧`-click selects every PR between the last selected row and the clicked one,
-  `⌘`-click (`Ctrl` on Linux) adds or removes one, `⇧↑` / `⇧↓` extends by one, and `⌘A` / `Ctrl+A` selects every PR
+- **F-board-17** Several PRs at once: `Shift`-click selects every PR between the last selected row and the clicked one,
+  `⌘`-click (`Ctrl` on Linux) adds or removes one, `Shift+↑` / `Shift+↓` extends by one, and `⌘A` / `Ctrl+A` selects every PR
   on screen (folded sections stay out). The footer counts them, and the row keys and the right-click menu act on all
-  of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Y` copies
+  of them: `Enter` / `o` opens them on GitHub (the first 10 of a larger selection), `y` copies their URLs, `Shift+Y` copies
   them as a list, and the menu offers the four copy formats under the heading "Pull requests (N)", **Watch**,
   **Unwatch**, **Snooze…** (one choice for all; "Waiting on" is not offered), and **Cancel snooze**. `Esc` returns to
   one row. The selection survives a refresh; a PR that leaves the board leaves it. Details shows the row the caret
@@ -434,7 +434,7 @@ values in the code. New features get the next free number in their area.
   - **Copy Markdown for GitHub** is for GitHub, Discord, and editors.
   - **Copy as table** is for docs and slides.
   - **Copy URLs** gives one link per line.
-- **F-share-2** `Y` copies the selected PR's section as a list. _since v0.6.0_
+- **F-share-2** `Shift+Y` copies the selected PR's section as a list. _since v0.6.0_
 - **F-share-3** `y` copies the selected PR's URL, and the footer confirms it. _since v0.1.0_
 - **F-share-4** In Details you can select text and copy it with `⌘C` / `Ctrl+C`. Its **Copy** menu copies the PR
   URL, number, `owner/name#N` reference, title, or all details. _since v0.5.3_
@@ -602,7 +602,7 @@ values in the code. New features get the next free number in their area.
   - where Details sits (F-board-16). _since v0.13.0_
   - the colours and the skin (F-settings-9, F-settings-10). _since v0.20.0_
 
-  Settings opens from the footer, from the PR Marmot menu, and with `⌘,` / `Ctrl ,`. _since v0.20.0_
+  Settings opens from the footer, from the PR Marmot menu, and with `⌘,` / `Ctrl+,`. _since v0.20.0_
   **Advanced** holds issue links, whether every PR entering Needs action notifies, and the config file's path.
   **Save** checks each field and puts any error beside it, and **Cancel** discards your edits. Reviewer names must
   be valid GitHub logins, and an issue URL must be `http(s)` and contain `{id}`. A field set by an environment
