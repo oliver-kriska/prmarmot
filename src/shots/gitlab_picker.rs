@@ -67,7 +67,7 @@ fn picker(theme: &str) {
         .and_then(|weak| weak.upgrade())
         .expect("the board's view");
     // Discovery runs after the first board: five projects, the current one
-    // among them.
+    // among them, the actions under their count.
     let root_read = root.clone();
     settle(&mut cx, Duration::from_secs(20), |cx| {
         let app = root_read.read(cx);
@@ -75,12 +75,19 @@ fn picker(theme: &str) {
             && app
                 .shots_repo_outline(cx)
                 .last()
-                .is_some_and(|(title, _)| title.is_some())
+                .and_then(|(title, _)| title.as_deref())
+                .is_some_and(|title| title.starts_with(|c: char| c.is_ascii_digit()))
     });
     let outline = cx.update(|cx| root.read(cx).shots_repo_outline(cx));
     println!("shots: gitlab picker {outline:?}");
     let words = PickerWords::PROJECT;
-    assert_eq!(outline[0], (None, vec![words.all.to_owned()]));
+    assert_eq!(
+        outline[0],
+        (
+            Some(crate::app::repo_list::BOARD_SCOPE.to_owned()),
+            vec![words.all.to_owned()]
+        )
+    );
     assert!(outline
         .iter()
         .any(|(_, rows)| rows.iter().any(|row| row == "demo-labs/design/tokens")));
@@ -152,12 +159,19 @@ fn github_picker_keeps_repositories() {
                 && app
                     .shots_repo_outline(cx)
                     .last()
-                    .is_some_and(|(title, _)| title.is_some())
+                    .and_then(|(title, _)| title.as_deref())
+                    .is_some_and(|title| title.starts_with(|c: char| c.is_ascii_digit()))
         });
         let outline = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
         println!("shots: github picker {outline:?}");
         let words = PickerWords::REPOSITORY;
-        assert_eq!(outline[0], (None, vec![words.all.to_owned()]));
+        assert_eq!(
+            outline[0],
+            (
+                Some(crate::app::repo_list::BOARD_SCOPE.to_owned()),
+                vec![words.all.to_owned()]
+            )
+        );
         let (title, actions) = outline.last().expect("actions");
         assert!(
             title

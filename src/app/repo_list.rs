@@ -18,6 +18,10 @@ use gpui_component::IndexPath;
 pub(crate) const REFRESH_REPOS: &str = "Refresh repositories";
 /// The heading over the pinned repositories.
 pub(crate) const PINNED: &str = "Pinned";
+/// The heading over the All row, the board's widest scope.
+pub(crate) const BOARD_SCOPE: &str = "Board scope";
+/// The heading over the actions until discovery has a count to show.
+pub(crate) const ACTIONS: &str = "Actions";
 
 /// Whether the picker may look the account's repositories up now:
 /// `signed_in` is how this run connected, `None` until a board is ready.
@@ -118,6 +122,15 @@ impl PickerWords {
                 ""
             }
         )
+    }
+
+    /// The heading over the names that are not pinned: "Repositories".
+    pub(crate) fn group(self) -> String {
+        let mut chars = self.many.chars();
+        chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
     }
 
     /// The pin action's label for the open repository or project.
@@ -248,7 +261,7 @@ pub(crate) struct RepoListInput<'a> {
     pub current: Option<(&'a str, bool)>,
 }
 
-/// The picker's sections; a section's title is drawn over it when it has one.
+/// The picker's sections, each under its heading.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RepoList {
     sections: Vec<(Option<SharedString>, Vec<RepoChoice>)>,
@@ -261,7 +274,14 @@ pub(crate) struct RepoList {
 
 impl RepoList {
     pub(crate) fn new<'a>(input: &RepoListInput<'a>, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
-        let mut sections = vec![(None, vec![RepoChoice::repo(input.words.all)])];
+        // Every group has a heading: the list lays every heading out at the
+        // height of the first shown group's, so an untitled group anywhere
+        // would leave the others no room (a search can put any group
+        // first).
+        let mut sections = vec![(
+            Some(BOARD_SCOPE.into()),
+            vec![RepoChoice::repo(input.words.all)],
+        )];
         let mut seen: Vec<&str> = vec![input.words.all];
         // Each repository once, in the first group that has it.
         let mut group = |names: &'a [String]| -> Vec<RepoChoice> {
@@ -281,7 +301,7 @@ impl RepoList {
             sections.push((Some(PINNED.into()), pinned));
         }
         if !rest.is_empty() {
-            sections.push((None, rest));
+            sections.push((Some(input.words.group().into()), rest));
         }
         let mut actions = Vec::new();
         if input.discovery {
@@ -294,8 +314,12 @@ impl RepoList {
             ));
         }
         if !actions.is_empty() {
-            let title = (!input.count.is_empty()).then(|| input.count.to_owned().into());
-            sections.push((title, actions));
+            let title = if input.count.is_empty() {
+                ACTIONS
+            } else {
+                input.count
+            };
+            sections.push((Some(title.to_owned().into()), actions));
         }
         let mut list = Self {
             sections,
@@ -539,7 +563,10 @@ mod tests {
             (true, "Unpin current project"),
         ] {
             let outline = list(pinned);
-            assert_eq!(outline[0], (None, names(&["All projects"])));
+            assert_eq!(
+                outline[0],
+                (Some(BOARD_SCOPE.into()), names(&["All projects"]))
+            );
             assert_eq!(
                 outline.last(),
                 Some(&(Some("2 projects".into()), names(&["Refresh projects", pin])))
@@ -614,9 +641,9 @@ mod tests {
         assert_eq!(
             with(Some(("acme/docs", false))),
             [
-                (None, names(&["All repositories"])),
+                (Some(BOARD_SCOPE.into()), names(&["All repositories"])),
                 (Some(PINNED.into()), names(&["acme/web", "acme/api"])),
-                (None, names(&["acme/docs"])),
+                (Some("Repositories".into()), names(&["acme/docs"])),
                 (
                     Some("3 repositories".into()),
                     names(&[REFRESH_REPOS, "Pin current repository"])
@@ -656,16 +683,19 @@ mod tests {
         assert_eq!(
             list(&repos, "2 repositories", true).outline(),
             [
-                (None, names(&["All repositories"])),
-                (None, names(&["acme/api", "acme/web"])),
+                (Some(BOARD_SCOPE.into()), names(&["All repositories"])),
+                (
+                    Some("Repositories".into()),
+                    names(&["acme/api", "acme/web"])
+                ),
                 (Some("2 repositories".into()), names(&[REFRESH_REPOS])),
             ]
         );
-        // Before discovery has counted anything the action has no heading;
-        // a provider that cannot list repositories has no action.
+        // Before discovery has counted anything the action sits under
+        // Actions; a provider that cannot list repositories has no action.
         assert_eq!(
             list(&repos, "", true).outline().pop(),
-            Some((None, names(&[REFRESH_REPOS])))
+            Some((Some(ACTIONS.into()), names(&[REFRESH_REPOS])))
         );
         assert_eq!(list(&repos, "", false).outline().len(), 2);
     }
@@ -704,6 +734,9 @@ mod tests {
         let repos = names(&["acme/api", "acme/web"]);
         let mut list = list(&repos, "2 repositories", true);
         list.search("WEB");
-        assert_eq!(list.outline(), [(None, names(&["acme/web"]))]);
+        assert_eq!(
+            list.outline(),
+            [(Some("Repositories".into()), names(&["acme/web"]))]
+        );
     }
 }
