@@ -65,6 +65,106 @@ impl GithubTransport for DemoGitlab {
     }
 }
 
+/// The demo merge request while GitLab is still preparing its diff:
+/// `diff_refs` is null, as GitLab answers for a new merge request.
+struct NotReady;
+
+impl GithubTransport for NotReady {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Network("the demo answers REST reads only".into()))
+    }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        _: &[(&str, &str)],
+        _: &str,
+        _: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        if path != "projects/demo-labs%2Fplatform%2Fatlas/merge_requests/7" {
+            return Err(GhError::Http {
+                status: 404,
+                message: "not in the demo".into(),
+            });
+        }
+        let text =
+            std::fs::read_to_string(demo("gitlab-atlas-7").join("mr.json")).expect("demo file");
+        let mut mr: serde_json::Value = serde_json::from_str(&text).expect("demo json");
+        mr["diff_refs"] = serde_json::Value::Null;
+        Ok((TextBody::Complete(mr.to_string()), Vec::new()))
+    }
+}
+
+/// The reader on a merge request GitLab has not finished preparing: the
+/// sentence asks to try again, with Try again under it and Reload changes
+/// in the toolbar.
+#[test]
+fn gitlab_reader_not_ready() {
+    for theme in ["light", "dark"] {
+        let _home = isolate(&demo_config(theme));
+        let (file, _) = crate::config::ConfigWarnings::load();
+        let look = crate::skin::Look::from_file(&file);
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(look);
+        });
+        let pref = crate::theme::ThemePref::resolve(Some(theme));
+        let mut view = None;
+        let window = cx
+            .open_window(size(px(1100.), px(600.)), |window, cx| {
+                pref.apply(window, cx);
+                let provider: Arc<dyn prmarmot_core::provider::Provider> =
+                    Arc::new(GitlabProvider::new(Arc::new(NotReady)));
+                let reader = cx.new(|cx| {
+                    crate::reader::ReaderView::new(target(), provider, defaults(), window, cx)
+                });
+                view = Some(reader.clone());
+                cx.new(|cx| gpui_component::Root::new(reader, window, cx))
+            })
+            .expect("headless window");
+        let view = view.expect("reader");
+        settle(&mut cx, Duration::from_secs(30), |cx| {
+            view.read(cx).shots_settled()
+        });
+        assert_eq!(
+            cx.update(|cx| view.read(cx).shots_failed()),
+            Some((
+                "GitLab is still preparing these changes. Try again in a moment.".to_owned(),
+                false
+            ))
+        );
+        let any: AnyWindowHandle = window.into();
+        let_time_pass(&mut cx, any, Duration::from_millis(300));
+        shoot(&mut cx, any, &format!("gitlab-reader-not-ready-{theme}"));
+    }
+}
+
+fn target() -> crate::reader::ReaderTarget {
+    crate::reader::ReaderTarget {
+        repo: "demo-labs/platform/atlas".into(),
+        number: 7,
+        title: "Group the board by whose turn it is".into(),
+        url: "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7".into(),
+        me: Some("demo-user".into()),
+        author: Some("sam".into()),
+        threads: false,
+        resume: None,
+        layers: None,
+        came_from: None,
+        known: None,
+    }
+}
+
+fn defaults() -> crate::reader::Defaults {
+    crate::reader::Defaults {
+        mode: gpui_component::diff::DiffMode::Unified,
+        syntax: true,
+        resolved: false,
+        comments: crate::reader::Comments::Expanded,
+    }
+}
+
 /// One frame of the reader on the demo merge request, at `path`.
 fn scene(theme: &'static str, path: &'static str, name: &str) {
     let _home = isolate(&demo_config(theme));

@@ -92,7 +92,7 @@ fn stack_header(theme: &str) -> PathBuf {
     cx.update(|cx| state.update(cx, |state, _| state.transport = provider));
     cx.update_window(any, |_, window, cx| {
         root.update(cx, |app, cx| {
-            app.shots_set_provider(prmarmot_local::config::ProviderKind::Gitlab, cx);
+            app.shots_boot_as(prmarmot_local::config::ProviderKind::Gitlab, window, cx);
             app.shots_search("", window, cx)
         })
     })
@@ -211,7 +211,7 @@ fn gitlab_board(
     cx.update(|cx| state.update(cx, |state, _| state.transport = provider));
     cx.update_window(any, |_, window, cx| {
         root.update(cx, |app, cx| {
-            app.shots_set_provider(prmarmot_local::config::ProviderKind::Gitlab, cx);
+            app.shots_boot_as(prmarmot_local::config::ProviderKind::Gitlab, window, cx);
             app.shots_search("", window, cx)
         })
     })
