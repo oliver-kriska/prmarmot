@@ -613,7 +613,7 @@ pub fn open_request(noun: crate::provider::RequestNoun) -> &'static str {
 }
 
 pub fn open_request_route(noun: crate::provider::RequestNoun) -> &'static str {
-    noun.choose(OPEN_PR_ROUTE, "Open an MR by link or number\u{2026}")
+    noun.choose(OPEN_PR_ROUTE, "Open a merge request by link or number")
 }
 
 pub fn open_request_field(noun: crate::provider::RequestNoun) -> &'static str {
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(open_request(Merge), "Open MR\u{2026}");
         assert_eq!(
             open_request_route(Merge),
-            "Open an MR by link or number\u{2026}"
+            "Open a merge request by link or number"
         );
         assert_eq!(open_request_field(Merge), "MR link or number");
         assert_eq!(

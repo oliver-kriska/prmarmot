@@ -491,6 +491,15 @@ impl Provider for GitlabProvider {
         open::parse(input, host, here)
     }
 
+    fn open_refusal(
+        &self,
+        input: &str,
+        here: Option<&str>,
+        refusal: &crate::reader::open::Refusal,
+    ) -> Option<String> {
+        open::refusal(input, here, refusal)
+    }
+
     fn reader_identity(
         &self,
         repo: &str,

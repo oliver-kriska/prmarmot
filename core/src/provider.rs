@@ -223,6 +223,17 @@ pub trait Provider: Send + Sync {
         crate::reader::open::parse(input, host, here)
     }
 
+    /// The sentence under Open PR…'s field for `refusal` of `input`.
+    fn open_refusal(
+        &self,
+        input: &str,
+        here: Option<&str>,
+        refusal: &crate::reader::open::Refusal,
+    ) -> Option<String> {
+        let _ = (input, here);
+        refusal.sentence_for(self.noun())
+    }
+
     /// Whether the reader may seed its Viewed checkboxes from marks the
     /// viewer made on the provider's own site. A provider without such marks
     /// is never asked, so a refusal is never reported for it.

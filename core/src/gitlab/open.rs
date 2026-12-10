@@ -45,6 +45,30 @@ pub fn parse(input: &str, host: &str, here: Option<&str>) -> Result<PullRef, Ref
     link(input, host)
 }
 
+/// The sentence under the field: a `#` and digits names an issue on GitLab
+/// and gets its own sentence, with the number as typed; anything else is
+/// the refusal's own sentence.
+pub fn refusal(input: &str, here: Option<&str>, refusal: &Refusal) -> Option<String> {
+    let digits = input
+        .trim()
+        .strip_prefix('#')
+        .filter(|digits| number(digits).is_some());
+    match (refusal, digits) {
+        (Refusal::NotAPullRequest, Some(digits)) => Some(issue_reference(digits, here)),
+        _ => refusal.sentence_for(crate::provider::RequestNoun::Merge),
+    }
+}
+
+/// "#123 refers to an issue. To open a merge request, use !123.", or
+/// `group/project!123` where no project is on screen.
+fn issue_reference(digits: &str, here: Option<&str>) -> String {
+    let instead = match here.filter(|project| valid_project_path(project)) {
+        Some(_) => format!("!{digits}"),
+        None => format!("group/project!{digits}"),
+    };
+    format!("#{digits} refers to an issue. To open a merge request, use {instead}.")
+}
+
 /// `[scheme://]HOST/group/…/project/-/merge_requests/N[/…][?…][#…]`, or the
 /// same without `-`.
 fn link(input: &str, host: &str) -> Result<PullRef, Refusal> {
@@ -214,6 +238,36 @@ mod tests {
         assert_eq!(
             github.open_reference("team/app!7", "github.com", None),
             Err(Refusal::NotAPullRequest)
+        );
+        // A `#` reference names an issue on GitLab: its own sentence, with
+        // the number as typed; with no project on screen, the full form.
+        let said = |input: &str, here: Option<&str>| {
+            let refused = gitlab
+                .open_reference(input, "gitlab.example", here)
+                .unwrap_err();
+            gitlab.open_refusal(input, here, &refused)
+        };
+        assert_eq!(
+            said("#45", Some("team/app")).as_deref(),
+            Some("#45 refers to an issue. To open a merge request, use !45.")
+        );
+        assert_eq!(
+            said(" #045 ", None).as_deref(),
+            Some("#045 refers to an issue. To open a merge request, use group/project!045.")
+        );
+        assert_eq!(
+            said("team/app#45", None).as_deref(),
+            Some("That isn\u{2019}t a merge request link or number.")
+        );
+        assert_eq!(
+            said("!45", None).as_deref(),
+            Some("Add the project, for example group/project!123.")
+        );
+        // GitHub's sheet says what it always said.
+        let refused = github.open_reference("#x", "github.com", None).unwrap_err();
+        assert_eq!(
+            github.open_refusal("#x", None, &refused),
+            refused.sentence()
         );
         assert_eq!(
             Refusal::NeedsRepository
