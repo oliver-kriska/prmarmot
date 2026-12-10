@@ -262,13 +262,15 @@ fn check(which: Scene, board: &mut Board, width: f32) {
         // Item 2a: at 900 pt the title gives way, so its labels leave the
         // bar for a row of the pane; at 1440 pt they fit beside it whole.
         let root = board.root.clone();
-        let in_bar = board
+        let (in_bar, whole) = board
             .cx
             .update(|cx| root.read(cx).shots_detail_chips_in_bar());
         let row =
             crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get("detail-labels-row").copied());
         println!("shots: {width} chips in bar {in_bar} labels row {row:?}");
         assert_eq!(in_bar, width >= 1440., "at {width} pt");
+        // Item 2b: the elided heading is plain text, the whole one selectable.
+        assert_eq!(whole, width >= 1440., "at {width} pt");
         assert_eq!(row.is_some(), width < 1440., "at {width} pt");
     }
     if which == Scene::Footer {

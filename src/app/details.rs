@@ -64,15 +64,13 @@ const CHIP_GAP: f32 = 4.;
 impl RootView {
     /// Whether the bottom Details bar shows the selected PR's label chips
     /// beside its heading this frame: only when the heading need not give
-    /// way for them (Amp, hub 1562 2a).
-    pub(super) fn detail_chips_fit(&self, window: &mut Window, cx: &App) -> bool {
+    /// way for them (Amp, hub 1562 2a); and whether the heading itself fits
+    /// whole.
+    pub(super) fn detail_chips_fit(&self, window: &mut Window, cx: &App) -> (bool, bool) {
         let table = self.table.read(cx);
         let Some(row) = table.selected_row().and_then(|ix| table.delegate().row(ix)) else {
-            return true;
+            return (true, true);
         };
-        if row.labels.is_empty() {
-            return true;
-        }
         let title = format!("{}{}  {}", self.noun(cx).prefix(), row.number, row.title);
         let mut style = window.text_style();
         style.font_weight = FontWeight::SEMIBOLD;
@@ -89,12 +87,10 @@ impl RootView {
             .iter()
             .map(|label| crate::table::chip_width(window, label))
             .collect();
-        chips_fit_bar(
-            self.detail_bar_room.get(),
-            title_w,
-            &chips,
-            HEADING_GAP,
-            CHIP_GAP,
+        let room = self.detail_bar_room.get();
+        (
+            chips_fit_bar(room, title_w, &chips, HEADING_GAP, CHIP_GAP),
+            chips_fit_bar(room, title_w, &[0.], 0., 0.),
         )
     }
 
@@ -422,11 +418,18 @@ impl RootView {
                     .children(crate::app::shots_probe("detail-heading"))
                     // One run, cut from its end: the number leads it, so
                     // only the title's words give way, and the wide heading
-                    // draws exactly as it did.
-                    .child(div().min_w_0().truncate().child(SelectableText::new(
-                        SharedString::from(format!("detail-title-{}", row.id)),
-                        title,
-                    )))
+                    // draws exactly as it did. Selectable only while whole;
+                    // an elided heading is plain text (Copy → Copy title).
+                    .child(div().min_w_0().truncate().map(|cut| {
+                        if self.detail_title_whole {
+                            cut.child(SelectableText::new(
+                                SharedString::from(format!("detail-title-{}", row.id)),
+                                title,
+                            ))
+                        } else {
+                            cut.child(title)
+                        }
+                    }))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             };
             h_flex()
