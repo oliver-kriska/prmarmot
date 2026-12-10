@@ -555,6 +555,37 @@ impl ReaderView {
     }
 
     /// Hub 1318: the files marked Viewed, sorted.
+    /// Files loaded, and whether the notice offers Try again for a page.
+    pub(crate) fn shots_paging(&self) -> (usize, bool) {
+        let loaded = match &self.body {
+            Body::Ready(ready) => ready.entries.len(),
+            _ => 0,
+        };
+        let retry = self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| matches!(notice.action, Some(NoticeAction::TryAgainPage)));
+        (loaded, retry)
+    }
+
+    /// The notice's Try again, as its button does.
+    pub(crate) fn shots_try_again_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.try_again_page(window, cx);
+    }
+
+    /// The sentence an empty reader draws, when the body is empty.
+    pub(crate) fn shots_empty_sentence(&self) -> Option<&'static str> {
+        match &self.body {
+            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence(pull)),
+            _ => None,
+        }
+    }
+
+    /// Whether the first read has answered (code, empty, or a failure).
+    pub(crate) fn shots_settled(&self) -> bool {
+        !matches!(self.body, Body::Loading)
+    }
+
     /// "Closed" or "Merged" as the header shows it beside the identity.
     pub(crate) fn shots_pull_state(&self) -> Option<&'static str> {
         match &self.body {
@@ -2731,11 +2762,23 @@ impl ReaderView {
                 ready.entries = Rc::new(entries);
                 let files = ready.files.clone();
                 let moved = self.visit.moved;
+                // After a move, the line at the top stays at the top: the
+                // rebuild alone would put another file there (hub 1437).
+                let top = if moved {
+                    let state = ready.state.read(cx);
+                    state
+                        .top_visible_line(DiffSide::Modified)
+                        .or_else(|| state.top_visible_line(DiffSide::Original))
+                } else {
+                    None
+                };
                 ready.state.update(cx, |state, cx| {
                     state.set_files(files, cx);
                     state.set_files_collapsed(headers, true, cx);
-                    if !moved {
-                        keep_top(state, cx);
+                    match top {
+                        Some(top) => state.scroll_to_line(top, cx),
+                        None if !moved => keep_top(state, cx),
+                        None => {}
                     }
                 });
                 // Our own rebuild: the next layout sets a new rest.

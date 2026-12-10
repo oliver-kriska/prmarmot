@@ -446,12 +446,32 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// Open board Search and type `text` into it, as a person would.
+    pub(crate) fn shots_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        // As the field's own Enter does: finished filters become chips.
+        let (chips, rest) = take_filter_chips(text, true);
+        for chip in chips {
+            self.add_filter_chip(chip, cx);
+        }
+        self.search
+            .update(cx, |search, cx| search.set_value(rest.clone(), window, cx));
+        self.filter_text = rest;
+        self.sync_table(cx);
+        cx.notify();
+    }
+
     /// Type `text` into board Search, then take its Open PR… route.
     pub(crate) fn shots_route(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| {
             search.set_value(text.to_owned(), window, cx)
         });
         self.open_pr_route(window, cx);
+    }
+
+    /// The open reader itself.
+    pub(crate) fn shots_reader(&self) -> Option<Entity<crate::reader::ReaderView>> {
+        self.reader.as_ref().map(|(reader, _)| reader.clone())
     }
 
     /// The open reader's PR and the board row it returns to.

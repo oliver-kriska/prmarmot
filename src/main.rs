@@ -141,6 +141,16 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
+/// View → Open PR… and Read Changes: offered only where the provider reads
+/// changes; Read Changes not while a reader is open (Open PR… is).
+fn reader_menu_items(reading: bool, reads_changes: bool) -> [MenuItem; 2] {
+    [
+        MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
+            .disabled(!reads_changes),
+        MenuItem::action("Read Changes", app::ReadChanges).disabled(reading || !reads_changes),
+    ]
+}
+
 pub(crate) fn set_app_menus(
     cx: &mut App,
     mode: Mode,
@@ -154,6 +164,7 @@ pub(crate) fn set_app_menus(
     reads_changes: bool,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes);
     cx.set_menus(vec![
         Menu {
             name: "PR Marmot".into(),
@@ -211,10 +222,8 @@ pub(crate) fn set_app_menus(
                 MenuItem::action("Hide All Comments", app::HideAllComments)
                     .checked(reading.is_some_and(|r| r.1 == reader::Comments::Hidden))
                     .disabled(reading.is_none()),
-                MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
-                    .disabled(!reads_changes),
-                MenuItem::action("Read Changes", app::ReadChanges)
-                    .disabled(reading.is_some() || !reads_changes),
+                open_pr,
+                read_changes,
                 MenuItem::action("Continue reading", app::ContinueReading)
                     .disabled(recent.is_empty()),
                 MenuItem::submenu(Menu {
@@ -589,6 +598,23 @@ mod cli_tests {
             "Clear reading history for this account\u{2026}",
             &app::ClearReadingHistory
         ));
+    }
+
+    /// Hub 1411 Task 4: Open PR… is offered from the board and the reader,
+    /// and never where the provider cannot read changes.
+    #[test]
+    fn open_pr_is_offered_only_where_changes_can_be_read() {
+        let disabled = |item: &MenuItem| match item {
+            MenuItem::Action { disabled, .. } => *disabled,
+            _ => panic!("not an action"),
+        };
+        for reading in [false, true] {
+            let [open_pr, read_changes] = reader_menu_items(reading, true);
+            assert!(!disabled(&open_pr), "reading: {reading}");
+            assert_eq!(disabled(&read_changes), reading);
+            let [open_pr, read_changes] = reader_menu_items(reading, false);
+            assert!(disabled(&open_pr) && disabled(&read_changes));
+        }
     }
 
     #[test]

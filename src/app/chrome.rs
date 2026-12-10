@@ -131,10 +131,16 @@ impl RootView {
             // text only prefills the sheet when it already names a PR.
             .when(self.search_open && state.transport.reads_changes(), |bar| {
                 bar.child(
+                    // The short name on the button (900 pt keeps the quick
+                    // filters in view); the full sentence is its tooltip
+                    // (hub 1467). The kit's Button takes no separate
+                    // accessible name, so it is announced as Open PR…, the
+                    // menu item's name.
                     Button::new("open-pr-route")
                         .xsmall()
                         .ghost()
-                        .label(prmarmot_core::reader::copy::OPEN_PR_ROUTE)
+                        .label(prmarmot_core::reader::copy::OPEN_PR)
+                        .tooltip(prmarmot_core::reader::copy::OPEN_PR_ROUTE)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_pr_route(window, cx)),
                         ),

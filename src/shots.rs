@@ -487,6 +487,9 @@ pub(crate) enum TreeOp {
 #[derive(Clone, Copy)]
 enum Act {
     Nothing,
+    /// Hub 1437 follow-up: page 2 fails, the reader moves, Try again
+    /// brings the rest in and the line at the top stays at the top.
+    TryAgainPage,
     /// Find this text; the first match is current.
     Find(&'static str),
     /// Select these new-side lines of the file at this path.
@@ -1064,6 +1067,60 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             };
             cx.run_until_parked();
             hold.check(&mut cx, file, &format!("{}-held", scene.name), how);
+        }
+        Act::TryAgainPage => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let (first, retry) = cx.update(|cx| view.read(cx).shots_paging());
+            assert!(retry, "page 2 failed and Try again is offered");
+            // A deliberate move: next change, a few times.
+            for _ in 0..6 {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_press("]", window, cx))
+                })
+                .expect("step");
+                draw(&mut cx);
+                view.update(&mut cx, |reader, cx| {
+                    reader.shots_settle_change_step(cx);
+                });
+                draw(&mut cx);
+            }
+            let top = cx
+                .update(|cx| view.read(cx).shots_top_line(cx))
+                .expect("a top line");
+            println!("shots: try again: {first} loaded, top before {top:?}");
+            std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_try_again_page(window, cx))
+            })
+            .expect("try again");
+            settle(&mut cx, Duration::from_secs(60), |cx| {
+                view.read(cx).shots_paging().0 > first
+            });
+            draw(&mut cx);
+            let (after, retry) = cx.update(|cx| view.read(cx).shots_paging());
+            assert!(after > first, "the remaining pages came in");
+            assert!(!retry);
+            let now = cx
+                .update(|cx| view.read(cx).shots_top_line(cx))
+                .expect("a top line");
+            println!("shots: try again: {after} loaded, top after {now:?}");
+            assert_eq!(now.0, top.0, "the same file at the top");
+            // The kit's scroll_to_line clears the pinned header, so the
+            // line can sit up to two rows lower (as Load remaining files).
+            assert!(
+                now.1.abs_diff(top.1) <= 2,
+                "the line at the top stays: {top:?} -> {now:?}"
+            );
         }
         Act::LoadRemaining => {
             let draw = |cx: &mut HeadlessAppContext| {
@@ -2965,6 +3022,10 @@ struct OpenPrBoard {
 }
 
 fn open_pr_board(fixture: &Path, missing: bool) -> OpenPrBoard {
+    open_pr_board_at(fixture, missing, 1200.)
+}
+
+fn open_pr_board_at(fixture: &Path, missing: bool, width: f32) -> OpenPrBoard {
     let home = isolate(&demo_config("light"));
     let log = home.join("gh-reader.log");
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
@@ -2986,7 +3047,7 @@ fn open_pr_board(fixture: &Path, missing: bool) -> OpenPrBoard {
     });
     let mut state = None;
     let window = cx
-        .open_window(size(px(1200.), px(800.)), |window, cx| {
+        .open_window(size(px(width), px(800.)), |window, cx| {
             let (root, board) = boot.open(window, cx);
             state = Some(board);
             root
@@ -3120,10 +3181,10 @@ fn open_pr_reads_one_pr_off_the_board_once() {
     assert_eq!(sentence.as_deref(), Some(copy::NOT_A_PULL_REQUEST));
     assert!(!open);
     let (sentence, open, _) =
-        board.type_and_read(&format!("https://gitlab.example.com/{repo}/pull/{number}"));
+        board.type_and_read(&format!("https://code.example.com/{repo}/pull/{number}"));
     assert_eq!(
         sentence,
-        Some(copy::other_host("gitlab.example.com", "github.com"))
+        Some(copy::other_host("code.example.com", "github.com"))
     );
     assert!(!open);
     let link = format!("https://github.com/{repo}/pull/{number}/files#diff-1");
@@ -3342,4 +3403,164 @@ fn open_pr_route_from_search_prefills_only_a_pull_request() {
         close(&mut board);
     }
     board.finish();
+}
+
+/// Hub 1437 follow-up 2: a page GitHub gave up on, a move in the code,
+/// then Try again: the rest comes in and the reading position holds.
+#[test]
+fn try_again_page_keeps_the_place() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_BIG").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_BIG unset; try again skipped");
+        return;
+    };
+    std::env::set_var("PRMARMOT_DEMO_READER_FAIL_PAGE", "2");
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::TryAgainPage,
+            width: 1200.,
+            height: 640.,
+            name: "try-again-page-light".into(),
+        },
+        &fixture,
+    );
+    std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
+}
+
+/// Amp's follow-up to hub 1467: board Search open at 900 pt with filter
+/// chips and words, and the Open PR… route beside it; 1200 pt to compare.
+#[test]
+fn open_pr_route_beside_search_at_900_and_1200() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    for width in [900., 1200.] {
+        let mut board = open_pr_board_at(&fixture, false, width);
+        board.dispatch(Box::new(crate::app::OpenPr));
+        let (app, _) = board.sheet();
+        let window = board.window;
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.close_dialog(cx)
+            })
+            .expect("close");
+        board.cx.run_until_parked();
+        board
+            .cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.shots_search("label:bug author:alex retry", window, cx)
+                })
+            })
+            .expect("search");
+        let_time_pass(&mut board.cx, window, Duration::from_millis(400));
+        shoot(
+            &mut board.cx,
+            window,
+            &format!("open-pr-route-{width}-light"),
+        );
+        board.finish();
+    }
+}
+
+/// A copy of `fixture` with pull.json changed by `change` and, when
+/// given, compare.diff replaced.
+fn fixture_variant(
+    fixture: &Path,
+    name: &str,
+    change: impl FnOnce(&mut serde_json::Value),
+    diff: Option<&str>,
+) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("prmarmot-shots-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("variant dir");
+    for entry in std::fs::read_dir(fixture).expect("fixture") {
+        let entry = entry.expect("entry");
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).expect("copy");
+    }
+    let mut pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    change(&mut pull);
+    std::fs::write(dir.join("pull.json"), pull.to_string()).expect("write pull");
+    if let Some(diff) = diff {
+        std::fs::write(dir.join("compare.diff"), diff).expect("write diff");
+    }
+    dir
+}
+
+/// Amp's table, "Closed or merged": a closed PR opened by Open PR… says
+/// Closed beside its name; one with no changed files says "This pull
+/// request has no file changes.".
+#[test]
+fn open_pr_draws_closed_and_an_empty_pull_request() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let closed = fixture_variant(
+        &fixture,
+        "closed",
+        |pull| pull["merged_at"] = serde_json::Value::Null,
+        None,
+    );
+    let empty = fixture_variant(
+        &fixture,
+        "empty",
+        |pull| {
+            pull["state"] = "open".into();
+            pull["merged_at"] = serde_json::Value::Null;
+            pull["changed_files"] = 0.into();
+        },
+        Some(""),
+    );
+    for (dir, name) in [(&closed, "closed"), (&empty, "empty")] {
+        let pull: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("pull.json")).expect("pull"))
+                .expect("pull.json");
+        let reference = format!(
+            "{}#{}",
+            pull["base"]["repo"]["full_name"].as_str().expect("repo"),
+            pull["number"].as_u64().expect("number")
+        );
+        let mut board = open_pr_board(dir, false);
+        board.dispatch(Box::new(crate::app::OpenPr));
+        let (app, _) = board.sheet();
+        board.type_and_read(&reference);
+        board.press_open();
+        settle(&mut board.cx, Duration::from_secs(30), |cx| {
+            app.read(cx)
+                .shots_reader()
+                .is_some_and(|reader| reader.read(cx).shots_settled())
+        });
+        let reader = board
+            .cx
+            .update(|cx| app.read(cx).shots_reader())
+            .expect("the reader opened");
+        let (state, sentence) = board.cx.update(|cx| {
+            let reader = reader.read(cx);
+            (reader.shots_pull_state(), reader.shots_empty_sentence())
+        });
+        if name == "closed" {
+            assert_eq!(state, Some("Closed"), "a closed PR says Closed");
+            assert_eq!(sentence, None, "and shows its code");
+        } else {
+            assert_eq!(state, None, "an open PR has no state label");
+            assert_eq!(
+                sentence,
+                Some(prmarmot_core::reader::copy::NO_PULL_REQUEST_CHANGES)
+            );
+        }
+        let any = board.window;
+        let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+        shoot(&mut board.cx, any, &format!("open-pr-{name}-light"));
+        board.finish();
+    }
+    let _ = std::fs::remove_dir_all(closed);
+    let _ = std::fs::remove_dir_all(empty);
 }
