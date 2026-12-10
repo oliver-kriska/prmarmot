@@ -113,3 +113,17 @@ fn is_conflict_on_a_github_row_is_unchanged() {
     row.conflict = true;
     assert_eq!(search.excluded_unknown_conflicts(&[row]), 0);
 }
+
+/// The search text keeps `#7` for every row, whatever its id: GitLab's
+/// `!7` needs the feature.
+#[test]
+fn a_rows_number_is_searched_with_a_hash() {
+    let row = BoardRow {
+        id: "gid://gitlab/MergeRequest/700".into(),
+        number: 7,
+        title: "Group the board".into(),
+        ..Default::default()
+    };
+    assert!(matches_filter(&row, "#7", rule()));
+    assert!(!matches_filter(&row, "!7", rule()));
+}
