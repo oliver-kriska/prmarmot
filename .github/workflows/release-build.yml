@@ -66,6 +66,8 @@ jobs:
           scripts/sign-notarize-macos.sh target/bundle/prmarmot.app
           test "$(lipo -archs target/bundle/prmarmot.app/Contents/MacOS/prmarmot)" = arm64
           test "$(lipo -archs target/bundle/prmarmot.app/Contents/MacOS/prmarmot-cli)" = arm64
+          test -s target/bundle/prmarmot.app/Contents/Resources/LICENSE
+          test -s target/bundle/prmarmot.app/Contents/Resources/THIRD-PARTY-NOTICES.md
 
       - name: Package candidate
         id: package

@@ -4,7 +4,8 @@
 # machine only ever has one PR Marmot. An older copy left in ~/Applications by
 # earlier installs is removed. The terminal/agent CLI ships inside the bundle
 # (Contents/MacOS/prmarmot-cli) and an install links it onto PATH, with its
-# shell completions (Contents/Resources/completions) for your login shell.
+# shell completions (Contents/Resources/completions) for your login shell. The
+# licence and third-party notices ship in Contents/Resources.
 #
 # This assembles the same app skeleton used in release CI. Local builds remain
 # ad-hoc signed; release CI replaces that signature with Developer ID signing,
@@ -80,6 +81,15 @@ cp "$REPO_ROOT"/cli/completions/prmarmot-cli.{bash,zsh,fish} "$APP/Contents/Reso
 # Use the committed asset so every local/CI build has the same icon, without
 # rasterizer dependencies or a silent fallback to an unbranded application.
 cp "$REPO_ROOT/assets/branding/prmarmot.icns" "$APP/Contents/Resources/prmarmot.icns"
+
+# --- licences ---------------------------------------------------------------
+# PR Marmot's own MIT licence and the notices for the third-party work it ships
+# (THIRD-PARTY-NOTICES.md) travel inside every bundle, local and release alike,
+# and are copied before codesign so the signature seals them.
+for notice in LICENSE THIRD-PARTY-NOTICES.md; do
+  [[ -s "$REPO_ROOT/$notice" ]] || { echo "error: $REPO_ROOT/$notice is missing or empty" >&2; exit 1; }
+  cp "$REPO_ROOT/$notice" "$APP/Contents/Resources/$notice"
+done
 
 # --- Info.plist ------------------------------------------------------------
 # The bundle stays prmarmot.app, but macOS should say "PR Marmot":
