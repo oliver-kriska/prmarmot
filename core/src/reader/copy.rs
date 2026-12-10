@@ -9,10 +9,10 @@ pub const NO_ACCESS: &str = "This sign-in can’t read changes for this reposito
 #[cfg(feature = "providers")]
 const NO_ACCESS_PROJECT: &str = "This sign-in can’t read changes for this project.";
 /// GitLab has not finished preparing the merge request's changes; the
-/// reader's Reload changes asks again.
+/// failed body's Try again (or the toolbar's Reload changes) asks again.
 #[cfg(feature = "providers")]
 pub const GITLAB_PREPARING: &str =
-    "GitLab is still preparing these changes. Reload changes in a moment.";
+    "GitLab is still preparing these changes. Try again in a moment.";
 pub const NO_FILE_CHANGES: &str = "No file changes in this comparison.";
 pub const TOO_LARGE_ALL: &str = "These changes are too large to load here.";
 pub const TOO_LARGE_REST: &str = "The remaining changes are too large to load here.";
@@ -879,7 +879,7 @@ mod tests {
         let not_ready = parse(crate::gitlab::reader::NOT_READY);
         assert_eq!(
             failure_for(&not_ready, RequestNoun::Merge),
-            "GitLab is still preparing these changes. Reload changes in a moment."
+            "GitLab is still preparing these changes. Try again in a moment."
         );
         assert_eq!(failure_for(&not_ready, RequestNoun::Pull), COULD_NOT_LOAD);
         for malformed in [
