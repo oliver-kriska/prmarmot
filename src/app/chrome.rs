@@ -1949,12 +1949,7 @@ impl RootView {
             let open_pr = prmarmot_core::reader::copy::open_request(noun);
             lines.retain(|(what, _)| opens_links || *what != open_pr);
             reader_lines.retain(|(what, _)| opens_links || *what != open_pr);
-            type Lines<'a> = Vec<(&'a str, &'a str)>;
-            let sections: Vec<(Option<&str>, Lines)> = if reading {
-                vec![(Some("Reader"), reader_lines), (Some("Board"), lines)]
-            } else {
-                vec![(None, lines), (Some("Reader"), reader_lines)]
-            };
+            let sections = sheet_sections(reading, reads_changes, lines, reader_lines);
             for (heading, lines) in sections {
                 if let Some(heading) = heading {
                     rows = rows.child(
@@ -2973,6 +2968,28 @@ pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> R
         Caret::Nothing => ReaderFooter::Disabled,
         Caret::Pr { saved } => ReaderFooter::Ready { saved },
         Caret::Other => ReaderFooter::Hidden,
+    }
+}
+
+/// One section's rows of the shortcut sheet: what, then its keys.
+pub(crate) type SheetLines<'a> = Vec<(&'a str, &'a str)>;
+
+/// The shortcut sheet's sections in order, each under its heading (none for
+/// the board's own when it comes first): the reader's keys first while
+/// reading, after the board's otherwise, and not at all where the provider
+/// has no reader (its board lines already leave out the ways in).
+pub(crate) fn sheet_sections<'a>(
+    reading: bool,
+    reads_changes: bool,
+    board: SheetLines<'a>,
+    reader: SheetLines<'a>,
+) -> Vec<(Option<&'static str>, SheetLines<'a>)> {
+    if reading {
+        vec![(Some("Reader"), reader), (Some("Board"), board)]
+    } else if reads_changes {
+        vec![(None, board), (Some("Reader"), reader)]
+    } else {
+        vec![(None, board)]
     }
 }
 
