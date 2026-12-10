@@ -16,6 +16,7 @@ stanzas link. PR Marmot's `LICENSE` and `THIRD-PARTY-NOTICES.md` ship as
 `Contents/Resources/LICENSE` and `Contents/Resources/THIRD-PARTY-NOTICES.md`, copied by
 `scripts/bundle-app.sh` before signing, so the signature seals them; both workflows check they are
 there after signing. Intel macOS and Linux release assets are intentionally out of scope.
+Before tagging a release whose `Cargo.lock` changed, run `make notices` and commit the regenerated crate list at the end of `THIRD-PARTY-NOTICES.md`.
 
 The release pipeline is fail-closed: it will not publish an unsigned,
 unnotarized, unstapled, or Gatekeeper-rejected app. Existing releases and their
