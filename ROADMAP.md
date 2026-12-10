@@ -43,7 +43,7 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   (v0.21.0–v0.21.1); `state:`, `ci:`, `is:draft`, `is:conflict` and an Approved quick filter (v0.22.0).
 - **New in v0.23.0:** a read-only diff reader in the board window. It shows a PR's changes unified or side by
   side, with a Files tree, review threads beside the code, Viewed marks taken from GitHub, find, and your
-  reading place kept between sittings. It colours 25 more languages, opens any PR by its link or number
+  reading place kept between sittings. It colours code by its language, opens any PR by its link or number
   (Open PR…), and loads a big PR's remaining files on request (Load remaining files). Nothing is written to
   GitHub.
 - **On main for the next release:** stack ordering inside the Review queue (row 12 below).
