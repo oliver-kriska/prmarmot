@@ -3468,3 +3468,99 @@ fn open_pr_route_beside_search_at_900_and_1200() {
         board.finish();
     }
 }
+
+/// A copy of `fixture` with pull.json changed by `change` and, when
+/// given, compare.diff replaced.
+fn fixture_variant(
+    fixture: &Path,
+    name: &str,
+    change: impl FnOnce(&mut serde_json::Value),
+    diff: Option<&str>,
+) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("prmarmot-shots-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("variant dir");
+    for entry in std::fs::read_dir(fixture).expect("fixture") {
+        let entry = entry.expect("entry");
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).expect("copy");
+    }
+    let mut pull: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("pull.json")).expect("pull"))
+            .expect("pull.json");
+    change(&mut pull);
+    std::fs::write(dir.join("pull.json"), pull.to_string()).expect("write pull");
+    if let Some(diff) = diff {
+        std::fs::write(dir.join("compare.diff"), diff).expect("write diff");
+    }
+    dir
+}
+
+/// Amp's table, "Closed or merged": a closed PR opened by Open PR… says
+/// Closed beside its name; one with no changed files says "This pull
+/// request has no file changes.".
+#[test]
+fn open_pr_draws_closed_and_an_empty_pull_request() {
+    let Some(fixture) = reader_fixture() else {
+        eprintln!("shots: PRMARMOT_SHOTS_READER unset; open PR skipped");
+        return;
+    };
+    let closed = fixture_variant(
+        &fixture,
+        "closed",
+        |pull| pull["merged_at"] = serde_json::Value::Null,
+        None,
+    );
+    let empty = fixture_variant(
+        &fixture,
+        "empty",
+        |pull| {
+            pull["state"] = "open".into();
+            pull["merged_at"] = serde_json::Value::Null;
+            pull["changed_files"] = 0.into();
+        },
+        Some(""),
+    );
+    for (dir, name) in [(&closed, "closed"), (&empty, "empty")] {
+        let pull: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("pull.json")).expect("pull"))
+                .expect("pull.json");
+        let reference = format!(
+            "{}#{}",
+            pull["base"]["repo"]["full_name"].as_str().expect("repo"),
+            pull["number"].as_u64().expect("number")
+        );
+        let mut board = open_pr_board(dir, false);
+        board.dispatch(Box::new(crate::app::OpenPr));
+        let (app, _) = board.sheet();
+        board.type_and_read(&reference);
+        board.press_open();
+        settle(&mut board.cx, Duration::from_secs(30), |cx| {
+            app.read(cx)
+                .shots_reader()
+                .is_some_and(|reader| reader.read(cx).shots_settled())
+        });
+        let reader = board
+            .cx
+            .update(|cx| app.read(cx).shots_reader())
+            .expect("the reader opened");
+        let (state, sentence) = board.cx.update(|cx| {
+            let reader = reader.read(cx);
+            (reader.shots_pull_state(), reader.shots_empty_sentence())
+        });
+        if name == "closed" {
+            assert_eq!(state, Some("Closed"), "a closed PR says Closed");
+            assert_eq!(sentence, None, "and shows its code");
+        } else {
+            assert_eq!(state, None, "an open PR has no state label");
+            assert_eq!(
+                sentence,
+                Some(prmarmot_core::reader::copy::NO_PULL_REQUEST_CHANGES)
+            );
+        }
+        let any = board.window;
+        let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+        shoot(&mut board.cx, any, &format!("open-pr-{name}-light"));
+        board.finish();
+    }
+    let _ = std::fs::remove_dir_all(closed);
+    let _ = std::fs::remove_dir_all(empty);
+}

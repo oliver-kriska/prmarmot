@@ -469,6 +469,11 @@ impl RootView {
         self.open_pr_route(window, cx);
     }
 
+    /// The open reader itself.
+    pub(crate) fn shots_reader(&self) -> Option<Entity<crate::reader::ReaderView>> {
+        self.reader.as_ref().map(|(reader, _)| reader.clone())
+    }
+
     /// The open reader's PR and the board row it returns to.
     pub(crate) fn shots_reading(
         &self,

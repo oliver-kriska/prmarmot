@@ -573,6 +573,19 @@ impl ReaderView {
         self.try_again_page(window, cx);
     }
 
+    /// The sentence an empty reader draws, when the body is empty.
+    pub(crate) fn shots_empty_sentence(&self) -> Option<&'static str> {
+        match &self.body {
+            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence(pull)),
+            _ => None,
+        }
+    }
+
+    /// Whether the first read has answered (code, empty, or a failure).
+    pub(crate) fn shots_settled(&self) -> bool {
+        !matches!(self.body, Body::Loading)
+    }
+
     /// "Closed" or "Merged" as the header shows it beside the identity.
     pub(crate) fn shots_pull_state(&self) -> Option<&'static str> {
         match &self.body {
