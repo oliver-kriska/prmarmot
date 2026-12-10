@@ -1171,5 +1171,5 @@ verified in the macOS development environment.
 
 MIT — see [LICENSE](LICENSE).
 
-Colour values taken from Primer Primitives (MIT) are listed with their licence in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Colour values taken from Primer Primitives, open-color and Mantine (all MIT) are
+listed with their licences in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
