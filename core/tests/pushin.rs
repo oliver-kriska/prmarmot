@@ -521,12 +521,39 @@ fn board_404_surfaces_while_tracked_404_is_inaccessible() {
         .is_err());
 }
 
+/// One whole HTTP request off `socket`: the request line and headers up to
+/// the blank line, then `Content-Length` bytes of body if one is announced.
+/// A single `read` can return part of a request split across segments, and
+/// a fixture that closes with data unread can reset the connection.
+#[cfg(feature = "http")]
+fn read_request(socket: &std::net::TcpStream) -> String {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(socket);
+    let mut seen = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap();
+        }
+        seen.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    seen.push_str(&String::from_utf8_lossy(&body));
+    seen
+}
+
 #[cfg(feature = "http")]
 #[test]
 fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect() {
     use prmarmot_core::github::{rate_limit::rate_limited_wait_secs, StaticToken};
     use prmarmot_core::pushin::http::HttpTransport;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     for (status, remaining, retry_after, wait) in [
@@ -547,9 +574,7 @@ fn loopback_transport_classifies_errors_honors_retry_after_and_does_not_redirect
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
-            let mut request = vec![0; 4096];
-            let n = socket.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+            let request = read_request(&socket).to_lowercase();
             assert!(request.contains("authorization: bearer fixture-only"));
             assert!(request.starts_with("get /api/v1/user?"));
             let body = r#"{"login":"morgan"}"#;
@@ -764,20 +789,14 @@ fn a_second_page_is_asked_on_our_path_with_our_page_number() {
 fn an_encoded_branch_reaches_the_wire_intact_and_other_escapes_never_leave() {
     use prmarmot_core::github::StaticToken;
     use prmarmot_core::pushin::http::HttpTransport;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut request = vec![0; 4096];
-        let n = socket.read(&mut request).unwrap();
-        let line = String::from_utf8_lossy(&request[..n])
-            .lines()
-            .next()
-            .unwrap()
-            .to_owned();
+        let line = read_request(&socket).lines().next().unwrap().to_owned();
         let body = r#"{"state":"pending","statuses":[],"total_count":0,"sha":null}"#;
         write!(
             socket,
