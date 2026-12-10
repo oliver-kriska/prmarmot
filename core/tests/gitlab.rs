@@ -804,6 +804,73 @@ fn a_refused_last_step_is_the_error_after_one_request() {
     }
 }
 
+/// A view GitLab refuses even at its last step keeps that step: the app
+/// and the CLI ask the provider whether it gave up (`Provider::gave_up`) and
+/// remember `PageSize::Tiny`, so the next refresh sends one request, 30 rows
+/// without `stack`, not 60 with `stack` and then 30 without again.
+#[test]
+fn a_view_refused_at_every_step_keeps_the_last_one_for_the_next_refresh() {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let p = provider(move |q, _| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        assert!(q.contains("GitlabAllOpen"), "{q}");
+        let first = if q.contains("first: 60") { 60 } else { 30 };
+        seen.lock().unwrap().push((first, q.contains(" stack {")));
+        Err(timed_out())
+    });
+    let refresh = |pages| {
+        p.fetch_view_with_progress(
+            Mode::AllOpen,
+            &project(),
+            "lee",
+            &BoardConfig::default(),
+            &Default::default(),
+            Tracked::default(),
+            pages,
+            &mut |_| {},
+        )
+    };
+    // The hand-back both front ends make after a failed refresh.
+    let kept = |result: &Result<BoardFetch, GhError>| match result {
+        Ok(fetch) => fetch.pagination.pages(),
+        Err(error) if p.gave_up(error) => PageSize::Tiny,
+        Err(_) => PageSize::Full,
+    };
+    let first = refresh(PageSize::Full);
+    assert_eq!(
+        std::mem::take(&mut *sent.lock().unwrap()),
+        [(60, true), (30, false)]
+    );
+    let pages = kept(&first);
+    let second = refresh(pages);
+    assert_eq!(*sent.lock().unwrap(), [(30, false)], "one request, not two");
+    assert_eq!(pages, PageSize::Tiny);
+    assert_eq!(kept(&second), PageSize::Tiny);
+}
+
+/// GitHub's decision is unchanged: its time limit (502/504 and the cut-off
+/// words), never a 503, which GitHub's ladder does not step down on.
+#[test]
+fn github_gives_up_only_on_its_own_time_limit() {
+    let github = prmarmot_core::github::provider::GithubProvider::for_cli("github.com");
+    let http = |status| GhError::Http {
+        status,
+        message: "x".into(),
+    };
+    assert!(github.gave_up(&http(502)));
+    assert!(github.gave_up(&http(504)));
+    assert!(!github.gave_up(&http(503)));
+    assert!(!github.gave_up(&timed_out()));
+    let gitlab = provider(|_, _| unreachable!("no request"));
+    assert!(gitlab.gave_up(&timed_out()));
+    assert!(gitlab.gave_up(&http(504)));
+    assert!(!gitlab.gave_up(&http(500)));
+    assert!(!gitlab.gave_up(&GhError::Network("offline".into())));
+}
+
 /// The app's side of the step above, through the call it makes: each window
 /// refresh is `fetch_view_with_progress` (which pages on by itself) with the
 /// page size the view's last answer kept, `pagination.pages()`

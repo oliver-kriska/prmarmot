@@ -322,12 +322,13 @@ pub fn fetch(
 }
 
 /// The page size to remember for a view after `fetched`: what answered, or
-/// 15 rows when GitHub gave up even on those (the last step of the ladder),
-/// or full pages after any other failure.
-pub fn gave_up(fetched: &Result<BoardFetch, GhError>) -> PageSize {
+/// the last step of the ladder when `provider` gave up even on that
+/// (GitHub's 15 rows, GitLab's 30 without `stack`), or full pages after any
+/// other failure.
+pub fn gave_up(provider: &dyn Provider, fetched: &Result<BoardFetch, GhError>) -> PageSize {
     match fetched {
         Ok(fetch) => fetch.pagination.pages(),
-        Err(error) if error.is_query_timeout() => PageSize::Tiny,
+        Err(error) if provider.gave_up(error) => PageSize::Tiny,
         Err(_) => PageSize::Full,
     }
 }

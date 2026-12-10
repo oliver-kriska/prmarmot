@@ -1569,9 +1569,10 @@ impl AppState {
                 self.setup = SetupStatus::NotAuthenticated(signed_out(error).unwrap_or_default())
             }
             error => {
-                if error.is_query_timeout() {
-                    // GitHub gave up even on the 15-row page, the last step:
-                    // the next try starts there rather than full again.
+                if self.transport.gave_up(&error) {
+                    // The provider gave up even on its last step (GitHub's
+                    // 15-row page, GitLab's 30 without `stack`): the next
+                    // try starts there rather than full again.
                     let tiny = prmarmot_core::board::PageSize::Tiny;
                     if current {
                         self.pagination.mark_pages(tiny);

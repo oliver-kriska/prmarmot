@@ -499,6 +499,12 @@ impl Provider for GitlabProvider {
         }
     }
 
+    /// The 503 GitLab answers past its time limit is the refusal `advance`
+    /// steps down on, so a view refused even at its last step keeps it.
+    fn gave_up(&self, error: &GhError) -> bool {
+        refused(error)
+    }
+
     fn reads_changes(&self) -> bool {
         true
     }

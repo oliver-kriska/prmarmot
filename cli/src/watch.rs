@@ -899,10 +899,11 @@ pub fn run(session: Session, out: &mut dyn Write, clock: &mut dyn Clock) -> Stop
             }),
         };
         if followed.is_none() {
-            // GitHub giving up even on the 15-row page still means 15 next.
+            // The provider giving up even on its last step still means that
+            // step next (GitHub's 15 rows, GitLab's 30 without `stack`).
             let gave_up = match &fetched {
                 Ok((fetch, _)) => fetch.pagination.pages(),
-                Err(error) if error.is_query_timeout() => PageSize::Tiny,
+                Err(error) if session.transport.gave_up(error) => PageSize::Tiny,
                 Err(_) => PageSize::Full,
             };
             if gave_up.is_reduced() {
