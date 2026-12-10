@@ -803,3 +803,78 @@ fn a_refused_last_step_is_the_error_after_one_request() {
         );
     }
 }
+
+/// The app's side of the step above, through the call it makes: each window
+/// refresh is `fetch_view_with_progress` (which pages on by itself) with the
+/// page size the view's last answer kept, `pagination.pages()`
+/// (src/state.rs reads it before the fetch and stores the answer's
+/// pagination after). The second refresh asks nothing with `stack`, on any
+/// page or search.
+#[test]
+fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let p = provider(move |q, vars| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabSize") || q.contains("GitlabTurns") {
+            return Ok(json!({"data":{"project":null}}));
+        }
+        let first = if q.contains("first: 60") { 60 } else { 30 };
+        let stack = q.contains(" stack {");
+        let after = vars.iter().any(|(k, v)| *k == "after" && *v == "p2");
+        let search = if q.contains("GitlabRequested") {
+            "requested"
+        } else {
+            "available"
+        };
+        seen.lock().unwrap().push((search, first, stack, after));
+        if search == "requested" {
+            return Ok(page(vec![], None));
+        }
+        if stack {
+            return Err(timed_out());
+        }
+        Ok(if after {
+            page(vec![project_mr(4)], None)
+        } else {
+            page(vec![project_mr(3)], Some("p2"))
+        })
+    });
+    let refresh = |pages| {
+        p.fetch_view_with_progress(
+            Mode::Review,
+            &project(),
+            "lee",
+            &BoardConfig::default(),
+            &Default::default(),
+            Tracked::default(),
+            pages,
+            &mut |_| {},
+        )
+        .unwrap()
+    };
+    let first = refresh(PageSize::Full);
+    assert_eq!(first.rows.len(), 2);
+    assert_eq!(
+        std::mem::take(&mut *sent.lock().unwrap()),
+        [
+            ("requested", 60, true, false),
+            ("available", 60, true, false),
+            ("available", 30, false, false),
+            ("available", 30, false, true),
+        ]
+    );
+    let second = refresh(first.pagination.pages());
+    assert_eq!(second.rows.len(), 2);
+    assert_eq!(second.pagination.pages(), PageSize::Tiny);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [
+            ("requested", 30, false, false),
+            ("available", 30, false, false),
+            ("available", 30, false, true),
+        ]
+    );
+}
