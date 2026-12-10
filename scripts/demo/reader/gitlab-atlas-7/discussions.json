@@ -1,0 +1,40 @@
+[
+ {
+  "id": "d0system",
+  "individual_note": true,
+  "notes": [{"id": 9001, "system": true, "body": "requested review from @alex", "author": {"username": "sam"}, "created_at": "2026-12-09T09:00:00.000Z"}]
+ },
+ {
+  "id": "d1turns",
+  "individual_note": false,
+  "notes": [
+   {"id": 9101, "type": "DiffNote", "system": false, "resolvable": true, "resolved": false,
+    "author": {"username": "alex"}, "created_at": "2026-12-09T10:12:00.000Z",
+    "body": "Should running checks really make it the author's wait? A failed check is their move.",
+    "position": {"base_sha": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", "start_sha": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9", "head_sha": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+     "old_path": "src/turns.rs", "new_path": "src/turns.rs", "position_type": "text", "old_line": null, "new_line": 23, "line_range": null}},
+   {"id": 9102, "type": "DiffNote", "system": false, "resolvable": true, "resolved": false,
+    "author": {"username": "sam"}, "created_at": "2026-12-09T10:40:00.000Z",
+    "body": "Good point. Failed checks go to Action in the next commit; running ones stay here."}
+  ]
+ },
+ {
+  "id": "d2group",
+  "individual_note": false,
+  "notes": [
+   {"id": 9201, "type": "DiffNote", "system": false, "resolvable": true, "resolved": false,
+    "author": {"username": "alex"}, "created_at": "2026-12-09T11:05:00.000Z",
+    "body": "These two lines decide the section order. Could the order come from the board's own list instead of the map's?",
+    "position": {"base_sha": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", "start_sha": "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9", "head_sha": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+     "old_path": "src/board/group.rs", "new_path": "src/board/group.rs", "position_type": "text", "old_line": null, "new_line": 8,
+     "line_range": {"start": {"line_code": "demo_0_7", "type": "new", "old_line": null, "new_line": 7},
+                    "end": {"line_code": "demo_0_8", "type": "new", "old_line": null, "new_line": 8}}}}
+  ]
+ },
+ {
+  "id": "d3general",
+  "individual_note": false,
+  "notes": [{"id": 9301, "type": "DiscussionNote", "system": false, "resolvable": true, "resolved": false,
+   "author": {"username": "alex"}, "created_at": "2026-12-09T11:30:00.000Z", "body": "Overall this reads well.", "position": null}]
+ }
+]

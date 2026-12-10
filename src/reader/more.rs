@@ -24,11 +24,14 @@ pub(crate) fn fill_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let mut skip_separator = false;
     for entry in more_entries(narrow) {
         let item = match entry {
             MoreEntry::Item(item) => item,
             MoreEntry::Separator => {
-                menu = menu.separator();
+                if !std::mem::take(&mut skip_separator) {
+                    menu = menu.separator();
+                }
                 continue;
             }
             // A group's name, never chosen (hub 1562 5a).
@@ -46,6 +49,12 @@ pub(crate) fn fill_menu(
             }
         };
         let (enabled, checked) = state(item);
+        // Open PR… is left out where it could never open anything, and
+        // with it the separator it would leave doubled.
+        if item == MoreItem::OpenPr && !enabled {
+            skip_separator = true;
+            continue;
+        }
         let choose = choose.clone();
         menu = menu.item(
             PopupMenuItem::new(item.label())
@@ -315,6 +324,8 @@ fn step_pair(previous: &str, next: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct Bounds {
     pub ready: bool,
+    /// Open PR… opens this provider's requests (`Provider::opens_links`).
+    pub links: bool,
     pub files: (bool, bool),
     pub threads: (bool, bool),
     pub comments: Comments,
@@ -329,8 +340,8 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         MoreItem::ReadingSettings
         | MoreItem::Reload
         | MoreItem::OpenInBrowser
-        | MoreItem::OpenPr
         | MoreItem::Shortcuts => true,
+        MoreItem::OpenPr => bounds.links,
         MoreItem::FindFile
         | MoreItem::FindInChanges
         | MoreItem::PreviousChange
@@ -363,6 +374,7 @@ impl ReaderView {
         let thread = |forward| threads::step(&items, current, forward).is_some();
         Bounds {
             ready,
+            links: self.provider.opens_links(),
             files,
             threads: (thread(false), thread(true)),
             comments: self.review.folds.mode,
@@ -425,6 +437,7 @@ mod tests {
     fn a_direction_is_disabled_at_its_bound() {
         let middle = Bounds {
             ready: true,
+            links: true,
             files: (true, true),
             threads: (true, true),
             comments: Comments::Expanded,
@@ -432,6 +445,13 @@ mod tests {
         assert!(items(&more_entries(true))
             .into_iter()
             .all(|item| enabled(item, middle)));
+        // Open PR… only where the provider's links open.
+        let no_links = Bounds {
+            links: false,
+            ..middle
+        };
+        assert!(!enabled(MoreItem::OpenPr, no_links));
+        assert!(enabled(MoreItem::OpenInBrowser, no_links));
         let first = Bounds {
             files: (false, true),
             threads: (false, true),
@@ -452,6 +472,7 @@ mod tests {
         // Before the code is in, only what works without it is offered.
         let loading = Bounds {
             ready: false,
+            links: true,
             files: (false, false),
             threads: (false, false),
             comments: Comments::Expanded,
@@ -547,6 +568,7 @@ mod tests {
     fn the_active_comments_mode_is_checked() {
         let bounds = Bounds {
             ready: true,
+            links: true,
             files: (true, true),
             threads: (true, true),
             comments: Comments::Collapsed,

@@ -423,8 +423,9 @@ pub fn age(visited: DateTime<Utc>, now: DateTime<Utc>) -> String {
 /// "{ref} · {path} · {age}" or "{ref} · {age}" (spec §5, Recent reads).
 /// A Recent reads entry in the menu bar: no age, so the menu is rebuilt
 /// only when the places change, not as time passes.
-pub fn menu_label(place: &Place) -> String {
-    let reference = format!("{} #{}", place.repo, place.number);
+/// `sign` is the provider's reference sign (`#`, `!`).
+pub fn menu_label(place: &Place, sign: char) -> String {
+    let reference = format!("{} {sign}{}", place.repo, place.number);
     if place.anchor.path.is_empty() {
         reference
     } else {
@@ -432,8 +433,8 @@ pub fn menu_label(place: &Place) -> String {
     }
 }
 
-pub fn recent_label(place: &Place, age: &str) -> String {
-    let reference = format!("{} #{}", place.repo, place.number);
+pub fn recent_label(place: &Place, sign: char, age: &str) -> String {
+    let reference = format!("{} {sign}{}", place.repo, place.number);
     match place.anchor.kind {
         AnchorKind::Header | AnchorKind::Line | AnchorKind::Thread
             if !place.anchor.path.is_empty() =>
@@ -655,7 +656,9 @@ mod tests {
         let place = checkpoint(&pull(), header_anchor("src/a.rs"), None, now);
         assert_eq!((place.pr_id.as_str(), place.number), ("PR_1", 42));
         assert_eq!(place.repo, "tools/demo");
-        assert!(recent_label(&place, "now").starts_with("tools/demo #42 "));
+        assert!(recent_label(&place, '#', "now").starts_with("tools/demo #42 "));
+        assert!(recent_label(&place, '!', "now").starts_with("tools/demo !42 "));
+        assert_eq!(menu_label(&place, '!'), "tools/demo !42 \u{b7} src/a.rs");
         let mut places = prmarmot_core::reader::place::Places::default();
         places.save(place, now);
         assert_eq!(places.marked(now), ["PR_1"]);
@@ -1181,7 +1184,7 @@ mod tests {
             "an unknown commit is not saved as one"
         );
         assert_eq!(
-            recent_label(&place, "2d ago"),
+            recent_label(&place, '#', "2d ago"),
             "tools/demo #42 \u{b7} src/a.rs \u{b7} 2d ago"
         );
     }

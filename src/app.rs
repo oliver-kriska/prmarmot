@@ -1636,10 +1636,6 @@ impl RootView {
         }
     }
 
-    fn supports_repo_discovery(&self, cx: &App) -> bool {
-        self.onboarding.read(cx).provider() != prmarmot_local::config::ProviderKind::Gitlab
-    }
-
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
         let capabilities = self.state.read(cx).transport.capabilities();
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
@@ -1648,14 +1644,25 @@ impl RootView {
         Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
     }
 
+    fn discovery_can_run(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        repo_list::discovery_can_run(
+            self.onboarding.read(cx).provider(),
+            state
+                .signed_in_via
+                .filter(|_| state.setup == SetupStatus::Ready),
+        )
+    }
+
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discovering_repos {
             return;
         }
-        self.repos_discovered = true;
-        if !self.supports_repo_discovery(cx) {
+        if !self.discovery_can_run(cx) {
+            // Not marked as run: the first board after sign-in runs it.
             return;
         }
+        self.repos_discovered = true;
         self.discovering_repos = true;
         self.repo_error = None;
         self.repo_status = "Finding accessible repositories…".into();
@@ -1719,7 +1726,7 @@ impl RootView {
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
-                discovery: self.supports_repo_discovery(cx),
+                discovery: self.discovery_can_run(cx),
                 current: self.state.read(cx).scope.repository().map(|repo| {
                     let pinned = self
                         .pinned_repos
@@ -2689,7 +2696,7 @@ impl RootView {
         }
         let state = self.state.read(cx);
         let provider = state.transport.clone();
-        if !provider.reads_changes() {
+        if !provider.opens_links() {
             return;
         }
         let host = state
@@ -3033,23 +3040,25 @@ impl RootView {
     /// The menu bar follows the open view, the scope and whether the reader
     /// is open (View → Refresh reads "Reload changes" there, spec §4).
     fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let sign = self.noun(cx).prefix();
         let state = self.state.read(cx);
         let recent: Vec<String> = state
             .recent_places()
             .iter()
-            .map(crate::reader::places::menu_label)
+            .map(|place| crate::reader::places::menu_label(place, sign))
             .collect();
         let reading = self.reader.as_ref().map(|(reader, _)| {
             let reader = reader.read(cx);
             (reader.include_resolved(), reader.comments())
         });
         let reads_changes = state.transport.reads_changes();
+        let opens_links = state.transport.opens_links();
         let menus = (
             state.mode,
             state.scope.is_all(),
             reading,
             recent,
-            reads_changes,
+            (reads_changes, opens_links),
             self.noun(cx),
         );
         if self.menus_for.as_ref() != Some(&menus) {
@@ -4137,7 +4146,7 @@ type MenuKey = (
     bool,
     Option<(bool, crate::reader::Comments)>,
     Vec<String>,
-    bool,
+    (bool, bool),
     RequestNoun,
 );
 
@@ -4180,8 +4189,11 @@ pub(crate) fn reader_target(
 /// The browser address of another PR in the same repository, from this
 /// one's: only its trailing number changes.
 fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
-    let base = url.strip_suffix(&format!("/pull/{from}"))?;
-    Some(format!("{base}/pull/{to}"))
+    // A pull request's page, or a merge request's (`/-/merge_requests/N`).
+    ["/pull/", "/-/merge_requests/"].iter().find_map(|kind| {
+        let base = url.strip_suffix(&format!("{kind}{from}"))?;
+        Some(format!("{base}{kind}{to}"))
+    })
 }
 
 /// What "Read threads" opens: the same reader, entered at its first thread,
@@ -4214,6 +4226,15 @@ mod tests {
         assert_eq!(
             layer_url("https://github.com/tools/demo/pull/420", 42, 44),
             None
+        );
+        assert_eq!(
+            layer_url(
+                "https://gitlab.example/team/sub/app/-/merge_requests/7",
+                7,
+                9
+            )
+            .as_deref(),
+            Some("https://gitlab.example/team/sub/app/-/merge_requests/9")
         );
     }
     use prmarmot_core::board::BoardRow;

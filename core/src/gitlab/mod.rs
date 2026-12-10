@@ -2,10 +2,13 @@
 //! personal: "available" has meaning inside a project or group, not across
 //! every public project a GitLab user can see.
 
+mod discover;
 #[cfg(feature = "http")]
 pub mod http;
 mod model;
 mod query;
+pub mod reader;
+mod report;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -471,6 +474,66 @@ impl Provider for GitlabProvider {
         }
     }
 
+    fn reads_changes(&self) -> bool {
+        true
+    }
+
+    /// Open PR… reads the existing provider's links and `owner/repo#123`;
+    /// a merge request link is not one of them yet.
+    fn opens_links(&self) -> bool {
+        false
+    }
+
+    fn reader_identity(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<crate::reader::comparison::PullIdentity, crate::github::diff::ReaderError> {
+        reader::identity(self.transport.as_ref(), repo, number).map(|read| read.pull)
+    }
+
+    fn reader_comparison(
+        &self,
+        repo: &str,
+        number: u64,
+        known: Option<crate::reader::comparison::PullIdentity>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::github::diff::Fetched, crate::github::diff::ReaderError> {
+        reader::comparison(self.transport.as_ref(), repo, number, known, cancelled)
+    }
+
+    fn reader_more(
+        &self,
+        pull: &crate::reader::comparison::PullIdentity,
+        page: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::provider::ReaderPages, crate::github::diff::ReaderError> {
+        reader::more(self.transport.as_ref(), pull, page, cancelled)
+    }
+
+    fn reader_threads(
+        &self,
+        repo: &str,
+        number: u64,
+        web_url: &str,
+        after: Option<&str>,
+    ) -> Result<crate::github::review_threads::ThreadPage, crate::github::diff::ReaderError> {
+        reader::threads(self.transport.as_ref(), repo, number, web_url, after)
+    }
+
+    /// Every note of a GitLab thread arrives with it: there is no later page.
+    fn reader_replies(
+        &self,
+        _thread_id: &str,
+        _after: &str,
+    ) -> Result<crate::github::review_threads::ReplyPage, crate::github::diff::ReaderError> {
+        Ok(crate::github::review_threads::ReplyPage {
+            replies: Vec::new(),
+            next: None,
+            partial: false,
+        })
+    }
+
     fn viewer_login(&self, _cached: bool) -> Result<String, GhError> {
         let body = checked(self.transport.graphql(query::VIEWER, &[])?)?;
         self.remember(Fields::for_metadata(&body["data"]["metadata"]));
@@ -485,9 +548,7 @@ impl Provider for GitlabProvider {
     }
 
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError> {
-        Err(invalid(
-            "project discovery is not supported; choose a project by full path",
-        ))
+        discover::projects(self.transport.as_ref(), &self.signed_out)
     }
 
     fn fetch_view(
@@ -643,10 +704,10 @@ impl Provider for GitlabProvider {
 
     fn fetch_report(
         &self,
-        _scope: &BoardScope,
-        _me: &str,
-        _since: DateTime<Utc>,
+        scope: &BoardScope,
+        me: &str,
+        since: DateTime<Utc>,
     ) -> Result<ReportFetch, GhError> {
-        Err(invalid("reports are not supported"))
+        report::fetch(self.transport.as_ref(), scope, me, since, &self.signed_out)
     }
 }

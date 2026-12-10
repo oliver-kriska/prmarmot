@@ -64,7 +64,7 @@ pub fn valid_repo(repo: &str) -> bool {
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
-fn valid_oid(oid: &str) -> bool {
+pub(crate) fn valid_oid(oid: &str) -> bool {
     (7..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -345,7 +345,7 @@ pub fn fetch_more(
 /// Holds patch text up to `cap` bytes in all, in list order. The first patch
 /// that does not fit, and every one after it, is dropped and the file marked
 /// held back, so the files held are always the first ones (N15).
-fn hold_patches(files: &mut [ManifestFile], held: &mut usize, cap: usize) {
+pub(crate) fn hold_patches(files: &mut [ManifestFile], held: &mut usize, cap: usize) {
     use crate::reader::admission::{Withheld, MAX_FILE_BYTES};
     for file in files {
         let Some(len) = file.patch.as_ref().map(String::len) else {

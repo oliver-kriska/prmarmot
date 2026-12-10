@@ -495,7 +495,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
         &login,
         &setup.board,
     );
-    let view = view::report_view(
+    let mut view = view::report_view(
         report,
         board,
         since,
@@ -505,6 +505,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
         setup.board.stale_after_days,
         now,
     );
+    view.noun = transport.noun();
     let format = args.format.unwrap_or(if term::stdout_is_terminal() {
         Format::Table
     } else {

@@ -44,8 +44,13 @@ impl PullState {
 /// The empty reader's sentence: GitHub counted no changed files, or the
 /// comparison came back empty although it did.
 pub fn empty_sentence(pull: &PullIdentity) -> &'static str {
+    empty_sentence_for(pull, crate::provider::RequestNoun::Pull)
+}
+
+/// [`empty_sentence`] in the provider's noun.
+pub fn empty_sentence_for(pull: &PullIdentity, noun: crate::provider::RequestNoun) -> &'static str {
     if pull.changed_files == 0 {
-        super::copy::NO_PULL_REQUEST_CHANGES
+        super::copy::no_request_changes(noun)
     } else {
         super::copy::NO_FILE_CHANGES
     }
@@ -79,7 +84,12 @@ impl PullIdentity {
 
     /// `owner/name#12`.
     pub fn reference(&self) -> String {
-        format!("{}#{}", self.repo, self.number)
+        self.reference_for(crate::provider::RequestNoun::Pull)
+    }
+
+    /// [`Self::reference`] with the provider's sign: `group/app!12`.
+    pub fn reference_for(&self, noun: crate::provider::RequestNoun) -> String {
+        format!("{}{}{}", self.repo, noun.prefix(), self.number)
     }
 }
 
@@ -263,6 +273,20 @@ mod tests {
         );
         pull.changed_files = 2;
         assert_eq!(empty_sentence(&pull), "No file changes in this comparison.");
+        pull.changed_files = 0;
+        assert_eq!(
+            empty_sentence_for(&pull, crate::provider::RequestNoun::Merge),
+            "This merge request has no file changes."
+        );
+        assert_eq!(pull.reference(), "cli/cli#1");
+        assert_eq!(
+            pull.reference_for(crate::provider::RequestNoun::Merge),
+            "cli/cli!1"
+        );
+        assert_eq!(
+            empty_sentence(&pull),
+            "This pull request has no file changes."
+        );
     }
 
     #[test]

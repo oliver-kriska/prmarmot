@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::github::rate_limit::{RateLimitInfo, RequestWindow};
-use crate::github::{response::graphql_body, GhError, GithubTransport};
+use crate::github::{response::graphql_body, GhError, GithubTransport, Headers, TextBody};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -124,6 +124,60 @@ impl GithubTransport for HttpTransport {
             .read_to_vec()
             .map_err(|_| GhError::Network("Could not read GitLab response".into()))?;
         response_body(status, &body)
+    }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        check_rest_path(path)?;
+        let root = self.url.trim_end_matches("graphql");
+        let url = format!("{root}v4/{}", rest_target(path, query));
+        let mut req = self.agent.get(&url).header("Accept", accept);
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut res = req.call().map_err(|e| match e {
+            ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
+            _ => GhError::Network("GitLab request failed".into()),
+        })?;
+        let status = res.status().as_u16();
+        let headers: Headers = res
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))
+            })
+            .filter(|(k, _)| kept_header(k))
+            .collect();
+        let header = |k: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
+        check_rest_status(status, |k| header(k)?.parse().ok())?;
+        *self.rate.lock().unwrap() = budget(
+            self.url
+                .eq_ignore_ascii_case("https://gitlab.com/api/graphql"),
+            header,
+        );
+        // One byte past the ceiling tells "exactly at" from "over".
+        let cap = max_bytes.min(MAX_BYTES);
+        let read = res
+            .body_mut()
+            .with_config()
+            .limit(cap as u64 + 1)
+            .read_to_vec();
+        let body = match read {
+            Ok(body) => TextBody::decode(body, cap),
+            Err(ureq::Error::BodyExceedsLimit(_)) => TextBody::TooLarge,
+            Err(_) => return Err(GhError::Network("Could not read GitLab response".into())),
+        };
+        Ok((body, headers))
     }
 }
 
@@ -262,6 +316,145 @@ impl GithubTransport for GlabTransport {
         *self.rate.lock().unwrap() = budget(self.host.eq_ignore_ascii_case("gitlab.com"), header);
         response_body(status, body.as_bytes())
     }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        check_rest_path(path)?;
+        let cap = max_bytes.min(MAX_BYTES);
+        let mut cmd = self.command();
+        cmd.args([
+            "api",
+            "--hostname",
+            &self.host,
+            "--method",
+            "GET",
+            "--include",
+            "--header",
+        ])
+        .arg(format!("Accept: {accept}"))
+        .arg(rest_target(path, query));
+        // Room for the status line and headers above the body's ceiling.
+        let limit = cap + REST_HEADER_BYTES + 1;
+        let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
+            .map_err(|_| {
+                GhError::Network("Could not run glab; check it is installed on PATH".into())
+            })?
+            .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
+        // glab --include writes the status line and headers before the body,
+        // also when it exits 1 for an HTTP error.
+        let (status, headers, body) = split_included(&output.stdout).ok_or_else(|| {
+            GhError::Network(format!("glab received no HTTP response from {}", self.host))
+        })?;
+        if status == 401 {
+            return Err(GhError::GlabNotAuthenticated(self.host.clone()));
+        }
+        let header = |k: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
+        check_rest_status(status, |k| header(k)?.parse().ok())?;
+        *self.rate.lock().unwrap() = budget(self.host.eq_ignore_ascii_case("gitlab.com"), header);
+        let body = if output.stdout.len() >= limit {
+            TextBody::TooLarge
+        } else {
+            TextBody::decode(body.to_vec(), cap)
+        };
+        let headers = headers
+            .into_iter()
+            .filter(|(k, _)| kept_header(k))
+            .collect();
+        Ok((body, headers))
+    }
+}
+
+/// Status lines and headers glab prints above a REST body.
+const REST_HEADER_BYTES: usize = 64 * 1024;
+
+/// The reader's REST reads are GETs under `projects/`: nothing else is
+/// ever asked, and no path can climb out of the API root.
+fn check_rest_path(path: &str) -> Result<(), GhError> {
+    let ok = path.starts_with("projects/")
+        && !path.contains("..")
+        && !path.contains('?')
+        && !path.contains('#')
+        && path.bytes().all(|b| b.is_ascii_graphic());
+    if ok {
+        Ok(())
+    } else {
+        Err(GhError::Network("Expected a read-only GitLab path".into()))
+    }
+}
+
+/// `path?query`, each query value percent-encoded.
+fn rest_target(path: &str, query: &[(&str, &str)]) -> String {
+    let mut target = path.to_owned();
+    for (i, (k, v)) in query.iter().enumerate() {
+        target.push(if i == 0 { '?' } else { '&' });
+        target.push_str(&encode(k));
+        target.push('=');
+        target.push_str(&encode(v));
+    }
+    target
+}
+
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The headers the reader reads: paging and the request budget.
+fn kept_header(name: &str) -> bool {
+    name.starts_with("x-")
+        || name.starts_with("ratelimit-")
+        || name == "retry-after"
+        || name == "content-type"
+}
+
+/// Split glab's `--include` output into status, lower-cased headers and body.
+fn split_included(out: &[u8]) -> Option<(u16, Headers, &[u8])> {
+    let (end, gap) = [&b"\r\n\r\n"[..], &b"\n\n"[..]]
+        .iter()
+        .filter_map(|sep| {
+            out.windows(sep.len())
+                .position(|w| w == *sep)
+                .map(|at| (at, sep.len()))
+        })
+        .min_by_key(|(at, _)| *at)?;
+    let head = std::str::from_utf8(&out[..end]).ok()?;
+    let mut lines = head.lines();
+    let status = lines
+        .next()?
+        .strip_prefix("HTTP/")?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    Some((status, headers, &out[end + gap..]))
+}
+
+fn check_rest_status(status: u16, header: impl Fn(&str) -> Option<u64>) -> Result<(), GhError> {
+    match status {
+        200..=299 => Ok(()),
+        _ => check_status(status, header).and(Err(http_error(status))),
+    }
 }
 
 fn budget<'a>(gitlab_com: bool, header: impl Fn(&str) -> Option<&'a str>) -> Option<RateLimitInfo> {
@@ -367,5 +560,126 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn rest_reads_are_gets_under_projects_with_each_value_encoded() {
+        assert!(check_rest_path("projects/a%2Fb/merge_requests/7/raw_diffs").is_ok());
+        for path in [
+            "user",
+            "projects/../user",
+            "projects/a?x=1",
+            "projects/a#b",
+            "projects/a b",
+            "graphql",
+        ] {
+            assert!(check_rest_path(path).is_err(), "{path}");
+        }
+        assert_eq!(
+            rest_target(
+                "projects/x/diffs",
+                &[("per_page", "100"), ("page", "2&x=y")]
+            ),
+            "projects/x/diffs?per_page=100&page=2%26x%3Dy"
+        );
+    }
+
+    #[test]
+    fn glab_output_splits_into_status_headers_and_body() {
+        let out = b"HTTP/2.0 200 OK\r\nX-Next-Page: 2\r\nContent-Type: text/plain\r\n\r\ndiff --git a/x b/x\n\nkept";
+        let (status, headers, body) = split_included(out).unwrap();
+        assert_eq!(status, 200);
+        assert!(headers.contains(&("x-next-page".into(), "2".into())));
+        assert_eq!(body, b"diff --git a/x b/x\n\nkept");
+        let (status, _, body) = split_included(b"HTTP/2.0 404 Not Found\nA: b\n\n{}").unwrap();
+        assert_eq!((status, body), (404, &b"{}"[..]));
+        assert!(split_included(b"no response").is_none());
+    }
+
+    #[test]
+    fn a_rest_refusal_is_an_http_error_even_where_graphql_reads_a_body() {
+        let none = |_: &str| None;
+        assert!(check_rest_status(200, none).is_ok());
+        for status in [400, 404, 422, 500] {
+            assert!(
+                matches!(check_rest_status(status, none), Err(GhError::Http { status: s, .. }) if s == status),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            check_rest_status(401, none),
+            Err(GhError::GitlabNotAuthenticated)
+        ));
+    }
+
+    /// One local response to a REST GET; returns the request line and
+    /// headers the server saw.
+    fn serve_rest(
+        reply: String,
+        headers: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut seen = String::new();
+            while !seen.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut seen).unwrap(), 0);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            seen
+        });
+        (host, server)
+    }
+
+    #[test]
+    fn http_rest_text_gets_the_v4_path_with_the_token_and_keeps_paging_headers() {
+        let (host, server) = serve_rest("diff --git a/x b/x\n".into(), "X-Next-Page: 3\r\n");
+        let transport = HttpTransport::new(&host, Some("secret".into()), "test").unwrap();
+        let (body, headers) = transport
+            .rest_text(
+                "projects/a%2Fb/merge_requests/7/raw_diffs",
+                &[("page", "2")],
+                "text/plain",
+                1024,
+            )
+            .unwrap();
+        assert_eq!(body, TextBody::Complete("diff --git a/x b/x\n".into()));
+        assert!(headers.contains(&("x-next-page".into(), "3".into())));
+        let seen = server.join().unwrap().to_lowercase();
+        assert!(
+            seen.starts_with(
+                "get /api/v4/projects/a%2fb/merge_requests/7/raw_diffs?page=2 http/1.1"
+            ),
+            "{seen}"
+        );
+        assert!(seen.contains("accept: text/plain"));
+        assert!(seen.contains("authorization: bearer secret"));
+    }
+
+    #[test]
+    fn http_rest_text_over_the_ceiling_keeps_nothing() {
+        let (host, server) = serve_rest("x".repeat(2048), "");
+        let transport = HttpTransport::new(&host, None, "test").unwrap();
+        let (body, _) = transport
+            .rest_text(
+                "projects/a%2Fb/merge_requests/7/raw_diffs",
+                &[],
+                "text/plain",
+                1024,
+            )
+            .unwrap();
+        assert_eq!(body, TextBody::TooLarge);
+        assert!(!server
+            .join()
+            .unwrap()
+            .to_lowercase()
+            .contains("authorization:"));
     }
 }

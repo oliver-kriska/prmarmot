@@ -136,6 +136,8 @@ pub fn about_sign_in(error: &crate::github::diff::ReaderError) -> bool {
         error,
         ReaderError::Gh(
             GhError::NotAuthenticated
+                | GhError::GitlabNotAuthenticated
+                | GhError::GlabNotAuthenticated(_)
                 | GhError::PullRequestNotFound(_)
                 | GhError::Http {
                     status: 401 | 403 | 404,
@@ -544,6 +546,14 @@ pub const NEEDS_REPOSITORY: &str = "Add the repository, for example owner/repo#1
 /// A pull request GitHub counts no changed files in (Amp's Open PR table);
 /// [`NO_FILE_CHANGES`] stays for a comparison that came back empty.
 pub const NO_PULL_REQUEST_CHANGES: &str = "This pull request has no file changes.";
+
+/// [`NO_PULL_REQUEST_CHANGES`] in the provider's noun.
+pub fn no_request_changes(noun: crate::provider::RequestNoun) -> &'static str {
+    noun.choose(
+        NO_PULL_REQUEST_CHANGES,
+        "This merge request has no file changes.",
+    )
+}
 /// Beside the PR identity when GitHub says it is closed or merged.
 pub const CLOSED: &str = "Closed";
 pub const MERGED: &str = "Merged";
@@ -959,6 +969,12 @@ mod tests {
             assert!(about_sign_in(&http(status)), "{status}");
         }
         assert!(about_sign_in(&ReaderError::Gh(GhError::NotAuthenticated)));
+        assert!(about_sign_in(&ReaderError::Gh(
+            GhError::GitlabNotAuthenticated
+        )));
+        assert!(about_sign_in(&ReaderError::Gh(
+            GhError::GlabNotAuthenticated("gitlab.com".into())
+        )));
         assert!(!about_sign_in(&http(502)));
         assert!(!about_sign_in(&ReaderError::TooLarge));
         assert!(!about_sign_in(&ReaderError::Gh(GhError::Timeout(

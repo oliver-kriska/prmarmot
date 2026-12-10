@@ -579,7 +579,10 @@ impl ReaderView {
     /// The sentence an empty reader draws, when the body is empty.
     pub(crate) fn shots_empty_sentence(&self) -> Option<&'static str> {
         match &self.body {
-            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence(pull)),
+            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence_for(
+                pull,
+                self.provider.noun(),
+            )),
             _ => None,
         }
     }
@@ -3247,10 +3250,15 @@ impl ReaderView {
     fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (reference, title, branches) = match &self.body {
-            Body::Ready(ready) => identity(&ready.pull),
-            Body::Empty(pull) => identity(pull),
+            Body::Ready(ready) => identity(&ready.pull, self.provider.noun()),
+            Body::Empty(pull) => identity(pull, self.provider.noun()),
             _ => (
-                format!("{}#{}", self.target.repo, self.target.number),
+                format!(
+                    "{}{}{}",
+                    self.target.repo,
+                    self.provider.noun().prefix(),
+                    self.target.number
+                ),
                 self.target.title.clone(),
                 None,
             ),
@@ -4181,9 +4189,12 @@ fn rail_follows(
 }
 
 /// `owner/name#12`, the title, and `head → target`.
-fn identity(pull: &PullIdentity) -> (String, String, Option<String>) {
+fn identity(
+    pull: &PullIdentity,
+    noun: prmarmot_core::provider::RequestNoun,
+) -> (String, String, Option<String>) {
     (
-        pull.reference(),
+        pull.reference_for(noun),
         pull.title.clone(),
         Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
     )
@@ -4544,7 +4555,8 @@ impl Render for ReaderView {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
             Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
             Body::Empty(pull) => centered(
-                prmarmot_core::reader::comparison::empty_sentence(pull).into(),
+                prmarmot_core::reader::comparison::empty_sentence_for(pull, self.provider.noun())
+                    .into(),
                 &theme,
             )
             .into_any_element(),
