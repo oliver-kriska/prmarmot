@@ -139,6 +139,23 @@ pub fn identity(
     parse_identity(repo, number, &json(&text, "the merge request")?)
 }
 
+/// The error text of a merge request whose changes GitLab has not finished
+/// preparing. Front ends compare it exactly to word that one case; every
+/// other parse failure keeps the general sentence.
+pub const NOT_READY: &str = "the changes are not ready yet; try again in a moment";
+
+/// Whether `diff_refs` says GitLab is still preparing the diff: null, or an
+/// object whose base or head revision is null.
+fn not_prepared(refs: Option<&Value>) -> bool {
+    match refs {
+        Some(Value::Null) => true,
+        Some(Value::Object(refs)) => {
+            [refs.get("base_sha"), refs.get("head_sha")].contains(&Some(&Value::Null))
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, ReaderError> {
     let missing = |what: &str| ReaderError::Gh(GhError::Parse(format!("a reply without {what}")));
     let text = |pointer: &str| {
@@ -161,14 +178,15 @@ pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, Re
         Some("closed" | "locked") => PullState::Closed,
         _ => PullState::Unknown,
     };
-    // Empty until GitLab has prepared the diff of a new merge request.
+    // Null until GitLab has prepared the diff of a new merge request: the
+    // whole `diff_refs`, or a revision inside it. Anything else that is not
+    // two strings is a malformed reply, not a wait.
     let (base_oid, head_oid) = match (text("/diff_refs/base_sha"), text("/diff_refs/head_sha")) {
         (Ok(base), Ok(head)) => (base, head),
-        _ => {
-            return Err(ReaderError::Gh(GhError::Parse(
-                "the changes are not ready yet; try again in a moment".into(),
-            )))
+        _ if not_prepared(value.get("diff_refs")) => {
+            return Err(ReaderError::Gh(GhError::Parse(NOT_READY.into())))
         }
+        _ => return Err(missing("/diff_refs")),
     };
     if !valid_oid(&base_oid) || !valid_oid(&head_oid) {
         return Err(ReaderError::Invalid(
@@ -943,9 +961,31 @@ mod tests {
         value["web_url"] = "http://gitlab.example/x".into();
         assert!(parse_identity(REPO, 7, &value).is_err(), "plain http");
         value["web_url"] = URL.into();
+        let refs = value["diff_refs"].clone();
+        let not_ready = || ReaderError::Gh(GhError::Parse(NOT_READY.into()));
         value["diff_refs"] = Value::Null;
-        let error = parse_identity(REPO, 7, &value).unwrap_err();
-        assert!(format!("{error:?}").contains("not ready"), "{error:?}");
+        assert_eq!(parse_identity(REPO, 7, &value).unwrap_err(), not_ready());
+        value["diff_refs"] = refs.clone();
+        value["diff_refs"]["head_sha"] = Value::Null;
+        assert_eq!(parse_identity(REPO, 7, &value).unwrap_err(), not_ready());
+        // Malformed, not a wait: no `diff_refs` at all, `diff_refs` that is
+        // not an object, or a revision that is not a string.
+        let generic = |value: &Value| {
+            let error = parse_identity(REPO, 7, value).unwrap_err();
+            assert!(
+                matches!(&error, ReaderError::Gh(GhError::Parse(m)) if m != NOT_READY),
+                "{error:?}"
+            );
+        };
+        value.as_object_mut().unwrap().remove("diff_refs");
+        generic(&value);
+        value["diff_refs"] = "main".into();
+        generic(&value);
+        value["diff_refs"] = refs.clone();
+        value["diff_refs"]["base_sha"] = 7.into();
+        generic(&value);
+        value["diff_refs"] = refs;
+        assert!(parse_identity(REPO, 7, &value).is_ok());
         assert!(matches!(
             identity(&Script::default(), "app", 7),
             Err(ReaderError::Invalid(_))

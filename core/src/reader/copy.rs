@@ -8,6 +8,11 @@ pub const NO_ACCESS: &str = "This sign-in can’t read changes for this reposito
 /// [`NO_ACCESS`] on GitLab, whose unit is a project.
 #[cfg(feature = "providers")]
 const NO_ACCESS_PROJECT: &str = "This sign-in can’t read changes for this project.";
+/// GitLab has not finished preparing the merge request's changes; the
+/// reader's Reload changes asks again.
+#[cfg(feature = "providers")]
+pub const GITLAB_PREPARING: &str =
+    "GitLab is still preparing these changes. Reload changes in a moment.";
 pub const NO_FILE_CHANGES: &str = "No file changes in this comparison.";
 pub const TOO_LARGE_ALL: &str = "These changes are too large to load here.";
 pub const TOO_LARGE_REST: &str = "The remaining changes are too large to load here.";
@@ -139,8 +144,16 @@ pub fn failure_for(
     if noun == crate::provider::RequestNoun::Merge {
         use crate::github::diff::ReaderError;
         use crate::github::GhError;
-        if let ReaderError::Gh(GhError::Http { status: 403, .. }) = error {
-            return NO_ACCESS_PROJECT.to_owned();
+        match error {
+            ReaderError::Gh(GhError::Http { status: 403, .. }) => {
+                return NO_ACCESS_PROJECT.to_owned();
+            }
+            ReaderError::Gh(GhError::Parse(message))
+                if message == crate::gitlab::reader::NOT_READY =>
+            {
+                return GITLAB_PREPARING.to_owned();
+            }
+            _ => {}
         }
     }
     failure(error, noun.long())
@@ -853,6 +866,33 @@ mod tests {
             failure(&missing, "merge request")
         );
     }
+    /// Only GitLab's not-ready answer reads as a wait; a malformed reply on
+    /// GitLab, and the same text on GitHub or Pushin, keep the general
+    /// sentence.
+    #[cfg(feature = "providers")]
+    #[test]
+    fn gitlab_still_preparing_its_changes_says_so() {
+        use crate::github::diff::ReaderError;
+        use crate::github::GhError;
+        use crate::provider::RequestNoun;
+        let parse = |m: &str| ReaderError::Gh(GhError::Parse(m.into()));
+        let not_ready = parse(crate::gitlab::reader::NOT_READY);
+        assert_eq!(
+            failure_for(&not_ready, RequestNoun::Merge),
+            "GitLab is still preparing these changes. Reload changes in a moment."
+        );
+        assert_eq!(failure_for(&not_ready, RequestNoun::Pull), COULD_NOT_LOAD);
+        for malformed in [
+            parse("a reply without /diff_refs"),
+            parse("the merge request was not JSON: eof"),
+            parse("the changes are not ready yet"),
+        ] {
+            assert_eq!(failure_for(&malformed, RequestNoun::Merge), COULD_NOT_LOAD);
+        }
+        assert!(retry_helps(&not_ready));
+        assert!(!about_sign_in(&not_ready));
+    }
+
     #[test]
     fn the_colouring_bound_is_worded_from_its_limits() {
         assert_eq!(
