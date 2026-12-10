@@ -16,6 +16,7 @@ use crate::board::{BoardRow, CheckCounts, Mode, ReviewVerdict};
 use crate::pickup::{wait_label, waiting_secs};
 use crate::provider::RequestNoun;
 use crate::size::ChangeSize;
+use crate::stack_order::{BuildsOn, BuildsOnKind, StackOrder, LOWER_LAYER_LABEL};
 
 /// "Small · 42 changed lines in 3 files (+40 −2)".
 pub fn size_text(size: ChangeSize) -> String {
@@ -190,11 +191,45 @@ impl RequestNoun {
         now: DateTime<Utc>,
         tz_offset_secs: i32,
     ) -> Vec<DetailItem> {
-        let fields = self.detail_fields(row, mode, now, tz_offset_secs);
+        Self::items_of(self.detail_fields(row, mode, now, tz_offset_secs))
+    }
+
+    /// [`Self::detail_items`] with what the loaded board proves about the
+    /// row's place in its stack ([`crate::stack_order::stack_orders`]).
+    pub fn detail_items_ordered(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+        order: &StackOrder,
+    ) -> Vec<DetailItem> {
+        Self::items_of(self.detail_fields_ordered(row, mode, now, tz_offset_secs, order))
+    }
+
+    /// [`Self::detail_lines`] with the row's [`StackOrder`].
+    pub fn detail_lines_ordered(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+        order: &StackOrder,
+    ) -> Vec<String> {
+        self.detail_items_ordered(row, mode, now, tz_offset_secs, order)
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
+
+    fn items_of(fields: Vec<DetailField>) -> Vec<DetailItem> {
         let mut lines: Vec<DetailItem> = Vec::with_capacity(fields.len());
         for field in fields {
             let text = match (field.kind, field.label) {
                 (DetailKind::Waiting, _) => format!("Waiting for a reviewer for {}", field.value),
+                (DetailKind::Stack, Some(LOWER_LAYER_LABEL)) => {
+                    format!("{LOWER_LAYER_LABEL}: {}", field.value)
+                }
                 (DetailKind::Stack, Some(label)) => format!("{label} {}", field.value),
                 (_, Some(label)) => format!("{label}: {}", field.value),
                 (_, None) => field.value,
@@ -265,6 +300,32 @@ impl RequestNoun {
         mode: Mode,
         now: DateTime<Utc>,
         tz_offset_secs: i32,
+    ) -> Vec<DetailField> {
+        self.fields(row, mode, now, tz_offset_secs, None)
+    }
+
+    /// [`Self::detail_fields`] with what the loaded board proves about the
+    /// row's place in its stack: the Review first sentence, the open PR it
+    /// builds on (named once, with its state and this PR's merge target),
+    /// and a lower layer known not to be loaded.
+    pub fn detail_fields_ordered(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+        order: &StackOrder,
+    ) -> Vec<DetailField> {
+        self.fields(row, mode, now, tz_offset_secs, Some(order))
+    }
+
+    fn fields(
+        self,
+        row: &BoardRow,
+        mode: Mode,
+        now: DateTime<Utc>,
+        tz_offset_secs: i32,
+        order: Option<&StackOrder>,
     ) -> Vec<DetailField> {
         let prefix = self.prefix();
         let field = |kind, label, value: String| DetailField {
@@ -392,17 +453,56 @@ impl RequestNoun {
         if let Some(issue) = &row.issue {
             fields.push(field(DetailKind::Issue, Some("Issue"), issue.clone()));
         }
+        if let Some(text) = order.and_then(|order| self.review_first_detail(order)) {
+            fields.push(field(DetailKind::Stack, None, text));
+        }
+        // The PR this one builds on, named once, with its state.
+        let builds_on = order.and_then(|order| order.builds_on);
+        match builds_on {
+            Some(BuildsOn {
+                number,
+                kind: BuildsOnKind::Native,
+            }) => fields.push(field(
+                DetailKind::Stack,
+                Some(LOWER_LAYER_LABEL),
+                format!("{prefix}{number} · Open"),
+            )),
+            Some(BuildsOn {
+                number,
+                kind: BuildsOnKind::Branch,
+            }) => fields.push(field(
+                DetailKind::Stack,
+                Some("Based on"),
+                match order.and_then(|order| order.merge_target.as_deref()) {
+                    Some(target) => format!("{prefix}{number} · Open. Merge target: {target}."),
+                    None => format!("{prefix}{number} · Open."),
+                },
+            )),
+            None => {}
+        }
+        let named = |number: u64| {
+            builds_on.is_some_and(|on| on.number == number && on.kind == BuildsOnKind::Branch)
+        };
         if let Some(parent) = row.base_pr.filter(|parent| {
-            row.stack
-                .as_ref()
-                .and_then(|s| s.branch)
-                .and_then(|b| b.parent)
-                != Some(*parent)
+            !named(*parent)
+                && row
+                    .stack
+                    .as_ref()
+                    .and_then(|s| s.branch)
+                    .and_then(|b| b.parent)
+                    != Some(*parent)
         }) {
             fields.push(field(
                 DetailKind::Stack,
                 Some("Based on"),
                 format!("{prefix}{parent}"),
+            ));
+        }
+        if let Some(slot) = order.and_then(|order| order.unloaded_below) {
+            fields.push(field(
+                DetailKind::Stack,
+                None,
+                format!("Layer {slot} isn’t loaded"),
             ));
         }
         if let Some(stack) = &row.stack {
@@ -414,14 +514,20 @@ impl RequestNoun {
                     "Stack"
                 }),
                 if let Some(layer) = stack.branch {
-                    let relation = layer.parent.map_or_else(
-                        || format!("Root among loaded {}s", self.short()),
-                        |parent| format!("Based on {prefix}{parent}"),
-                    );
-                    format!(
-                        "{prefix}{} · {relation} · Base: {}",
-                        stack.number, stack.base_ref_name
-                    )
+                    match layer.parent {
+                        // Named above with its state and the merge target.
+                        Some(parent) if named(parent) => format!("{prefix}{}", stack.number),
+                        parent => {
+                            let relation = parent.map_or_else(
+                                || format!("Root among loaded {}s", self.short()),
+                                |parent| format!("Based on {prefix}{parent}"),
+                            );
+                            format!(
+                                "{prefix}{} · {relation} · Base: {}",
+                                stack.number, stack.base_ref_name
+                            )
+                        }
+                    }
                 } else {
                     format!(
                         "#{} · Layer {} of {} · Base: {}",

@@ -706,6 +706,11 @@ pub struct PullRequest {
     #[serde(default)]
     #[uniffi(default = None)]
     pub base_pr: Option<u64>,
+    /// This PR's own base branch: the merge target `stack_orders` names in
+    /// Details. `None` from older rows.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub base_ref: Option<String>,
     pub size: Option<ChangeSize>,
     /// The latest commit's checks counted by state; `None` when GitHub
     /// reported no counts or the token may not read them.
@@ -796,6 +801,7 @@ impl PullRequest {
                 }),
             }),
             base_pr: row.base_pr,
+            base_ref: row.base_ref_name.clone(),
             size: row.size.map(Into::into),
             checks: row.checks.map(Into::into),
             waiting_secs,
@@ -815,8 +821,9 @@ impl PullRequest {
             updated_at: self.updated_at,
             head_oid: self.head_oid,
             // Branch matching runs on the client's retained core rows, not
-            // this presentation round-trip. The resulting tree travels in stack.
-            base_ref_name: None,
+            // this presentation round-trip. The resulting tree travels in
+            // stack; the base branch comes back for `stack_orders`.
+            base_ref_name: self.base_ref,
             head_ref_name: None,
             head_repo: None,
             reviewed_oid: self.reviewed_oid,
@@ -1406,4 +1413,76 @@ impl From<core_cells::ReviewCell> for ReviewCell {
 pub struct CiCell {
     pub text: String,
     pub tone: Tone,
+}
+
+/// How a PR builds on another loaded PR (`stack_orders`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum BuildsOnKind {
+    /// A lower layer of the same native stack, proven by GitHub's positions.
+    Native,
+    /// The PR whose head branch is this PR's base branch.
+    Branch,
+}
+
+/// The nearest open loaded PR a PR builds on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct BuildsOn {
+    pub number: u64,
+    pub kind: BuildsOnKind,
+}
+
+/// What every loaded row proves about one row's place in its stack or tree:
+/// core's `stack_order::StackOrder`. Presentation only; it changes no
+/// category, count or Note.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct StackOrder {
+    /// The requested reviews that build on this one, ascending, when this
+    /// is the one to read first ("Review first"); empty otherwise.
+    #[uniffi(default = [])]
+    pub review_before: Vec<u64>,
+    #[uniffi(default = None)]
+    pub builds_on: Option<BuildsOn>,
+    /// This PR's own base branch, where it builds on another PR's branch.
+    #[uniffi(default = None)]
+    pub merge_target: Option<String>,
+    /// A native layer position directly below this one that no loaded PR
+    /// claims.
+    #[uniffi(default = None)]
+    pub unloaded_below: Option<u64>,
+}
+
+impl From<prmarmot_core::stack_order::StackOrder> for StackOrder {
+    fn from(order: prmarmot_core::stack_order::StackOrder) -> Self {
+        use prmarmot_core::stack_order::BuildsOnKind as Core;
+        Self {
+            review_before: order.review_before,
+            builds_on: order.builds_on.map(|on| BuildsOn {
+                number: on.number,
+                kind: match on.kind {
+                    Core::Native => BuildsOnKind::Native,
+                    Core::Branch => BuildsOnKind::Branch,
+                },
+            }),
+            merge_target: order.merge_target,
+            unloaded_below: order.unloaded_below,
+        }
+    }
+}
+
+impl From<StackOrder> for prmarmot_core::stack_order::StackOrder {
+    fn from(order: StackOrder) -> Self {
+        use prmarmot_core::stack_order::{BuildsOn as CoreOn, BuildsOnKind as Core};
+        Self {
+            review_before: order.review_before,
+            builds_on: order.builds_on.map(|on| CoreOn {
+                number: on.number,
+                kind: match on.kind {
+                    BuildsOnKind::Native => Core::Native,
+                    BuildsOnKind::Branch => Core::Branch,
+                },
+            }),
+            merge_target: order.merge_target,
+            unloaded_below: order.unloaded_below,
+        }
+    }
 }

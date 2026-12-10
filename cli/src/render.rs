@@ -16,6 +16,7 @@ use prmarmot_core::layout::{LayoutItem, SectionKind, Sort};
 use prmarmot_core::pickup::{wait_label, waiting_secs};
 use prmarmot_core::provider::{Capabilities, RequestNoun, GITHUB_NAME};
 use prmarmot_core::report::ReportPr;
+use prmarmot_core::stack_order::REVIEW_FIRST;
 use prmarmot_core::status::{all_open_count, unavailable_filter_text};
 use serde_json::{json, Value};
 
@@ -197,8 +198,17 @@ pub fn pr_json(row: &BoardRow, marks: &Marks) -> Value {
                 "parent": layer.parent,
                 "depth": layer.depth,
             })),
+            "unloaded_below": marks.order.unloaded_below,
         })),
         "base_pr": row.base_pr,
+        "review_first": marks.order.review_first().then(|| json!({
+            "before": marks.order.review_before,
+        })),
+        "builds_on": marks.order.builds_on.map(|on| json!({
+            "number": on.number,
+            "kind": on.kind.key(),
+            "merge_target": marks.order.merge_target,
+        })),
         "blockers": row.blockers.iter().map(blocker_json).collect::<Vec<_>>(),
         "note": strip_note_glyphs(&row.note),
         "head_oid": row.head_oid,
@@ -816,11 +826,16 @@ fn review_text(row: &BoardRow) -> String {
     }
 }
 
-fn title_text(row: &BoardRow, stack_branch: Option<&str>) -> String {
+fn title_text(row: &BoardRow, marks: &Marks, stack_branch: Option<&str>) -> String {
     let mut out = String::new();
     if let (Some(stack), Some(branch)) = (&row.stack, stack_branch) {
         out.push_str(&cells::stack_prefix(stack, branch == "└─"));
         out.push(' ');
+        // Plain words after the layer prefix, apart from the Note.
+        if marks.order.review_first() {
+            out.push_str(REVIEW_FIRST);
+            out.push_str(" · ");
+        }
     }
     if let Some(issue) = &row.issue {
         out.push_str(&format!("{} · ", clean(issue)));
@@ -873,6 +888,14 @@ fn note_for(view: &BoardView, ix: usize) -> Note {
     }
     if let Some(size) = row.size.filter(|_| author_column(view.mode)) {
         note.text.push_str(&format!(" · {}", size.band().label()));
+    }
+    // A neutral fact beside the Note, never part of it.
+    if let Some(fact) = view
+        .noun
+        .builds_on_fact(view.mode, row, &view.marks[ix].order)
+    {
+        note.text.push_str(" · ");
+        note.text.push_str(&clean(&fact));
     }
     note
 }
@@ -1100,7 +1123,7 @@ pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
                 if !attention.is_empty() {
                     note_text = format!("{note_text} · {attention}");
                 }
-                let title = title_text(row, stack_branch(view, &items, pos));
+                let title = title_text(row, &view.marks[*ix], stack_branch(view, &items, pos));
                 let middle = if author_mode {
                     format!(
                         "{} | {}",
@@ -1158,6 +1181,7 @@ fn widths(view: &BoardView, items: &[LayoutItem], total: usize) -> Widths {
         pr = pr.max(display_width(&pr_ref(row, qualify_references, view.noun)));
         title_need = title_need.max(display_width(&title_text(
             row,
+            &view.marks[*ix],
             stack_branch(view, items, pos),
         )));
         middle_need = middle_need.max(if author_mode {
@@ -1284,7 +1308,10 @@ pub fn table(view: &BoardView, width: usize, paint: Paint, show_snoozed: bool) -
                     (false, false) => "  ".into(),
                 };
                 let pr = fit_pr_ref(row, qualify_references, w.pr, view.noun);
-                let title = fit(&title_text(row, stack_branch(view, &items, pos)), w.title);
+                let title = fit(
+                    &title_text(row, &view.marks[*ix], stack_branch(view, &items, pos)),
+                    w.title,
+                );
                 let (ci_word, ci_tone) = ci_cell(row.ci);
                 let ci = format!(
                     "{} {}",
@@ -2696,5 +2723,173 @@ mod tests {
             "{text}"
         );
         assert_plain(&pr_markdown(&detail));
+    }
+
+    /// A layer of native stack #7 in acme/widgets.
+    fn layer(number: u64, category: Category, position: u64, size: u64) -> BoardRow {
+        let mut r = row(number, category);
+        r.stack = Some(StackInfo {
+            number: 7,
+            size,
+            base_ref_name: "main".into(),
+            position: Some(position),
+            branch: None,
+        });
+        r
+    }
+
+    fn review_view(
+        rows: Vec<BoardRow>,
+        attention: &AttentionState,
+        query: Option<&str>,
+    ) -> BoardView {
+        build(
+            fetch_of(rows),
+            attention,
+            Mode::Review,
+            BoardScope::Repository("acme/widgets".into()),
+            "me".into(),
+            Filters {
+                query: query.map(Into::into),
+                ..Filters::default()
+            },
+            Utc::now(),
+        )
+    }
+
+    fn empty_attention() -> AttentionState {
+        AttentionState::empty(SnapshotNamespace::new("github.com", "me"))
+    }
+
+    /// The JSON `pr` with this number, wherever its section is.
+    fn json_pr(value: &Value, number: u64) -> Value {
+        value["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["prs"].as_array().unwrap().iter())
+            .find(|pr| pr["number"] == number)
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn review_first_follows_the_layer_prefix_in_text_and_is_a_json_fact() {
+        use crate::schema_check::{assert_conforms, Schema};
+        let view = review_view(
+            vec![
+                layer(41, Category::Todo, 1, 2),
+                layer(43, Category::Todo, 2, 2),
+            ],
+            &empty_attention(),
+            None,
+        );
+        let text = table(&view, 140, Paint::new(false), false);
+        assert!(
+            text.contains("├─ 1/2 Review first · Change number 41"),
+            "{text}"
+        );
+        assert!(text.contains("└─ 2/2 Change number 43"), "{text}");
+        assert_eq!(text.matches(REVIEW_FIRST).count(), 1, "{text}");
+        let md = markdown(&view, false);
+        assert!(
+            md.contains("├─ 1/2 Review first · Change number 41"),
+            "{md}"
+        );
+        // Apart from the Note, which keeps its words.
+        assert!(!md.contains("waiting on bob · Review first"), "{md}");
+
+        let value = board_json(&view);
+        assert_conforms(Schema::Board, &value);
+        let first = json_pr(&value, 41);
+        assert_eq!(first["review_first"], json!({ "before": [43] }));
+        assert_eq!(first["note"], "waiting on bob");
+        let upper = json_pr(&value, 43);
+        assert_eq!(upper["review_first"], Value::Null);
+        assert_eq!(
+            upper["builds_on"],
+            json!({ "number": 41, "kind": "native", "merge_target": null })
+        );
+        assert_eq!(upper["stack"]["unloaded_below"], Value::Null);
+    }
+
+    #[test]
+    fn filtering_out_the_lower_layer_gives_the_next_one_no_cue() {
+        let labelled = |mut r: BoardRow| {
+            r.labels = vec!["upper".into()];
+            r
+        };
+        let rows = vec![
+            layer(41, Category::Todo, 1, 3),
+            labelled(layer(43, Category::Todo, 2, 3)),
+            labelled(layer(45, Category::Todo, 3, 3)),
+        ];
+        // A filter that hides #41.
+        let view = review_view(rows, &empty_attention(), Some("label:upper"));
+        assert_eq!(
+            view.rows.iter().map(|r| r.number).collect::<Vec<_>>(),
+            [43, 45]
+        );
+        assert!(view.marks.iter().all(|m| !m.order.review_first()));
+        let text = table(&view, 140, Paint::new(false), false);
+        assert!(!text.contains(REVIEW_FIRST), "{text}");
+        assert!(json_pr(&board_json(&view), 43)["review_first"].is_null());
+    }
+
+    #[test]
+    fn a_snoozed_lower_layer_leaves_a_two_request_chain_without_a_cue() {
+        let mut attention = empty_attention();
+        let lower = layer(41, Category::Todo, 1, 2);
+        attention.set_snooze(AttentionState::snooze_for(
+            &lower,
+            SnoozeCondition::Until {
+                deadline: Utc::now() + chrono::Duration::hours(3),
+            },
+        ));
+        let view = review_view(
+            vec![lower, layer(43, Category::Todo, 2, 2)],
+            &attention,
+            None,
+        );
+        assert!(view.marks.iter().all(|m| !m.order.review_first()));
+        let text = table(&view, 140, Paint::new(false), true);
+        assert!(!text.contains(REVIEW_FIRST), "{text}");
+    }
+
+    #[test]
+    fn an_approved_upper_layer_states_its_open_lower_layer_beside_the_note() {
+        use crate::schema_check::{assert_conforms, Schema};
+        let mut lower = layer(41, Category::Action, 1, 2);
+        lower.ci = prmarmot_core::board::Ci::Fail;
+        lower.blockers = vec![prmarmot_core::board::Blocker::CiFailing];
+        lower.note = "❌ CI failing".into();
+        let mut upper = layer(43, Category::Await, 2, 2);
+        upper.review_state = ReviewState::Approved;
+        upper.note = "🟢 approved — mergeable".into();
+        let view = build(
+            fetch_of(vec![lower, upper]),
+            &empty_attention(),
+            Mode::Authored,
+            BoardScope::Repository("acme/widgets".into()),
+            "me".into(),
+            Filters::default(),
+            Utc::now(),
+        );
+        let text = table(&view, 160, Paint::new(false), false);
+        assert!(
+            text.contains("approved — mergeable · Lower layer #41 is open"),
+            "{text}"
+        );
+        let md = markdown(&view, false);
+        assert!(md.contains("Lower layer #41 is open"), "{md}");
+        let value = board_json(&view);
+        assert_conforms(Schema::Board, &value);
+        // The Note itself, the category and the blockers stay as they were.
+        let upper = json_pr(&value, 43);
+        assert_eq!(upper["note"], "approved — mergeable");
+        assert_eq!(upper["category"], "await");
+        assert_eq!(upper["blockers"], json!([]));
+        assert_eq!(upper["builds_on"]["number"], 41);
+        assert_eq!(json_pr(&value, 41)["builds_on"], Value::Null);
     }
 }

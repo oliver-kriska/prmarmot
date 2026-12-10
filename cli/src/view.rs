@@ -16,6 +16,7 @@ use prmarmot_core::provider::{Provider, RequestNoun};
 use prmarmot_core::search::{
     local_only_terms, take_filter_chips, FilterChip, Qualifier, RemoteFilter, Search, StaleRule,
 };
+use prmarmot_core::stack_order::{stack_orders, StackOrder};
 use prmarmot_local::attention_state::AttentionState;
 use prmarmot_local::config::{self, AuthMode, AuthSettings, FileConfig};
 use prmarmot_local::session::{self, Session};
@@ -170,6 +171,10 @@ pub struct Marks {
     pub changes: Vec<String>,
     /// Waited `stale_after_days` or longer for a reviewer.
     pub stale: bool,
+    /// What every loaded row of the view proves about this one's place in
+    /// its stack: Review first, and the open PR it builds on. Default where
+    /// no board was loaded around the PR (`pr`).
+    pub order: StackOrder,
 }
 
 /// A fetched, filtered, attention-annotated board ready to render.
@@ -357,9 +362,12 @@ pub fn build(
         now,
         after_days: filters.stale_after_days,
     };
-    for row in board.rows {
+    // Over every loaded row, before the filters, as the app does.
+    let orders = stack_orders(&board.rows, mode, |row| snoozed_now(row, attention, now));
+    for (row, order) in board.rows.into_iter().zip(orders) {
         let mut row_marks = marks_for(&row, attention, &mut snapshots, now, provider_name);
         row_marks.stale = is_stale(&row, now, filters.stale_after_days);
+        row_marks.order = order;
         if (filters.changed && !row_marks.changed)
             || (filters.watched && !row_marks.watched)
             || !search.matches(&row, stale)
@@ -491,12 +499,16 @@ pub fn report_view(
     now: DateTime<Utc>,
 ) -> ReportView {
     let mut snapshots = attention.snapshots.clone();
+    let orders = stack_orders(&board.rows, Mode::Authored, |row| {
+        snoozed_now(row, attention, now)
+    });
     let mut in_category = |category: prmarmot_core::board::Category| -> Vec<(BoardRow, Marks)> {
         board
             .rows
             .iter()
-            .filter(|row| row.category == category)
-            .map(|row| {
+            .zip(&orders)
+            .filter(|(row, _)| row.category == category)
+            .map(|(row, order)| {
                 let mut marks = marks_for(
                     row,
                     attention,
@@ -505,6 +517,7 @@ pub fn report_view(
                     prmarmot_core::provider::GITHUB_NAME,
                 );
                 marks.stale = is_stale(row, now, stale_after_days);
+                marks.order = order.clone();
                 (row.clone(), marks)
             })
             .collect()
@@ -528,6 +541,13 @@ pub fn report_view(
     }
 }
 
+/// Snoozed in the app and still in effect: [`Marks::snoozed`]'s rule.
+fn snoozed_now(row: &BoardRow, attention: &AttentionState, now: DateTime<Utc>) -> bool {
+    attention
+        .snooze(&row.id)
+        .is_some_and(|snooze| !snooze.should_wake(Some(row), now))
+}
+
 pub fn marks_for(
     row: &BoardRow,
     attention: &AttentionState,
@@ -546,6 +566,7 @@ pub fn marks_for(
             .snooze(&row.id)
             .filter(|snooze| !snooze.should_wake(Some(row), now))
             .map(|snooze| snooze.description_utc()),
+        order: StackOrder::default(),
         changed: snapshot.is_some_and(|s| s.changed_since_acknowledgement),
         changes: snapshot
             .map(|s| s.change_summary_for(provider))
