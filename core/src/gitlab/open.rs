@@ -59,12 +59,21 @@ pub fn refusal(input: &str, here: Option<&str>, refusal: &Refusal) -> Option<Str
     ) {
         return Some(issue_reference(digits, here));
     }
-    match (refusal, project_issue(input)) {
-        (Refusal::NotAPullRequest, Some((project, digits))) => Some(format!(
-            "{project}#{digits} refers to an issue. To open a merge request, use {project}!{digits}."
-        )),
+    match (refusal, project_issue_sentence(input)) {
+        (Refusal::NotAPullRequest, Some(sentence)) => Some(sentence),
         _ => refusal.sentence_for(crate::provider::RequestNoun::Merge),
     }
+}
+
+/// "group/project#45 refers to an issue. To open a merge request, use
+/// group/project!45." for a project's issue reference typed where a merge
+/// request is meant (Open MR…, the CLI's `--pr`); `None` for anything else,
+/// a link's fragment included.
+pub fn project_issue_sentence(input: &str) -> Option<String> {
+    let (project, digits) = project_issue(input.trim())?;
+    Some(format!(
+        "{project}#{digits} refers to an issue. To open a merge request, use {project}!{digits}."
+    ))
 }
 
 /// `group/…/project#45`: a project path and an issue number, as typed. A
