@@ -1015,8 +1015,14 @@ impl RootView {
                 && noun.note_presentation(row).tone == prmarmot_core::cells::Tone::Danger
         });
         let rows: Vec<BoardRow> = shown.into_iter().cloned().collect();
+        // A stack's reading order is read over every loaded row, before the
+        // filters and after the turns follow-up. A refresh, Load more, the
+        // turns and a snooze all land here.
         let mut attention = RowAttention {
             collapsed: self.collapsed_here(state).to_vec(),
+            orders: crate::table::shown_orders(&state.rows, &rows, state.mode, |row| {
+                marks.is_snoozed(&row.id)
+            }),
             ..RowAttention::default()
         };
         for row in &rows {
@@ -3043,6 +3049,23 @@ impl RootView {
             }
         });
         self.notification_clicks.push_back(wait);
+    }
+
+    /// Details' lower-layer chip: select that PR on the board as it is
+    /// filtered and sorted. A folded section holding it unfolds, as its
+    /// header's own click would: the chip is the explicit ask.
+    pub(crate) fn reveal_pr(&mut self, pr_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(kind) = self.table.read(cx).delegate().folded_section_of(pr_id) {
+            self.toggle_section(kind, cx);
+        }
+        if let Some(ix) = self.table.read(cx).delegate().display_index_of_id(pr_id) {
+            self.table.update(cx, |table, cx| {
+                table.set_selected_row(ix, cx);
+                table.scroll_to_row(ix, cx);
+            });
+            self.table.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn select_notification_pr(&mut self, pr_id: String, url: String, cx: &mut Context<Self>) {
