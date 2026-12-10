@@ -5021,6 +5021,30 @@ fn find_status_text(
 mod find_status_tests {
     use super::*;
 
+    /// The desktop's words against core's copy for the iPad, over every
+    /// combination that matters.
+    #[test]
+    fn core_says_the_same() {
+        let refusals = [
+            None,
+            Some(find::Refused::Empty),
+            Some(find::Refused::TooLong),
+        ];
+        for count in [0usize, 1, 2, 9, 999, 1000] {
+            for truncated in [false, true] {
+                for refused in refusals {
+                    for current in [None, Some(0), Some(count.saturating_sub(1))] {
+                        assert_eq!(
+                            find_status_text(count, truncated, refused, current),
+                            find::status_text(count, truncated, refused, current),
+                            "{count} {truncated} {refused:?} {current:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_count_stands_alone_until_a_step_chooses_a_match() {
         assert_eq!(

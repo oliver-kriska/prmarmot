@@ -22,6 +22,7 @@ use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::viewed as core_viewed;
 use prmarmot_core::reader::{copy, syntax};
 
+mod navigate;
 mod threads;
 mod viewed;
 
@@ -257,6 +258,7 @@ struct State {
     evidence: Evidence,
     marks: viewed::Marks,
     review: threads::Review,
+    finding: navigate::Finding,
 }
 
 /// One open reader.
@@ -300,6 +302,7 @@ pub(crate) async fn open(
                     evidence: opened.batch.evidence,
                     marks: viewed::Marks::default(),
                     review: threads::Review::default(),
+                    finding: navigate::Finding::default(),
                 }),
             }),
         },

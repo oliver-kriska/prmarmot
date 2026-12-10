@@ -207,6 +207,29 @@ fn placement_of(state: &State, thread: &Thread) -> Placement {
     )
 }
 
+fn placement_enum(placement: Placement) -> ReaderPlacement {
+    match placement {
+        Placement::Line { side: s, line } => ReaderPlacement::Line {
+            side: side(s),
+            line,
+        },
+        Placement::File => ReaderPlacement::File,
+        Placement::Earlier => ReaderPlacement::Earlier,
+        Placement::Unplaced(_) => ReaderPlacement::Unplaced,
+    }
+}
+
+/// Where `thread`'s card goes in the code this session holds.
+pub(super) fn placement_record(state: &State, thread: &Thread) -> ReaderPlacement {
+    placement_enum(placement_of(state, thread))
+}
+
+impl Review {
+    pub(super) fn state(&self) -> &ReviewState {
+        &self.state
+    }
+}
+
 fn snapshot(state: &State, me: Option<&str>, cutoff: Option<DateTime<Utc>>) -> ReaderThreads {
     let review = &state.review.state;
     let threads = review.index.threads();
@@ -230,15 +253,7 @@ fn snapshot(state: &State, me: Option<&str>, cutoff: Option<DateTime<Utc>>) -> R
                 path: thread.path.clone(),
                 location: review_state::location(thread),
                 place: review_state::place_text(thread),
-                placement: match placement {
-                    Placement::Line { side: s, line } => ReaderPlacement::Line {
-                        side: side(s),
-                        line,
-                    },
-                    Placement::File => ReaderPlacement::File,
-                    Placement::Earlier => ReaderPlacement::Earlier,
-                    Placement::Unplaced(_) => ReaderPlacement::Unplaced,
-                },
+                placement: placement_enum(placement),
                 under_header: review::under_header(placement, listed(&thread.path)),
                 reason: review_state::reason(placement).map(str::to_owned),
                 resolved: thread.resolved,
@@ -444,7 +459,7 @@ impl ReaderSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::reader::tests::{answer, Script};
     use crate::reader_session::tests::{opened, pull, DIFF};
@@ -490,7 +505,7 @@ mod tests {
         .into_bytes()
     }
 
-    fn first_page() -> Vec<u8> {
+    pub(in crate::reader_session) fn first_page() -> Vec<u8> {
         page(
             "bbbbbbb2",
             &[

@@ -144,6 +144,37 @@ impl<'a> Folded<'a> {
     }
 }
 
+/// The find bar's status: count, cap, no matches, or nothing. Until a step
+/// chooses a match it gives the count alone, not "Match 0 of n". The
+/// desktop's words (`find_status_text` in src/reader.rs).
+pub fn status_text(
+    count: usize,
+    truncated: bool,
+    refused: Option<Refused>,
+    current: Option<usize>,
+) -> Option<String> {
+    use super::copy;
+    match refused {
+        Some(Refused::Empty) => return None,
+        Some(Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
+        None => {}
+    }
+    if count == 0 {
+        return Some(copy::NO_MATCHES.into());
+    }
+    let mut text = match current {
+        Some(at) => copy::match_of(at + 1, count),
+        // "First 1000 matches in loaded changes shown" already gives the count.
+        None if truncated => return Some(copy::first_matches_shown(count)),
+        None => copy::match_count(count),
+    };
+    if truncated {
+        text.push_str(" \u{b7} ");
+        text.push_str(&copy::first_matches_shown(count));
+    }
+    Some(text)
+}
+
 /// Which hit is shown after `current` when stepping, wrapping at the ends
 /// (spec §4: Enter / Shift-Enter wrap).
 pub fn step(count: usize, current: Option<usize>, forward: bool) -> Option<usize> {

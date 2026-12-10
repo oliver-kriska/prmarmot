@@ -129,7 +129,7 @@ impl From<&Place> for ReadingPlace {
 }
 
 impl ReadingPlace {
-    fn into_place(self) -> Result<Place, FfiError> {
+    pub(crate) fn into_place(self) -> Result<Place, FfiError> {
         let anchor = self.anchor;
         Ok(Place {
             pr_id: self.pr_id,

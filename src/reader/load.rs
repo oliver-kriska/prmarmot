@@ -1130,6 +1130,94 @@ mod lines_parity {
         }
     }
 
+    /// The kit's source lines in order (Find's text and the stepping
+    /// order), the runs resume takes as evidence, and the header blobs,
+    /// read by the desktop through the kit and by core from its rows.
+    fn evidence_agree(patch: &str) -> Result<(), String> {
+        use prmarmot_core::reader::place::Side as PlaceSide;
+        let Ok(mut parsed) = DiffFile::parse_with(patch, super::options()) else {
+            return Ok(());
+        };
+        if parsed.len() != 1 {
+            return Ok(());
+        }
+        let file = parsed.remove(0);
+        let Ok(rows) = lines::parse(patch) else {
+            return Err("core refused what the kit read".into());
+        };
+        let kit_lines: Vec<(u8, usize, String)> = file
+            .source_lines()
+            .map(|(at, text)| {
+                let side = match at.side() {
+                    DiffSide::Original => 0,
+                    DiffSide::Modified => 1,
+                };
+                (side, at.line(), text.to_string())
+            })
+            .collect();
+        let core_lines: Vec<(u8, usize, String)> = lines::source_lines(&rows)
+            .map(|(side, line, ix)| {
+                let side = match side {
+                    PlaceSide::Old => 0,
+                    PlaceSide::New => 1,
+                };
+                (side, line as usize, rows[ix].text(patch).to_owned())
+            })
+            .collect();
+        if kit_lines != core_lines {
+            return Err(format!(
+                "source lines\n kit:  {kit_lines:?}\n core: {core_lines:?}"
+            ));
+        }
+        let (kit_runs, core_runs) = (crate::reader::places::file_runs(&file), lines::runs(&rows));
+        if kit_runs != core_runs {
+            return Err(format!("runs\n kit:  {kit_runs:?}\n core: {core_runs:?}"));
+        }
+        let (kit_blobs, core_blobs) = (
+            crate::reader::places::header_blobs(&file),
+            prmarmot_core::reader::resume::header_blobs(patch),
+        );
+        if kit_blobs != core_blobs {
+            return Err(format!(
+                "blobs\n kit:  {kit_blobs:?}\n core: {core_blobs:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Patches for the order and evidence beyond [`CASES`].
+    const EVIDENCE_CASES: &[(&str, &str)] = &[
+        (
+            "interleaved removals and additions in one run",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,5 +1,5 @@\n a\n-b\n+B\n-c\n+C\n d\n-e\n+E\n",
+        ),
+        (
+            "an index line with a mode, and two hunks",
+            "diff --git a/x b/x\nindex 1234567..89abcde 100644\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n@@ -10,2 +10,3 @@\n k\n+l\n m\n",
+        ),
+        (
+            "a new file: an all-zero old blob is no evidence",
+            "diff --git a/n b/n\nnew file mode 100644\nindex 0000000..abcdef1\n--- /dev/null\n+++ b/n\n@@ -0,0 +1,2 @@\n+x\n+y\n",
+        ),
+        (
+            "a short or non-hex blob is no evidence",
+            "diff --git a/x b/x\nindex 12ab..xyz1234 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        ),
+        (
+            "removals then additions with context between",
+            "diff --git a/x b/x\nindex aaaaaaa..bbbbbbb\n--- a/x\n+++ b/x\n@@ -3,6 +3,6 @@\n-a\n-b\n c\n+d\n+e\n f\n g\n",
+        ),
+    ];
+
+    #[test]
+    fn find_lines_runs_and_blobs_agree() {
+        for (name, patch) in CASES.iter().chain(EVIDENCE_CASES) {
+            if let Err(why) = evidence_agree(patch) {
+                panic!("{name}: {why}");
+            }
+        }
+    }
+
     const PULL: &str = r#"{"node_id":"PR_x","number":7,"title":"T","html_url":"https://github.com/o/r/pull/7","state":"open","changed_files":3,"user":{"login":"sam"},"base":{"ref":"main","sha":"aaaaaaa"},"head":{"ref":"f","sha":"bbbbbbb"}}"#;
 
     type Composed = (Vec<FileEntry>, Used, Vec<String>);
@@ -1427,6 +1515,9 @@ mod lines_parity {
             }
             if let Err(why) = agree(&patch) {
                 differ.push(format!("{}: {why}", path.display()));
+            }
+            if let Err(why) = evidence_agree(&patch) {
+                differ.push(format!("{} (evidence): {why}", path.display()));
             }
         }
         eprintln!(

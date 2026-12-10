@@ -62,6 +62,31 @@ impl FileFacts<'_> {
     }
 }
 
+/// The blob a file's header names on each side, from its first `index
+/// a..b` line before the first hunk (whole diffs give abbreviated ids):
+/// only an id of at least seven hex digits, not all zeros.
+pub fn header_blobs(file_text: &str) -> (Option<String>, Option<String>) {
+    for line in file_text.lines() {
+        if line.starts_with("@@") {
+            break;
+        }
+        let Some(rest) = line.strip_prefix("index ") else {
+            continue;
+        };
+        let pair = rest.split_whitespace().next().unwrap_or("");
+        if let Some((old, new)) = pair.split_once("..") {
+            let keep = |id: &str| {
+                (id.len() >= 7
+                    && id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && id.bytes().any(|c| c != b'0'))
+                .then(|| id.to_owned())
+            };
+            return (keep(old), keep(new));
+        }
+    }
+    (None, None)
+}
+
 /// Where the reader lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Landing {
