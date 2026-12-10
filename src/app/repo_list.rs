@@ -192,6 +192,44 @@ impl SearchableListItem for RepoChoice {
     fn value(&self) -> &String {
         &self.value
     }
+
+    /// In the headless shots, the title with its laid-out bounds recorded;
+    /// the kit's default (the title alone) everywhere else.
+    #[cfg(all(test, feature = "shots"))]
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        shots_probed(self.title.clone(), format!("row:{}", self.title))
+    }
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Laid-out bounds of the picker's section titles ("title:…") and row
+    /// titles ("row:…") from the last frame, for the headless shots.
+    pub(crate) static SHOTS_PICKER: std::cell::RefCell<
+        std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `text` in a box whose laid-out bounds are recorded under `key`.
+#[cfg(all(test, feature = "shots"))]
+fn shots_probed(text: SharedString, key: String) -> AnyElement {
+    use gpui::{ParentElement as _, Styled as _};
+    gpui::div()
+        .relative()
+        .child(text)
+        .child(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    SHOTS_PICKER.with(|map| map.borrow_mut().insert(key.clone(), bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 /// What the picker holds.
@@ -314,10 +352,16 @@ impl SearchableListDelegate for RepoList {
     #[allow(deprecated)]
     fn section(&self, section: usize) -> Option<AnyElement> {
         let (ix, _) = self.matched.get(section)?;
-        self.sections[*ix]
-            .0
-            .clone()
-            .map(|title| title.into_any_element())
+        self.sections[*ix].0.clone().map(|title| {
+            #[cfg(all(test, feature = "shots"))]
+            {
+                shots_probed(title.clone(), format!("title:{title}"))
+            }
+            #[cfg(not(all(test, feature = "shots")))]
+            {
+                title.into_any_element()
+            }
+        })
     }
 
     fn items_count(&self, section: usize) -> usize {
