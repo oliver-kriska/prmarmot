@@ -446,6 +446,39 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
+    /// Laid-out bounds of the elements a probe marks, by name, from the last
+    /// frame (headless shots: layout state, not pixels).
+    pub(crate) static SHOTS_BOUNDS: std::cell::RefCell<
+        std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// In the headless shots, a child that records its parent's laid-out
+/// bounds under `key` (the parent must be `relative`); nothing elsewhere.
+#[allow(unused_variables)]
+pub(crate) fn shots_probe(key: &'static str) -> Option<AnyElement> {
+    #[cfg(all(test, feature = "shots"))]
+    {
+        Some(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    SHOTS_BOUNDS.with(|map| map.borrow_mut().insert(key, bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(all(test, feature = "shots")))]
+    {
+        None
+    }
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
     /// The board window's view, for the headless shots.
     pub(crate) static SHOTS_ROOT: std::cell::RefCell<Option<gpui::WeakEntity<RootView>>> =
         const { std::cell::RefCell::new(None) };

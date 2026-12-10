@@ -285,22 +285,40 @@ impl RootView {
         // so the short pane keeps room for the facts.
         let heading = selected.map(|row| {
             let title = format!("{}{}  {}", noun.prefix(), row.number, row.title);
+            let name = div()
+                .id(SharedString::from(format!("detail-heading-{}", row.id)))
+                .role(gpui::Role::Heading)
+                .aria_label(title.clone())
+                .font_weight(FontWeight::SEMIBOLD);
+            let name = if right {
+                name.child(SelectableText::new(
+                    SharedString::from(format!("detail-title-{}", row.id)),
+                    title,
+                ))
+            } else {
+                // In the bar beside the buttons (Amp, hub 1555): the number
+                // keeps its place, the title gives way with an ellipsis
+                // before the buttons, and hover shows the whole heading.
+                let tip = title.clone();
+                name.relative()
+                    .min_w_0()
+                    .max_w_full()
+                    .children(crate::app::shots_probe("detail-heading"))
+                    // One run, cut from its end: the number leads it, so
+                    // only the title's words give way, and the wide heading
+                    // draws exactly as it did.
+                    .child(div().min_w_0().truncate().child(SelectableText::new(
+                        SharedString::from(format!("detail-title-{}", row.id)),
+                        title,
+                    )))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            };
             h_flex()
                 .flex_wrap()
                 .items_center()
                 .gap_x_3()
                 .gap_y_1()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("detail-heading-{}", row.id)))
-                        .role(gpui::Role::Heading)
-                        .aria_label(title.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(SelectableText::new(
-                            SharedString::from(format!("detail-title-{}", row.id)),
-                            title,
-                        )),
-                )
+                .child(name)
                 .when(!row.labels.is_empty(), |heading| {
                     heading.child(
                         h_flex()
@@ -361,7 +379,8 @@ impl RootView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().map(|title| {
+                    .child(div().flex_1().min_w_0().relative().map(|title| {
+                        let title = title.children(crate::app::shots_probe("detail-bar-title"));
                         match bar_heading {
                             Some(heading) => title.child(heading),
                             None if !right => title

@@ -200,6 +200,16 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
 /// What each scene drew, read back as state.
 fn check(which: Scene, board: &mut Board, width: f32) {
     let table = board.table.clone();
+    if which == Scene::Heading {
+        // Item 2: the heading stays inside its slot, so the buttons after it
+        // keep their room; at 900 pt the long title has to give way.
+        let (heading, slot) = (probed("detail-heading"), probed("detail-bar-title"));
+        println!("shots: {width} heading {heading:?} in {slot:?}");
+        assert!(
+            heading.right() <= slot.right() + px(0.5),
+            "the heading runs past its slot at {width} pt: {heading:?} {slot:?}"
+        );
+    }
     if which == Scene::Footer {
         // Item 4: the count is a button that opens the selection's menu,
         // the right-click one.
@@ -210,6 +220,13 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             .update(|cx| table.read(cx).delegate().selection_items());
         assert_eq!(items[0].1, crate::table::SelectionAction::Open);
     }
+}
+
+/// The laid-out bounds a probe recorded in the last frame.
+fn probed(key: &'static str) -> gpui::Bounds<gpui::Pixels> {
+    crate::app::SHOTS_BOUNDS
+        .with(|map| map.borrow().get(key).copied())
+        .unwrap_or_else(|| panic!("no {key} drawn"))
 }
 
 /// Every scene at 900 and 1440 pt, light and dark.
