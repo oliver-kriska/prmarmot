@@ -49,9 +49,16 @@ pub fn mode_key(mode: Mode) -> &'static str {
 
 /// The scope as the text and Markdown outputs name it, [`clean`]ed (JSON
 /// uses [`scope_json`]).
-pub fn scope_label(scope: &BoardScope) -> String {
+/// "all repositories", or "all projects" on GitLab.
+fn all_scopes(noun: RequestNoun) -> &'static str {
+    noun.choose("all repositories", "all projects")
+}
+
+/// The scope in the status line and titles, in the provider's words: GitLab's every scope is "all
+/// projects".
+pub fn scope_label_for(scope: &BoardScope, noun: RequestNoun) -> String {
     match scope {
-        BoardScope::AllRepositories => "all repositories".into(),
+        BoardScope::AllRepositories => all_scopes(noun).into(),
         BoardScope::Repository(repo) => clean(repo).into_owned(),
     }
 }
@@ -633,7 +640,7 @@ fn more_line(more: usize, more_in: &str) -> String {
 /// The moment in the reader's own time, as the app's dates are.
 pub fn report_title(view: &ReportView) -> String {
     let scope = match &view.scope {
-        BoardScope::AllRepositories => "all repositories".to_owned(),
+        BoardScope::AllRepositories => all_scopes(view.noun).to_owned(),
         BoardScope::Repository(repo) => repo.clone(),
     };
     format!(
@@ -922,7 +929,7 @@ fn found_count(view: &BoardView) -> Option<String> {
 }
 
 fn status_line(view: &BoardView) -> String {
-    let mut parts = vec![scope_label(&view.scope)];
+    let mut parts = vec![scope_label_for(&view.scope, view.noun)];
     match found_count(view) {
         // Some loaded PRs didn't pass the filters: how many are listed.
         Some(found) if view.filtered_out > 0 => {
@@ -1064,7 +1071,7 @@ pub fn markdown(view: &BoardView, show_snoozed: bool) -> String {
     let mut out = format!(
         "# {} · {}\n\n{}\n",
         view_title(view.noun, view.mode, &view.scope, view.authored_only),
-        scope_label(&view.scope),
+        scope_label_for(&view.scope, view.noun),
         status_line(view)
     );
     if let Some(filter) = filter_line(view) {
@@ -1538,9 +1545,21 @@ mod tests {
         view.authored_only = true;
         let text = table(&view, 160, Paint::new(false), false);
         assert!(
-            text.starts_with("My MRs · all repositories · 5 MRs ·"),
+            text.starts_with("My MRs · all projects · 5 MRs ·"),
             "{text}"
         );
+        let md = markdown(&view, false);
+        assert!(md.starts_with("# My MRs · all projects\n"), "{md}");
+        assert!(!md.contains("all repositories"), "{md}");
+        // GitHub's words, and the JSON on both, stay as they were.
+        let json = board_json(&view);
+        assert_eq!(json["scope"], serde_json::json!({ "type": "all" }));
+        view.noun = RequestNoun::Pull;
+        assert_eq!(board_json(&view), json);
+        assert!(table(&view, 160, Paint::new(false), false)
+            .starts_with("My PRs · all repositories · 5 PRs ·"));
+        assert!(markdown(&view, false).starts_with("# My PRs · all repositories\n"));
+        view.noun = RequestNoun::Merge;
         assert!(
             text.contains("acme/widgets!10  Keep PR #8 in title"),
             "{text}"
@@ -2137,6 +2156,11 @@ mod tests {
         view.noun = RequestNoun::Merge;
         let markdown = report_markdown(&view);
         assert!(markdown.starts_with("# MR report · since "), "{markdown}");
+        // Across every project the scope says so in GitLab's words.
+        view.scope = BoardScope::AllRepositories;
+        let title = report_title(&view);
+        assert!(title.ends_with(" · all projects · me"), "{title}");
+        view.scope = BoardScope::Repository("forge/tools/widget".into());
         assert!(
             markdown.contains("## Merged (1)\n\n- [forge/tools/widget!12](https://gitlab.example.test/forge/tools/widget/-/merge_requests/12) Ship it — yours, merged 2026-10-01\n"),
             "{markdown}"

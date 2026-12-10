@@ -983,7 +983,7 @@ impl ReaderView {
         let mut head = None;
         self.body = match opened {
             Err(error) => Body::Failed(
-                copy::failure(&error, self.noun),
+                copy::failure_for(&error, self.provider.noun()),
                 copy::about_sign_in(&error),
             ),
             Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
@@ -2692,7 +2692,7 @@ impl ReaderView {
                     }
                     Err(error) => {
                         this.notice = Some(Notice {
-                            text: copy::failure(&error, this.noun).into(),
+                            text: copy::failure_for(&error, this.provider.noun()).into(),
                             action: None,
                         })
                     }

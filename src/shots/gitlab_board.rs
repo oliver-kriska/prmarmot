@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::Entity;
+use gpui_component::table::TableState;
 use prmarmot_core::github::{GhError, GithubTransport, Headers, TextBody};
 use prmarmot_core::gitlab::GitlabProvider;
 
@@ -158,6 +160,110 @@ fn stack_header(theme: &str) -> PathBuf {
 fn gitlab_stack_header() {
     for theme in ["light", "dark"] {
         assert!(stack_header(theme).exists());
+    }
+}
+
+/// Boots the demo board from `config`, waits for its first sync, then
+/// reads it through a GitLab provider, as a GitLab configuration would.
+fn gitlab_board(
+    config: &str,
+    width: f32,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<TableState<crate::table::BoardTableDelegate>>,
+    PathBuf,
+) {
+    let home = isolate(config);
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
+    std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(width), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        state.read(cx).last_synced.is_some()
+    });
+    let any: AnyWindowHandle = window.into();
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    let provider: Arc<dyn prmarmot_core::provider::Provider> =
+        Arc::new(GitlabProvider::new(Arc::new(Offline)));
+    cx.update(|cx| state.update(cx, |state, _| state.transport = provider));
+    cx.update_window(any, |_, window, cx| {
+        root.update(cx, |app, cx| {
+            app.shots_set_provider(prmarmot_local::config::ProviderKind::Gitlab, cx);
+            app.shots_search("", window, cx)
+        })
+    })
+    .expect("lay out again");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    std::env::remove_var("PRMARMOT_DEMO_NOW");
+    (cx, any, table, home)
+}
+
+/// One project's Review queue with nothing in it, on a GitLab board: the
+/// sentence and the button name a project, as the picker does.
+fn empty_project(theme: &str) -> PathBuf {
+    let config = demo_config(theme)
+        .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/quiet\"")
+        .replace("scope = \"all\"", "scope = \"repo\"")
+        .replace("view = \"authored\"", "view = \"review\"");
+    let (mut cx, any, table, home) = gitlab_board(&config, 1100.);
+    let (text, label) = cx.update(|cx| table.read(cx).delegate().shots_empty());
+    assert!(text.contains("open MR"), "{text}");
+    assert_eq!(label, Some("Show all projects"));
+    let path = shoot(&mut cx, any, &format!("gitlab-empty-project-{theme}"));
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn gitlab_empty_project() {
+    for theme in ["light", "dark"] {
+        assert!(empty_project(theme).exists());
+    }
+}
+
+/// My MRs across every project on a GitLab board: the request column says
+/// MR and the repository column says Project.
+fn all_projects(theme: &str) -> PathBuf {
+    let (mut cx, any, table, home) = gitlab_board(&demo_config(theme), 1440.);
+    let names = cx.update(|cx| table.read(cx).delegate().shots_column_names(cx));
+    assert!(names.iter().any(|name| name == "Project"), "{names:?}");
+    assert!(names.iter().any(|name| name == "MR"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name == "Repo" || name == "PR"),
+        "{names:?}"
+    );
+    let path = shoot(&mut cx, any, &format!("gitlab-all-projects-{theme}"));
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn gitlab_all_projects() {
+    for theme in ["light", "dark"] {
+        assert!(all_projects(theme).exists());
     }
 }
 

@@ -8,7 +8,7 @@
 #![cfg(not(feature = "providers"))]
 
 use chrono::{DateTime, Utc};
-use prmarmot_core::board::BoardRow;
+use prmarmot_core::board::{BoardRow, Mode};
 use prmarmot_core::github::GhError;
 use prmarmot_core::provider::RequestNoun;
 use prmarmot_core::search::{matches_filter, Search, StaleRule};
@@ -126,4 +126,39 @@ fn a_rows_number_is_searched_with_a_hash() {
     };
     assert!(matches_filter(&row, "#7", rule()));
     assert!(!matches_filter(&row, "!7", rule()));
+}
+
+/// GitLab's "project" sentences need the feature: here every noun keeps
+/// "repository", byte for byte.
+#[test]
+fn every_noun_says_repository() {
+    use prmarmot_core::github::diff::ReaderError;
+    use prmarmot_core::reader::copy::{failure_for, NO_ACCESS};
+    use prmarmot_core::search::SEARCH_HELP;
+    use prmarmot_core::status::EmptyAction;
+    for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+        assert_eq!(
+            noun.all_open_needs_repository(),
+            "Pick a repository to see all of its open PRs."
+        );
+        assert_eq!(
+            noun.queue_empty(Mode::AllOpen, false, false).text,
+            "No open PRs in this repository"
+        );
+        assert_eq!(
+            noun.all_open_no_match_text("label:x"),
+            "No open PRs in this repository match label:x."
+        );
+        assert_eq!(
+            EmptyAction::ShowAllRepositories.label_for(noun),
+            "Show all repositories"
+        );
+        assert_eq!(noun.search_help(), SEARCH_HELP);
+        let denied = ReaderError::Gh(GhError::Http {
+            status: 403,
+            message: "forbidden".into(),
+        });
+        assert_eq!(failure_for(&denied, noun), NO_ACCESS);
+    }
+    assert_eq!(SEARCH_HELP[0].0, "Search one label, author, or repo");
 }
