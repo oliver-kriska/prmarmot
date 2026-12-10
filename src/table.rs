@@ -165,6 +165,16 @@ fn read_fits(avail: Pixels, label_w: Pixels) -> Option<Pixels> {
 /// rather than squeeze the title to nothing (hub 1241 #1).
 const READ_MIN_TITLE: f32 = 28.0;
 
+/// The title a row keeps beside "Review first": all of it when shorter,
+/// else at least this much, or the words give way.
+const FIRST_MIN_TITLE: f32 = 96.0;
+
+/// Whether "Review first" (`cue_w`, gap included) fits beside the title in
+/// `avail`, the room the title would have without it.
+fn keeps_title_beside_cue(avail: Pixels, cue_w: Pixels, title_w: Pixels) -> bool {
+    avail - cue_w >= title_w.min(px(FIRST_MIN_TITLE))
+}
+
 /// The font size (px) cells actually render at — see `CELL_FONT_REM`.
 fn cell_font_px(window: &Window) -> Pixels {
     rems(CELL_FONT_REM).to_pixels(window.rem_size())
@@ -2241,7 +2251,7 @@ impl BoardTableDelegate {
         });
         // "Review first": quiet text after the layer prefix, never a pill;
         // its reason is in the tooltip, Details and the cell's spoken text.
-        let first = self.reads_first(row);
+        let mut first = self.reads_first(row);
         if let Some(reason) = self
             .orders
             .get(&row.id)
@@ -2260,8 +2270,7 @@ impl BoardTableDelegate {
         let stack_w = stack_prefix
             .as_deref()
             .map(|s| measure_width_weighted(window, s, title_weight) + px(GAP_1))
-            .unwrap_or(px(0.))
-            + first_w;
+            .unwrap_or(px(0.));
         let tag_color = if dim { muted } else { theme.accent_foreground };
         // Elide the title to the width the flexible region actually has
         // (column minus the issue tag, gap and cell padding). A real
@@ -2278,6 +2287,21 @@ impl BoardTableDelegate {
         let reading = self.reading.contains(&row.id);
         let book_w = if reading { BOOK_SIZE + GAP_1 } else { 0.0 };
         let mut avail = col_w - issue_w - stack_w - px(CELL_PADDING + gap + book_w + ELIDE_SAFETY);
+        // The title comes before the cue (Amp, hub 1543): a Title column too
+        // narrow to keep some of the title beside it drops the words, which
+        // the tooltip, Details and the spoken title still carry.
+        let title_w = if first {
+            measure_width_weighted(window, &row.title, title_weight)
+        } else {
+            px(0.)
+        };
+        if first {
+            if keeps_title_beside_cue(avail, first_w, title_w) {
+                avail -= first_w;
+            } else {
+                first = false;
+            }
+        }
         // Hub 1241: the hovered or single selected row ends its title with
         // Diff (Resume with a saved place); only that row's tail elides for
         // it, and a Title too narrow for both keeps the title instead.
@@ -2289,6 +2313,11 @@ impl BoardTableDelegate {
                 avail = left;
                 Some(label)
             });
+        // Diff on the hovered or selected row comes before the cue too.
+        if first && read.is_some() && !keeps_title_beside_cue(avail + first_w, first_w, title_w) {
+            first = false;
+            avail += first_w;
+        }
         let read_edge = if crate::skin::colour_set(cx) {
             theme.border
         } else {
@@ -4144,6 +4173,52 @@ mod tests {
         let mut plain = BoardTableDelegate::new(Mode::Review, false);
         plain.set_rows(all.to_vec());
         assert_eq!(drawn_numbers(&d), drawn_numbers(&plain));
+    }
+
+    #[test]
+    fn the_title_keeps_its_room_before_review_first() {
+        let cue = px(80.);
+        // A short title fits whole beside the cue.
+        assert!(keeps_title_beside_cue(px(200.), cue, px(90.)));
+        // A long one keeps at least FIRST_MIN_TITLE.
+        assert!(keeps_title_beside_cue(
+            px(80. + FIRST_MIN_TITLE),
+            cue,
+            px(600.)
+        ));
+        // Narrower than that, the cue gives way.
+        assert!(!keeps_title_beside_cue(
+            px(80. + FIRST_MIN_TITLE - 1.),
+            cue,
+            px(600.)
+        ));
+        assert!(!keeps_title_beside_cue(px(150.), cue, px(90.)));
+    }
+
+    #[test]
+    fn a_layer_hidden_by_a_filter_still_counts_as_loaded() {
+        // Positions 1, 1, 3 of 3 with both layer-1 rows filtered out: they
+        // are still loaded, so layer 2 is not known to be missing.
+        let all = [(41, 1), (42, 1), (45, 3)].map(|(number, position)| {
+            let mut layer = stack_layer(number, position, Category::Await);
+            if let Some(stack) = layer.stack.as_mut() {
+                stack.size = 3;
+            }
+            layer
+        });
+        let d = ordered_board(Mode::Authored, &all, &[45], &[]);
+        assert_eq!(d.order_of(&all[2].id).and_then(|o| o.unloaded_below), None);
+        // Positions 1, 3 of 3 with #41 filtered out: layer 2 is missing.
+        let d = ordered_board(
+            Mode::Authored,
+            &[all[0].clone(), all[2].clone()],
+            &[45],
+            &[],
+        );
+        assert_eq!(
+            d.order_of(&all[2].id).and_then(|o| o.unloaded_below),
+            Some(2)
+        );
     }
 
     #[test]
