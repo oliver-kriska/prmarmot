@@ -1286,8 +1286,6 @@ impl BoardTableDelegate {
         menu
     }
 
-    /// Rebuild display rows from the shared core layout (sections, the Approved
-    /// split, stacks, Snoozed), adding the window's own Snoozed wording.
     /// The PRs under the caret and the pointer, read while the display and
     /// the rows still agree: before new rows replace the old ones.
     fn pins(&self) -> Pins {
@@ -1307,6 +1305,9 @@ impl BoardTableDelegate {
         self.rebuild_display_with(self.pins());
     }
 
+    /// Rebuild display rows from the shared core layout (sections, the Approved
+    /// split, stacks, Snoozed), adding the window's own Snoozed wording; the
+    /// caret and hover stay on the PRs `pins` names.
     fn rebuild_display_with(&mut self, pins: Pins) {
         self.display_version = self.display_version.wrapping_add(1);
         // Fits are keyed by the index into `rows`, which may now be another PR.

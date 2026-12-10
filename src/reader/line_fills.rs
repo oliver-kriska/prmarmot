@@ -217,7 +217,6 @@ pub fn frame<'a>(
 mod tests {
     use super::*;
 
-    /// `n` one-line added runs with a context line between each.
     /// Review 0c5ed7a L2 does not hold: the reader puts one side's number
     /// in for the other only when that side has no line in this file at or
     /// above the view (the kit gives the last line above otherwise). Then
@@ -276,6 +275,7 @@ mod tests {
         assert_eq!(looked.get(), 10);
     }
 
+    /// `n` one-line added runs with a context line between each.
     fn runs(n: u32) -> Vec<ChangedRange> {
         (0..n)
             .map(|i| ChangedRange {

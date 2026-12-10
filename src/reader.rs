@@ -540,10 +540,7 @@ impl ReaderView {
         (painted.top.map_or(0., f32::from), headers)
     }
 
-    /// Hub 1302 probe: the file the tree names (the current file, which
-    /// `v` and `,` `.` also act on), and the top line on each side.
     /// The file an explicit move holds, if any (hub 1332).
-    #[cfg(all(test, feature = "shots"))]
     pub(crate) fn shots_held(&self) -> Option<String> {
         let Body::Ready(ready) = &self.body else {
             return None;
@@ -552,6 +549,8 @@ impl ReaderView {
         ready.entries.get(hold.file).map(|e| e.path.clone())
     }
 
+    /// Hub 1302 probe: the file the tree names (the current file, which
+    /// `v` and `,` `.` also act on), and the top line on each side.
     pub(crate) fn shots_follow(&self, cx: &App) -> (Option<String>, String, String) {
         let Body::Ready(ready) = &self.body else {
             return (None, String::new(), String::new());

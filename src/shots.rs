@@ -131,7 +131,6 @@ fn settle(cx: &mut HeadlessAppContext, limit: Duration, done: impl Fn(&mut gpui:
     }
 }
 
-/// Draws the window's current frame and writes it as `<name>.png`.
 /// Hub 1318, the probe's own reading of a painted frame: of the headers
 /// whose name can be read (at least half of each shown), the one nearest
 /// the pane's top; the later painted (the pinned copy, painted over the
@@ -147,6 +146,7 @@ fn painted_top(headers: &[crate::reader::ShotHeader]) -> Option<String> {
     readable.first().map(|(_, h)| h.0.clone())
 }
 
+/// Draws the window's current frame and writes it as `<name>.png`.
 fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> PathBuf {
     cx.update_window(window, |_, window, cx| {
         window.refresh();
