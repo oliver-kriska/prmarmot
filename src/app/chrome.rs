@@ -1636,11 +1636,15 @@ impl RootView {
             0.
         } + search_button
             + loaded;
-        let open = box_wide + gap + open_pr + loaded_w;
+        // The open search box counts at its floor: where there is more room
+        // it widens up to its full width, so a chip added while typing
+        // scrolls inside the box rather than switch the row.
+        let box_floor = SEARCH_FLOOR.min(box_wide);
+        let open = box_floor + gap + open_pr + loaded_w;
         let sort = self.sort_here(state);
         let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
         let changed = pill("Changed", self.counts.changed, self.changed_only, true) + gap;
-        let mut wide = closed.max(open) + sep + sep + paging + details + 8. + changed;
+        let mut wide = sep + sep + paging + details + 8. + changed;
         for (label, count, on) in [
             (
                 STALE_TOGGLE_LABEL,
@@ -1665,6 +1669,10 @@ impl RootView {
         if state.mode == Mode::Review {
             wide += pill(SMALLEST_FIRST, 0, sort == Sort::Smallest, false) + gap;
         }
+        // The row's controls without the first group, then with it: Search
+        // closed (Pin, Search, the loaded count) or open at its floor.
+        let wide_open = wide + open;
+        let wide = wide + closed.max(open);
         // The compact row: Search (its box apart), Changed, Filters, Sort,
         // the spacer, paging and Details.
         let sort_w = |label: &str| button(&format!("{label}{caret}"));
@@ -1691,11 +1699,10 @@ impl RootView {
             self.viewport_width - 32.,
             &ToolsParts {
                 wide,
+                wide_open,
                 compact,
                 sort_name,
-                search: self
-                    .search_open
-                    .then(|| (box_wide, (search_box_width(0) - 60.).min(box_wide))),
+                search: self.search_open.then_some((box_wide, box_floor)),
             },
             self.tools_compact.get(),
         );
@@ -2634,6 +2641,10 @@ pub(crate) fn search_box_width(chips: usize) -> f32 {
 /// The least a search box leaves for typing.
 pub(crate) const SEARCH_TYPING: f32 = 120.;
 
+/// The open search box's floor: the typing area, the icon, clear button and
+/// one chip's room.
+pub(crate) const SEARCH_FLOOR: f32 = 240.;
+
 /// The filter row's trigger for Stale, Agents and Approved (Amp, hub 1562
 /// 3b): "Filters", or "Filters 2" with two of them on. Changed, Needs you
 /// and other search terms are not counted.
@@ -2671,10 +2682,13 @@ pub(crate) const SORT: &str = "Sort";
 /// optional parts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ToolsParts {
-    /// The wide row: every pill, Search expanded with Open PR…, paging and
-    /// Details, counts reserved so a refresh changing one does not change
-    /// it. The pin shortcuts are not counted.
+    /// The wide row: every pill, Search open at its floor with Open PR…
+    /// (or closed, whichever is wider), paging and Details. The pin
+    /// shortcuts are not counted.
     pub wide: f32,
+    /// The wide row with Search open, its box at the floor: the room past
+    /// it widens the box.
+    pub wide_open: f32,
     /// The compact row with the Sort trigger reading "Sort" and, while
     /// Search is open, without the search box.
     pub compact: f32,
@@ -2704,10 +2718,15 @@ const TOOLS_HYSTERESIS: f32 = 24.;
 pub(crate) fn fit_tools(room: f32, parts: &ToolsParts, was_compact: bool) -> ToolsFit {
     let margin = if was_compact { TOOLS_HYSTERESIS } else { 0. };
     if parts.wide + margin <= room {
+        // The box takes the room left after the wide controls, up to its
+        // full width; its chips scroll inside it.
+        let spare = (room - parts.wide_open).max(0.);
         return ToolsFit {
             compact: false,
             sort_named: false,
-            search: parts.search.map(|(wide, _)| wide),
+            search: parts
+                .search
+                .map(|(wide, least)| (least + spare).min(wide.max(least))),
         };
     }
     let mut left = room - parts.compact;

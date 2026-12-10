@@ -808,3 +808,119 @@ fn board_polish() {
         }
     }
 }
+
+/// Search as the person left it, and the filter row as drawn.
+fn search_now(board: &mut Board) -> ((bool, String, usize, usize), crate::app::chrome::ToolsFit) {
+    board.rest();
+    let root = board.root.clone();
+    let state = board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.read(cx).shots_search_state(window, cx)
+        })
+        .expect("search state");
+    let fit = crate::app::chrome::SHOTS_TOOLS
+        .with(|slot| *slot.borrow())
+        .expect("the filter row was drawn");
+    (state, fit)
+}
+
+/// The search box gives way before the row does: in the Review queue at
+/// 1440 pt a third chip, added while typing, scrolls inside a narrower box
+/// and the row stays wide; removing it brings the full box back; only a
+/// window too narrow for the wide controls and the box's floor turns the
+/// row compact. The keyboard, the typed text, the caret and the chips
+/// survive every step.
+#[test]
+fn search_box_caps_before_the_row_turns_compact() {
+    use crate::app::chrome::{ToolsFit, SEARCH_FLOOR};
+    for theme in ["light", "dark"] {
+        let mut board = open_with("review", theme, 1440., false, false);
+        let root = board.root.clone();
+        let tag = std::env::var("PRMARMOT_SHOTS_TAG").unwrap_or_else(|_| "now".into());
+        let type_in = |board: &mut Board, text: &'static str| {
+            let root = board.root.clone();
+            board
+                .cx
+                .update_window(board.any, |_, window, cx| {
+                    root.update(cx, |app, cx| app.shots_search(text, window, cx));
+                })
+                .expect("type");
+        };
+        // Two finished filters and a word still being typed.
+        type_in(&mut board, "is:stale state:approved fix");
+        let (two, fit) = search_now(&mut board);
+        println!("shots: {theme} two chips {two:?} {fit:?}");
+        assert_eq!(two, (true, "fix".to_owned(), 3, 2));
+        assert_eq!(
+            fit,
+            ToolsFit {
+                compact: false,
+                sort_named: false,
+                search: Some(crate::app::chrome::search_box_width(2))
+            }
+        );
+        // A third, finished while typing: the row stays wide, the box
+        // narrows to the room left, and the chips scroll inside it.
+        type_in(&mut board, "label:bug fix");
+        let (three, fit) = search_now(&mut board);
+        let search = probed("search-box");
+        let details = probed("tools-details");
+        println!("shots: {theme} three chips {three:?} {fit:?} box {search:?}");
+        assert_eq!(three, (true, "fix".to_owned(), 3, 3));
+        assert!(!fit.compact, "{fit:?}");
+        let width = f32::from(search.size.width);
+        assert!(
+            width >= SEARCH_FLOOR && width < crate::app::chrome::search_box_width(3),
+            "{search:?}"
+        );
+        assert!(details.right() <= px(1440. - 15.5), "{details:?}");
+        shoot(
+            &mut board.cx,
+            board.any,
+            &format!("polish-third-chip-1440-{theme}-{tag}"),
+        );
+        // Removed again: the full box comes back, the row never switched.
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_remove_chip(2, window, cx));
+            })
+            .expect("remove the third");
+        let (back, fit) = search_now(&mut board);
+        assert_eq!(back, two);
+        assert_eq!(fit.search, Some(crate::app::chrome::search_box_width(2)));
+        assert!(!fit.compact);
+        // Three again, then a window too narrow for the wide controls and
+        // the box's floor: compact, with the search as it was.
+        type_in(&mut board, "label:bug fix");
+        // A headless window cannot be resized: the width the app lays out
+        // to is set instead, so this step reads state back, not positions.
+        board
+            .cx
+            .update_window(board.any, |_, _, cx| {
+                root.update(cx, |app, cx| app.shots_fit_width(900., cx));
+            })
+            .expect("narrow");
+        let (narrow, fit) = search_now(&mut board);
+        println!("shots: {theme} narrowed {narrow:?} {fit:?}");
+        assert!(fit.compact, "{fit:?}");
+        assert_eq!(narrow, three);
+        assert!(
+            fit.search
+                .is_some_and(|box_width| box_width >= SEARCH_FLOOR),
+            "{fit:?}"
+        );
+        // And back: wide again, the box capped, the search unchanged.
+        board
+            .cx
+            .update_window(board.any, |_, _, cx| {
+                root.update(cx, |app, cx| app.shots_fit_width(1440., cx));
+            })
+            .expect("widen");
+        let (wide, fit) = search_now(&mut board);
+        assert!(!fit.compact, "{fit:?}");
+        assert_eq!(wide, three);
+        board.finish();
+    }
+}
