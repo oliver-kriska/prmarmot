@@ -47,7 +47,7 @@ use gpui_component::diff::{
     DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::menu::DropdownMenu;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
@@ -3378,50 +3378,25 @@ impl ReaderView {
                     .ghost()
                     .label("More")
                     .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, window, cx| {
+                    .dropdown_menu(move |menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
-                        for entry in more::more_entries(narrow) {
-                            let item = match entry {
-                                more::MoreEntry::Item(item) => item,
-                                more::MoreEntry::Separator => {
-                                    menu = menu.separator();
-                                    continue;
-                                }
-                                // A group's name, never chosen (hub 1562 5a).
-                                more::MoreEntry::Heading(text) => {
-                                    menu = menu.label(text);
-                                    continue;
-                                }
-                                more::MoreEntry::RecentReads => {
-                                    if let Some(recent) = recent.clone() {
-                                        menu = menu.submenu(
-                                            "Recent reads",
-                                            window,
-                                            cx,
-                                            move |menu, window, cx| (recent.menu)(menu, window, cx),
-                                        );
-                                    }
-                                    continue;
-                                }
-                            };
-                            let view = view.clone();
-                            let enabled = bounds.is_some_and(|b| more::enabled(item, b));
-                            let checked = bounds.is_some_and(|b| more::checked(item, b));
-                            menu = menu.item(
-                                PopupMenuItem::new(item.label())
-                                    .checked(checked)
-                                    .disabled(!enabled)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = view
-                                            .update(cx, |this, cx| this.run_more(item, window, cx));
-                                    }),
-                            );
-                        }
-                        // The headings add two lines: at the window's least
-                        // height the menu scrolls to its last item rather
-                        // than run off the window.
-                        let room = window.viewport_size().height - px(96.);
-                        menu.scrollable(true).max_h(room)
+                        let view = view.clone();
+                        more::fill_menu(
+                            menu,
+                            narrow,
+                            |item| {
+                                (
+                                    bounds.is_some_and(|b| more::enabled(item, b)),
+                                    bounds.is_some_and(|b| more::checked(item, b)),
+                                )
+                            },
+                            move |item, window, cx| {
+                                let _ = view.update(cx, |this, cx| this.run_more(item, window, cx));
+                            },
+                            recent.clone().map(|recent| recent.menu),
+                            window,
+                            cx,
+                        )
                     })
             })
     }

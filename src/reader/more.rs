@@ -2,10 +2,66 @@
 //! the reader rows of the shortcuts table and the "Reader toolbar/More"
 //! menu list). One list each, so the menu, the sheet and the tests agree.
 
-use gpui::{App, Context, Window};
+use std::rc::Rc;
+
+use gpui::{px, App, Context, Window};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use prmarmot_core::reader::{copy, files};
 
 use super::{threads, Body, Comments, ReaderEvent, ReaderView};
+
+/// Fills More's menu from [`more_entries`]: a heading names its group and is
+/// never chosen (the menu's arrow keys pass over it), and the menu scrolls
+/// only where the window is too short for it, keeping 96 pt for the
+/// toolbar and the menu's margins.
+pub(crate) fn fill_menu(
+    mut menu: PopupMenu,
+    narrow: bool,
+    state: impl Fn(MoreItem) -> (bool, bool),
+    choose: impl Fn(MoreItem, &mut Window, &mut App) + Clone + 'static,
+    recent: Option<Rc<super::MenuBuilder>>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    for entry in more_entries(narrow) {
+        let item = match entry {
+            MoreEntry::Item(item) => item,
+            MoreEntry::Separator => {
+                menu = menu.separator();
+                continue;
+            }
+            // A group's name, never chosen (hub 1562 5a).
+            MoreEntry::Heading(text) => {
+                menu = menu.label(text);
+                continue;
+            }
+            MoreEntry::RecentReads => {
+                if let Some(recent) = recent.clone() {
+                    menu = menu.submenu("Recent reads", window, cx, move |menu, window, cx| {
+                        recent(menu, window, cx)
+                    });
+                }
+                continue;
+            }
+        };
+        let (enabled, checked) = state(item);
+        let choose = choose.clone();
+        menu = menu.item(
+            PopupMenuItem::new(item.label())
+                .checked(checked)
+                .disabled(!enabled)
+                .on_click(move |_, window, cx| choose(item, window, cx)),
+        );
+    }
+    // The headings add two lines: at the window's least height the menu
+    // scrolls to its last item rather than run off the window.
+    let room = window.viewport_size().height - px(MORE_MARGIN);
+    menu.scrollable(true).max_h(room)
+}
+
+/// What More leaves of the window's height: the toolbar above it and the
+/// menu's margins.
+pub(crate) const MORE_MARGIN: f32 = 96.;
 
 /// A More menu entry. Back to board, Unified and Split stay on the toolbar
 /// itself; everything else the spec lists for More is here.

@@ -30,6 +30,7 @@ use std::time::Duration;
 use gpui::{px, size, AnyWindowHandle, AppContext as _, HeadlessAppContext};
 
 mod languages;
+mod more_menu;
 mod polish;
 
 /// Where the PNGs go.
