@@ -742,9 +742,10 @@ here. **Open in browser** takes you to GitHub for any of that.
   lists your places and can clear them. Places hold paths, line numbers and
   commit ids, never code or comment text.
 - **Big PRs stay readable:** lockfiles, minified and generated files, and any
-  file over 2,000 lines or 256 KB stay closed until you click **Load file**.
-  Binary files, and files too large for the reader, offer **Open file in
-  browser**. A PR with more than 3,000 files shows the first 3,000.
+  file over 2,000 lines or 256 KB stay closed until you click **Load file**,
+  or **Load remaining files** beside the footer's count for every one that
+  still fits. Binary files, and files too large for the reader, offer **Open
+  file in browser**. A PR with more than 3,000 files shows the first 3,000.
 - **Diff colours:** Settings → **Reading changes** → **Diff colours** chooses
   **Use app colours** (the default), **Review**, **Blue/orange** (added in blue,
   removed in orange, for red–green colour vision), or a scheme of your own:

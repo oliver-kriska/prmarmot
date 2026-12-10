@@ -946,6 +946,12 @@ values in the code. New features get the next free number in their area.
   `font_weight`. Colours below 4.5:1 are adjusted on screen, never in the file; problems are listed under the
   picker, and a scheme named like a built-in choice is not loaded. The preview shows the choice before **Save**;
   **Cancel** restores the previous one. _unreleased_
+- **F-reader-18** When files wait behind **Load file**, the footer offers **Load remaining files (N)** beside its "519
+  of 571 files shown"; in a narrow window the count opens **Files**, which offers it at the top. N is what fits now
+  in the reader's 8 MB / 100,000-line allowance, in diff order (its tooltip says the limit), and one click loads
+  them: a file that no longer fits is skipped for later, smaller ones, the line at the top stays at the top, and
+  Viewed or folded files stay folded. It says the outcome ("Loaded 8 files. 3 can only be opened in the
+  browser."), fetches nothing, and is gone when nothing more fits. _unreleased_
 
 ## Platform notes
 
