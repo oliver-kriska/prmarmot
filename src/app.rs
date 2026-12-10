@@ -99,6 +99,21 @@ pub struct ForgetRecentRead {
     pub index: usize,
 }
 
+/// Whether Open PR… is offered: the provider opens links, and on GitLab or
+/// Pushin only once that provider's connection is ready. Until then the
+/// transport is boot's GitHub placeholder, and a sheet keeps the provider it
+/// opened with, so it would read and fetch through the wrong one. GitHub
+/// keeps today's behaviour: the placeholder is GitHub on the configured host.
+pub(crate) fn open_pr_offered(
+    opens_links: bool,
+    configured: prmarmot_local::config::ProviderKind,
+    setup: &SetupStatus,
+) -> bool {
+    opens_links
+        && (configured == prmarmot_local::config::ProviderKind::Github
+            || *setup == SetupStatus::Ready)
+}
+
 fn search_placeholder(mode: Mode, noun: RequestNoun) -> &'static str {
     match mode {
         Mode::AllOpen => noun.choose("Filter open PRs…", "Filter open MRs…"),
@@ -920,6 +935,17 @@ impl RootView {
     fn noun(&self, cx: &App) -> RequestNoun {
         // The transport starts as a GitHub placeholder until sign-in resolves.
         self.onboarding.read(cx).provider().noun()
+    }
+
+    /// Whether Open PR… is offered now, at every entry point (see
+    /// [`open_pr_offered`]).
+    pub(super) fn opens_links(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        open_pr_offered(
+            state.transport.opens_links(),
+            self.onboarding.read(cx).provider(),
+            &state.setup,
+        )
     }
 
     /// Open the search bar with its text selected, so typing replaces it.
@@ -2695,11 +2721,11 @@ impl RootView {
         if window.has_active_dialog(cx) {
             return;
         }
-        let state = self.state.read(cx);
-        let provider = state.transport.clone();
-        if !provider.opens_links() {
+        if !self.opens_links(cx) {
             return;
         }
+        let state = self.state.read(cx);
+        let provider = state.transport.clone();
         let noun = provider.noun();
         let host = web_host(state);
         // `#123` means the repository on screen: the reader's PR, or the
@@ -3051,7 +3077,7 @@ impl RootView {
             (reader.include_resolved(), reader.comments())
         });
         let reads_changes = state.transport.reads_changes();
-        let opens_links = state.transport.opens_links();
+        let opens_links = self.opens_links(cx);
         let menus = (
             state.mode,
             state.scope.is_all(),
@@ -4869,6 +4895,50 @@ mod tests {
             scope_from_label("acme/api"),
             BoardScope::Repository("acme/api".into())
         );
+    }
+
+    /// Open MR… waits for the configured GitLab or Pushin connection, not for
+    /// rows: before it the transport is boot's GitHub placeholder, which
+    /// opens links. GitHub is offered as it was, connected or not.
+    #[test]
+    fn open_pr_waits_for_the_configured_providers_connection() {
+        use super::open_pr_offered;
+        use crate::state::SetupStatus;
+        use prmarmot_local::config::ProviderKind;
+        let before = [
+            SetupStatus::Checking,
+            SetupStatus::Network("offline".into()),
+            SetupStatus::NotAuthenticated("sign in".into()),
+        ];
+        for provider in [ProviderKind::Gitlab, ProviderKind::Pushin] {
+            for setup in &before {
+                assert!(
+                    !open_pr_offered(true, provider, setup),
+                    "{provider:?} {setup:?}"
+                );
+            }
+        }
+        assert!(open_pr_offered(
+            true,
+            ProviderKind::Gitlab,
+            &SetupStatus::Ready
+        ));
+        // Pushin's own provider opens no links once connected.
+        assert!(!open_pr_offered(
+            false,
+            ProviderKind::Pushin,
+            &SetupStatus::Ready
+        ));
+        for setup in before.iter().chain([&SetupStatus::Ready]) {
+            assert!(
+                open_pr_offered(true, ProviderKind::Github, setup),
+                "{setup:?}"
+            );
+            assert!(
+                !open_pr_offered(false, ProviderKind::Github, setup),
+                "{setup:?}"
+            );
+        }
     }
 
     /// Design ruling (hub 1690): on GitLab the picker counts projects; on
