@@ -463,10 +463,12 @@ values in the code. New features get the next free number in their area.
   all-repositories page and passes that off as complete. _since v0.1.0_
 - **F-repo-3** The picker is searchable and fills from your accessible repositories. It lists up to 1,000
   repositories, read in 10 pages of 100, plus configured, pinned, and current ones. If discovery fails, those three
-  still show, and **Repos** retries. Organization SSO and GitHub permissions decide what's visible. _since v0.3.0_
+  still show, and **Retry repositories** beside the footer's error looks again, the whole reason on hover.
+  Organization SSO and GitHub permissions decide what's visible. _since v0.3.0_
   Discovery starts once the first board has loaded, or when you open the picker, so it never competes with the
   board's first request. _since v0.15.1_ The footer shows discovery's status only while it is working or failed;
-  how many repositories it found is in the **Repos** button's tooltip. _since v0.20.0_
+  how many repositories it found heads **Refresh repositories** at the end of the picker, which looks again.
+  The footer has no **Repos** button. _unreleased_
 - **F-repo-4** **Pin** adds a repository shortcut to the toolbar, and **Pinned** removes it. Up to 12 pins are kept
   in order. Pins never fetch in the background. _since v0.4.0_
 - **F-repo-5** A repository that doesn't exist, or that the account can't see, gets its own error instead of an

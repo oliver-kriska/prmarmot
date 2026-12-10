@@ -1124,36 +1124,43 @@ impl RootView {
                 )
             },
         )
-        // The repository count lives on the Repos button; the status text
-        // says only what the button can't ("Finding…", a failure, a pin).
+        // The repository count heads the picker's Refresh repositories;
+        // the status text says only what the picker can't ("Finding…", a
+        // failure, a pin). A failure may elide here; its whole reason is
+        // on hover (Amp, hub 1562 4b).
         .when(self.repo_status != self.repo_count, |bar| {
+            let status = self.repo_status.clone();
             bar.child(
                 div()
+                    .id("repo-status")
                     .min_w_0()
                     .truncate()
                     .text_size(type_size::CAPTION)
                     .text_color(theme.muted_foreground)
-                    .child(self.repo_status.clone()),
+                    .child(status.clone())
+                    .when(self.repo_error.is_some(), |text| {
+                        text.tooltip(move |window, cx| {
+                            Tooltip::new(status.clone()).build(window, cx)
+                        })
+                    }),
             )
         })
-        .when(self.supports_repo_discovery(cx), |bar| {
+        .when_some(self.repo_error.clone(), |bar, error| {
             bar.child(
-                Button::new("discover-repos")
-                    .small()
-                    .map(|button| {
-                        if crate::skin::glacier(cx) {
-                            button.ghost()
-                        } else {
-                            crate::skin::quiet(button, cx)
-                        }
-                    })
-                    .label("Repos")
-                    .tooltip(if self.repo_count.is_empty() {
-                        "Find the repositories you can read".to_owned()
-                    } else {
-                        format!("{} · click to look again", self.repo_count)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.discover_repos(window, cx))),
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(crate::app::shots_probe("retry-repos"))
+                    .child(
+                        Button::new("retry-repos")
+                            .small()
+                            .map(|button| crate::skin::quiet(button, cx))
+                            .label(RETRY_REPOS)
+                            .tooltip(error)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.discover_repos(window, cx)),
+                            ),
+                    ),
             )
         })
         .child(
@@ -1474,6 +1481,8 @@ pub(crate) const HEADER_GIVES: &[Give] = &[
     Give::Picker,
 ];
 /// The repository picker's width when there is room.
+/// The footer's way back after repository discovery failed.
+pub(crate) const RETRY_REPOS: &str = "Retry repositories";
 pub(crate) const PICKER_WIDTH: f32 = 220.;
 /// The narrowest the picker gets.
 pub(crate) const PICKER_FLOOR: f32 = 140.;

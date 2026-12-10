@@ -1003,7 +1003,8 @@ include any new flags.
 ## Data and queue limits
 
 Repository discovery runs once the first board has loaded (or when you open the
-picker first), and **Repos** retries it. Discovery is
+picker first). **Refresh repositories**, at the end of the picker, runs it again,
+and after a failure **Retry repositories** sits beside the footer's error. Discovery is
 limited to 1,000 repositories (10 pages); configured, pinned, and current repos
 remain available if discovery fails. GitHub permissions and organization SSO
 determine what is visible.

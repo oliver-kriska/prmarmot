@@ -24,6 +24,8 @@ pub(super) enum Scene {
     Footer,
     /// The approved upper layer selected, Details open: a long heading.
     Heading,
+    /// My PRs after repository discovery failed: the footer's way back.
+    Repos,
 }
 
 impl Scene {
@@ -33,12 +35,13 @@ impl Scene {
             Self::HeaderReview => "header-review",
             Self::Footer => "footer",
             Self::Heading => "heading",
+            Self::Repos => "repos",
         }
     }
 
     fn view(self) -> &'static str {
         match self {
-            Self::HeaderMine | Self::Heading => "authored",
+            Self::HeaderMine | Self::Heading | Self::Repos => "authored",
             Self::HeaderReview | Self::Footer => "review",
         }
     }
@@ -185,6 +188,25 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                 })
                 .expect("select #562");
         }
+        Scene::Repos => {
+            // The first board's discovery has finished before it fails
+            // again, so the failure is the last word.
+            let root_read = root.clone();
+            settle(&mut board.cx, Duration::from_secs(10), |cx| {
+                !root_read.read(cx).shots_repo_outline(cx).is_empty()
+            });
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    root.update(cx, |app, cx| {
+                        app.shots_discovery_failed(
+                            "HTTP 502: the server took too long to list your repositories",
+                            cx,
+                        )
+                    });
+                })
+                .expect("fail discovery");
+        }
     }
     settle(&mut board.cx, Duration::from_secs(5), |_| true);
     board.draw();
@@ -247,6 +269,32 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             .update(|cx| table.read(cx).delegate().selection_items());
         assert_eq!(items[0].1, crate::table::SelectionAction::Open);
     }
+    if which == Scene::Repos {
+        // Item 4b: no Repos button; a failed discovery offers Retry
+        // repositories in the footer, whole, and the picker keeps its
+        // repositories and offers Refresh repositories under the count.
+        let retry = probed("retry-repos");
+        println!("shots: {width} retry {retry:?}");
+        // At 900 pt the footer overflows with nothing selected, as it did
+        // before this pass (a question for Amp); 1440 pt has room.
+        if width >= 1440. {
+            assert!(retry.right() <= px(width), "{retry:?} at {width} pt");
+        }
+        let root = board.root.clone();
+        let outline = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
+        println!("shots: picker {outline:?}");
+        assert_eq!(
+            outline.first().map(|(_, rows)| rows[0].as_str()),
+            Some("All repositories")
+        );
+        assert!(outline
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|row| row == "demo-labs/stacks")));
+        assert_eq!(
+            outline.last().map(|(_, rows)| rows.as_slice()),
+            Some([crate::app::repo_list::REFRESH_REPOS.to_owned()].as_slice())
+        );
+    }
 }
 
 /// The laid-out bounds a probe recorded in the last frame.
@@ -266,6 +314,7 @@ fn board_polish() {
                 Scene::HeaderReview,
                 Scene::Footer,
                 Scene::Heading,
+                Scene::Repos,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);

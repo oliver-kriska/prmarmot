@@ -1,8 +1,10 @@
 //! Root view: header (repo, counts, sync + rate-limit status) over the board
 //! table, the auto-refresh loop, and the keyboard/mouse actions.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::state::QueueKey;
@@ -17,13 +19,12 @@ use gpui_base::SelectableText;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_component::searchable_list::SearchableListDelegate as _;
+use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::table::{Column, DataTable, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{
-    h_flex, v_flex, ActiveTheme, Disableable, IndexPath, Sizable, TitleBar, WindowExt,
-};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, TitleBar, WindowExt};
 use prmarmot_core::board::{BoardRow, BoardScope, Mode};
 use prmarmot_core::layout::{SectionKind, SectionOrder, Sort, COLLAPSIBLE_SECTIONS};
 use prmarmot_core::provider::RequestNoun;
@@ -32,6 +33,7 @@ use prmarmot_core::search::{
 };
 use prmarmot_core::status::unavailable_filter_text;
 use prmarmot_local::config::{collapse_view, DetailsPosition, DEFAULT_COLLAPSED};
+use repo_list::{RepoAction, RepoList, RepoListInput};
 
 use crate::design::type_size;
 use crate::state::{AppState, SetupStatus};
@@ -46,6 +48,7 @@ pub(crate) mod chrome;
 mod details;
 pub(crate) mod open_pr;
 mod pump;
+pub(crate) mod repo_list;
 mod setup;
 mod updates;
 
@@ -333,17 +336,26 @@ pub struct RootView {
     reader_comments: crate::reader::Comments,
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
-    repo_select: Entity<SelectState<SearchableVec<String>>>,
+    repo_select: Entity<SelectState<RepoList>>,
+    /// The repositories the picker lists after All repositories:
+    /// configured, discovered and current, in its order.
+    repo_names: Vec<String>,
+    /// The picker action chosen (Refresh repositories), taken when the
+    /// picker confirms.
+    repo_action: Rc<Cell<Option<RepoAction>>>,
+    /// Why the last discovery failed, for the footer's Retry repositories.
+    repo_error: Option<String>,
     configured_repos: Vec<String>,
     pinned_repos: Vec<String>,
     search_open: bool,
     discovering_repos: bool,
-    /// Discovery has run once (or is running); later runs are the Repos
-    /// button's.
+    /// Discovery has run once (or is running); later runs are the picker's
+    /// Refresh repositories and the footer's Retry repositories.
     repos_discovered: bool,
     repo_status: String,
-    /// "N repositories" after discovery: the Repos button's tooltip, and
-    /// what the footer's status text is skipped for when it says the same.
+    /// "N repositories" after discovery: the heading over the picker's
+    /// Refresh repositories, and what the footer's status text is skipped
+    /// for when it says the same.
     repo_count: String,
     search: Entity<InputState>,
     /// The view the search box's placeholder was last written for.
@@ -498,6 +510,17 @@ impl RootView {
         cx.notify();
     }
 
+    /// Discovery failed with `err`, as a refused `user/repos` does.
+    pub(crate) fn shots_discovery_failed(&mut self, err: &str, cx: &mut Context<Self>) {
+        self.discovery_failed(err.to_owned());
+        cx.notify();
+    }
+
+    /// The repository picker's rows, by section heading.
+    pub(crate) fn shots_repo_outline(&self, cx: &App) -> Vec<(Option<String>, Vec<String>)> {
+        self.repo_list(cx).outline()
+    }
+
     /// Scroll Details to its last line, as the pane's own scrolling does.
     pub(crate) fn shots_details_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.details_scroll.scroll_to_bottom();
@@ -605,7 +628,10 @@ impl RootView {
             window,
             cx,
         );
-        let repo_select = Self::build_repo_select(&state, launch.repos.clone(), window, cx);
+        let repo_action: Rc<Cell<Option<RepoAction>>> = Rc::default();
+        let repo_names = launch.repos.clone();
+        let repo_select =
+            Self::build_repo_select(&state, &repo_names, repo_action.clone(), window, cx);
         let search = Self::build_search(mode, noun, window, cx);
 
         // Theme: apply the configured preference, and while in System mode
@@ -714,6 +740,9 @@ impl RootView {
             state,
             table,
             repo_select,
+            repo_names,
+            repo_action,
+            repo_error: None,
             configured_repos: launch.repos,
             pinned_repos: launch.pinned_repos,
             search_open: false,
@@ -1481,6 +1510,7 @@ impl RootView {
             return;
         }
         self.discovering_repos = true;
+        self.repo_error = None;
         self.repo_status = "Finding accessible repositories…".into();
         cx.notify();
         let connector = self.state.read(cx).connector();
@@ -1503,24 +1533,52 @@ impl RootView {
                         repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                         this.repo_count = repo_count_status(repos.len(), discovery.truncated);
                         this.repo_status = this.repo_count.clone();
-                        repos.insert(0, ALL_REPOS_LABEL.to_owned());
-                        this.repo_select.update(cx, |select, cx| {
-                            select.set_items(SearchableVec::new(repos), window, cx);
-                            select.set_selected_value(&current, window, cx);
-                            cx.notify();
-                        });
+                        this.repo_names = repos;
                     }
                     Err(err) => {
                         let err =
                             err.message_for(this.onboarding.read(cx).provider().display_name());
-                        this.repo_status =
-                            format!("Repo discovery failed: {err} · retry with Repos")
+                        this.discovery_failed(err);
                     }
                 }
+                this.sync_repo_list(window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// A failed discovery: the footer says so and offers Retry repositories,
+    /// the whole reason on hover; configured, pinned and current
+    /// repositories stay in the picker.
+    fn discovery_failed(&mut self, err: String) {
+        self.repo_status = format!("Repo discovery failed: {err}");
+        self.repo_error = Some(err);
+    }
+
+    /// What the repository picker lists now (Amp, hub 1562 4b).
+    fn repo_list(&self, cx: &App) -> RepoList {
+        RepoList::new(
+            &RepoListInput {
+                all_label: ALL_REPOS_LABEL,
+                repos: &self.repo_names,
+                count: &self.repo_count,
+                discovery: self.supports_repo_discovery(cx),
+            },
+            self.repo_action.clone(),
+        )
+    }
+
+    /// Puts [`Self::repo_list`] in the picker, which keeps naming the
+    /// board's scope.
+    fn sync_repo_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.repo_list(cx);
+        let current = scope_label(&self.state.read(cx).scope);
+        self.repo_select.update(cx, |select, cx| {
+            select.set_items(list, window, cx);
+            select.set_selected_value(&current, window, cx);
+            cx.notify();
+        });
     }
 
     fn start_refresh_loop(&mut self, cx: &mut Context<Self>) {
@@ -3273,27 +3331,38 @@ impl RootView {
     /// and pinned ones; discovery fills in the rest when it first opens.
     fn build_repo_select(
         state: &Entity<AppState>,
-        repos: Vec<String>,
+        repos: &[String],
+        chosen: Rc<Cell<Option<RepoAction>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<SelectState<SearchableVec<String>>> {
+    ) -> Entity<SelectState<RepoList>> {
         let current = scope_label(&state.read(cx).scope);
-        let mut picker_items = repos;
-        picker_items.retain(|repo| !repo.eq_ignore_ascii_case(ALL_REPOS_LABEL));
-        picker_items.insert(0, ALL_REPOS_LABEL.to_owned());
-        let selected = picker_items
-            .iter()
-            .position(|r| *r == current)
-            .map(IndexPath::new);
-        let select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(picker_items), selected, window, cx)
-                .searchable(true)
-        });
+        // Refresh repositories joins once the provider is known: the
+        // picker's first open lists it (`sync_repo_list`).
+        let list = RepoList::new(
+            &RepoListInput {
+                all_label: ALL_REPOS_LABEL,
+                repos,
+                count: "",
+                discovery: false,
+            },
+            chosen,
+        );
+        let selected = list.position(&current);
+        let select = cx.new(|cx| SelectState::new(list, selected, window, cx).searchable(true));
         cx.subscribe_in(
             &select,
             window,
-            |this: &mut Self, _, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                let SelectEvent::Confirm(Some(repo)) = event else {
+            |this: &mut Self, _, event: &SelectEvent<RepoList>, window, cx| {
+                let SelectEvent::Confirm(chosen) = event;
+                if let Some(RepoAction::Refresh) = this.repo_action.take() {
+                    this.discover_repos(window, cx);
+                    cx.defer_in(window, |this, window, cx| {
+                        this.table.focus_handle(cx).focus(window, cx);
+                    });
+                    return;
+                }
+                let Some(repo) = chosen else {
                     return;
                 };
                 this.select_scope(scope_from_label(repo), cx);
@@ -3317,8 +3386,11 @@ impl RootView {
             move |this: &mut Self, select, window, cx| {
                 let open = select.focus_handle(cx) != trigger;
                 let closed = was_open && !open;
-                if open && !was_open && !this.repos_discovered {
-                    this.discover_repos(window, cx);
+                if open && !was_open {
+                    this.sync_repo_list(window, cx);
+                    if !this.repos_discovered {
+                        this.discover_repos(window, cx);
+                    }
                 }
                 was_open = open;
                 if let Some(current) = select.read(cx).selected_value().cloned().filter(|_| closed)
