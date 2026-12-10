@@ -1,0 +1,26 @@
+[
+ {
+  "id": "PRRT_turns",
+  "path": "src/turns.rs",
+  "diffSide": "RIGHT",
+  "line": 23,
+  "originalLine": 23,
+  "diffHunk": "@@ -0,0 +1,23 @@\n+    if pending > 0 || pull.checks_running {",
+  "comments": [
+   {
+    "id": "PRRC_turns_1",
+    "author": "alex",
+    "createdAt": "2026-12-09T10:12:00Z",
+    "body": "Should running checks really make it the author's wait? A failed check is their move.",
+    "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r1"
+   },
+   {
+    "id": "PRRC_turns_2",
+    "author": "sam",
+    "createdAt": "2026-12-09T10:40:00Z",
+    "body": "Good point. Failed checks go to Action in the next commit; running ones stay here.",
+    "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"
+   }
+  ]
+ }
+]

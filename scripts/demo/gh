@@ -754,6 +754,12 @@ def graphql(args):
         return review_threads(Path(os.environ["PRMARMOT_DEMO_READER"]), query, fields)
     if "on PullRequestReviewThread" in query and os.environ.get("PRMARMOT_DEMO_READER"):
         return review_replies(Path(os.environ["PRMARMOT_DEMO_READER"]), fields)
+    # The reader's Viewed marks, from viewed.json beside the reader fixture
+    # (the paths GitHub calls viewed); a fixture without one answers as
+    # before.
+    if ("viewerViewedState" in query and os.environ.get("PRMARMOT_DEMO_READER")
+            and (Path(os.environ["PRMARMOT_DEMO_READER"]) / "viewed.json").exists()):
+        return viewed_files(Path(os.environ["PRMARMOT_DEMO_READER"]))
     # `prmarmot-cli watch --pr`: resolve owner/name#number, then follow it.
     if "pullRequest(number:" in query:
         repo = f"{fields.get('owner')}/{fields.get('name')}"
@@ -1153,6 +1159,19 @@ def main():
     except (ValueError, KeyError) as error:
         print(f"fake gh: {error}: {' '.join(args)}", file=sys.stderr)
         raise SystemExit(64)
+
+
+def viewed_files(root):
+    viewed = set(json.loads((root / "viewed.json").read_text()))
+    head = json.loads((root / "pull.json").read_text())["head"]["sha"]
+    paths = [line.split(" b/", 1)[1]
+             for line in (root / "compare.diff").read_text().splitlines()
+             if line.startswith("diff --git ")]
+    nodes = [{"path": path, "viewerViewedState": "VIEWED" if path in viewed else "UNVIEWED"}
+             for path in paths]
+    return {"data": {"rateLimit": rate(1), "repository": {"pullRequest": {
+        "headRefOid": head,
+        "files": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}}
 
 
 def demo_threads(root):

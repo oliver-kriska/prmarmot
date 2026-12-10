@@ -1152,6 +1152,7 @@ scripts/demo.sh --self-test # validate the demo fixtures (Python 3 required)
 scripts/demo.sh --dark      # the same, in the dark theme
 scripts/demo.sh --skin glacier --colors mineral  # a look (also --theme-file FILE)
 make capture                # every scene below, light and dark -> target/captures
+TZ=UTC PRMARMOT_SHOTS_DIR=assets/screenshots cargo test -p prmarmot --features shots shots::reader_scenes::readme_reader -- --test-threads=1  # reader.png, reader-dark.png: the fictional demo-labs/atlas#128 (scripts/demo/reader), drawn windowless
 ```
 
 `make capture` (macOS) runs `scripts/capture.sh`: it starts one demo instance per

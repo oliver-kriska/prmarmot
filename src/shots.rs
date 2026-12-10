@@ -30,6 +30,7 @@ use std::time::Duration;
 use gpui::{px, size, AnyWindowHandle, AppContext as _, HeadlessAppContext};
 
 mod languages;
+mod reader_scenes;
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
