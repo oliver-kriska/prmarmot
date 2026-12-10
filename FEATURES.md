@@ -859,21 +859,21 @@ values in the code. New features get the next free number in their area.
 
 - **F-reader-1** **Read changes** shows a pull request's changes inside the app, read-only: nothing is written to
   GitHub, and there is no commenting, replying, resolving, approving or Viewed write-back. **Open in browser** opens
-  the PR on GitHub. _unreleased_
+  the PR on GitHub. _since v0.23.0_
 - **F-reader-2** Ways in: a **Diff** button at the end of a hovered or selected row's title, `d` with one row
   selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Changes**. With a
   saved place they read **Resume** and **Continue reading**, and a book icon marks the row. With nothing selected the
   footer's button is disabled and says "Select one PR to read its changes."; it is hidden while several rows are
   selected. Details also offers **Read threads** when the PR has unresolved threads, opening at the first one that is
   your turn. Opening fetches nothing until you click, and hovering marks nothing. **Back to board** or `Esc` returns
-  to the row you came from; `Esc` first closes Find and the file filter. _unreleased_
+  to the row you came from; `Esc` first closes Find and the file filter. _since v0.23.0_
 - **F-reader-3** Opening asks GitHub for the changes, the first page of review threads and your Viewed marks, all
   reads. A PR with up to 300 files is read as one comparison; a larger one is listed 100 files a page, up to 3,000
   files ("Only the first 3000 files are available here."). **Reload changes** (`⌘R` / `Ctrl+R`) reads them again,
   and the threads too if the head commit moved. When the PR changes while you read, a notice says which commit you
   are reading and offers **Load latest changes**. A failed open says why ("The request timed out. Try again in a
   moment.", "This sign-in can't read changes for this repository.", …) with **Try again** or **Check sign-in**, and
-  **Open in browser**. _unreleased_
+  **Open in browser**. _since v0.23.0_
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
   (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
   Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in
@@ -881,11 +881,11 @@ values in the code. New features get the next free number in their area.
   HTML's colours and Dockerfiles Bash's) is on by default; Settings → **Reading changes** → **Syntax colouring** or
   `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
   within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser move into
-  **More**, the file list becomes a picker over the code, and the footer drops its line count. _unreleased_
+  **More**, the file list becomes a picker over the code, and the footer drops its line count. _since v0.23.0_
 - **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
   Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at
-  its end is greyed out. _unreleased_
+  its end is greyed out. _since v0.23.0_
 - **F-reader-6** **Files** shows the changed files as a tree. Chains of single folders are joined
   (`crates/hir-ty/src`); folders come first, then files, in natural order. Each file has its Viewed mark (or
   "changed since you viewed it"), its name, its unresolved-thread count and its change letter: **A**dded,
@@ -894,44 +894,44 @@ values in the code. New features get the next free number in their area.
   PRs with up to 200 files open with every folder open; larger ones open the folders leading to the first file.
   "Find file by path" filters by any part of a path, old names included; **Unviewed only** hides the files you
   have viewed. Keys in the list: ↑ ↓, Home, End, → and ← to open, close or move between folders, Enter to open a
-  folder or read the file. The order of the code never changes: the tree is a map of it. _unreleased_
+  folder or read the file. The order of the code never changes: the tree is a map of it. _since v0.23.0_
 - **F-reader-7** The current file, for the tree and for `v`, `,` and `.`, is the one whose header is readable at the
   top of the code. Its tree row has a thin stroke at the list's edge over a quiet tint, and its header carries the
   same stroke; hovering a row only shades it, and keyboard focus draws a ring. A file you pick (in the tree, with
   `,` `.`, a thread or a Find match) stays current even when the code can't bring it to the top, until you scroll
-  the code yourself or step with `[` `]`. _unreleased_
+  the code yourself or step with `[` `]`. _since v0.23.0_
 - **F-reader-8** File headers show the path (with the distinguishing parent folder when two files share a name; the
   full path on hover), "Renamed from …" or "Copied from …", the line counts and a **Viewed** checkbox. A file with no
-  content change says so ("No content changes.", "File permissions changed."). _unreleased_
+  content change says so ("No content changes.", "File permissions changed."). _since v0.23.0_
 - **F-reader-9** **Viewed** (the checkbox, or `v` with the code focused) marks the current file and folds it;
   unmarking unfolds it. Marks are kept on this computer with the reading place, for up to 100 files per PR, and are
   never sent to GitHub. A file whose content changes loses its mark and says "Changed since viewed.". Files you
   marked Viewed on GitHub are read when the PR opens and ticked here; a file you unticked here stays unticked. When
-  that read fails the footer adds "Viewed marks from GitHub unavailable". _unreleased_
+  that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_
 - **F-reader-10** Lockfiles, minified and generated files, and any file over 2,000 lines or 256 KB or with a line
   over 1,000 bytes stay closed until you click **Load file**, and so does every file once those shown reach 20,000
   lines or 2 MB. Binary files, files over 4 MB or 50,000 lines or with a line over 64 KB, and files that would take
-  the reader past 8 MB or 100,000 lines offer **Open file in browser** instead. _unreleased_
+  the reader past 8 MB or 100,000 lines offer **Open file in browser** instead. _since v0.23.0_
 - **F-reader-11** Review comments sit under the line they are about, or under the file header for a file-level
   comment, expanded, collapsed to one line, or hidden: **More** changes it for this visit, `reader_comments` and
   Settings set how each visit starts. A card can be collapsed, expanded, or hidden on its own, its replies shown or
   hidden, and its conversation opened in the browser. Labels say "Your turn", "You replied last", "Resolved", "New
   since last thread visit". Comment text is drawn from Markdown (paragraphs, emphasis, lists, quotes, code, links,
-  suggested changes); images are never loaded and links open in the browser. _unreleased_
+  suggested changes); images are never loaded and links open in the browser. _since v0.23.0_
 - **F-reader-12** **Threads** lists the review threads, with **Include resolved**
   (`reader_resolved`) and **Load more threads**. A thread whose line can't be verified is listed with the reason
   ("This thread's line couldn't be verified.", "This thread is in a file that hasn't been loaded.", …), never placed
-  on a guessed line; threads on an earlier version are grouped under "Earlier versions". _unreleased_
+  on a guessed line; threads on an earlier version are grouped under "Earlier versions". _since v0.23.0_
 - **F-reader-13** Keys in the code: `[` / `]` previous and next change, which say "First change" or "Last change"
   when they wrap and "No other change" when there is nowhere to go; `,` / `.` previous and next file; `Shift+P` /
   `Shift+N` previous and next thread; `p` / `n` the previous and next layer of a stacked PR; `v` Viewed; `/` find a
   file by path; `⌘F` / `Ctrl+F` find in loaded changes, then Enter and `Shift+Enter` for the next and previous
-  match; `Esc` closes Find, the picker, or the reader. More → **Keyboard shortcuts** lists them. _unreleased_
+  match; `Esc` closes Find, the picker, or the reader. More → **Keyboard shortcuts** lists them. _since v0.23.0_
 - **F-reader-14** **Find in loaded changes** matches literal text, ignoring case, in the code that is loaded and
-  shown (not headers, comments or closed files): "Match 3 of 41", up to 1,000 matches. _unreleased_
+  shown (not headers, comments or closed files): "Match 3 of 41", up to 1,000 matches. _since v0.23.0_
 - **F-reader-15** A PR in a stack or a branch tree has a bar with its layer ("Stack #S · Layer 2 of 4" or "Branch
   tree") and **Previous layer** / **Next layer** (or **Parent** / **Child**), built from the PRs the board has
-  loaded. _unreleased_
+  loaded. _since v0.23.0_
 - **F-reader-16** The reader keeps your place after you move, pick a thread or tick Viewed (opening and looking
   saves nothing): up to 32 PRs per account, for 30 days, in `$XDG_STATE_HOME/prmarmot/` (default
   `~/.local/state/prmarmot/`). It holds paths, line numbers, commit ids and Viewed marks, never code, comment text,
@@ -939,7 +939,7 @@ values in the code. New features get the next free number in their area.
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
   change in …"). `Shift+D` continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
-  closed PR's place is forgotten. _unreleased_
+  closed PR's place is forgotten. _since v0.23.0_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
   (default), **Review**, **Blue/orange** (added in blue, removed in orange, for red–green colour vision), or your own
   scheme, `reader_colors` = `app` | `review` | `blue-orange` | `user:<file name>`. A scheme is a JSON file in
@@ -948,13 +948,13 @@ values in the code. New features get the next free number in their area.
   references, line and word fills, and syntax colours by highlight name with `color`, `font_style` and
   `font_weight`. Colours below 4.5:1 are adjusted on screen, never in the file; problems are listed under the
   picker, and a scheme named like a built-in choice is not loaded. The preview shows the choice before **Save**;
-  **Cancel** restores the previous one. _unreleased_
+  **Cancel** restores the previous one. _since v0.23.0_
 - **F-reader-18** When files wait behind **Load file**, the footer offers **Load remaining files (N)** beside its "519
   of 571 files shown"; in a narrow window the count opens **Files**, which offers it at the top. N is what fits now
   in the reader's 8 MB / 100,000-line allowance, in diff order (its tooltip says the limit), and one click loads
   them: a file that no longer fits is skipped for later, smaller ones, the line at the top stays at the top, and
   Viewed or folded files stay folded. It says the outcome ("Loaded 8 files. 3 can only be opened in the
-  browser."), fetches nothing, and is gone when nothing more fits. _unreleased_
+  browser."), fetches nothing, and is gone when nothing more fits. _since v0.23.0_
 - **F-reader-19** **View → Open PR…** (`⌘O` / `Ctrl+O`), from the board or the reader, opens one pull request by
   link or reference: a link on the signed-in GitHub host (a `/files` link or one with a fragment too),
   `owner/repo#123`, or `#123` when one repository is named (the board's single repository, or the PR on screen).
@@ -964,7 +964,7 @@ values in the code. New features get the next free number in their area.
   changing the board, its repository or its refresh. When it can't be read the sheet says so and offers **Edit
   link**, **Check sign-in**, **Open in browser** (and **Try again** after a timeout); nothing else changes. A
   closed or merged PR says **Closed** or **Merged** beside its name, and **Back to board** returns where the first
-  reader came from. Nothing reads the clipboard. GitHub only. _unreleased_
+  reader came from. Nothing reads the clipboard. GitHub only. _since v0.23.0_
 
 ## Platform notes
 
