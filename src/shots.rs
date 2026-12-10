@@ -131,6 +131,18 @@ fn settle(cx: &mut HeadlessAppContext, limit: Duration, done: impl Fn(&mut gpui:
     }
 }
 
+/// Real time for an animation (a dialog's fade-in, a scroll's settle),
+/// redrawing as it goes: `settle` with nothing to wait for returns at once.
+fn let_time_pass(cx: &mut HeadlessAppContext, window: AnyWindowHandle, time: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < time {
+        cx.update_window(window, |_, window, _| window.refresh())
+            .expect("refresh");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
 /// Hub 1318, the probe's own reading of a painted frame: of the headers
 /// whose name can be read (at least half of each shown), the one nearest
 /// the pane's top; the later painted (the pinned copy, painted over the
@@ -172,6 +184,7 @@ fn board(theme: &str) -> PathBuf {
         reading: None,
         waiting: false,
         name: format!("board-classic-{theme}"),
+        then: Then::Nothing,
     })
 }
 
@@ -188,6 +201,22 @@ struct BoardScene<'a> {
     /// All open on the demo's waiting rows alone (hub 1345).
     waiting: bool,
     name: String,
+    /// What happens before the picture (hub 1364).
+    then: Then,
+}
+
+/// A board scene's last step before the picture.
+#[derive(Clone, Copy, Default)]
+enum Then {
+    #[default]
+    Nothing,
+    /// Several PRs selected, by their place among the PR rows.
+    Select(&'static [usize]),
+    /// The shortcut sheet open over the board.
+    Sheet,
+    /// The selected PR's changes open, then the sheet: the reader's section
+    /// comes first while reading.
+    ReaderSheet,
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
@@ -313,6 +342,75 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
             assert_eq!(tone_of(n), Some(Tone::Routine), "#{n}");
         }
         assert_eq!(tone_of(534), Some(Tone::Success), "#534");
+    }
+    match scene.then {
+        Then::Nothing | Then::ReaderSheet => {}
+        Then::Select(places) => {
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .expect("the board's table");
+            cx.update_window(any, |_, _, cx| {
+                table.update(cx, |table, cx| {
+                    let prs = table.delegate().shots_pr_rows();
+                    let ids: Vec<String> = places
+                        .iter()
+                        .map(|&n| table.delegate().shots_pr_id(n))
+                        .collect();
+                    // As select_all_rows does: the multi-set first, then the
+                    // caret with an intent that keeps it.
+                    table.delegate_mut().set_multi(ids);
+                    table
+                        .delegate()
+                        .set_click_intent(prs[places[0]], crate::table::ClickIntent::Keep);
+                    table.set_selected_row(prs[places[0]], cx);
+                    cx.notify();
+                });
+            })
+            .expect("select several");
+            let selected = cx.update(|cx| table.read(cx).delegate().multi_len());
+            assert_eq!(selected, places.len(), "the multi-selection held");
+            let_time_pass(&mut cx, any, Duration::from_millis(600));
+        }
+        Then::Sheet => {
+            // As the kit's own dialog tests: reduced motion settles the
+            // entrance on its first frame (headless, no animation clock).
+            cx.update(|cx| cx.set_reduce_motion(true));
+            cx.update_window(any, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::app::ShowShortcuts), cx)
+            })
+            .expect("open the sheet");
+            assert!(
+                cx.update_window(any, |_, window, cx| {
+                    use gpui_component::WindowExt as _;
+                    window.has_active_dialog(cx)
+                })
+                .expect("dialog state"),
+                "the sheet opened"
+            );
+            let_time_pass(&mut cx, any, Duration::from_millis(800));
+        }
+    }
+    if let Then::ReaderSheet = scene.then {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update_window(any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ReadChanges), cx)
+        })
+        .expect("read changes");
+        let_time_pass(&mut cx, any, Duration::from_millis(1500));
+        cx.update_window(any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ShowShortcuts), cx)
+        })
+        .expect("open the sheet");
+        assert!(
+            cx.update_window(any, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.has_active_dialog(cx)
+            })
+            .expect("dialog state"),
+            "the sheet opened over the reader"
+        );
+        let_time_pass(&mut cx, any, Duration::from_millis(800));
     }
     let path = shoot(&mut cx, any, &scene.name);
     std::env::remove_var("PRMARMOT_DEMO_WAITING");
@@ -1429,6 +1527,7 @@ fn board_waits_on_its_author() {
             reading: None,
             waiting: true,
             name: format!("board-waits-on-author-{theme}"),
+            then: Then::Nothing,
         });
     }
 }
@@ -2265,6 +2364,7 @@ fn board_reader_entry() {
                 reading: None,
                 waiting: false,
                 name: format!("entry-{skin}-{tag}-light"),
+                then: Then::Nothing,
             });
         }
     }
@@ -2277,6 +2377,7 @@ fn board_reader_entry() {
         reading: None,
         waiting: false,
         name: "entry-classic-wide-dark".into(),
+        then: Then::Nothing,
     });
     board_scene(&BoardScene {
         theme: "light",
@@ -2287,6 +2388,7 @@ fn board_reader_entry() {
         reading: None,
         waiting: false,
         name: "entry-classic-none-light".into(),
+        then: Then::Nothing,
     });
     // Amp 1244 #6: "Resume" on a selected row with a saved place (the
     // footer says Continue reading), at 900 pt in both skins.
@@ -2300,8 +2402,48 @@ fn board_reader_entry() {
             reading: Some(1),
             waiting: false,
             name: format!("entry-{skin}-900-resume-light"),
+            then: Then::Nothing,
         });
     }
+}
+
+/// Hub 1364: both shortcut sheets and the multi-select footer, keys
+/// spelled as typed.
+#[test]
+fn key_spelling() {
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-sheet-light".into(),
+        then: Then::Sheet,
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-reader-sheet-light".into(),
+        then: Then::ReaderSheet,
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-multi-select-light".into(),
+        then: Then::Select(&[0, 1, 2]),
+    });
 }
 
 /// Review b8ef629 #5: headless draw time of the reader on
