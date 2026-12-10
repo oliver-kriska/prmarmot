@@ -46,17 +46,38 @@ pub fn parse(input: &str, host: &str, here: Option<&str>) -> Result<PullRef, Ref
 }
 
 /// The sentence under the field: a `#` and digits names an issue on GitLab
-/// and gets its own sentence, with the number as typed; anything else is
-/// the refusal's own sentence.
+/// and gets its own sentence, with the number as typed, and so does
+/// `group/project#45` with the project as typed; anything else is the
+/// refusal's own sentence.
 pub fn refusal(input: &str, here: Option<&str>, refusal: &Refusal) -> Option<String> {
-    let digits = input
-        .trim()
-        .strip_prefix('#')
-        .filter(|digits| number(digits).is_some());
-    match (refusal, digits) {
-        (Refusal::NotAPullRequest, Some(digits)) => Some(issue_reference(digits, here)),
+    let input = input.trim();
+    if let (Refusal::NotAPullRequest, Some(digits)) = (
+        refusal,
+        input
+            .strip_prefix('#')
+            .filter(|digits| number(digits).is_some()),
+    ) {
+        return Some(issue_reference(digits, here));
+    }
+    match (refusal, project_issue(input)) {
+        (Refusal::NotAPullRequest, Some((project, digits))) => Some(format!(
+            "{project}#{digits} refers to an issue. To open a merge request, use {project}!{digits}."
+        )),
         _ => refusal.sentence_for(crate::provider::RequestNoun::Merge),
     }
+}
+
+/// `group/…/project#45`: a project path and an issue number, as typed. A
+/// link's `#` is its fragment, never an issue: nothing with a scheme, and
+/// nothing whose first segment reads as a host (has a dot).
+fn project_issue(input: &str) -> Option<(&str, &str)> {
+    if input.contains("://") {
+        return None;
+    }
+    let (project, digits) = input.rsplit_once('#')?;
+    let first = project.split('/').next().unwrap_or_default();
+    (valid_project_path(project) && !first.contains('.') && number(digits).is_some())
+        .then_some((project, digits))
 }
 
 /// "#123 refers to an issue. To open a merge request, use !123.", or
@@ -255,10 +276,44 @@ mod tests {
             said(" #045 ", None).as_deref(),
             Some("#045 refers to an issue. To open a merge request, use group/project!045.")
         );
+        // A project and `#` name that project's issue: the path as typed,
+        // subgroups and all, whatever project is on screen.
         assert_eq!(
             said("team/app#45", None).as_deref(),
-            Some("That isn\u{2019}t a merge request link or number.")
+            Some("team/app#45 refers to an issue. To open a merge request, use team/app!45.")
         );
+        assert_eq!(
+            said(" team/sub/app#045 ", Some("other/project")).as_deref(),
+            Some(
+                "team/sub/app#045 refers to an issue. To open a merge request, use team/sub/app!045."
+            )
+        );
+        // A merge request link keeps its fragment and opens.
+        assert_eq!(
+            gitlab
+                .open_reference(
+                    "https://gitlab.example/team/app/-/merge_requests/7#note_45",
+                    "gitlab.example",
+                    None
+                )
+                .map(|pull| pull.number),
+            Ok(7)
+        );
+        // A link's fragment is not an issue, and neither is a bad path or
+        // number.
+        for input in [
+            "https://gitlab.example/team/app#45",
+            "gitlab.example/team/app#45",
+            "app#45",
+            "team/app#0",
+            "team/app#4x",
+            "team/app#",
+        ] {
+            assert!(
+                !said(input, None).is_some_and(|s| s.contains("refers to an issue")),
+                "{input}"
+            );
+        }
         assert_eq!(
             said("!45", None).as_deref(),
             Some("Add the project, for example group/project!123.")
