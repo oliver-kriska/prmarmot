@@ -151,3 +151,90 @@ fn gitlab_reader_line_range() {
         );
     }
 }
+
+/// Open MR… on its own, on the demo host: a merge request link typed in,
+/// then a `#` reference (an issue on GitLab) refused in words. The sheet
+/// alone, as the board's dialog holds it, at 520×260.
+#[test]
+fn gitlab_open_mr_sheet() {
+    for theme in ["light", "dark"] {
+        let _home = isolate(&demo_config(theme));
+        let (file, _) = crate::config::ConfigWarnings::load();
+        let look = crate::skin::Look::from_file(&file);
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(look);
+        });
+        let pref = crate::theme::ThemePref::resolve(Some(theme));
+        let mut sheet = None;
+        let window = cx
+            .open_window(size(px(520.), px(260.)), |window, cx| {
+                pref.apply(window, cx);
+                let provider: Arc<dyn prmarmot_core::provider::Provider> =
+                    Arc::new(GitlabProvider::new(Arc::new(DemoGitlab)));
+                let opened: crate::app::open_pr::Opened = std::rc::Rc::new(|_, _, _| {});
+                let check: crate::app::open_pr::CheckSignIn = std::rc::Rc::new(|_, _| {});
+                let view = cx.new(|cx| {
+                    crate::app::open_pr::OpenPrSheet::new(
+                        "gitlab.example".into(),
+                        Some("demo-labs/platform/atlas".into()),
+                        None,
+                        provider,
+                        opened,
+                        check,
+                        window,
+                        cx,
+                    )
+                });
+                sheet = Some(view.clone());
+                let padded = cx.new(|_| Padded(view.into()));
+                cx.new(|cx| gpui_component::Root::new(padded, window, cx))
+            })
+            .expect("headless window");
+        let sheet = sheet.expect("sheet");
+        let any: AnyWindowHandle = window.into();
+        for (text, name, sentence) in [
+            (
+                "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7/diffs",
+                "gitlab-open-mr",
+                None,
+            ),
+            (
+                "demo-labs/platform/atlas#7",
+                "gitlab-open-mr-refused",
+                Some("That isn\u{2019}t a merge request link or number."),
+            ),
+        ] {
+            cx.update_window(any, |_, window, cx| {
+                sheet.update(cx, |sheet, cx| sheet.shots_type(text, window, cx))
+            })
+            .expect("type");
+            cx.run_until_parked();
+            let (said, open, _) = cx.update(|cx| sheet.read(cx).shots_state(cx));
+            assert_eq!(said.as_deref(), sentence, "{text}");
+            assert_eq!(open, sentence.is_none(), "{text}");
+            shoot(&mut cx, any, &format!("{name}-{theme}"));
+        }
+    }
+}
+
+/// The sheet with the dialog's padding around it.
+struct Padded(gpui::AnyView);
+
+impl gpui::Render for Padded {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        use gpui_component::ActiveTheme as _;
+        gpui::div()
+            .size_full()
+            .p_5()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.0.clone())
+    }
+}
