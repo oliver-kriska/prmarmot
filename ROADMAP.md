@@ -46,7 +46,16 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   reading place kept between sittings. It colours code by its language, opens any PR by its link or number
   (Open PR…), and loads a big PR's remaining files on request (Load remaining files). Nothing is written to
   GitHub.
-- **On main for the next release:** stack ordering inside the Review queue (row 12 below).
+- **On main for the next release:** stack ordering inside the Review queue (row 12 below), and a polish pass over
+  the board and the reader. In a narrow window the header keeps the need-you count whole, marks a partial board,
+  and says a failed or paused refresh in a few whole words, and the footer gives up whole key hints, never half a
+  label. The footer's `Enter` hint reads "open in browser", and "3 selected ▾" opens the selection's menu. Where
+  the filter row doesn't fit, it turns compact with **Filters** for the quick filters and **Sort**; an open Search
+  narrows first, and a chip that doesn't fit scrolls inside it. The repository picker lists pinned repositories
+  under **Pinned**, pins or unpins the current one, and ends with **Refresh repositories**; a failed discovery
+  keeps the known repositories and offers **Retry repositories**. The reader's **More** groups its steps under
+  **Navigate** and the comment modes under **Comments**, and scrolls in a short window with every item in keyboard
+  reach. A search that matches nothing suggests loading more only when there is more to load.
 - **PR Marmot for iPad** has been on the App Store since 2026-10-30; 1.0.1 went live on 2026-11-04 under the
   store name "PR Marmot: Pull Request Board". The diff reader for iPad is in progress (row 24 below).
 - **Gate G0 passed (2026-09-20):** a 37.4 h unattended soak of the installed v0.9.1 held a mean physical
