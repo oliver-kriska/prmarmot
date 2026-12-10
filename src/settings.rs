@@ -1749,11 +1749,11 @@ impl SettingsView {
     }
 }
 
-/// A built-in diff colours choice as Settings names it.
 /// The Diff colours choice that draws in the colour set's own inks; no
 /// user scheme may take its name (`SchemeListing::reserve`).
 pub(crate) const APP_COLOURS: &str = "Use app colours";
 
+/// A built-in diff colours choice as Settings names it.
 fn code_colors_label(colors: &ReaderColors) -> &'static str {
     match colors {
         ReaderColors::App => APP_COLOURS,

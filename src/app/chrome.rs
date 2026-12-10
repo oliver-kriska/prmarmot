@@ -113,7 +113,7 @@ impl RootView {
                         .map(|button| crate::skin::quiet(button, cx))
                         .tooltip({
                             let request = noun.short();
-                            let key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" };
+                            let key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
                             if state.mode == Mode::AllOpen {
                                 format!("Filter open {request}s (/ or {key}). Click a label or author, or type label: or author:, to search the whole repository; other words filter the loaded {request}s.")
                             } else {
@@ -828,18 +828,7 @@ impl RootView {
         };
         let reader = reader_footer(reads, selected > 1, caret);
         let hints: Vec<(String, String)> = if selected > 1 {
-            vec![
-                (
-                    prmarmot_core::status::selected_count_text(selected),
-                    "⇧↑↓ extend".into(),
-                ),
-                ("⏎".into(), "open all".into()),
-                ("y".into(), "copy URLs".into()),
-                ("Y".into(), "copy list".into()),
-                ("w".into(), "watch".into()),
-                ("s".into(), "snooze".into()),
-                ("Esc".into(), "clear".into()),
-            ]
+            multi_select_hints(selected)
         } else {
             single_row_hints()
         };
@@ -1135,35 +1124,7 @@ impl RootView {
                 .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
                 .gap_2().text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
-            let mut lines: Vec<(&str, &str)> = vec![
-                (noun.choose("Select a PR", "Select an MR"), "↑ / ↓"),
-                (noun.choose("Select several PRs", "Select several MRs"), if cfg!(target_os = "macos") { "⇧-click, ⌘-click, ⇧↑ / ⇧↓, ⌘A" } else { "Shift-click, Ctrl-click, Shift ↑ / ↓, Ctrl A" }),
-                (noun.choose("Open selected PRs", "Open selected MRs"), "Enter / o"),
-                (noun.choose("Copy selected PR URLs", "Copy selected MR URLs"), "y"),
-                (noun.choose("Copy selected PRs as a list (one PR: its group)", "Copy selected MRs as a list (one MR: its group)"), "Y"),
-                (noun.choose("Watch / unwatch selected PRs", "Watch / unwatch selected MRs"), "w"),
-                (noun.choose("Snooze selected PRs", "Snooze selected MRs"), "s"),
-                ("Pick a snooze choice in its dialog", "1 2 3 …"),
-                ("Fold / unfold the selected section", "c"),
-                (views.as_str(), "1 / 2 / 3"),
-                ("Switch queue", "v"),
-                ("Refresh", "r"),
-                (
-                    noun.choose("Search loaded PRs", "Search loaded MRs"),
-                    if cfg!(target_os = "macos") { "/ or ⌘F" } else { "/ or Ctrl F" },
-                ),
-            ];
-            lines.extend(reader_entry_lines(noun, cfg!(target_os = "macos"), reads_changes));
-            // The grammar's lines are core's, so the iPad teaches the same.
-            lines.extend(noun.search_help());
-            lines.extend([
-                ("Remove the last search filter", "⌫ in empty search"),
-                (noun.choose("Toggle selected PR details", "Toggle selected MR details"), "Space"),
-                ("Cycle theme", "t"),
-                ("Settings", if cfg!(target_os = "macos") { "⌘," } else { "Ctrl ," }),
-                ("Close dialog or details", "Esc"),
-                ("Quit", if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl Q" }),
-            ]);
+            let lines = board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
             // The reader's keys have their own section, first while reading
             // (spec §4: the sheet takes focus ahead of the reader).
             let reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
@@ -1538,6 +1499,22 @@ pub(crate) fn recent_reads_menu(
         )
 }
 
+/// The footer's keys with several rows selected.
+pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
+    vec![
+        (
+            prmarmot_core::status::selected_count_text(selected),
+            "Shift+↑↓ extend".into(),
+        ),
+        ("⏎".into(), "open all".into()),
+        ("y".into(), "copy URLs".into()),
+        ("Shift+Y".into(), "copy list".into()),
+        ("w".into(), "watch".into()),
+        ("s".into(), "snooze".into()),
+        ("Esc".into(), "clear".into()),
+    ]
+}
+
 /// The footer's keys with one row (or none) selected. Where the provider
 /// reads changes, the reader's labelled control stands after Space (hub
 /// 1241 #2, [`reader_footer`]), where the `d` hint was.
@@ -1588,6 +1565,78 @@ pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> R
     }
 }
 
+/// The board's rows of the shortcut sheet. Keys as typed (Amp, hub 1364):
+/// a bare letter in lowercase, Shift spelled out as `Shift+`, never a
+/// capital to mean Shift; ⌘ stays on macOS, `Ctrl+` elsewhere.
+pub(crate) fn board_sheet_lines(
+    noun: prmarmot_core::provider::RequestNoun,
+    mac: bool,
+    views: &str,
+    reads_changes: bool,
+) -> Vec<(&str, &str)> {
+    let mut lines: Vec<(&str, &str)> = vec![
+        (noun.choose("Select a PR", "Select an MR"), "↑ / ↓"),
+        (
+            noun.choose("Select several PRs", "Select several MRs"),
+            if mac {
+                "Shift-click, ⌘-click, Shift+↑ / Shift+↓, ⌘A"
+            } else {
+                "Shift-click, Ctrl-click, Shift+↑ / Shift+↓, Ctrl+A"
+            },
+        ),
+        (
+            noun.choose("Open selected PRs", "Open selected MRs"),
+            "Enter / o",
+        ),
+        (
+            noun.choose("Copy selected PR URLs", "Copy selected MR URLs"),
+            "y",
+        ),
+        (
+            noun.choose(
+                "Copy selected PRs as a list (one PR: its group)",
+                "Copy selected MRs as a list (one MR: its group)",
+            ),
+            "Shift+Y",
+        ),
+        (
+            noun.choose(
+                "Watch / unwatch selected PRs",
+                "Watch / unwatch selected MRs",
+            ),
+            "w",
+        ),
+        (
+            noun.choose("Snooze selected PRs", "Snooze selected MRs"),
+            "s",
+        ),
+        ("Pick a snooze choice in its dialog", "1 2 3 …"),
+        ("Fold / unfold the selected section", "c"),
+        (views, "1 / 2 / 3"),
+        ("Switch queue", "v"),
+        ("Refresh", "r"),
+        (
+            noun.choose("Search loaded PRs", "Search loaded MRs"),
+            if mac { "/ or ⌘F" } else { "/ or Ctrl+F" },
+        ),
+    ];
+    lines.extend(reader_entry_lines(noun, mac, reads_changes));
+    // The grammar's lines are core's, so the iPad teaches the same.
+    lines.extend(noun.search_help());
+    lines.extend([
+        ("Remove the last search filter", "⌫ in empty search"),
+        (
+            noun.choose("Toggle selected PR details", "Toggle selected MR details"),
+            "Space",
+        ),
+        ("Cycle theme", "t"),
+        ("Settings", if mac { "⌘," } else { "Ctrl+," }),
+        ("Close dialog or details", "Esc"),
+        ("Quit", if mac { "⌘Q" } else { "Ctrl+Q" }),
+    ]);
+    lines
+}
+
 /// The board sheet's reader entries, where the provider reads changes:
 /// `d` and Mod-Enter read the selected row's changes, Shift+D continues.
 pub(crate) fn reader_entry_lines(
@@ -1604,8 +1653,8 @@ pub(crate) fn reader_entry_lines(
                 "Read the selected PR's changes",
                 "Read the selected MR's changes",
             ),
-            if mac { "d / ⌘⏎" } else { "d / Ctrl Enter" },
+            if mac { "d / ⌘⏎" } else { "d / Ctrl+Enter" },
         ),
-        ("Continue reading", "⇧D"),
+        ("Continue reading", "Shift+D"),
     ]
 }

@@ -1138,13 +1138,13 @@ pub(crate) fn find_inks_on(
     }
 }
 
-/// A colour as `0xRRGGBB`, its own alpha dropped.
 /// `fill` as it shows over the opaque `surface`, its alpha honoured: a
 /// translucent hover is checked as drawn, never as if opaque.
 pub(crate) fn over_surface(fill: Hsla, surface: Hsla) -> u32 {
     prmarmot_local::themes::blend(hex(fill), hex(surface), f64::from(fill.a))
 }
 
+/// A colour as `0xRRGGBB`, its own alpha dropped.
 pub(crate) fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
     let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;

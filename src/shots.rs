@@ -131,7 +131,18 @@ fn settle(cx: &mut HeadlessAppContext, limit: Duration, done: impl Fn(&mut gpui:
     }
 }
 
-/// Draws the window's current frame and writes it as `<name>.png`.
+/// Real time for an animation (a dialog's fade-in, a scroll's settle),
+/// redrawing as it goes: `settle` with nothing to wait for returns at once.
+fn let_time_pass(cx: &mut HeadlessAppContext, window: AnyWindowHandle, time: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < time {
+        cx.update_window(window, |_, window, _| window.refresh())
+            .expect("refresh");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
 /// Hub 1318, the probe's own reading of a painted frame: of the headers
 /// whose name can be read (at least half of each shown), the one nearest
 /// the pane's top; the later painted (the pinned copy, painted over the
@@ -147,6 +158,7 @@ fn painted_top(headers: &[crate::reader::ShotHeader]) -> Option<String> {
     readable.first().map(|(_, h)| h.0.clone())
 }
 
+/// Draws the window's current frame and writes it as `<name>.png`.
 fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> PathBuf {
     cx.update_window(window, |_, window, cx| {
         window.refresh();
@@ -172,6 +184,7 @@ fn board(theme: &str) -> PathBuf {
         reading: None,
         waiting: false,
         name: format!("board-classic-{theme}"),
+        then: Then::Nothing,
     })
 }
 
@@ -188,6 +201,22 @@ struct BoardScene<'a> {
     /// All open on the demo's waiting rows alone (hub 1345).
     waiting: bool,
     name: String,
+    /// What happens before the picture (hub 1364).
+    then: Then,
+}
+
+/// A board scene's last step before the picture.
+#[derive(Clone, Copy, Default)]
+enum Then {
+    #[default]
+    Nothing,
+    /// Several PRs selected, by their place among the PR rows.
+    Select(&'static [usize]),
+    /// The shortcut sheet open over the board.
+    Sheet,
+    /// The selected PR's changes open, then the sheet: the reader's section
+    /// comes first while reading.
+    ReaderSheet,
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
@@ -314,6 +343,75 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
         }
         assert_eq!(tone_of(534), Some(Tone::Success), "#534");
     }
+    match scene.then {
+        Then::Nothing | Then::ReaderSheet => {}
+        Then::Select(places) => {
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .expect("the board's table");
+            cx.update_window(any, |_, _, cx| {
+                table.update(cx, |table, cx| {
+                    let prs = table.delegate().shots_pr_rows();
+                    let ids: Vec<String> = places
+                        .iter()
+                        .map(|&n| table.delegate().shots_pr_id(n))
+                        .collect();
+                    // As select_all_rows does: the multi-set first, then the
+                    // caret with an intent that keeps it.
+                    table.delegate_mut().set_multi(ids);
+                    table
+                        .delegate()
+                        .set_click_intent(prs[places[0]], crate::table::ClickIntent::Keep);
+                    table.set_selected_row(prs[places[0]], cx);
+                    cx.notify();
+                });
+            })
+            .expect("select several");
+            let selected = cx.update(|cx| table.read(cx).delegate().multi_len());
+            assert_eq!(selected, places.len(), "the multi-selection held");
+            let_time_pass(&mut cx, any, Duration::from_millis(600));
+        }
+        Then::Sheet => {
+            // As the kit's own dialog tests: reduced motion settles the
+            // entrance on its first frame (headless, no animation clock).
+            cx.update(|cx| cx.set_reduce_motion(true));
+            cx.update_window(any, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::app::ShowShortcuts), cx)
+            })
+            .expect("open the sheet");
+            assert!(
+                cx.update_window(any, |_, window, cx| {
+                    use gpui_component::WindowExt as _;
+                    window.has_active_dialog(cx)
+                })
+                .expect("dialog state"),
+                "the sheet opened"
+            );
+            let_time_pass(&mut cx, any, Duration::from_millis(800));
+        }
+    }
+    if let Then::ReaderSheet = scene.then {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update_window(any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ReadChanges), cx)
+        })
+        .expect("read changes");
+        let_time_pass(&mut cx, any, Duration::from_millis(1500));
+        cx.update_window(any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ShowShortcuts), cx)
+        })
+        .expect("open the sheet");
+        assert!(
+            cx.update_window(any, |_, window, cx| {
+                use gpui_component::WindowExt as _;
+                window.has_active_dialog(cx)
+            })
+            .expect("dialog state"),
+            "the sheet opened over the reader"
+        );
+        let_time_pass(&mut cx, any, Duration::from_millis(800));
+    }
     let path = shoot(&mut cx, any, &scene.name);
     std::env::remove_var("PRMARMOT_DEMO_WAITING");
     let _ = std::fs::remove_dir_all(home);
@@ -421,6 +519,28 @@ enum Act {
         file: &'static str,
         before: &'static str,
     },
+    /// Review 8, finding 1 and nit 4 (Amp, hub 1363): read `file`, the
+    /// last and short, then: a wheel at the end stop followed by Collapse
+    /// loaded files keeps the hold; a press on the code or the scrollbar's
+    /// thumb keeps it; a track click and a thumb drag that move the code let
+    /// the painted top lead.
+    HoldScrollbar {
+        file: &'static str,
+    },
+    /// Review 8, finding 2 (Amp, hub 1363): Shift+N to the thread in the
+    /// last, short `file` holds it where the code clamps short of it; so
+    /// does its header's Show after the card was hidden.
+    HoldThread {
+        file: &'static str,
+        thread: &'static str,
+    },
+    /// Hub 1363 (Amp): open at a saved place on `path`'s header. A file
+    /// that resolves is held (`held`); one that does not leaves the
+    /// painted top to lead.
+    Resume {
+        path: &'static str,
+        held: Option<&'static str>,
+    },
     /// Hub 1318: wheel down `steps` steps of `step` points, then press `v`
     /// with focus in the code and say which file's Viewed mark changed.
     WheelThenView {
@@ -430,6 +550,23 @@ enum Act {
     /// R16 (hub 1296): change steps, `true` forward, each with the notice
     /// it must leave (`None`: an ordinary step says nothing).
     StepChanges(&'static [(bool, Option<&'static str>)]),
+}
+
+/// A saved place on `path`'s header at the fixture's own commits, as a
+/// visit that stopped there would have left it.
+fn saved_place(pull: &serde_json::Value, path: &str) -> prmarmot_core::reader::place::Place {
+    serde_json::from_value(serde_json::json!({
+        "pr_id": pull["node_id"].as_str().unwrap_or("PR_demo"),
+        "repo": pull["base"]["repo"]["full_name"].as_str().unwrap_or("demo-labs/atlas"),
+        "number": pull["number"].as_u64().unwrap_or(1),
+        "inserted": 1,
+        "visited_at": chrono::Utc::now().timestamp(),
+        "base_ref": pull["base"]["ref"].as_str().unwrap_or("main"),
+        "base_oid": pull["base"]["sha"],
+        "head_oid": pull["head"]["sha"],
+        "anchor": { "kind": "header", "path": path },
+    }))
+    .expect("place")
 }
 
 fn reader(scene: Reader, fixture: &Path) -> PathBuf {
@@ -469,7 +606,10 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         me: Some("demo-user".into()),
         author: pull["user"]["login"].as_str().map(str::to_owned),
         threads: false,
-        resume: None,
+        resume: match scene.act {
+            Act::Resume { path, .. } => Some(saved_place(&pull, path)),
+            _ => None,
+        },
         layers: None,
         came_from: None,
     };
@@ -868,6 +1008,292 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 assert_eq!(stepped.0, stepped.1, "after {key} the painted top leads");
             }
         }
+        Act::HoldScrollbar { file } => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..2 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let current = |cx: &mut HeadlessAppContext| {
+                cx.update_window(any, |_, _, cx| view.read(cx).shots_follow(cx).0)
+                    .expect("follow")
+            };
+            let top = |cx: &mut HeadlessAppContext| {
+                let (_, headers) = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                    .expect("headers");
+                painted_top(&headers)
+            };
+            // Review 8, finding 1 (Amp, hub 1363): a press alone keeps the
+            // hold; a scrollbar track click or thumb drag that moves the
+            // code lets it go. The vertical bar runs down the code pane's
+            // right edge; held at the end, its thumb fills the lower part.
+            let held = |cx: &mut HeadlessAppContext| {
+                cx.update_window(any, |_, _, cx| view.read(cx).shots_held())
+                    .expect("held")
+            };
+            let rehold = |cx: &mut HeadlessAppContext| {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| {
+                        reader.shots_tree(TreeOp::Jump(file), window, cx)
+                    });
+                })
+                .expect("jump");
+                cx.run_until_parked();
+                draw(cx);
+                assert_eq!(held(cx).as_deref(), Some(file), "held again");
+            };
+            let mouse = |cx: &mut HeadlessAppContext, input: gpui::PlatformInput| {
+                cx.update_window(any, |_, window, cx| {
+                    window.dispatch_event(input, cx);
+                })
+                .expect("mouse");
+                cx.run_until_parked();
+                draw(cx);
+            };
+            let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+            let hover = |x: f32, y: f32| {
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: at(x, y),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::default(),
+                })
+            };
+            let down = |x: f32, y: f32| {
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: at(x, y),
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            let drag = |x: f32, y: f32| {
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: at(x, y),
+                    pressed_button: Some(gpui::MouseButton::Left),
+                    modifiers: gpui::Modifiers::default(),
+                })
+            };
+            let up = |x: f32, y: f32| {
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position: at(x, y),
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            // Review 8, nit 4: a wheel packet that moves nothing (its input
+            // waits on the next frame), then Collapse loaded files before
+            // that frame: the fold is ours and keeps the hold.
+            rehold(&mut cx);
+            mouse(&mut cx, hover(800., 300.));
+            cx.update_window(any, |_, window, cx| {
+                let event = gpui::ScrollEvent {
+                    position: at(800., 300.),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(0.))),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
+                };
+                window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+            })
+            .expect("wheel");
+            cx.run_until_parked();
+            cx.update_window(any, |_, _, cx| {
+                view.update(cx, |reader, cx| reader.shots_fold_loaded(true, cx));
+            })
+            .expect("collapse");
+            cx.run_until_parked();
+            draw(&mut cx);
+            println!(
+                "shots: wheel then Collapse loaded files: held {:?}",
+                held(&mut cx)
+            );
+            assert_eq!(
+                held(&mut cx).as_deref(),
+                Some(file),
+                "the fold keeps the hold"
+            );
+            cx.update_window(any, |_, _, cx| {
+                view.update(cx, |reader, cx| reader.shots_fold_loaded(false, cx));
+            })
+            .expect("expand");
+            cx.run_until_parked();
+            draw(&mut cx);
+            let bar = scene.width - 8.;
+            let thumb = scene.height * 0.62;
+            let track = 100.;
+            rehold(&mut cx);
+            let line_before = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
+                .expect("top line");
+            // A press on the code, then on the thumb, each let go unmoved.
+            for (x, y, what) in [(800., 300., "code"), (bar, thumb, "thumb")] {
+                mouse(&mut cx, hover(x, y));
+                mouse(&mut cx, down(x, y));
+                mouse(&mut cx, up(x, y));
+                let line = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
+                    .expect("top line");
+                println!(
+                    "shots: a press on the {what}: held {:?}, top line {line:?}",
+                    held(&mut cx)
+                );
+                assert_eq!(line, line_before, "a press on the {what} moved nothing");
+                assert_eq!(
+                    held(&mut cx).as_deref(),
+                    Some(file),
+                    "a press alone on the {what}"
+                );
+            }
+            // A track click above the thumb jumps the code up.
+            mouse(&mut cx, hover(bar, track));
+            mouse(&mut cx, down(bar, track));
+            mouse(&mut cx, up(bar, track));
+            let clicked = (held(&mut cx), current(&mut cx), top(&mut cx));
+            println!(
+                "shots: a track click: held {:?}, current {:?}, top header painted {:?}",
+                clicked.0, clicked.1, clicked.2
+            );
+            shoot(&mut cx, any, &format!("{}-track-click", scene.name));
+            assert_eq!(clicked.0, None, "a track click that moved the code");
+            assert_eq!(clicked.1, clicked.2, "after it the painted top leads");
+            // A thumb drag up.
+            rehold(&mut cx);
+            mouse(&mut cx, hover(bar, thumb));
+            mouse(&mut cx, down(bar, thumb));
+            for y in [thumb - 80., thumb - 200., track] {
+                mouse(&mut cx, drag(bar, y));
+            }
+            mouse(&mut cx, up(bar, track));
+            let dragged = (held(&mut cx), current(&mut cx), top(&mut cx));
+            println!(
+                "shots: a thumb drag: held {:?}, current {:?}, top header painted {:?}",
+                dragged.0, dragged.1, dragged.2
+            );
+            shoot(&mut cx, any, &format!("{}-thumb-drag", scene.name));
+            assert_eq!(dragged.0, None, "a drag that moved the code");
+            assert_eq!(dragged.1, dragged.2, "after it the painted top leads");
+        }
+        Act::HoldThread { file, thread } => {
+            let draw = |cx: &mut HeadlessAppContext| {
+                for _ in 0..3 {
+                    cx.update_window(any, |_, window, cx| {
+                        window.refresh();
+                        let arena = window.draw(cx);
+                        arena.clear(cx);
+                    })
+                    .expect("draw");
+                    cx.run_until_parked();
+                }
+            };
+            let state = |cx: &mut HeadlessAppContext| {
+                let held = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_held())
+                    .expect("held");
+                let current = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx).0)
+                    .expect("follow");
+                let (_, headers) = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                    .expect("headers");
+                (held, current, painted_top(&headers))
+            };
+            draw(&mut cx);
+            let mut reached = None;
+            for _ in 0..4 {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| reader.shots_press("shift-n", window, cx));
+                })
+                .expect("shift-n");
+                cx.run_until_parked();
+                draw(&mut cx);
+                let now = state(&mut cx);
+                println!(
+                    "shots: Shift+N: held {:?}, current {:?}, top header painted {:?}",
+                    now.0, now.1, now.2
+                );
+                if now.1.as_deref() == Some(file) || now.0.as_deref() == Some(file) {
+                    reached = Some(now);
+                    break;
+                }
+            }
+            shoot(&mut cx, any, &format!("{}-shift-n", scene.name));
+            let (held, current, top) = reached.expect("Shift+N reached the thread's file");
+            assert_eq!(held.as_deref(), Some(file), "the thread's file is held");
+            assert_eq!(current.as_deref(), Some(file), "and current");
+            assert_ne!(top.as_deref(), Some(file), "the code clamped short of it");
+            // Hidden, then its header's Show.
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump("src/copied.rs"), window, cx)
+                });
+            })
+            .expect("jump away");
+            cx.run_until_parked();
+            draw(&mut cx);
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.hide_card(thread, window, cx));
+            })
+            .expect("hide");
+            draw(&mut cx);
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_show_hidden(&[thread.to_owned()], window, cx)
+                });
+            })
+            .expect("show");
+            draw(&mut cx);
+            let shown = state(&mut cx);
+            println!(
+                "shots: Show: held {:?}, current {:?}, top header painted {:?}",
+                shown.0, shown.1, shown.2
+            );
+            assert_eq!(
+                shown.0.as_deref(),
+                Some(file),
+                "Show holds the thread's file"
+            );
+            assert_eq!(shown.1.as_deref(), Some(file), "and it is current");
+        }
+        Act::Resume { path, held } => {
+            for _ in 0..3 {
+                cx.update_window(any, |_, window, cx| {
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("draw");
+                cx.run_until_parked();
+            }
+            let now = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_held())
+                .expect("held");
+            let current = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_follow(cx).0)
+                .expect("follow");
+            let (_, headers) = cx
+                .update_window(any, |_, _, cx| view.read(cx).shots_headers())
+                .expect("headers");
+            let top = painted_top(&headers);
+            println!(
+                "shots: resumed at {path}: held {now:?}, current {current:?}, top header painted {top:?}"
+            );
+            assert_eq!(now.as_deref(), held, "the resumed file is held");
+            match held {
+                Some(file) => {
+                    assert_eq!(current.as_deref(), Some(file), "it is current");
+                    assert_ne!(top.as_deref(), Some(file), "the code clamped short of it");
+                }
+                None => assert_eq!(current, top, "the painted top leads"),
+            }
+        }
         Act::WheelThenView { step, steps } => {
             for _ in 0..steps {
                 cx.update_window(any, |_, window, cx| {
@@ -1101,6 +1527,7 @@ fn board_waits_on_its_author() {
             reading: None,
             waiting: true,
             name: format!("board-waits-on-author-{theme}"),
+            then: Then::Nothing,
         });
     }
 }
@@ -1482,6 +1909,90 @@ fn a_jump_to_the_last_short_file_holds_it() {
     );
 }
 
+/// Review 8, finding 1 (Amp, hub 1363): the scrollbar lets a held file go
+/// when it moves the code, and a press alone does not; nit 4 on the way.
+#[test]
+fn a_scrollbar_move_releases_a_held_file() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; scrollbar hold skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HoldScrollbar {
+                file: "src/renamed.rs",
+            },
+            width: 1200.,
+            height: 640.,
+            name: "hold-scrollbar-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Review 8, finding 2 (Amp, hub 1363): a thread in the last, short file
+/// holds its file, by Shift+N and by its header's Show. The fixture is the
+/// change-kinds one with a thread on src/lib.rs and one on src/renamed.rs.
+#[test]
+fn a_thread_in_the_last_short_file_holds_it() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS_THREADS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS_THREADS unset; thread hold skipped");
+        return;
+    };
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::HoldThread {
+                file: "src/renamed.rs",
+                thread: "PRRT_ren",
+            },
+            width: 1200.,
+            height: 640.,
+            name: "hold-thread-light".into(),
+        },
+        &fixture,
+    );
+}
+
+/// Hub 1363 (Amp): a saved place in the last, short file holds it; one
+/// whose file is gone opens at the default position and follows the top.
+#[test]
+fn a_resumed_place_holds_its_file_when_it_resolves() {
+    let Some(fixture) = std::env::var_os("PRMARMOT_SHOTS_KINDS").map(PathBuf::from) else {
+        eprintln!("shots: PRMARMOT_SHOTS_KINDS unset; resume hold skipped");
+        return;
+    };
+    for (path, held, name) in [
+        (
+            "src/renamed.rs",
+            Some("src/renamed.rs"),
+            "resume-held-light",
+        ),
+        ("src/gone.rs", None, "resume-gone-light"),
+    ] {
+        reader(
+            Reader {
+                theme: "light",
+                colors: "app",
+                split: false,
+                comments: crate::reader::Comments::Expanded,
+                act: Act::Resume { path, held },
+                width: 1200.,
+                height: 640.,
+                name: name.into(),
+            },
+            &fixture,
+        );
+    }
+}
+
 /// Hub 1318 probe: at #167106's step 49 (lib.rs's header drawn at the
 /// top), which file `v` marks.
 #[test]
@@ -1853,6 +2364,7 @@ fn board_reader_entry() {
                 reading: None,
                 waiting: false,
                 name: format!("entry-{skin}-{tag}-light"),
+                then: Then::Nothing,
             });
         }
     }
@@ -1865,6 +2377,7 @@ fn board_reader_entry() {
         reading: None,
         waiting: false,
         name: "entry-classic-wide-dark".into(),
+        then: Then::Nothing,
     });
     board_scene(&BoardScene {
         theme: "light",
@@ -1875,6 +2388,7 @@ fn board_reader_entry() {
         reading: None,
         waiting: false,
         name: "entry-classic-none-light".into(),
+        then: Then::Nothing,
     });
     // Amp 1244 #6: "Resume" on a selected row with a saved place (the
     // footer says Continue reading), at 900 pt in both skins.
@@ -1888,8 +2402,48 @@ fn board_reader_entry() {
             reading: Some(1),
             waiting: false,
             name: format!("entry-{skin}-900-resume-light"),
+            then: Then::Nothing,
         });
     }
+}
+
+/// Hub 1364: both shortcut sheets and the multi-select footer, keys
+/// spelled as typed.
+#[test]
+fn key_spelling() {
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-sheet-light".into(),
+        then: Then::Sheet,
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: Some(1),
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-reader-sheet-light".into(),
+        then: Then::ReaderSheet,
+    });
+    board_scene(&BoardScene {
+        theme: "light",
+        skin: "classic",
+        width: 1440.,
+        select: None,
+        hover: None,
+        reading: None,
+        waiting: false,
+        name: "keys-multi-select-light".into(),
+        then: Then::Select(&[0, 1, 2]),
+    });
 }
 
 /// Review b8ef629 #5: headless draw time of the reader on

@@ -17,19 +17,21 @@ ramp, one blue accent, status hues as dots/short text only (never filled slabs).
 - Raised/hover layer `#25262B` · Border `#2C2E33` · Muted text `#909296`
 - Chrome (titlebar, table head, footer) `#141517` — one step *darker* than content (Zed idiom)
 - Zebra `#1E1F23` (+2 % L); row hairlines `white @ 4 %` (effectively off — zebra tracks rows)
-- Accent: open-color blue — primary `#228BE6`, link `#4DABF7`, issue-tag `#74C0FC`
+- Accent: open-color blue — primary `#1971C2` (blue.8 fills; `#228BE6` stays the selection base), link `#4DABF7`, issue-tag `#74C0FC`
 - Status: danger `#FF6B6B` · warning `#FAB005` · success `#40C057` (tuned as *text* colors)
-- Selection: `#228BE6 @ 18 %` fill + `@ 60 %` border — tint, not inversion
+- Selection, all `#228BE6` — tint, not inversion: list row fill `@ 18 %`, table row fill `@ 26 %`,
+  table row border `@ 60 %`, text selection `@ 35 %`
 
 ### Light (open-color gray + blue, Primer where open-color fails AA)
 
 - Background `#FFFFFF` (true white — no cream) · Foreground `#212529` (gray.9 ink)
-- Raised/hover `#F1F3F5` · Border `#DEE2E6` · Muted body text `#6C757D`
+- Raised/hover `#F1F3F5` · Border `#DEE2E6` · Muted body text `#626A72`
 - Chrome + zebra `#F8F9FA` (gray.0)
-- Accent: primary `#1C7ED6` (blue.7 fills), link `#1971C2` (blue.8 — blue.7 text fails AA)
-- Status: danger `#C92A2A` · warning `#9A6700` · success `#1A7F37` (warning/success are GitHub
-  Primer values — open-color yellow/green have no AA step on white)
-- Selection: `#228BE6 @ 10 %` fill + `@ 50 %` border
+- Accent: primary `#1971C2` (blue.8 fills), link `#1971C2` (blue.8 — blue.7 text fails AA)
+- Status: danger `#C92A2A` · warning `#8F5F00` · success `#1A7F37` (success is GitHub Primer's value
+  and warning a step darker than Primer's `#9A6700` — open-color yellow/green have no AA step on white)
+- Selection, all `#228BE6`: list row fill `@ 10 %`, table row fill `@ 16 %`, table row border `@ 50 %`,
+  text selection `@ 25 %`
 
 Row-category treatment: action/todo rows get a `danger` wash at whisper alpha; draft rows are
 **dimmed** (all text `muted_foreground`), never tinted.
@@ -108,6 +110,8 @@ keycaps 3 px. Small radii are the native-Mac tell.
 - **Footer**: keycap legend — key in a bordered `muted` chip (11 px medium), label in 12 px muted.
   Keep select/open/refresh visible; the compact Shortcuts control opens the full reference
   with aligned command/key rows. No wider Pin/Unpin text or additional navigation tabs.
+- **Keys as typed** (sheets, footers, tooltips, docs): a bare letter in lowercase (`v`, `d`, `y`); Shift spelled
+  `Shift+` (`Shift+D`, `Shift+Enter`), never ⇧ or a capital alone. ⌘ on macOS; `Ctrl+` elsewhere (`Ctrl+F`).
 - **Recovery**: an initial fetch error offers a visible Retry button using the existing
   rate-gated refresh path. Settings errors focus and reveal the offending input, expanding
   Advanced when necessary. Character shortcuts work outside inputs; Enter/Space remain

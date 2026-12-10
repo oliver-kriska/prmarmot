@@ -159,18 +159,23 @@ pub fn footer_items(threads: bool, narrow: bool) -> &'static [MoreItem] {
 }
 
 /// The reader's rows of the shortcut sheet: only keys the reader handles
-/// today. `p` / `n` for stack layers join when the stack menu does.
+/// today. Keys as typed (Amp, hub 1364): a bare letter in lowercase, Shift
+/// spelled out as `Shift+`, never a capital to mean Shift; ⌘ stays on macOS,
+/// `Ctrl+` elsewhere.
 pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
     vec![
         ("Previous change / Next change", "[ / ]"),
         ("Previous file / Next file", ", / ."),
-        ("Previous thread / Next thread", "⇧P / ⇧N"),
-        ("Previous layer / Next layer", "P / N"),
-        ("Mark the current file viewed, or unmark it", "V"),
+        ("Previous thread / Next thread", "Shift+P / Shift+N"),
+        (
+            "Previous / next stack layer, or branch-tree parent / child",
+            "p / n",
+        ),
+        ("Toggle Viewed (code focused)", "v"),
         ("Find file by path", "/"),
-        ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl F" }),
-        ("Next match / Previous match", "Enter / ⇧Enter"),
-        ("Reload changes", if mac { "⌘R" } else { "Ctrl R" }),
+        ("Find in loaded changes", if mac { "⌘F" } else { "Ctrl+F" }),
+        ("Next / previous match (in Find)", "Enter / Shift+Enter"),
+        ("Reload changes", if mac { "⌘R" } else { "Ctrl+R" }),
         ("Close find, the picker, or the reader", "Esc"),
     ]
 }
@@ -430,13 +435,16 @@ mod tests {
         let mac = shortcut_lines(true);
         let other = shortcut_lines(false);
         assert!(mac.contains(&("Find in loaded changes", "⌘F")));
-        assert!(other.contains(&("Find in loaded changes", "Ctrl F")));
-        assert!(other.contains(&("Reload changes", "Ctrl R")));
+        assert!(other.contains(&("Find in loaded changes", "Ctrl+F")));
+        assert!(other.contains(&("Reload changes", "Ctrl+R")));
         assert!(!other.iter().any(|(_, keys)| keys.contains('⌘')));
         // Stack layers and branch-tree steps (`p` / `n`) are built: taught
         // (R56, matrix finding).
-        assert!(mac.contains(&("Previous layer / Next layer", "P / N")));
+        assert!(mac.contains(&(
+            "Previous / next stack layer, or branch-tree parent / child",
+            "p / n"
+        )));
         // Viewed marks (Oliver, 2026-12-09).
-        assert!(mac.contains(&("Mark the current file viewed, or unmark it", "V")));
+        assert!(mac.contains(&("Toggle Viewed (code focused)", "v")));
     }
 }

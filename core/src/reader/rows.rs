@@ -170,10 +170,11 @@ mod tests {
     fn line_numbers_at_the_limit_stop_there() {
         let max = u32::MAX;
         let patch = format!("@@ -{max},3 +{max},3 @@\n a\n b\n-c\n+d\n e\n");
-        let changed = changed_ranges(&patch);
-        assert!(
-            changed.iter().all(|run| run.start <= run.end),
-            "{changed:?}"
+        // Past the limit every number stays at it: the removed and the
+        // added line each make a one-line run there, never a wrapped one.
+        assert_eq!(
+            changed_ranges(&patch),
+            [run(Side::Old, max, max), run(Side::New, max, max)]
         );
         let context = context_runs(&patch);
         assert_eq!(context[0].old, max);

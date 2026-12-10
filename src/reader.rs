@@ -36,8 +36,9 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, point, px, uniform_list, AnyElement, App, AppContext, Context, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{
@@ -539,10 +540,7 @@ impl ReaderView {
         (painted.top.map_or(0., f32::from), headers)
     }
 
-    /// Hub 1302 probe: the file the tree names (the current file, which
-    /// `v` and `,` `.` also act on), and the top line on each side.
     /// The file an explicit move holds, if any (hub 1332).
-    #[cfg(all(test, feature = "shots"))]
     pub(crate) fn shots_held(&self) -> Option<String> {
         let Body::Ready(ready) = &self.body else {
             return None;
@@ -551,6 +549,8 @@ impl ReaderView {
         ready.entries.get(hold.file).map(|e| e.path.clone())
     }
 
+    /// Hub 1302 probe: the file the tree names (the current file, which
+    /// `v` and `,` `.` also act on), and the top line on each side.
     pub(crate) fn shots_follow(&self, cx: &App) -> (Option<String>, String, String) {
         let Body::Ready(ready) = &self.body else {
             return (None, String::new(), String::new());
@@ -581,6 +581,11 @@ impl ReaderView {
                 .map(|p| (p.path().to_string(), p.line())),
             _ => None,
         }
+    }
+
+    /// More → Collapse loaded files (`true`) or Expand loaded files.
+    pub(crate) fn shots_fold_loaded(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        self.fold_loaded(collapse, cx);
     }
 
     /// A header's Show for these hidden threads, as clicking it does.
@@ -896,14 +901,18 @@ impl ReaderView {
         !self.filter_text.trim().is_empty()
     }
 
-    /// Which entries the Files filter keeps: the path query, and Unviewed
-    /// only.
-    fn tree_shown(&self, ready: &Ready) -> Vec<bool> {
-        let mut shown = vec![false; ready.entries.len()];
-        for at in files::filter(&ready.entries, &self.filter_text) {
-            shown[at] = !(self.unviewed_only && self.viewed.contains(&ready.entries[at].path));
+    /// Everything the Files tree reads now.
+    fn tree_inputs<'a>(&'a self, ready: &'a Ready) -> tree_rail::TreeInputs<'a> {
+        tree_rail::TreeInputs {
+            entries: &ready.entries,
+            query: &self.filter_text,
+            unviewed_only: self.unviewed_only,
+            viewed: &self.viewed,
+            changed: &self.viewed_changed,
+            viewed_gen: self.viewed_gen,
+            folds: self.tree_folds.as_ref(),
+            current: ready.current,
         }
-        shown
     }
 
     /// The tree as it is drawn now: built once per change of what it shows.
@@ -911,39 +920,10 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return tree_rail::Projection::default();
         };
-        let key = tree_rail::TreeKey {
-            listing: Rc::as_ptr(&ready.entries) as usize,
-            query: self.filter_text.clone(),
-            unviewed_only: self.unviewed_only,
-            viewed: self.viewed_gen,
-            folds: self.tree_folds.as_ref().map_or(0, |f| f.generation() + 1),
-            current: ready.current,
-        };
-        self.tree_cache.borrow_mut().get(key, &ready.entries, || {
-            let shown = self.tree_shown(ready);
-            let items: Vec<tree::Item> = ready
-                .entries
-                .iter()
-                .zip(&shown)
-                .map(|(entry, &shown)| tree::Item {
-                    path: &entry.path,
-                    shown,
-                })
-                .collect();
-            let open = tree::Folds::new(tree::Shape::Open, None);
-            let folds = self.tree_folds.as_ref().unwrap_or(&open);
-            tree_rail::Projection {
-                rows: Rc::new(tree::rows(&items, folds, self.searching(), ready.current)),
-                marks: Rc::new(
-                    ready
-                        .entries
-                        .iter()
-                        .map(|entry| self.mark_of(&entry.path))
-                        .collect(),
-                ),
-                matching: shown.iter().filter(|&&s| s).count(),
-            }
-        })
+        let inputs = self.tree_inputs(ready);
+        self.tree_cache
+            .borrow_mut()
+            .get(inputs.key(), &ready.entries, || inputs.project())
     }
 
     /// The tree's displayed rows.
@@ -1017,17 +997,6 @@ impl ReaderView {
             hex(theme.foreground),
             &crate::code_colors::rail_rows(&theme.colors),
         )
-    }
-
-    /// The Viewed slot of a file.
-    fn mark_of(&self, path: &str) -> tree::Mark {
-        if self.viewed.contains(path) {
-            tree::Mark::Viewed
-        } else if self.viewed_changed.contains(path) {
-            tree::Mark::Changed
-        } else {
-            tree::Mark::Unviewed
-        }
     }
 
     /// Open or close a folder of the tree; the code is not touched.
@@ -1157,8 +1126,9 @@ impl ReaderView {
             let Body::Ready(ready) = &mut self.body else {
                 return;
             };
-            // Our rebuild: where it leaves the top line is not a move (S1).
-            ready.motion.own_scroll();
+            // Our rebuild: where it leaves the top line is not a move (S1),
+            // and a pending wheel does not let a held file go on it.
+            own_scroll(ready);
             let paths: Vec<SharedString> =
                 settled.fold.into_iter().map(SharedString::from).collect();
             ready
@@ -1799,8 +1769,12 @@ impl ReaderView {
         drop(facts);
         drop(shown);
         let landing = outcome.landing.clone();
+        // A resumed place is an explicit jump: its file is held for the
+        // tree, `v` and the file keys even where the code cannot bring it
+        // to the top; the default position holds nothing (Amp, hub 1363).
         match landing {
             Landing::Line { path, side, line } | Landing::Nearby { path, side, line } => {
+                ready.hold_path(&path);
                 let position =
                     DiffLinePosition::new(path, threads::diff_side_of(side), line as usize);
                 ready
@@ -1808,6 +1782,7 @@ impl ReaderView {
                     .update(cx, |state, cx| state.scroll_to_line(position, cx));
             }
             Landing::Header { path } => {
+                ready.hold_path(&path);
                 ready
                     .state
                     .update(cx, |state, cx| state.scroll_to_file(&path, cx));
@@ -1911,8 +1886,14 @@ impl ReaderView {
         // A fold by any path (the kit's chevron, Viewed, a late seed,
         // Collapse all) keeps the line reached before it (hub 1209 #2).
         if reflowed {
-            if let Body::Ready(ready) = &self.body {
+            if let Body::Ready(ready) = &mut self.body {
                 let before = ready.last_top.as_ref().map(|(_, anchor)| anchor.clone());
+                // What the fold moves is ours: it does not let a held file
+                // go, whatever input or press came before it.
+                if let Some(hold) = ready.hold.as_mut() {
+                    hold.input = None;
+                    hold.press = None;
+                }
                 self.visit.reflowed(before);
             }
         }
@@ -1930,9 +1911,11 @@ impl ReaderView {
         }
     }
 
-    /// Reader input reached the code (a wheel packet, a key or scrollbar
-    /// move that notified the state while no scroll of ours settles): a
-    /// held file is let go if the next paint shows the code moved (hub 1318).
+    /// Reader input reached the code (a wheel packet or a key that
+    /// notified the state while no scroll of ours settles): a held file is
+    /// let go if the next paint shows the code moved (hub 1318). During a
+    /// press the press decides: a press on the thumb can nudge the list by
+    /// a point without moving the top line, and that is not a move.
     fn held_input(&mut self, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &mut self.body else {
             return;
@@ -1940,10 +1923,56 @@ impl ReaderView {
         if ready.motion.settling() {
             return;
         }
-        if let Some(hold) = ready.hold.as_mut().filter(|hold| hold.input.is_none()) {
+        if let Some(hold) = ready
+            .hold
+            .as_mut()
+            .filter(|hold| hold.input.is_none() && hold.press.is_none())
+        {
             let mut painted = self.painted.borrow_mut();
             hold.input = Some(painted.layout());
             painted.look = true;
+            cx.notify();
+        }
+    }
+
+    /// Where the code stands: the kit's top line and the painted top file.
+    fn spot(&self, cx: &App) -> top_file::Spot {
+        let line = match &self.body {
+            Body::Ready(ready) => {
+                let state = ready.state.read(cx);
+                state
+                    .top_visible_line(DiffSide::Modified)
+                    .or_else(|| state.top_visible_line(DiffSide::Original))
+                    .map(|top| (top.path().clone(), top.line()))
+            }
+            _ => None,
+        };
+        (line, self.painted.borrow().top_file())
+    }
+
+    /// A press in the code pane while a file is held: where the code stood,
+    /// so a scrollbar drag or track click that moves it lets the file go
+    /// (Amp, hub 1363) and a press alone does not.
+    fn press_began(&mut self, cx: &mut Context<Self>) {
+        let spot = self.spot(cx);
+        if let Body::Ready(ready) = &mut self.body {
+            if let Some(hold) = ready.hold.as_mut() {
+                hold.press = Some(top_file::Press {
+                    at: spot,
+                    up: false,
+                });
+            }
+        }
+    }
+
+    /// The press ended: the next paint says whether it moved the code.
+    fn press_ended(&mut self, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        if let Some(press) = ready.hold.as_mut().and_then(|hold| hold.press.as_mut()) {
+            press.up = true;
+            self.painted.borrow_mut().look = true;
             cx.notify();
         }
     }
@@ -1952,6 +1981,7 @@ impl ReaderView {
     /// the top shows (hub 1318, Amp's ruling a), unless an explicit move
     /// holds its file (ruling b) and the reader has not moved the code since.
     fn follow_painted(&mut self, cx: &mut Context<Self>) {
+        let spot = self.spot(cx);
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -1963,7 +1993,7 @@ impl ReaderView {
             (top, painted.layout())
         };
         if let Some(hold) = ready.hold.as_mut() {
-            if !top_file::release(hold, &layout) {
+            if !top_file::release(hold, &layout, &spot) {
                 return;
             }
             ready.hold = None;
@@ -2652,7 +2682,7 @@ impl ReaderView {
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
-        ready.motion.own_scroll();
+        own_scroll(ready);
         let paths = loaded_paths(&ready.files, &ready.entries, &ready.index);
         ready.state.update(cx, |state, cx| {
             state.set_files_collapsed(paths, collapse, cx)
@@ -4149,18 +4179,35 @@ impl Render for ReaderView {
                             .h_full()
                             // A scrollbar drag moves the list without the
                             // diff state knowing: look when it ends (P3).
-                            // A press alone is not a move.
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, _| this.reader_input()),
-                            )
+                            // A press alone is not a move. The kit's
+                            // scrollbar stops a press on it from bubbling,
+                            // so the press is seen on the way down
+                            // (review 8, finding 1).
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, _, cx| {
+                                    if event.button == MouseButton::Left {
+                                        this.reader_input();
+                                        this.press_began(cx);
+                                    }
+                                },
+                            ))
+                            .capture_any_mouse_up(cx.listener(
+                                |this, event: &MouseUpEvent, _, cx| {
+                                    if event.button == MouseButton::Left {
+                                        this.press_ended(cx);
+                                    }
+                                },
+                            ))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.follow_viewport(cx)),
                             )
                             .on_mouse_up_out(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.follow_viewport(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    this.press_ended(cx);
+                                    this.follow_viewport(cx);
+                                }),
                             )
                             .child(body),
                     )
@@ -4259,10 +4306,11 @@ fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
 fn own_scroll(ready: &mut Ready) {
     ready.motion.own_scroll();
-    // What moves now is ours: a pending wheel cannot release a held file
-    // on its strength (hub 1318).
+    // What moves now is ours: a pending wheel or press cannot release a
+    // held file on its strength (hub 1318).
     if let Some(hold) = ready.hold.as_mut() {
         hold.input = None;
+        hold.press = None;
     }
 }
 
@@ -4275,6 +4323,7 @@ impl Ready {
         self.hold = Some(top_file::Hold {
             file: at,
             input: None,
+            press: None,
         });
     }
 
