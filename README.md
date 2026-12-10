@@ -119,6 +119,9 @@ views with a plain-language **Note** on every row.
   workflow needs. The header counts only what needs you in the view on screen.
 - **Read-only by design:** PR Marmot can open a PR or linked issue and copy its
   URL, but it never assigns reviewers, comments, merges, or changes GitHub.
+- **Read a PR's changes in the app:** unified or side by side, with its review
+  comments on their lines and your reading place kept between sittings
+  ([Reading changes](#reading-changes)). Still read-only.
 - **Signs in with your GitHub account:** it uses your
   [GitHub CLI](https://cli.github.com) login when you have one, and otherwise
   asks you to sign in with a one-time code or a token.
@@ -373,6 +376,7 @@ reader_layout = "unified"               # unified | split: where Read changes st
 reader_syntax = true                    # syntax colouring in Read changes
 reader_resolved = false                 # list resolved review threads when it opens
 reader_comments = "expanded"            # expanded | collapsed | hidden
+reader_colors = "app"                   # app | review | blue-orange | user:<scheme file name>
 
 # Folded sections, per view (my_prs, involving_me, review, all_open).
 # A view left out folds only Snoozed.
@@ -696,6 +700,56 @@ Note, author, CI and its checks counted by state, reviewers, and reviews.
 Scroll the panel for the rest,
 including the stack layer and base branch. This example uses fictional data;
 opening the panel makes no additional GitHub request.*
+
+## Reading changes
+
+PR Marmot can show a pull request's changes inside the app, so you can read a
+PR you are involved in without leaving the board. It is read-only: you can't
+comment, reply, resolve a thread, approve, or mark a file viewed on GitHub from
+here. **Open in browser** takes you to GitHub for any of that.
+
+- **Open it:** hover or select a row and click **Diff** at the end of its title,
+  or press `d`. Details and the footer have **Read changes** too. With a saved
+  place they read **Resume** and **Continue reading**, and `Shift+D` continues
+  the last PR you read. **Back to board** or `Esc` returns to the row you came
+  from. Nothing is fetched until you open it.
+- **Unified or Split:** the toolbar switches between them, and your choice is
+  where the next PR starts. Syntax colouring covers Rust, TOML, Markdown and
+  JSON, and changed words within a line are highlighted.
+- **Files and Threads:** beside the code, **Files** shows the changed files as a
+  folder tree, each with its change letter (**A**dded, **M**odified,
+  **D**eleted, **R**enamed, **C**opied) and its unresolved-thread count. The
+  file at the top of the code is highlighted. Type to find a file by path, or
+  tick **Unviewed only**. **Threads** lists the review threads. A narrow window
+  turns both into pickers over the code.
+- **Review comments** sit under the lines they are about, expanded, collapsed
+  to one line, or hidden (More, or `reader_comments`). A thread whose line can't
+  be verified is listed in Threads with the reason, never placed on a guessed
+  line. Comment text is shown as Markdown, but images are never loaded.
+- **Move around:** `[` / `]` previous and next change (it says when it wraps),
+  `,` / `.` previous and next file, `Shift+P` / `Shift+N` previous and next
+  thread, `p` / `n` the previous and next layer of a stacked PR, `/` find a file
+  by path, and `⌘F` (`Ctrl+F` on Linux) to find text in the loaded changes.
+  More → **Keyboard shortcuts** lists them all.
+- **Viewed:** tick **Viewed** on a file, or press `v`, to fold it. The marks are
+  kept on this computer, never sent to GitHub, and a file whose content changes
+  loses its mark ("Changed since viewed."). Files you marked Viewed on GitHub
+  are read and ticked when the PR opens.
+- **Your place is kept:** after you move, pick a thread or tick Viewed, the
+  reader remembers where you were, for up to 32 PRs per account and 30 days.
+  **Resume** returns to the same line when the commits prove it is the same,
+  and otherwise says where it took you instead. The View menu's **Recent reads**
+  lists your places and can clear them. Places hold paths, line numbers and
+  commit ids, never code or comment text.
+- **Big PRs stay readable:** lockfiles, minified and generated files, and any
+  file over 2,000 lines or 256 KB stay closed until you click **Load file**.
+  Binary files, and files too large for the reader, offer **Open file in
+  browser**. A PR with more than 3,000 files shows the first 3,000.
+- **Diff colours:** Settings → **Reading changes** → **Diff colours** chooses
+  **Use app colours** (the default), **Review**, **Blue/orange** (added in blue,
+  removed in orange, for red–green colour vision), or a scheme of your own:
+  a JSON file in `~/.config/prmarmot/themes/diffs/` (**Open schemes folder**
+  creates it). The board's colours never change.
 
 ## Terminal and agent CLI
 
