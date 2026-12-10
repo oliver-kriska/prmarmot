@@ -1208,10 +1208,14 @@ impl GithubTransport for GivesUpTwice {
             });
         }
         let full = request.body.contains("type:ISSUE, first:60");
-        self.pages
-            .lock()
-            .unwrap()
-            .push(if full { "full" } else { "small" });
+        let tiny = request.body.contains("type:ISSUE, first:15");
+        self.pages.lock().unwrap().push(if full {
+            "full"
+        } else if tiny {
+            "tiny"
+        } else {
+            "small"
+        });
         let refuse = full || {
             let mut failures = self.small_failures.lock().unwrap();
             let refuse = *failures > 0;
@@ -1237,11 +1241,11 @@ impl GithubTransport for GivesUpTwice {
     }
 }
 
-/// A refresh GitHub gave up on at both sizes brought no board to remember the
-/// fallback by; the next one still starts small, as the desktop and the CLI
-/// do, until `reset`.
+/// A refresh GitHub gave up on at every size brought no board to remember the
+/// fallback by; the next one still starts at the smallest, 15 rows, as the
+/// desktop and the CLI do, until `reset` (Oliver, 2026-12-10).
 #[test]
-fn a_view_github_gave_up_on_at_both_sizes_still_starts_small_next_time() {
+fn a_view_github_gave_up_on_at_every_size_still_starts_at_fifteen_next_time() {
     let path = format!(
         "{}/../core/tests/fixtures/authored_response.json",
         env!("CARGO_MANIFEST_DIR")
@@ -1249,8 +1253,9 @@ fn a_view_github_gave_up_on_at_both_sizes_still_starts_small_next_time() {
     let transport = Arc::new(GivesUpTwice {
         body: std::fs::read_to_string(&path).unwrap(),
         pages: Mutex::new(Vec::new()),
-        // The small retry and its one resend both fail the first time.
-        small_failures: Mutex::new(2),
+        // The small retry, its one resend and the 15-row step all fail the
+        // first time.
+        small_failures: Mutex::new(3),
     });
     let client = BoardClient::new(
         ClientConfig {
@@ -1276,20 +1281,20 @@ fn a_view_github_gave_up_on_at_both_sizes_still_starts_small_next_time() {
     );
     assert_eq!(
         *transport.pages.lock().unwrap(),
-        ["full", "small", "small"],
-        "the small page was sent once more unchanged, then the refresh failed"
+        ["full", "small", "small", "tiny"],
+        "the small page was sent once more unchanged, then once at 15 rows, then the refresh failed"
     );
     assert!(!fetch().unwrap().rows.is_empty());
     assert_eq!(
         *transport.pages.lock().unwrap(),
-        ["full", "small", "small", "small"],
-        "the next refresh starts small although nothing was fetched"
+        ["full", "small", "small", "tiny", "tiny"],
+        "the next refresh starts at 15 although nothing was fetched"
     );
     client.reset();
     fetch().unwrap();
     assert_eq!(
         *transport.pages.lock().unwrap(),
-        ["full", "small", "small", "small", "full", "small"]
+        ["full", "small", "small", "tiny", "tiny", "full", "small"]
     );
 }
 

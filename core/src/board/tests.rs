@@ -53,7 +53,11 @@ fn fetch_board_scoped_with_tracked(
         cfg,
         &RemoteFilter::default(),
         tracked,
-        small_pages,
+        if small_pages {
+            PageSize::Small
+        } else {
+            PageSize::Full
+        },
     )
 }
 
@@ -2265,7 +2269,7 @@ fn all_open_searches_one_repository_by_last_update_and_counts_what_is_not_loaded
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        false,
+        PageSize::Full,
     )
     .unwrap();
     assert_eq!(first.total, Some(412));
@@ -2316,7 +2320,7 @@ fn all_open_sends_label_and_author_chips_to_github_and_pages_the_same_search() {
         &cfg(),
         &filter,
         Tracked::default(),
-        false,
+        PageSize::Full,
     )
     .unwrap();
     // A filter change is a new search; the cursor it hands out belongs to
@@ -2365,7 +2369,7 @@ fn a_later_page_reads_review_requests_from_page_one() {
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        false,
+        PageSize::Full,
     )
     .unwrap();
     let more = fetch_more_board(
@@ -2835,8 +2839,9 @@ fn only_github_giving_up_asks_again() {
         assert!(fetched.is_err(), "{error:?}");
         assert!(transport.0.lock().unwrap().is_empty());
     }
-    // A small page that also fails is sent once more unchanged; a second
-    // refusal is the failure, with core's sentence. No fourth try.
+    // A small page that also fails is sent once more unchanged, then once
+    // at 15 rows (Oliver, 2026-12-10); that refusal is the failure, with
+    // core's sentence. No fifth try.
     let transport = SequenceTransport::new(vec![
         Err(GhError::Http {
             status: 502,
@@ -2849,6 +2854,10 @@ fn only_github_giving_up_asks_again() {
         Err(GhError::Http {
             status: 504,
             message: "gh: HTTP 504".into(),
+        }),
+        Err(GhError::Http {
+            status: 502,
+            message: "gh: HTTP 502".into(),
         }),
     ]);
     let error = fetch_board(&transport, Mode::Authored, "acme/widgets", "me", &cfg()).unwrap_err();
@@ -2996,12 +3005,53 @@ fn the_all_repositories_review_queue_is_two_requests_and_a_small_one_is_resent_o
     );
     assert!(!fetched.truncated);
 
-    // Refused twice, the available half fails the refresh with core's
-    // sentence; the requested half's answer is not the result (a front end
-    // may have shown it from `fetch_view_with_progress` meanwhile).
+    // Refused twice at 30 rows, the whole operation steps down to 15 rows
+    // once (Oliver, 2026-12-10), both halves again, and the view keeps 15.
     let transport = SplitReviewQueue {
         asked: Mutex::new(Vec::new()),
         available_failures: Mutex::new(2),
+    };
+    let fetched = fetch_board_scoped_with_tracked(
+        &transport,
+        Mode::Review,
+        &BoardScope::AllRepositories,
+        "me",
+        &cfg(),
+        Tracked::default(),
+        true,
+    )
+    .unwrap();
+    let sizes: Vec<(bool, bool)> = transport
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(query, _)| {
+            (
+                query.contains("requested: search"),
+                query.contains(&format!("type:ISSUE, first:{TINY_PAGE_SIZE}")),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        vec![
+            (true, false),
+            (false, false),
+            (false, false),
+            (true, true),
+            (false, true),
+        ]
+    );
+    assert_eq!(fetched.pagination.pages(), PageSize::Tiny);
+    assert_eq!(fetched.rows.len(), 2);
+
+    // Refused at 15 rows too, the available half fails the refresh with
+    // core's sentence; the requested half's answer is not the result (a front
+    // end may have shown it from `fetch_view_with_progress` meanwhile).
+    let transport = SplitReviewQueue {
+        asked: Mutex::new(Vec::new()),
+        available_failures: Mutex::new(3),
     };
     let error = fetch_board_scoped_with_tracked(
         &transport,
@@ -3014,7 +3064,7 @@ fn the_all_repositories_review_queue_is_two_requests_and_a_small_one_is_resent_o
     )
     .unwrap_err();
     assert_eq!(error.to_string(), crate::status::query_timeout_text());
-    assert_eq!(transport.asked.lock().unwrap().len(), 3);
+    assert_eq!(transport.asked.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -3032,7 +3082,7 @@ fn progress_names_each_request_and_hands_over_the_requested_half_first() {
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        true,
+        PageSize::Small,
         &mut |event| {
             let asked = transport.asked.lock().unwrap().len();
             events.push((event, asked));
@@ -3075,7 +3125,7 @@ fn progress_names_each_request_and_hands_over_the_requested_half_first() {
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        false,
+        PageSize::Full,
         &mut |event| {
             if let FetchProgress::Step { step, retry } = event {
                 steps.push((step, retry));
@@ -4105,7 +4155,7 @@ fn window_board(
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        false,
+        PageSize::Full,
         &mut |event| events.push(event),
     )
 }
@@ -4239,7 +4289,7 @@ fn small_pages_still_reach_three_hundred_rows() {
         &cfg(),
         &RemoteFilter::default(),
         Tracked::default(),
-        true,
+        PageSize::Small,
         &mut |_| {},
     )
     .unwrap();
@@ -4563,4 +4613,172 @@ fn no_human_has_looked_yet_alone_is_routine() {
     assert_eq!(row.note, "approved");
     assert!(!row.only_no_human_looked());
     assert_eq!(note_presentation(&row).tone, Tone::Success);
+}
+
+/// Answers My PRs' search with as many rows as it asks for, numbered on from
+/// the last page, until `total` rows; refuses the requests whose positions
+/// `refuse` names, the way GitHub gives up (504). Records each search's
+/// page size; anything else (the turns follow-up) is refused unrecorded.
+struct Ladder {
+    asked: Mutex<Vec<u8>>,
+    /// Searches sent so far, the position `refuse` counts in.
+    sent: Mutex<usize>,
+    refuse: Vec<usize>,
+    total: u64,
+    next: Mutex<u64>,
+}
+
+impl Ladder {
+    fn new(total: u64, refuse: &[usize]) -> Self {
+        Self {
+            asked: Mutex::new(Vec::new()),
+            sent: Mutex::new(0),
+            refuse: refuse.to_vec(),
+            total,
+            next: Mutex::new(1),
+        }
+    }
+
+    fn asked(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+impl GithubTransport for Ladder {
+    fn graphql(
+        &self,
+        query: &str,
+        _variables: &[(&str, &str)],
+    ) -> Result<serde_json::Value, GhError> {
+        let Some(size) = [PAGE_SIZE, SMALL_PAGE_SIZE, TINY_PAGE_SIZE]
+            .into_iter()
+            .find(|size| query.contains(&format!("type:ISSUE, first:{size}")))
+        else {
+            return Err(GhError::Parse("not a search".into()));
+        };
+        self.asked.lock().unwrap().push(size);
+        let mut sent = self.sent.lock().unwrap();
+        let position = *sent;
+        *sent += 1;
+        if self.refuse.contains(&position) {
+            return Err(GhError::Http {
+                status: 504,
+                message: "gh: HTTP 504".into(),
+            });
+        }
+        let mut next = self.next.lock().unwrap();
+        let first = *next;
+        let end = (first + u64::from(size)).min(self.total + 1);
+        *next = end;
+        Ok(search_page(
+            first..end,
+            &format!("c{end}"),
+            end <= self.total,
+        ))
+    }
+}
+
+fn ladder_board(transport: &Ladder, pages: PageSize, window: bool) -> Result<BoardFetch, GhError> {
+    let scope = BoardScope::Repository("acme/widgets".into());
+    if window {
+        fetch_view_with_progress(
+            transport,
+            Mode::Authored,
+            &scope,
+            "me",
+            &cfg(),
+            &RemoteFilter::default(),
+            Tracked::default(),
+            pages,
+            &mut |_| {},
+        )
+    } else {
+        fetch_view(
+            transport,
+            Mode::Authored,
+            &scope,
+            "me",
+            &cfg(),
+            &RemoteFilter::default(),
+            Tracked::default(),
+            pages,
+        )
+    }
+}
+
+/// Oliver, 2026-12-10: 60 rows, then 30, the same 30 once more, then 15
+/// rows once; a view that needed 15 keeps 15, Load more included.
+#[test]
+fn a_resent_thirty_that_fails_is_asked_at_fifteen_and_the_view_keeps_fifteen() {
+    let transport = Ladder::new(100, &[0, 1, 2]);
+    let first = ladder_board(&transport, PageSize::Full, false).unwrap();
+    assert_eq!(transport.asked(), vec![60, 30, 30, 15]);
+    assert_eq!(first.pagination.pages(), PageSize::Tiny);
+    assert!(first.pagination.small_pages());
+    assert_eq!(first.rows.len(), 15);
+
+    let again = ladder_board(&transport, first.pagination.pages(), false).unwrap();
+    let scope = BoardScope::Repository("acme/widgets".into());
+    let more =
+        fetch_more_board_scoped(&transport, Mode::Authored, &scope, "me", &cfg(), &again).unwrap();
+    assert_eq!(
+        transport.asked(),
+        vec![15, 15],
+        "the next refresh and Load more ask for 15 at once"
+    );
+    assert_eq!(more.pagination.pages(), PageSize::Tiny);
+    assert_eq!(more.rows.len(), 30);
+}
+
+#[test]
+fn a_later_page_refused_at_thirty_goes_to_fifteen() {
+    let transport = Ladder::new(50, &[1, 2]);
+    let fetched = ladder_board(&transport, PageSize::Small, true).unwrap();
+    assert_eq!(transport.asked(), vec![30, 30, 30, 15, 15]);
+    assert_eq!(fetched.rows.len(), 50);
+    assert_eq!(fetched.pagination.pages(), PageSize::Tiny);
+}
+
+/// A refresh does not grow in requests: at 15 rows it sends as many as at
+/// 30 (ten a search), 150 rows; Load more goes on to the same 300.
+#[test]
+fn fifteen_row_pages_keep_a_refresh_to_ten_requests_and_load_more_goes_on() {
+    let transport = Ladder::new(400, &[]);
+    let mut fetched = ladder_board(&transport, PageSize::Tiny, true).unwrap();
+    assert_eq!(transport.asked(), vec![15; 10]);
+    assert_eq!(fetched.rows.len(), 150);
+    assert!(fetched.truncated);
+    assert!(fetched.pagination.can_load_more(Mode::Authored));
+    assert!(!fetched.pagination.page_limit_reached(Mode::Authored));
+
+    let scope = BoardScope::Repository("acme/widgets".into());
+    while fetched.pagination.can_load_more(Mode::Authored) {
+        fetched =
+            fetch_more_board_scoped(&transport, Mode::Authored, &scope, "me", &cfg(), &fetched)
+                .unwrap();
+    }
+    assert_eq!(transport.asked(), vec![15; 10]);
+    assert_eq!(fetched.rows.len(), 300);
+    assert!(fetched.pagination.page_limit_reached(Mode::Authored));
+}
+
+/// A later page GitHub gives up on even at 15 rows ends the refresh with
+/// the rows already in; the view keeps 15 and nothing is asked again.
+#[test]
+fn a_later_page_refused_at_fifteen_keeps_the_rows_and_asks_nothing_more() {
+    let transport = Ladder::new(200, &[1, 2, 3, 4]);
+    let fetched = ladder_board(&transport, PageSize::Full, true).unwrap();
+    assert_eq!(transport.asked(), vec![60, 60, 30, 30, 15]);
+    assert_eq!(fetched.rows.len(), 60);
+    assert_eq!(fetched.pagination.pages(), PageSize::Tiny);
+    assert!(fetched.pagination.can_load_more(Mode::Authored));
+}
+
+#[test]
+fn a_view_only_ever_steps_down() {
+    let mut pagination = BoardPagination::default();
+    pagination.mark_pages(PageSize::Tiny);
+    pagination.mark_small_pages();
+    assert_eq!(pagination.pages(), PageSize::Tiny);
+    assert_eq!(pagination.restarted().pages(), PageSize::Tiny);
 }

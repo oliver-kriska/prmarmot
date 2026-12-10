@@ -195,7 +195,7 @@ impl BoardClient {
         let core_scope: core_board::BoardScope = scope.into();
         let viewer = self.config.viewer.clone();
         let generation = self.generation();
-        let small_pages = self.small_pages(core_mode);
+        let page_size = self.page_size(core_mode);
         let gave_up = Arc::new(AtomicBool::new(false));
         let flag = gave_up.clone();
         let fetched = self
@@ -207,7 +207,7 @@ impl BoardClient {
                     &cfg,
                     &RemoteFilter::default(),
                     core_board::Tracked::default(),
-                    small_pages,
+                    page_size,
                 )
                 .map_err(|error| note_give_up(&flag, error))
             })
@@ -459,7 +459,7 @@ impl BoardClient {
         let remote = RemoteFilter::from_chips(&core_chips(&filter));
         let viewer = self.config.viewer.clone();
         let generation = self.generation();
-        let small_pages = self.small_pages(core_mode);
+        let page_size = self.page_size(core_mode);
         let gave_up = Arc::new(AtomicBool::new(false));
         let flag = gave_up.clone();
         let stale_after_days = settings.stale_after_days;
@@ -497,7 +497,7 @@ impl BoardClient {
                     &cfg,
                     &remote,
                     core_board::Tracked::rows(&tracked_ids),
-                    small_pages,
+                    page_size,
                     report,
                 )
                 .map_err(|error| judge(&seen, note_give_up(&flag, error)))
@@ -551,19 +551,23 @@ impl BoardClient {
         }
     }
 
-    /// Whether GitHub gave up on a full page for this mode since the last
-    /// `reset`, so the next fetch asks for the smaller page straight away.
-    fn small_pages(&self, mode: core_board::Mode) -> bool {
+    /// The page size this mode's next fetch asks for: what the last one
+    /// answered at since the last `reset`, or 15 rows when GitHub gave up
+    /// even on those (the last step down, Oliver 2026-12-10).
+    fn page_size(&self, mode: core_board::Mode) -> core_board::PageSize {
         let pages = self.last.lock().expect("board cache");
-        pages.gave_up.contains(&key(mode))
-            || pages
-                .fetches
-                .get(&key(mode))
-                .is_some_and(|fetched| fetched.pagination.small_pages())
+        if pages.gave_up.contains(&key(mode)) {
+            return core_board::PageSize::Tiny;
+        }
+        pages
+            .fetches
+            .get(&key(mode))
+            .map(|fetched| fetched.pagination.pages())
+            .unwrap_or_default()
     }
 
-    /// A fetch GitHub gave up on even at the small page is remembered for
-    /// `mode` although it brought no board, so the next one starts small —
+    /// A fetch GitHub gave up on even at the 15-row page is remembered for
+    /// `mode` although it brought no board, so the next one starts there —
     /// what the desktop's `mark_small_pages` and the CLI's
     /// `small_pages::remember` do on the same error. A reset meanwhile means
     /// the caller has left that board, and nothing is kept.

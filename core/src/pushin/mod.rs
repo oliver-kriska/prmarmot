@@ -546,7 +546,7 @@ impl Provider for PushinProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        _small_pages: bool,
+        _pages: crate::board::PageSize,
     ) -> Result<BoardFetch, GhError> {
         self.fetch(mode, scope, me, cfg, filter, tracked, None)
     }
@@ -559,7 +559,7 @@ impl Provider for PushinProvider {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        _small_pages: bool,
+        _pages: crate::board::PageSize,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<BoardFetch, GhError> {
         self.fetch(mode, scope, me, cfg, filter, tracked, Some(progress))

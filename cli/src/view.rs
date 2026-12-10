@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use prmarmot_core::attention::{Observation, SnapshotNamespace};
-use prmarmot_core::board::{BoardConfig, BoardFetch, BoardRow, BoardScope, Mode, Tracked};
+use prmarmot_core::board::{
+    BoardConfig, BoardFetch, BoardRow, BoardScope, Mode, PageSize, Tracked,
+};
 use prmarmot_core::github::rate_limit::RateLimitInfo;
 use prmarmot_core::github::GhError;
 use prmarmot_core::layout::{LayoutItem, SectionOrder, Sort};
@@ -283,8 +285,8 @@ pub fn all_open_needs_repository(noun: RequestNoun) -> String {
 
 /// One request, plus up to `pages - 1` user-requested pages. All open sends
 /// `filter` with its search, so GitHub answers those terms for the whole
-/// repository and Load more pages the same search. `small_pages` is the last
-/// fetch's `pagination.small_pages()` for a caller that polls (false once).
+/// repository and Load more pages the same search. `pages` is the last
+/// fetch's `pagination.pages()` for a caller that polls (full once).
 #[allow(clippy::too_many_arguments)]
 pub fn fetch(
     transport: &dyn Provider,
@@ -294,7 +296,7 @@ pub fn fetch(
     config: &BoardConfig,
     filter: &RemoteFilter,
     pages: u8,
-    small_pages: bool,
+    page_size: PageSize,
 ) -> Result<BoardFetch, GhError> {
     let mut board = transport.fetch_view(
         mode,
@@ -303,7 +305,7 @@ pub fn fetch(
         config,
         filter,
         Tracked::default(),
-        small_pages,
+        page_size,
     )?;
     for _ in 1..pages {
         if !board.pagination.can_load_more(mode) {
@@ -312,6 +314,17 @@ pub fn fetch(
         board = transport.fetch_more(mode, scope, viewer, config, &board)?;
     }
     Ok(board)
+}
+
+/// The page size to remember for a view after `fetched`: what answered, or
+/// 15 rows when GitHub gave up even on those (the last step of the ladder),
+/// or full pages after any other failure.
+pub fn gave_up(fetched: &Result<BoardFetch, GhError>) -> PageSize {
+    match fetched {
+        Ok(fetch) => fetch.pagination.pages(),
+        Err(error) if error.is_query_timeout() => PageSize::Tiny,
+        Err(_) => PageSize::Full,
+    }
 }
 
 /// Annotate and filter a fetch. Change detection replays this fetch against a

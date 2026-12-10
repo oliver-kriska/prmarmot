@@ -1,7 +1,7 @@
 //! Fetching a view: the one GraphQL operation per refresh (two, in order, for
-//! the Review queue across all repositories), the retry at
-//! [`SMALL_PAGE_SIZE`] rows when GitHub gives up, followed PRs, and Load more
-//! folded into the rows already loaded.
+//! the Review queue across all repositories), the retries at
+//! [`SMALL_PAGE_SIZE`] and then [`TINY_PAGE_SIZE`] rows when GitHub gives up,
+//! followed PRs, and Load more folded into the rows already loaded.
 
 use super::*;
 use crate::github::query::{check_graphql_errors, parse_rate, MAX_TURN_IDS, TURNS_QUERY};
@@ -10,9 +10,10 @@ use crate::github::query::{check_graphql_errors, parse_rate, MAX_TURN_IDS, TURNS
 /// [`SMALL_PAGE_SIZE`] rows. Measured 2026-10-06: a request that takes 4–5 s
 /// ten times runs into GitHub's cut-off the eleventh, so the small page's
 /// size is not what failed, and the same request is worth one more try. A
-/// full page is not resent: the small page is its retry. One retry, never
-/// more — a request GitHub gives up on still costs points and counts toward
-/// its secondary limit.
+/// full page is not resent: the small page is its retry; nor is a
+/// [`TINY_PAGE_SIZE`] one, the last step. One retry, never more — a request
+/// GitHub gives up on still costs points and counts toward its secondary
+/// limit.
 fn send_with_ids(
     transport: &dyn GithubTransport,
     query: &str,
@@ -131,10 +132,10 @@ pub fn resolve_pull_request_id(
 /// for further pages itself (`--pages`). A window wants
 /// [`fetch_view_with_progress`], which goes on to every page. All open sends `filter`'s labels and
 /// authors with its search (see [`fetch_all_open`]); My PRs and the review
-/// queue ignore it. `small_pages` is the previous fetch's
-/// [`BoardPagination::small_pages`] for the same view (false for the first):
-/// once GitHub has given up on a full page, the view keeps asking for
-/// [`SMALL_PAGE_SIZE`] rows.
+/// queue ignore it. `pages` is the previous fetch's
+/// [`BoardPagination::pages`] for the same view ([`PageSize::Full`] for the
+/// first): once GitHub has given up on a page, the view keeps asking for the
+/// smaller one.
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_view(
     transport: &dyn GithubTransport,
@@ -144,7 +145,7 @@ pub fn fetch_view(
     cfg: &BoardConfig,
     filter: &RemoteFilter,
     tracked: Tracked<'_>,
-    small_pages: bool,
+    pages: PageSize,
 ) -> Result<BoardFetch, GhError> {
     fetch_pages(
         transport,
@@ -154,7 +155,7 @@ pub fn fetch_view(
         cfg,
         filter,
         tracked,
-        small_pages,
+        pages,
         false,
         &mut |_| {},
     )
@@ -187,7 +188,8 @@ pub enum FetchStep {
 #[derive(Debug, Clone)]
 pub enum FetchProgress {
     /// A request is about to be sent. `retry` is true when GitHub gave up on
-    /// the full page and this asks again with [`SMALL_PAGE_SIZE`] rows.
+    /// the page before and this asks again with fewer rows
+    /// ([`SMALL_PAGE_SIZE`], then [`TINY_PAGE_SIZE`]).
     Step { step: FetchStep, retry: bool },
     /// Rows a later step will add to or refine, in the view's order: the
     /// requested half of the all-repositories review queue, and every view's
@@ -199,7 +201,9 @@ pub enum FetchProgress {
 
 /// A whole board for a window: page one as [`fetch_view`] sends it, then
 /// every further page by itself, one request after another, until no PR is
-/// left or [`MAX_PAGES_PER_ALIAS`] pages are in (300 rows a search). The
+/// left or the refresh's request bound is reached ([`MAX_PAGES_PER_ALIAS`]
+/// full pages or ten smaller ones: 300 rows a search at 60 or 30 rows, 150 at
+/// 15, and Load more goes on from there). The
 /// person never has to ask for the rest; a page GitHub refuses ends the run
 /// with the rows already in, and Load more then retries from there. Tells
 /// `progress` which request it is waiting for and hands over rows as soon as
@@ -213,20 +217,11 @@ pub fn fetch_view_with_progress(
     cfg: &BoardConfig,
     filter: &RemoteFilter,
     tracked: Tracked<'_>,
-    small_pages: bool,
+    pages: PageSize,
     progress: &mut dyn FnMut(FetchProgress),
 ) -> Result<BoardFetch, GhError> {
     fetch_pages(
-        transport,
-        mode,
-        scope,
-        me,
-        cfg,
-        filter,
-        tracked,
-        small_pages,
-        true,
-        progress,
+        transport, mode, scope, me, cfg, filter, tracked, pages, true, progress,
     )
 }
 
@@ -239,7 +234,7 @@ fn fetch_pages(
     cfg: &BoardConfig,
     filter: &RemoteFilter,
     tracked: Tracked<'_>,
-    small_pages: bool,
+    pages: PageSize,
     every_page: bool,
     progress: &mut dyn FnMut(FetchProgress),
 ) -> Result<BoardFetch, GhError> {
@@ -250,15 +245,7 @@ fn fetch_pages(
         &unfiltered
     };
     let mut fetched = fetch_scoped(
-        transport,
-        mode,
-        scope,
-        me,
-        cfg,
-        tracked,
-        filter,
-        small_pages,
-        progress,
+        transport, mode, scope, me, cfg, tracked, filter, pages, progress,
     )?;
     if every_page {
         fetch_rest(transport, mode, scope, me, cfg, &mut fetched, progress);
@@ -277,8 +264,9 @@ fn fetch_pages(
 
 /// The pages after the first, each a request of its own sent after the last
 /// one answered, so no request is bigger than Load more's and none runs in
-/// parallel. Stops at [`MAX_PAGES_PER_ALIAS`] pages per search; a refused
-/// page leaves `fetched` as it was, its cursor ready for Load more.
+/// parallel. Stops at [`PageSize`]'s refresh bound per search; a refused
+/// page leaves `fetched` as it was, its cursor ready for Load more, and when
+/// GitHub gave up even at [`TINY_PAGE_SIZE`] rows the view keeps that size.
 fn fetch_rest(
     transport: &dyn GithubTransport,
     mode: Mode,
@@ -288,7 +276,7 @@ fn fetch_rest(
     fetched: &mut BoardFetch,
     progress: &mut dyn FnMut(FetchProgress),
 ) {
-    while fetched.pagination.can_load_more(mode) {
+    while fetched.pagination.can_refresh_more(mode) {
         progress(FetchProgress::Rows(Box::new(fetched.clone())));
         let step = FetchStep::MorePages {
             loaded: u32::try_from(fetched.rows.len()).unwrap_or(u32::MAX),
@@ -296,14 +284,18 @@ fn fetch_rest(
         };
         match next_page(transport, mode, scope, me, cfg, fetched, step, progress) {
             Ok(next) => *fetched = next,
-            Err(_) => break,
+            Err(error) => {
+                if error.is_query_timeout() {
+                    fetched.pagination.mark_pages(PageSize::Tiny);
+                }
+                break;
+            }
         }
     }
 }
 
-/// One more page of `current`, at its page size, and once at
-/// [`SMALL_PAGE_SIZE`] when GitHub gives up on a full one (the cursor stays
-/// valid at any size).
+/// One more page of `current`, at its page size, and a step smaller each time
+/// GitHub gives up on it ([`step_down`]; the cursor stays valid at any size).
 #[allow(clippy::too_many_arguments)]
 fn next_page(
     transport: &dyn GithubTransport,
@@ -315,17 +307,37 @@ fn next_page(
     step: FetchStep,
     progress: &mut dyn FnMut(FetchProgress),
 ) -> Result<BoardFetch, GhError> {
-    progress(FetchProgress::Step { step, retry: false });
-    let first = current.pagination.page_size();
-    match fetch_more_sized(transport, mode, scope, me, cfg, current, first) {
-        Err(error) if error.is_query_timeout() && !current.pagination.small_pages => {
-            progress(FetchProgress::Step { step, retry: true });
-            let mut fetched =
-                fetch_more_sized(transport, mode, scope, me, cfg, current, SMALL_PAGE_SIZE)?;
-            fetched.pagination.small_pages = true;
-            Ok(fetched)
+    step_down(current.pagination.pages(), |pages, retry| {
+        progress(FetchProgress::Step { step, retry });
+        fetch_more_sized(transport, mode, scope, me, cfg, current, pages.rows())
+    })
+}
+
+/// `send` at `pages`, and when GitHub gives up on it, at each smaller size
+/// in turn: 60 rows, then 30 (which [`send_with_ids`] sends twice), then 15
+/// once. At most three sizes, so at most four requests; the last refusal is
+/// the error. The fetch it returns remembers the size that answered.
+fn step_down(
+    pages: PageSize,
+    mut send: impl FnMut(PageSize, bool) -> Result<BoardFetch, GhError>,
+) -> Result<BoardFetch, GhError> {
+    let mut pages = pages;
+    let mut retry = false;
+    loop {
+        match send(pages, retry) {
+            Ok(mut fetched) => {
+                fetched.pagination.mark_pages(pages);
+                return Ok(fetched);
+            }
+            Err(error) if error.is_query_timeout() => match pages.smaller() {
+                Some(smaller) => {
+                    pages = smaller;
+                    retry = true;
+                }
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
         }
-        fetched => fetched,
     }
 }
 
@@ -451,7 +463,7 @@ pub(crate) fn turns_of(node: &serde_json::Value, me: &str) -> Turns {
 /// All open for one repository, with `filter`'s labels and authors matched by
 /// GitHub rather than among the loaded rows, so the count, the first page, and
 /// Load more all cover the whole repository. Page one only, like
-/// [`fetch_view`]: [`PAGE_SIZE`] rows (or [`SMALL_PAGE_SIZE`]), further
+/// [`fetch_view`]: [`PAGE_SIZE`] rows (or fewer, [`PageSize`]), further
 /// pages through [`fetch_more_board`], at most [`MAX_PAGES_PER_ALIAS`].
 pub fn fetch_all_open(
     transport: &dyn GithubTransport,
@@ -460,7 +472,7 @@ pub fn fetch_all_open(
     cfg: &BoardConfig,
     filter: &RemoteFilter,
     tracked: Tracked<'_>,
-    small_pages: bool,
+    pages: PageSize,
 ) -> Result<BoardFetch, GhError> {
     let mut fetched = fetch_scoped(
         transport,
@@ -470,7 +482,7 @@ pub fn fetch_all_open(
         cfg,
         tracked,
         filter,
-        small_pages,
+        pages,
         &mut |_| {},
     )?;
     settle_turns(
@@ -485,12 +497,14 @@ pub fn fetch_all_open(
     Ok(fetched)
 }
 
-/// One page-one operation, and when GitHub gives up on a full page (see
-/// [`GhError::is_query_timeout`]) the same operation once more with
-/// [`SMALL_PAGE_SIZE`] rows, itself sent twice if need be
-/// ([`send_with_ids`]). Still one request per refresh when GitHub answers
-/// (two for the Review queue across all repositories); more when it did not,
-/// and then the view remembers.
+/// One page-one operation, and when GitHub gives up on it (see
+/// [`GhError::is_query_timeout`]) the same operation with fewer rows
+/// ([`step_down`]: [`SMALL_PAGE_SIZE`], itself sent twice if need be by
+/// [`send_with_ids`], then [`TINY_PAGE_SIZE`] once). Still one request per
+/// refresh when GitHub answers (two for the Review queue across all
+/// repositories); more when it did not, and then the view remembers. A
+/// smaller page carries at most [`SMALL_PAGE_TRACKED_ROWS`] followed PRs'
+/// rows.
 #[allow(clippy::too_many_arguments)]
 fn fetch_scoped(
     transport: &dyn GithubTransport,
@@ -500,18 +514,9 @@ fn fetch_scoped(
     cfg: &BoardConfig,
     tracked: Tracked<'_>,
     filter: &RemoteFilter,
-    small_pages: bool,
+    pages: PageSize,
     progress: &mut dyn FnMut(FetchProgress),
 ) -> Result<BoardFetch, GhError> {
-    let mut retry = false;
-    if !small_pages {
-        match fetch_scoped_sized(
-            transport, mode, scope, me, cfg, tracked, filter, PAGE_SIZE, retry, progress,
-        ) {
-            Err(error) if error.is_query_timeout() => retry = true,
-            fetched => return fetched,
-        }
-    }
     let full = tracked.rows.len().min(SMALL_PAGE_TRACKED_ROWS);
     let status: Vec<String> = tracked
         .status
@@ -519,24 +524,25 @@ fn fetch_scoped(
         .chain(&tracked.rows[full..])
         .cloned()
         .collect();
-    let tracked = Tracked {
+    let reduced = Tracked {
         rows: &tracked.rows[..full],
         status: &status,
     };
-    let mut fetched = fetch_scoped_sized(
-        transport,
-        mode,
-        scope,
-        me,
-        cfg,
-        tracked,
-        filter,
-        SMALL_PAGE_SIZE,
-        retry,
-        progress,
-    )?;
-    fetched.pagination.small_pages = true;
-    Ok(fetched)
+    step_down(pages, |pages, retry| {
+        let tracked = if pages.is_reduced() { reduced } else { tracked };
+        fetch_scoped_sized(
+            transport,
+            mode,
+            scope,
+            me,
+            cfg,
+            tracked,
+            filter,
+            pages.rows(),
+            retry,
+            progress,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

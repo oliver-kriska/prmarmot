@@ -238,7 +238,7 @@ pub trait Provider: Send + Sync {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
     ) -> Result<BoardFetch, GhError>;
 
     /// A window's complete fetch. Each provider owns its paging and retry
@@ -252,7 +252,7 @@ pub trait Provider: Send + Sync {
         cfg: &BoardConfig,
         filter: &RemoteFilter,
         tracked: Tracked<'_>,
-        small_pages: bool,
+        pages: crate::board::PageSize,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<BoardFetch, GhError>;
 
