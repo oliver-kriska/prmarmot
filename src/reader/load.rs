@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::SharedString;
 use gpui_component::diff::{DiffFile, DiffParseOptions};
-use prmarmot_core::github::diff::{self, Fetched, ReaderError, Stopped};
+use prmarmot_core::github::diff::{Fetched, ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
 use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
@@ -90,16 +90,8 @@ pub fn open(
     budget: &Budget,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Opened, ReaderError> {
-    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
-        provider.get_text(path, query, accept, max)
-    };
     let mut used = Used::default();
-    let fetched = match known {
-        Some(pull) if pull.repo == repo && pull.number == number => {
-            diff::fetch_comparison_from(&get, pull, cancelled)?
-        }
-        _ => diff::fetch_comparison(&get, repo, number, cancelled)?,
-    };
+    let fetched = provider.reader_comparison(repo, number, known, cancelled)?;
     match fetched {
         Fetched::Whole { pull, text } => {
             let mut scanned = patch::scan(&text);
@@ -151,10 +143,7 @@ pub fn more(
     kept: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Batch, Used), ReaderError> {
-    let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
-        provider.get_text(path, query, accept, max)
-    };
-    let (files, stopped, evidence) = diff::fetch_more(&get, pull, page, cancelled)?;
+    let (files, stopped, evidence) = provider.reader_more(pull, page, cancelled)?;
     admit_more(&files, budget, used, kept, evidence, stopped, cancelled)
 }
 

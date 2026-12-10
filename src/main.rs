@@ -133,7 +133,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
         None,
         &[],
-        false,
+        (false, false),
         noun,
     );
 }
@@ -146,10 +146,13 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// provider reads changes; reading the selected PR not while a reader is
 /// open (Open PR… is). The name says the selected PR, against Continue Last
 /// Read across PRs (Amp, hub 1562 6a).
-fn reader_menu_items(reading: bool, reads_changes: bool, noun: RequestNoun) -> [MenuItem; 2] {
+fn reader_menu_items(
+    reading: bool,
+    (reads_changes, opens_links): (bool, bool),
+    noun: RequestNoun,
+) -> [MenuItem; 2] {
     [
-        MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
-            .disabled(!reads_changes),
+        MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr).disabled(!opens_links),
         MenuItem::action(read_selected_label(noun), app::ReadChanges)
             .disabled(reading || !reads_changes),
     ]
@@ -175,8 +178,9 @@ pub(crate) fn set_app_menus(
     // its comments are drawn.
     reading: Option<(bool, reader::Comments)>,
     recent: &[String],
-    // Whether this provider has a reader at all.
-    reads_changes: bool,
+    // Whether this provider has a reader at all, and whether Open PR… opens
+    // its links.
+    reads_changes: (bool, bool),
     noun: RequestNoun,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -537,7 +541,7 @@ fn view_menu_items(
     first_view: &'static str,
     reading: Option<(bool, reader::Comments)>,
     recent: &[String],
-    reads_changes: bool,
+    reads_changes: (bool, bool),
     noun: RequestNoun,
 ) -> Vec<MenuItem> {
     let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes, noun);
@@ -661,7 +665,7 @@ mod cli_tests {
             "My PRs",
             None,
             &recent,
-            true,
+            (true, true),
             RequestNoun::Pull,
         );
         let refresh = app::RootView::refresh_menu_label(false);
@@ -685,7 +689,7 @@ mod cli_tests {
             "My PRs",
             Some((false, reader::Comments::Expanded)),
             &recent,
-            true,
+            (true, true),
             RequestNoun::Pull,
         );
         let tail: Vec<String> = names(&reading).split_off(9);
@@ -710,11 +714,19 @@ mod cli_tests {
             _ => panic!("not an action"),
         };
         for reading in [false, true] {
-            let [open_pr, read_changes] = reader_menu_items(reading, true, RequestNoun::Pull);
+            let [open_pr, read_changes] =
+                reader_menu_items(reading, (true, true), RequestNoun::Pull);
             assert!(!disabled(&open_pr), "reading: {reading}");
             assert_eq!(disabled(&read_changes), reading);
-            let [open_pr, read_changes] = reader_menu_items(reading, false, RequestNoun::Pull);
+            let [open_pr, read_changes] =
+                reader_menu_items(reading, (false, false), RequestNoun::Pull);
             assert!(disabled(&open_pr) && disabled(&read_changes));
+            // A provider that reads changes but whose links Open PR… cannot
+            // read keeps Read changes and loses Open PR….
+            let [open_pr, read_changes] =
+                reader_menu_items(reading, (true, false), RequestNoun::Merge);
+            assert!(disabled(&open_pr), "reading: {reading}");
+            assert_eq!(disabled(&read_changes), reading);
         }
         // The provider owns the noun in the menu's name.
         for noun in [RequestNoun::Pull, RequestNoun::Merge] {

@@ -19,8 +19,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::diff::{DiffAnnotation, DiffLinePosition, DiffSide};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, StyledExt};
 use prmarmot_core::github::diff::ReaderError;
-use prmarmot_core::github::review_threads::{self, ReplyPage, ThreadPage};
-use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use prmarmot_core::github::review_threads::{ReplyPage, ThreadPage};
 use prmarmot_core::reader::comment::{self, Block, Inline};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::place::Side;
@@ -970,6 +969,7 @@ impl super::ReaderView {
         let provider = self.provider.clone();
         let repo = self.target.repo.clone();
         let number = self.target.number;
+        let web_url = self.target.url.clone();
         let first = after.is_none();
         if first {
             self.review.status = Status::Loading;
@@ -979,10 +979,7 @@ impl super::ReaderView {
         self._review = Some(cx.spawn_in(window, async move |this, cx| {
             let page = cx
                 .background_spawn(async move {
-                    let graphql = |query: &str, vars: &[(&str, &str)]| {
-                        provider.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
-                    };
-                    review_threads::fetch_threads(&graphql, &repo, number, after.as_deref())
+                    provider.reader_threads(&repo, number, &web_url, after.as_deref())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1032,12 +1029,7 @@ impl super::ReaderView {
         self._replies = Some(cx.spawn_in(window, async move |this, cx| {
             let id = thread.clone();
             let page = cx
-                .background_spawn(async move {
-                    let graphql = |query: &str, vars: &[(&str, &str)]| {
-                        provider.reader_graphql(query, vars, MAX_REVIEW_RESPONSE_BYTES)
-                    };
-                    review_threads::fetch_replies(&graphql, &id, &cursor)
-                })
+                .background_spawn(async move { provider.reader_replies(&id, &cursor) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this._replies = None;

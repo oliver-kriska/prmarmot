@@ -302,6 +302,21 @@ pub trait GithubTransport: Send + Sync {
     ) -> Result<Option<serde_json::Value>, GhError> {
         Err(GhError::Parse("this sign-in cannot read reviews".into()))
     }
+
+    /// Additive REST read as text for providers whose reader reads REST
+    /// beside GraphQL: GET `path` (relative to the host's REST root) asking
+    /// for `accept`, keeping at most `max_bytes` of the body. The response's
+    /// headers come back too, lower-cased, for paging. Transports that never
+    /// serve such a reader keep the default refusal.
+    fn rest_text(
+        &self,
+        _path: &str,
+        _query: &[(&str, &str)],
+        _accept: &str,
+        _max_bytes: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        Err(GhError::Parse("this sign-in cannot read changes".into()))
+    }
 }
 
 /// Where the API token comes from. `GhCliTransport` never touches a token
@@ -369,6 +384,9 @@ pub trait RestTransport: Send + Sync {
         })
     }
 }
+
+/// Response headers as (lower-cased name, value) pairs.
+pub type Headers = Vec<(String, String)>;
 
 /// A text response read under a byte ceiling.
 #[derive(Debug, Clone, PartialEq, Eq)]
