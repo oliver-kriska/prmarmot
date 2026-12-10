@@ -200,6 +200,47 @@ fn percent_encode(text: &str, out: &mut String) {
     }
 }
 
+/// What a text body read under `cap` bytes means (the diff reader's
+/// `get_text`). `bytes` may hold one byte past `cap`, which is how "longer
+/// than the ceiling" is told from "exactly at it"; longer is
+/// [`TextBody::TooLarge`] whatever the status, before any of it is read.
+/// A success is decoded ([`TextBody::decode`]); anything else is named by
+/// [`classify`], as every other response is. Shared by the desktop's HTTP
+/// transport and the iPad's bridge, so both read a capped body the same way.
+pub fn classify_text(
+    meta: ResponseMeta,
+    bytes: Vec<u8>,
+    cap: usize,
+) -> Result<super::TextBody, GhError> {
+    if bytes.len() > cap {
+        return Ok(super::TextBody::TooLarge);
+    }
+    if (200..300).contains(&meta.status) {
+        return Ok(super::TextBody::decode(bytes, cap));
+    }
+    let status = meta.status;
+    match classify(meta, &String::from_utf8_lossy(&bytes)) {
+        Err(error) => Err(error),
+        Ok(_) => Err(GhError::Http {
+            status,
+            message: format!("GitHub answered {status}"),
+        }),
+    }
+}
+
+/// [`classify`] for a body read under `cap` bytes (the reader's bounded
+/// GraphQL): longer is `Ok(None)`, before any of it is parsed.
+pub fn classify_bounded(
+    meta: ResponseMeta,
+    bytes: &[u8],
+    cap: usize,
+) -> Result<Option<Value>, GhError> {
+    if bytes.len() > cap {
+        return Ok(None);
+    }
+    classify(meta, &String::from_utf8_lossy(bytes)).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

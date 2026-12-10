@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::response::{classify, form_encode, graphql_body, ResponseMeta};
+use super::response::{
+    classify, classify_bounded, classify_text, form_encode, graphql_body, ResponseMeta,
+};
 use super::{
     graphql_url, normalize_host, rest_url, AuthTransport, GhError, GithubTransport, RestTransport,
     TokenSource,
@@ -170,7 +172,7 @@ impl GithubTransport for HttpTransport {
                 )))
             }
         };
-        bounded_classify(meta, &bytes, cap)
+        classify_bounded(meta, &bytes, cap)
     }
 }
 
@@ -248,36 +250,8 @@ impl RestTransport for HttpTransport {
                 )))
             }
         };
-        if (200..300).contains(&meta.status) {
-            return Ok(super::TextBody::decode(bytes, cap as usize));
-        }
-        if bytes.len() as u64 > cap {
-            return Ok(super::TextBody::TooLarge);
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        // Not a success: the shared classifier names it.
-        let status = meta.status;
-        match classify(meta, &text) {
-            Err(error) => Err(error),
-            Ok(_) => Err(GhError::Http {
-                status,
-                message: format!("GitHub answered {status}"),
-            }),
-        }
+        classify_text(meta, bytes, cap as usize)
     }
-}
-
-/// [`classify`] for a body read under `cap` bytes: longer is `Ok(None)`,
-/// before any of it is parsed.
-fn bounded_classify(
-    meta: ResponseMeta,
-    bytes: &[u8],
-    cap: usize,
-) -> Result<Option<Value>, GhError> {
-    if bytes.len() > cap {
-        return Ok(None);
-    }
-    classify(meta, &String::from_utf8_lossy(bytes)).map(Some)
 }
 
 /// Status and body of one response, mapped onto the `GhError` variants the UI
@@ -335,14 +309,14 @@ mod tests {
         };
         let body = br#"{"data":{"x":1}}"#;
         assert_eq!(
-            bounded_classify(meta(200), body, body.len()).unwrap(),
+            classify_bounded(meta(200), body, body.len()).unwrap(),
             Some(serde_json::json!({"data": {"x": 1}}))
         );
         assert_eq!(
-            bounded_classify(meta(200), body, body.len() - 1).unwrap(),
+            classify_bounded(meta(200), body, body.len() - 1).unwrap(),
             None
         );
-        assert!(bounded_classify(meta(502), b"{}", 64).is_err());
+        assert!(classify_bounded(meta(502), b"{}", 64).is_err());
     }
 
     #[test]

@@ -21,12 +21,15 @@
 use std::sync::Arc;
 
 use prmarmot_core::github::provider::GithubProvider;
-use prmarmot_core::github::response::{classify, form_encode, graphql_body, ResponseMeta};
+use prmarmot_core::github::response::{
+    classify, classify_bounded, classify_text, form_encode, graphql_body, ResponseMeta,
+};
 use prmarmot_core::github::{
     graphql_url, rest_url, AuthTransport as CoreAuthTransport, GhError,
-    GithubTransport as CoreTransport, RestTransport as CoreRestTransport,
+    GithubTransport as CoreTransport, RestTransport as CoreRestTransport, TextBody,
 };
 use prmarmot_core::provider::Provider;
+use prmarmot_core::reader::admission::MAX_RESPONSE_BYTES;
 use serde_json::Value;
 
 use crate::error::FfiError;
@@ -117,6 +120,67 @@ pub trait GithubTransport: Send + Sync {
     async fn get(&self, request: RestRequest) -> Result<HttpResponse, FfiError>;
 }
 
+/// One read the diff reader makes, kept under a byte ceiling.
+///
+/// Send `method` to `url` with `Authorization: Bearer <token>`, `User-Agent:
+/// <user_agent>` and every entry of `headers` (which names its own `Accept`,
+/// and `Content-Type` when there is a `body`). Keep at most `max_bytes`
+/// bytes of the answer: when the server sends more, stop reading and set
+/// [`BoundedResponse::over_limit`]. The ceiling is the reader's own memory
+/// bound (up to 32 MiB for a whole diff), so reading past it is the one
+/// thing an implementation must not do.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BoundedRequest {
+    /// `GET` or `POST`.
+    pub method: String,
+    pub url: String,
+    pub token: String,
+    pub user_agent: String,
+    pub headers: Vec<Header>,
+    /// The JSON body of a `POST`, `None` for a `GET`.
+    pub body: Option<String>,
+    pub max_bytes: u64,
+}
+
+impl std::fmt::Debug for BoundedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("token", &prmarmot_core::github::device_flow::REDACTED)
+            .field("user_agent", &self.user_agent)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("max_bytes", &self.max_bytes)
+            .finish()
+    }
+}
+
+/// What came back for a [`BoundedRequest`]: the status and headers as
+/// GitHub sent them, and the body as bytes (a diff need not be UTF-8; Rust
+/// decodes it). `over_limit` says the body was longer than `max_bytes`;
+/// `body` is then ignored and may be empty or partial.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BoundedResponse {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub over_limit: bool,
+}
+
+/// The diff reader's reads: a pull request's JSON, its diff, its files list
+/// (GET), and its review threads and Viewed marks (GraphQL `POST`), each
+/// under a ceiling. Implemented in Swift with `URLSession`, on the same
+/// terms as [`GithubTransport`]: throw only when there was no answer, and
+/// obey the same cycle rule. A separate trait, so a transport that serves
+/// only the board keeps compiling; one `URLSession` class can conform to
+/// both.
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait ReaderTransport: Send + Sync {
+    async fn fetch(&self, request: BoundedRequest) -> Result<BoundedResponse, FfiError>;
+}
+
 /// Where the API token comes from, asked once per fetch.
 ///
 /// On iPad this reads the keychain and, when the device-flow token is close to
@@ -167,24 +231,27 @@ enum Outgoing {
 /// reaches Swift in order with the requests and from the same loop.
 enum Wire {
     Call(Call<Outgoing>),
+    /// A reader read: answered by the [`ReaderTransport`], decoded on the
+    /// worker thread.
+    Bounded(Call<BoundedRequest, BoundedResponse>),
     Progress(prmarmot_core::board::FetchProgress),
 }
 
 /// One blocking call waiting on an async answer. Generic over the request so
 /// the GraphQL and the form-POST bridges are the same machinery twice, not two
 /// different ideas.
-struct Call<Req> {
+struct Call<Req, A = Value> {
     request: Req,
-    reply: async_channel::Sender<Answer>,
+    reply: async_channel::Sender<Result<A, GhError>>,
 }
 
 /// The blocking half: hand the request to the async loop and wait. `wrap`
 /// puts the call in whatever the channel carries.
-fn ask<Req, M>(
+fn ask<Req, A, M>(
     calls: &async_channel::Sender<M>,
     request: Req,
-    wrap: impl FnOnce(Call<Req>) -> M,
-) -> Answer {
+    wrap: impl FnOnce(Call<Req, A>) -> M,
+) -> Result<A, GhError> {
     let (reply, answers) = async_channel::bounded(1);
     // A closed channel means the async side gave up (the task was cancelled);
     // the worker should stop with an error rather than hang.
@@ -204,6 +271,60 @@ struct Bridged {
     host: String,
     token: String,
     user_agent: String,
+    /// Whether a [`ReaderTransport`] serves the reader's reads. Without one
+    /// they keep core's refusal and never cross to Swift.
+    reads: bool,
+}
+
+impl Bridged {
+    /// One capped read through the [`ReaderTransport`], with the headers
+    /// GitHub's REST and GraphQL APIs expect.
+    fn bounded(
+        &self,
+        method: &str,
+        url: String,
+        accept: &str,
+        body: Option<String>,
+        cap: usize,
+    ) -> Result<(ResponseMeta, Vec<u8>, bool), GhError> {
+        let mut headers = vec![
+            Header {
+                name: "Accept".into(),
+                value: accept.into(),
+            },
+            Header {
+                name: "X-GitHub-Api-Version".into(),
+                value: "2022-11-28".into(),
+            },
+        ];
+        if body.is_some() {
+            headers.push(Header {
+                name: "Content-Type".into(),
+                value: "application/json".into(),
+            });
+        }
+        let response = ask(
+            &self.calls,
+            BoundedRequest {
+                method: method.into(),
+                url,
+                token: self.token.clone(),
+                user_agent: self.user_agent.clone(),
+                headers,
+                body,
+                max_bytes: cap as u64,
+            },
+            Wire::Bounded,
+        )?;
+        let meta = ResponseMeta::new(response.status).with_headers(
+            response
+                .headers
+                .iter()
+                .map(|header| (header.name.as_str(), header.value.as_str())),
+        );
+        let over = response.over_limit;
+        Ok((meta, response.body, over))
+    }
 }
 
 impl CoreTransport for Bridged {
@@ -224,6 +345,30 @@ impl CoreTransport for Bridged {
             Wire::Call,
         )
     }
+
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        variables: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Option<Value>, GhError> {
+        if !self.reads {
+            return Err(GhError::Parse("this sign-in cannot read reviews".into()));
+        }
+        let cap = max_bytes.min(MAX_RESPONSE_BYTES);
+        let body = graphql_body(query, variables, &[]).to_string();
+        let (meta, bytes, over) = self.bounded(
+            "POST",
+            self.url.clone(),
+            "application/json",
+            Some(body),
+            cap,
+        )?;
+        if over {
+            return Ok(None);
+        }
+        classify_bounded(meta, &bytes, cap)
+    }
 }
 
 impl CoreRestTransport for Bridged {
@@ -242,6 +387,31 @@ impl CoreRestTransport for Bridged {
             }),
             Wire::Call,
         )
+    }
+
+    fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<TextBody, GhError> {
+        if !self.reads {
+            return Err(GhError::Parse(
+                "this sign-in cannot read changes as text".into(),
+            ));
+        }
+        let mut url = rest_url(&self.host, path);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&form_encode(query));
+        }
+        let cap = max_bytes.min(MAX_RESPONSE_BYTES);
+        let (meta, bytes, over) = self.bounded("GET", url, accept, None, cap)?;
+        if over {
+            return Ok(TextBody::TooLarge);
+        }
+        classify_text(meta, bytes, cap)
     }
 }
 
@@ -299,6 +469,7 @@ where
 {
     run_wire(
         transport,
+        None,
         tokens,
         host,
         user_agent,
@@ -332,6 +503,7 @@ where
 {
     run_wire(
         transport,
+        None,
         tokens,
         host,
         user_agent,
@@ -359,6 +531,33 @@ where
 {
     run_wire(
         transport,
+        None,
+        tokens,
+        host,
+        user_agent,
+        move |wire| work(&wire.provider()),
+        |_| {},
+    )
+    .await
+}
+
+/// One reader operation: the board's transport for anything unbounded, and
+/// the [`ReaderTransport`] for the reader's capped reads.
+pub(crate) async fn run_reader<T, F>(
+    transport: Arc<dyn GithubTransport>,
+    reader: Arc<dyn ReaderTransport>,
+    tokens: Arc<dyn TokenSource>,
+    host: &str,
+    user_agent: &str,
+    work: F,
+) -> Result<T, FfiError>
+where
+    F: FnOnce(&dyn Provider) -> Result<T, GhError> + Send + 'static,
+    T: Send + 'static,
+{
+    run_wire(
+        transport,
+        Some(reader),
         tokens,
         host,
         user_agent,
@@ -373,6 +572,7 @@ where
 /// caller uses is the caller's business.
 async fn run_wire<T, F, P>(
     transport: Arc<dyn GithubTransport>,
+    reader: Option<Arc<dyn ReaderTransport>>,
     tokens: Arc<dyn TokenSource>,
     host: &str,
     user_agent: &str,
@@ -387,6 +587,7 @@ where
     // One token per fetch: a refresh mid-board would be worse than a retry.
     let token = tokens.token().await?;
     let url = graphql_url(host);
+    let reads = reader.is_some();
     let user_agent = user_agent.to_owned();
 
     let (calls, requests) = async_channel::bounded::<Wire>(1);
@@ -402,6 +603,7 @@ where
                 host,
                 token,
                 user_agent,
+                reads,
             };
             let result = work(&bridged);
             // Dropping the transport closes the request channel, which is how
@@ -419,6 +621,16 @@ where
         match wire {
             Wire::Call(call) => {
                 let answer = serve(transport.as_ref(), call.request).await;
+                if call.reply.send(answer).await.is_err() {
+                    break;
+                }
+            }
+            Wire::Bounded(call) => {
+                let answer = match &reader {
+                    Some(reader) => reader.fetch(call.request).await.map_err(GhError::from),
+                    // `Bridged` never sends one without a reader transport.
+                    None => Err(GhError::Parse("this sign-in cannot read changes".into())),
+                };
                 if call.reply.send(answer).await.is_err() {
                     break;
                 }
