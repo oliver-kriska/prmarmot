@@ -131,7 +131,7 @@ impl RootView {
             // Open PR…'s pointer route, beside Search and apart from what it
             // filters (hub 1411, Task 4). Typing here never fetches; the
             // text only prefills the sheet when it already names a PR.
-            .when(self.search_open && state.transport.opens_links(), |bar| {
+            .when(self.search_open && self.opens_links(cx), |bar| {
                 bar.child(
                     // The short name on the button (900 pt keeps the quick
                     // filters in view); the full sentence is its tooltip
@@ -1928,7 +1928,7 @@ impl RootView {
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
         let reads_changes = self.state.read(cx).transport.reads_changes();
-        let opens_links = self.state.read(cx).transport.opens_links();
+        let opens_links = self.opens_links(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.

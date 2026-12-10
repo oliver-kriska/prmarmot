@@ -31,16 +31,20 @@ use crate::search::RemoteFilter;
 use model::{Comment, Details, PullRequest, Review, Status};
 
 /// The sign-in screen's sentence when no Pushin token is set or saved.
+/// `auth login --with-token` reads standard input and never prompts.
 #[cfg(feature = "providers")]
-pub const SIGN_IN_NO_TOKEN: &str = "Not signed in to Pushin. Add a Pushin token: set \
-     PRMARMOT_PUSHIN_TOKEN, or run `prmarmot-cli auth login --with-token`, then choose Retry.";
+pub const SIGN_IN_NO_TOKEN: &str = "Pass your Pushin token to prmarmot-cli auth login \
+     --with-token on standard input, then choose Retry. Or launch PR Marmot with \
+     PRMARMOT_PUSHIN_TOKEN set.";
 
 /// The sign-in screen's sentence when Pushin refused the token (HTTP 401):
-/// the token there is replaced, not supplied.
+/// the token there is replaced, not supplied. Retry reads a newly saved
+/// token, but the variable is read from the app's own environment at
+/// launch, so a changed value needs a relaunch.
 #[cfg(feature = "providers")]
-pub const SIGN_IN_TOKEN_REJECTED: &str = "Pushin rejected the token (HTTP 401): it may be \
-     invalid, expired, or revoked. Replace it with a new token: update PRMARMOT_PUSHIN_TOKEN if \
-     it is set, otherwise run `prmarmot-cli auth login --with-token` again, then choose Retry.";
+pub const SIGN_IN_TOKEN_REJECTED: &str = "Pushin rejected your token (HTTP 401). If \
+     PRMARMOT_PUSHIN_TOKEN is set, relaunch PR Marmot with the new value. Otherwise, pass a new \
+     token to prmarmot-cli auth login --with-token on standard input, then choose Retry.";
 
 pub const PAGE_SIZE: usize = 30;
 pub const MAX_BOARD_PAGES: u8 = 3;

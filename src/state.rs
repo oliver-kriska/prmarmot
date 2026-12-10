@@ -2298,15 +2298,21 @@ mod tests {
         );
         assert_eq!(
             SIGN_IN_NO_TOKEN,
-            "Not signed in to Pushin. Add a Pushin token: set PRMARMOT_PUSHIN_TOKEN, or run \
-             `prmarmot-cli auth login --with-token`, then choose Retry."
+            "Pass your Pushin token to prmarmot-cli auth login --with-token on standard \
+             input, then choose Retry. Or launch PR Marmot with PRMARMOT_PUSHIN_TOKEN set."
         );
         assert_eq!(
             SIGN_IN_TOKEN_REJECTED,
-            "Pushin rejected the token (HTTP 401): it may be invalid, expired, or revoked. \
-             Replace it with a new token: update PRMARMOT_PUSHIN_TOKEN if it is set, otherwise \
-             run `prmarmot-cli auth login --with-token` again, then choose Retry."
+            "Pushin rejected your token (HTTP 401). If PRMARMOT_PUSHIN_TOKEN is set, relaunch \
+             PR Marmot with the new value. Otherwise, pass a new token to prmarmot-cli auth \
+             login --with-token on standard input, then choose Retry."
         );
+        for plain in [SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED] {
+            assert!(
+                !plain.contains('`'),
+                "on-screen text without backticks: {plain}"
+            );
+        }
         for unchanged in [
             GhError::NotAuthenticated,
             GhError::GitlabNotAuthenticated,
