@@ -1590,40 +1590,33 @@ impl SettingsView {
                 .child(text)
         };
         let reader = self.reader.clone();
-        // On and Off as one choice: the row's state said by which is chosen.
-        let on_off =
-            |id: &'static str, on: bool, first: Option<&FocusHandle>, cx: &mut Context<Self>| {
-                let mut yes = Button::new((id, 0usize)).label("On");
-                if let Some(first) = first {
-                    yes = yes.track_focus(first);
-                }
-                ButtonGroup::new(id)
-                    .small()
-                    .compact()
-                    .child(segment(yes, on, cx))
-                    .child(segment(Button::new((id, 1usize)).label("Off"), !on, cx))
-            };
-        let syntax = on_off(
+        // One switch, one Tab stop: it reads On or Off, says its state to
+        // assistive technology as a toggle named for the setting, and Space
+        // or a click changes it.
+        let switch = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
+            segment(Button::new(id), on, cx)
+                .small()
+                .accessibility_label(label)
+                .label(if on { "On" } else { "Off" })
+        };
+        let syntax = switch(
             "settings-reader-syntax",
+            reader_copy::SETTINGS_SYNTAX,
             reader.syntax,
-            Some(&self.reader_first),
             cx,
         )
-        .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-            if let Some(&ix) = selected.first() {
-                if this.reader.syntax != (ix == 0) {
-                    this.toggle_syntax(cx);
-                }
-            }
+        .track_focus(&self.reader_first)
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_syntax(cx)));
+        let resolved = switch(
+            "settings-reader-resolved",
+            reader_copy::SETTINGS_RESOLVED,
+            reader.resolved,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.reader.resolved = !this.reader.resolved;
+            cx.notify();
         }));
-        let resolved = on_off("settings-reader-resolved", reader.resolved, None, cx).on_click(
-            cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                if let Some(&ix) = selected.first() {
-                    this.reader.resolved = ix == 0;
-                    cx.notify();
-                }
-            }),
-        );
         let layout = ButtonGroup::new("settings-reader-layout")
             .small()
             .compact()
@@ -1678,15 +1671,20 @@ impl SettingsView {
             // The working sample, directly above the two controls that
             // change it.
             .child(div().mt(px(10.)).mb(px(14.)).child(self.diff_preview(cx)))
-            .child(self.follow(
-                Row::ReaderSyntax,
-                reading_row(
-                    reader_copy::SETTINGS_SYNTAX,
-                    "reading-syntax-control",
-                    syntax,
+            // A row and its help are one part for focus-follow: Tab into
+            // the row shows both when they fit.
+            .child(
+                self.follow(
+                    Row::ReaderSyntax,
+                    v_flex()
+                        .child(reading_row(
+                            reader_copy::SETTINGS_SYNTAX,
+                            "reading-syntax-control",
+                            syntax,
+                        ))
+                        .child(caption(prmarmot_core::reader::copy::syntax_bound().into())),
                 ),
-            ))
-            .child(caption(prmarmot_core::reader::copy::syntax_bound().into()))
+            )
             .child(self.follow(
                 Row::ReaderColors,
                 reading_row(
@@ -1747,15 +1745,18 @@ impl SettingsView {
                     .child(READER_GROUP)
                     .children(crate::app::shots_probe("reading-reader-heading")),
             )
-            .child(self.follow(
-                Row::ReaderLayout,
-                reading_row(
-                    reader_copy::SETTINGS_LAYOUT,
-                    "reading-layout-control",
-                    layout,
+            .child(
+                self.follow(
+                    Row::ReaderLayout,
+                    v_flex()
+                        .child(reading_row(
+                            reader_copy::SETTINGS_LAYOUT,
+                            "reading-layout-control",
+                            layout,
+                        ))
+                        .child(caption(reader_copy::SETTINGS_LAYOUT_HELP.into())),
                 ),
-            ))
-            .child(caption(reader_copy::SETTINGS_LAYOUT_HELP.into()))
+            )
             .child(self.follow(
                 Row::ReaderResolved,
                 reading_row(
@@ -1764,15 +1765,23 @@ impl SettingsView {
                     resolved,
                 ),
             ))
-            .child(self.follow(
-                Row::ReaderComments,
-                reading_row(
-                    reader_copy::SETTINGS_COMMENTS,
-                    "reading-comments-control",
-                    comments,
+            .child(
+                self.follow(
+                    Row::ReaderComments,
+                    v_flex()
+                        .child(reading_row(
+                            reader_copy::SETTINGS_COMMENTS,
+                            "reading-comments-control",
+                            comments,
+                        ))
+                        .child(
+                            div()
+                                .relative()
+                                .child(caption(reader_copy::SETTINGS_COMMENTS_HELP.into()))
+                                .children(crate::app::shots_probe("reading-comments-caption")),
+                        ),
                 ),
-            ))
-            .child(caption(reader_copy::SETTINGS_COMMENTS_HELP.into()));
+            );
         self.anchored(READING_SECTION, section)
     }
 }
@@ -1830,6 +1839,43 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Focus into a Reading changes row by its readback name, as Tab
+    /// arriving at it would: the row itself, ahead of its controls.
+    pub(crate) fn shots_focus_reading_row(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (row, _) = READING_ROWS
+            .iter()
+            .find(|(_, each)| *each == key)
+            .unwrap_or_else(|| panic!("no Reading changes row {key:?}"));
+        self.follow[*row as usize].focus(window, cx);
+        cx.notify();
+    }
+
+    /// Focus on the section's first control, as More > Reading settings
+    /// puts it there.
+    pub(crate) fn shots_focus_reading_first(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reader_first.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The draft's Syntax colouring and Include resolved threads.
+    pub(crate) fn shots_reading_switches(&self) -> (bool, bool) {
+        (self.reader.syntax, self.reader.resolved)
+    }
+
+    /// Where the form's visible stretch ends: the footer starts below it.
+    pub(crate) fn shots_form_bottom(&self) -> f32 {
+        f32::from(self.scroll.bounds().bottom())
+    }
+
     /// The draft's diff colours.
     pub(crate) fn shots_diff(&self) -> &ReaderColors {
         &self.reader.colors
@@ -1879,9 +1925,9 @@ fn diff_colors_caption(colors: &ReaderColors) -> String {
         _ => "",
     };
     format!(
-        "{what}For changed code in the reader only, in light and dark; \
-         the board and your colour set stay as they are. A scheme file saved \
-         in the schemes folder is listed here by its name."
+        "{what}Changes the diff in light and dark, not the board or your \
+         colour set. Add scheme files to this folder to list them here by \
+         name."
     )
 }
 
