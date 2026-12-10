@@ -34,8 +34,8 @@ pub(super) fn coloured_as(file: DiffFile, measure: &Measure) -> (DiffFile, Optio
 }
 
 /// Whether the kit has a grammar built in for `language` and a highlight
-/// query to colour with. GraphQL has the grammar but, in the kit 0.13.0,
-/// an empty query: it is parsed and drawn plain, and said so.
+/// query to colour with: a grammar with an empty query (GraphQL's in the
+/// kit 0.13.0, now left out of the build) would draw plain, and say so.
 fn has_grammar(language: &str) -> bool {
     LanguageRegistry::singleton()
         .language(language)
@@ -215,10 +215,11 @@ mod tests {
     }
 
     /// Kotlin, C#, Scala and C++ stay out of the build (Oliver,
-    /// 2026-12-10): the kit still detects them, finds no grammar and
-    /// draws them plain. `.h` stays C, by the kit's own mapping.
+    /// 2026-12-10), and GraphQL, whose kit query colours nothing: the kit
+    /// still detects them, finds no grammar and draws them plain. `.h`
+    /// stays C, by the kit's own mapping.
     #[test]
-    fn kotlin_csharp_scala_and_cpp_read_as_plain_text() {
+    fn kotlin_csharp_scala_cpp_and_graphql_read_as_plain_text() {
         for (path, detected, code) in [
             (
                 "src/Main.kt",
@@ -249,6 +250,12 @@ mod tests {
                 "template <typename T> T f(T x) { return x; }\n",
             ),
             ("src/main.hxx", "cpp", "int f();\n"),
+            (
+                "schema/viewer.graphql",
+                "graphql",
+                "query Viewer($n: Int!) { viewer { login } }\n",
+            ),
+            ("schema/viewer.gql", "graphql", "{ viewer { login } }\n"),
         ] {
             let (diff, bound) = coloured_as(file(path), &small(path));
             assert_eq!(bound, None);
@@ -268,22 +275,17 @@ mod tests {
         assert!(has_grammar("c"));
     }
 
-    /// GraphQL's grammar is built in, but the kit 0.13.0 gives it no
-    /// highlight query: drawn plain, and its header says no supported
-    /// language rather than "Syntax: GraphQL".
+    /// Every GraphQL file reads plain and says so, in the header's words.
     #[test]
-    fn graphql_is_detected_but_has_nothing_to_colour_with() {
-        let graphql = file("schema/q.graphql");
-        assert_eq!(graphql.language().as_str(), "graphql");
-        let config = LanguageRegistry::singleton().language("graphql").unwrap();
-        assert!(config.has_grammar());
-        assert!(!has_grammar("graphql"));
-        let code = "query Viewer($n: Int!) { viewer { login } }\n";
-        assert!(inks("graphql", code, &*HighlightTheme::default_light()).is_empty());
-        assert_eq!(
-            description(&graphql, true, &HashMap::new()).as_str(),
-            "schema/q.graphql\nPlain text: no supported language detected"
-        );
+    fn graphql_files_say_plain_text() {
+        for path in ["schema/q.graphql", "schema/q.gql", "schema/schema.graphqls"] {
+            let (diff, _) = coloured_as(file(path), &small(path));
+            assert_eq!(
+                description(&diff, true, &HashMap::new()).as_str(),
+                format!("{path}\nPlain text: no supported language detected"),
+            );
+        }
+        assert!(LanguageRegistry::singleton().language("graphql").is_none());
     }
 
     /// TSX is coloured with tree-sitter-typescript's own query alone (kit

@@ -40,7 +40,3 @@ accepted = [
 # Known licence layouts cargo-about clarifies from the crates' own files
 # (no network).
 workarounds = ["chrono", "ring", "unicode-ident"]
-
-# flagged for the owner's review, 2026-12-10: tree-sitter-graphql 0.1.0 has
-# no `license` field, only `license-file = "LICENSE"`; cargo-about reads that
-# file as MIT (it is the MIT text, "Copyright (c) 2025 Joohwan Oh") and warns.

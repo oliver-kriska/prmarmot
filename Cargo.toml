@@ -26,8 +26,9 @@ shots = ["dep:gpui_apple", "gpui/test-support"]
 # (already in the build for ring); JSON comes bundled with the widget's
 # tree-sitter feature. Every grammar the kit offers, one per line so one
 # can be dropped alone, except Kotlin, C#, Scala and C++ (Oliver,
-# 2026-12-10): those files read as plain text. Not the kit's umbrella
-# `tree-sitter-languages`, which would bring those four back.
+# 2026-12-10), and GraphQL, whose kit highlight query is empty: those
+# files read as plain text. Not the kit's umbrella `tree-sitter-languages`,
+# which would bring those five back.
 default = ["reader-syntax"]
 reader-syntax = [
     "gpui-component/tree-sitter-astro",
@@ -40,7 +41,6 @@ reader-syntax = [
     "gpui-component/tree-sitter-elixir",
     "gpui-component/tree-sitter-erb",
     "gpui-component/tree-sitter-go",
-    "gpui-component/tree-sitter-graphql",
     "gpui-component/tree-sitter-html",
     "gpui-component/tree-sitter-java",
     "gpui-component/tree-sitter-javascript",

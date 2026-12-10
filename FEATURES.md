@@ -877,12 +877,11 @@ values in the code. New features get the next free number in their area.
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
   (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
   Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in
-  part), YAML and Zig; Kotlin, C#, Scala, C++ and GraphQL read as plain text for now; Vue, XML and property lists
-  borrow HTML's colours and Dockerfiles Bash's) is on by default; Settings → **Reading changes** → **Syntax
-  colouring** or `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it.
-  Changed words within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser
-  move into **More**, the file list becomes a picker over the code, and the footer drops its line count.
-  _unreleased_
+  part), YAML and Zig; Kotlin, C#, Scala and C++ read as plain text for now; Vue, XML and property lists borrow
+  HTML's colours and Dockerfiles Bash's) is on by default; Settings → **Reading changes** → **Syntax colouring** or
+  `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
+  within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser move into
+  **More**, the file list becomes a picker over the code, and the footer drops its line count. _unreleased_
 - **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
   Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at

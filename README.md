@@ -718,8 +718,8 @@ here. **Open in browser** takes you to GitHub for any of that.
   files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript,
   JSON, Lua, Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL,
   Svelte, Swift, TOML, TypeScript (TSX only in part), YAML and Zig; Kotlin, C#,
-  Scala, C++ and GraphQL read as plain text for now. Vue, XML and property lists
-  borrow HTML's colours, and Dockerfiles Bash's. Changed words within a line are
+  Scala and C++ read as plain text for now. Vue, XML and property lists borrow
+  HTML's colours, and Dockerfiles Bash's. Changed words within a line are
   highlighted.
 - **Files and Threads:** beside the code, **Files** shows the changed files as a
   folder tree, each with its change letter (**A**dded, **M**odified,
