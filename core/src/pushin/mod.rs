@@ -7,6 +7,9 @@
 #[cfg(feature = "http")]
 pub mod http;
 mod model;
+mod report;
+
+pub use report::MAX_REPORT_REVIEW_READS;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -640,13 +643,11 @@ impl Provider for PushinProvider {
 
     fn fetch_report(
         &self,
-        _scope: &BoardScope,
-        _me: &str,
-        _since: DateTime<Utc>,
+        scope: &BoardScope,
+        me: &str,
+        since: DateTime<Utc>,
     ) -> Result<ReportFetch, GhError> {
-        Err(unsupported(
-            "Pushin reports are not implemented; choose a per-repository board",
-        ))
+        self.report(scope, me, since)
     }
 }
 
