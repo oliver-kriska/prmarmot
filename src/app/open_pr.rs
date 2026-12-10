@@ -169,7 +169,13 @@ impl OpenPrSheet {
             Status::Editing => self
                 .parsed(cx)
                 .err()
-                .and_then(|refusal| refusal.sentence_for(self.provider.noun()))
+                .and_then(|refusal| {
+                    self.provider.open_refusal(
+                        &self.input.read(cx).value(),
+                        self.here.as_deref(),
+                        &refusal,
+                    )
+                })
                 .map(|text| (text.into(), true)),
         }
     }

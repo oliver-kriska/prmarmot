@@ -153,7 +153,7 @@ fn gitlab_reader_line_range() {
 }
 
 /// Open MR… on its own, on the demo host: a merge request link typed in,
-/// then a `#` reference (an issue on GitLab) refused in words. The sheet
+/// then `#7` (an issue on GitLab) refused with its own sentence. The sheet
 /// alone, as the board's dialog holds it, at 520×260.
 #[test]
 fn gitlab_open_mr_sheet() {
@@ -201,9 +201,9 @@ fn gitlab_open_mr_sheet() {
                 None,
             ),
             (
-                "demo-labs/platform/atlas#7",
+                "#7",
                 "gitlab-open-mr-refused",
-                Some("That isn\u{2019}t a merge request link or number."),
+                Some("#7 refers to an issue. To open a merge request, use !7."),
             ),
         ] {
             cx.update_window(any, |_, window, cx| {
