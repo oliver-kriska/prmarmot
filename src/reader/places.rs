@@ -640,6 +640,7 @@ mod tests {
             base_oid: "b".repeat(40),
             head_oid: "c".repeat(40),
             changed_files: 1,
+            author: None,
         }
     }
 

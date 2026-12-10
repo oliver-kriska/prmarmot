@@ -124,6 +124,10 @@ fn parse_identity(repo: &str, value: &Value) -> Result<PullIdentity, ReaderError
             .get("changed_files")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize,
+        author: value
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -261,6 +265,20 @@ pub fn fetch_comparison(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Fetched, ReaderError> {
     let pull = fetch_identity(get, repo, number)?;
+    fetch_comparison_from(get, pull, cancelled)
+}
+
+/// [`fetch_comparison`] from an identity read moments ago (Open PR… reads it
+/// before it leaves the board, so a failure keeps the reader that was open):
+/// the comparison without a second identity read. A paged comparison still
+/// brackets its pages with one.
+pub fn fetch_comparison_from(
+    get: GetText,
+    pull: PullIdentity,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Fetched, ReaderError> {
+    let (repo, number) = (pull.repo.clone(), pull.number);
+    let (repo, number) = (repo.as_str(), number);
     if cancelled() {
         return Err(ReaderError::Cancelled);
     }
@@ -385,7 +403,7 @@ mod tests {
 
     const PULL: &str = r#"{"number":42,"node_id":"PR_x","title":"Limit retries",
         "html_url":"https://github.com/tools/demo/pull/42","state":"open","merged_at":null,
-        "changed_files":2,
+        "changed_files":2,"user":{"login":"octocat"},
         "base":{"ref":"main","sha":"1111111111111111111111111111111111111111"},
         "head":{"ref":"retry","sha":"2222222222222222222222222222222222222222"}}"#;
 
@@ -403,6 +421,7 @@ mod tests {
             ("main", "retry")
         );
         assert_eq!(pull.reference(), "tools/demo#42");
+        assert_eq!(pull.author.as_deref(), Some("octocat"));
         let merged = PULL.replace(
             r#""merged_at":null"#,
             r#""merged_at":"2026-12-01T00:00:00Z""#,

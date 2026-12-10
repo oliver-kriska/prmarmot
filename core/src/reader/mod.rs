@@ -12,6 +12,7 @@ pub mod entry;
 pub mod files;
 pub mod find;
 pub mod layers;
+pub mod open;
 pub mod patch;
 pub mod place;
 pub mod resume;
