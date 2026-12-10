@@ -150,6 +150,88 @@ func turn(of pull: Pull, pending: Int) -> Turn {
     ),
 ];
 
+/// Stand-ins (Oliver, 2026-12-10): files without a grammar of their own,
+/// drawn with a related one, light only. HEEx/EEx/LEEx as HTML was shot
+/// and left out: `<%= for pull <- @pulls do %>` drew as a tag.
+const STAND_INS: &[(&str, &str, &str)] = &[
+    (
+        "vue",
+        "web/src/components/Row.vue",
+        r#"<template>
+  <!-- One pull request -->
+  <div class="row" :class="{ draft: pull.draft }" @click="open(pull.number)">
+    <span class="title">{{ pull.title }}</span>
+    <span v-if="pull.draft" class="badge">Draft</span>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { defineProps } from "vue";
+const props = defineProps<{ pull: { number: number; title: string; draft: boolean } }>();
+function open(n: number) { window.open(`/pull/${n}`); }
+</script>
+
+<style scoped>
+.row { display: flex; gap: 8px; }
+</style>
+"#,
+    ),
+    (
+        "xml",
+        "pom.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- Build for the atlas service -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>dev.atlas</groupId>
+  <artifactId>board</artifactId>
+  <version>1.4.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+"#,
+    ),
+    (
+        "plist",
+        "ios/Atlas/Info.plist",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Atlas</string>
+  <key>CFBundleVersion</key>
+  <string>42</string>
+  <key>UIRequiresFullScreen</key>
+  <true/>
+</dict>
+</plist>
+"#,
+    ),
+    (
+        "dockerfile",
+        "Dockerfile",
+        r#"# Build once, run small.
+FROM rust:1.85-slim AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked && strip target/release/atlas
+
+FROM debian:bookworm-slim
+ENV RUST_LOG=info PORT=8080
+COPY --from=build /src/target/release/atlas /usr/local/bin/atlas
+EXPOSE 8080
+HEALTHCHECK CMD curl -fsS "http://localhost:$PORT/health" || exit 1
+CMD ["atlas", "--port", "8080"]
+"#,
+    ),
+];
+
 /// A fixture beside the PNGs: the base fixture's `pull.json` and one added
 /// file.
 fn fixture_with(base: &Path, name: &str, path: &str, code: &str) -> PathBuf {
@@ -200,4 +282,9 @@ fn shoot_languages(files: &[(&str, &str, &str)], themes: &[&'static str]) {
 #[test]
 fn reader_languages_light_and_dark() {
     shoot_languages(FILES, &["light", "dark"]);
+}
+
+#[test]
+fn reader_stand_ins_light() {
+    shoot_languages(STAND_INS, &["light"]);
 }

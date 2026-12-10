@@ -305,6 +305,11 @@ mod tests {
             ("rules.mk", "make"),
             (".env", "bash"),
             ("events.jsonl", "json"),
+            // Stand-ins.
+            ("Board.vue", "html"),
+            ("pom.xml", "html"),
+            ("Info.plist", "html"),
+            ("Dockerfile", "bash"),
         ] {
             assert_eq!(file(path).language().as_str(), "text", "{path}: kit alone");
             let (diff, bound) = coloured_as(file(path), &small(path));

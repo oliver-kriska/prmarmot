@@ -22,6 +22,8 @@ pub fn reader_language(path: &str) -> Option<&'static str> {
         "mix.lock" => Some("elixir"),
         "gemfile" | "rakefile" | "brewfile" => Some("ruby"),
         ".zshrc" | ".bashrc" => Some("bash"),
+        // Stand-in: no Dockerfile grammar; its RUN lines are shell.
+        "dockerfile" => Some("bash"),
         _ => None,
     };
     by_name.or_else(
@@ -31,6 +33,11 @@ pub fn reader_language(path: &str) -> Option<&'static str> {
             Some("zsh" | "env") => Some("bash"),
             Some("rake") => Some("ruby"),
             Some("jsonl" | "json5") => Some("json"),
+            // Stand-ins: no grammar of their own, drawn with the HTML one
+            // for their tags, attributes and quoted values. Not HEEx, EEx or
+            // LEEx: the HTML grammar reads `for pull <- @pulls do` inside
+            // `<%= %>` as a tag with attributes.
+            Some("vue" | "xml" | "plist") => Some("html"),
             _ => None,
         },
     )
@@ -99,6 +106,16 @@ mod tests {
             ("logs/events.jsonl", Some("json")),
             ("config/app.json5", Some("json")),
             ("C:\\work\\GEMFILE", Some("ruby")),
+            // Stand-ins.
+            ("web/src/Board.vue", Some("html")),
+            ("pom.xml", Some("html")),
+            ("ios/Atlas/Info.plist", Some("html")),
+            ("Dockerfile", Some("bash")),
+            ("docker/Dockerfile", Some("bash")),
+            ("Dockerfile.dev", None),
+            ("lib/atlas_web/board.html.heex", None),
+            ("lib/atlas_web/layout.html.eex", None),
+            ("lib/atlas_web/live/row.html.leex", None),
             // Left to the renderer's own detection.
             ("src/main.rs", None),
             ("yarn.lock", None),
