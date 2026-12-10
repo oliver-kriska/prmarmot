@@ -135,7 +135,7 @@ impl RootView {
             // Open PR…'s pointer route, beside Search and apart from what it
             // filters (hub 1411, Task 4). Typing here never fetches; the
             // text only prefills the sheet when it already names a PR.
-            .when(self.search_open && state.transport.reads_changes(), |bar| {
+            .when(self.search_open && state.transport.opens_links(), |bar| {
                 bar.child(
                     // The short name on the button (900 pt keeps the quick
                     // filters in view); the full sentence is its tooltip
@@ -1915,6 +1915,7 @@ impl RootView {
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
         let reads_changes = self.state.read(cx).transport.reads_changes();
+        let opens_links = self.state.read(cx).transport.opens_links();
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -1922,10 +1923,15 @@ impl RootView {
                 .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
                 .gap_2().text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
-            let lines = board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
+            let mut lines =
+                board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
             // The reader's keys have their own section, first while reading
             // (spec §4: the sheet takes focus ahead of the reader).
-            let reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
+            let mut reader_lines = crate::reader::more::shortcut_lines(cfg!(target_os = "macos"));
+            // Open PR… only where the provider's links open.
+            let open_pr = prmarmot_core::reader::copy::OPEN_PR;
+            lines.retain(|(what, _)| opens_links || *what != open_pr);
+            reader_lines.retain(|(what, _)| opens_links || *what != open_pr);
             type Lines<'a> = Vec<(&'a str, &'a str)>;
             let sections: Vec<(Option<&str>, Lines)> = if reading {
                 vec![(Some("Reader"), reader_lines), (Some("Board"), lines)]

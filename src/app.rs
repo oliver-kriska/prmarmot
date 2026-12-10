@@ -2689,7 +2689,7 @@ impl RootView {
         }
         let state = self.state.read(cx);
         let provider = state.transport.clone();
-        if !provider.reads_changes() {
+        if !provider.opens_links() {
             return;
         }
         let host = state
@@ -3044,12 +3044,13 @@ impl RootView {
             (reader.include_resolved(), reader.comments())
         });
         let reads_changes = state.transport.reads_changes();
+        let opens_links = state.transport.opens_links();
         let menus = (
             state.mode,
             state.scope.is_all(),
             reading,
             recent,
-            reads_changes,
+            (reads_changes, opens_links),
             self.noun(cx),
         );
         if self.menus_for.as_ref() != Some(&menus) {
@@ -4137,7 +4138,7 @@ type MenuKey = (
     bool,
     Option<(bool, crate::reader::Comments)>,
     Vec<String>,
-    bool,
+    (bool, bool),
     RequestNoun,
 );
 
@@ -4180,8 +4181,11 @@ pub(crate) fn reader_target(
 /// The browser address of another PR in the same repository, from this
 /// one's: only its trailing number changes.
 fn layer_url(url: &str, from: u64, to: u64) -> Option<String> {
-    let base = url.strip_suffix(&format!("/pull/{from}"))?;
-    Some(format!("{base}/pull/{to}"))
+    // A pull request's page, or a merge request's (`/-/merge_requests/N`).
+    ["/pull/", "/-/merge_requests/"].iter().find_map(|kind| {
+        let base = url.strip_suffix(&format!("{kind}{from}"))?;
+        Some(format!("{base}{kind}{to}"))
+    })
 }
 
 /// What "Read threads" opens: the same reader, entered at its first thread,
@@ -4214,6 +4218,15 @@ mod tests {
         assert_eq!(
             layer_url("https://github.com/tools/demo/pull/420", 42, 44),
             None
+        );
+        assert_eq!(
+            layer_url(
+                "https://gitlab.example/team/sub/app/-/merge_requests/7",
+                7,
+                9
+            )
+            .as_deref(),
+            Some("https://gitlab.example/team/sub/app/-/merge_requests/9")
         );
     }
     use prmarmot_core::board::BoardRow;

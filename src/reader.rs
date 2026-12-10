@@ -579,7 +579,10 @@ impl ReaderView {
     /// The sentence an empty reader draws, when the body is empty.
     pub(crate) fn shots_empty_sentence(&self) -> Option<&'static str> {
         match &self.body {
-            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence(pull)),
+            Body::Empty(pull) => Some(prmarmot_core::reader::comparison::empty_sentence_for(
+                pull,
+                self.provider.noun(),
+            )),
             _ => None,
         }
     }
@@ -4544,7 +4547,8 @@ impl Render for ReaderView {
             Body::Loading => centered(copy::LOADING.into(), &theme).into_any_element(),
             Body::Failed(text, sign_in) => self.render_failed(text, *sign_in, cx),
             Body::Empty(pull) => centered(
-                prmarmot_core::reader::comparison::empty_sentence(pull).into(),
+                prmarmot_core::reader::comparison::empty_sentence_for(pull, self.provider.noun())
+                    .into(),
                 &theme,
             )
             .into_any_element(),
