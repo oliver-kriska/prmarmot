@@ -989,3 +989,197 @@ mod alloc_probe {
         PEAK.with(Cell::get).max(0) as usize
     }
 }
+
+/// Core's row parser (`prmarmot_core::reader::lines`, for the iPad) must
+/// read every patch the way this reader's kit does: the same lines on each
+/// side with the same numbers and text, and the same patches refused.
+#[cfg(test)]
+mod lines_parity {
+    use super::{patch, Budget, Evidence, FileEntry, FileState, Used};
+    use gpui_component::diff::{DiffFile, DiffSide};
+    use prmarmot_core::reader::lines::{self, LineKind};
+
+    type Side = Vec<(u8, usize, String)>;
+
+    fn kit(patch: &str) -> Option<Side> {
+        let mut parsed = DiffFile::parse_with(patch, super::options()).ok()?;
+        if parsed.len() != 1 {
+            return None;
+        }
+        let file = parsed.remove(0);
+        let mut out: Side = file
+            .source_lines()
+            .map(|(at, text)| {
+                let side = match at.side() {
+                    DiffSide::Original => 0,
+                    DiffSide::Modified => 1,
+                };
+                (side, at.line(), text.to_string())
+            })
+            .collect();
+        out.sort();
+        Some(out)
+    }
+
+    fn core(patch: &str) -> Option<Side> {
+        let rows = lines::parse(patch).ok()?;
+        let mut out: Side = Vec::new();
+        for row in &rows {
+            let text = row.text(patch).to_owned();
+            // The kit lists an unchanged line once, on the new side.
+            if row.kind == LineKind::Removed {
+                out.push((0, row.old as usize, text.clone()));
+            }
+            if matches!(row.kind, LineKind::Context | LineKind::Added) {
+                out.push((1, row.new as usize, text));
+            }
+        }
+        out.sort();
+        Some(out)
+    }
+
+    fn agree(patch: &str) -> Result<(), String> {
+        let (kit, core) = (kit(patch), core(patch));
+        // A file the kit reads without source lines (binary, rename) has
+        // no rows in core either; the kit refusing means Unsupported.
+        match (&kit, &core) {
+            (Some(k), Some(c)) if k == c => Ok(()),
+            (None, None) => Ok(()),
+            _ => Err(format!("kit {kit:?}\ncore {core:?}")),
+        }
+    }
+
+    #[test]
+    fn tricky_patches_read_alike() {
+        for patch in [
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,5 @@ fn f()\n a\n-b\n+c\n+d\n\n e\n",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n\\ No newline at end of file\n",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,10 +1,10 @@\n a\n-b\n+c\n",
+            "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+a\n+b\n",
+            "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n a\n b\n",
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5,1 +5,1 @@\n a\n@@ -5,1 +5,1 @@\n a\n",
+            "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
+            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
+        ] {
+            agree(patch).unwrap_or_else(|e| panic!("{e}\n{patch}"));
+        }
+    }
+
+    const PULL: &str = r#"{"node_id":"PR_x","number":7,"title":"T","html_url":"https://github.com/o/r/pull/7","state":"open","changed_files":3,"user":{"login":"sam"},"base":{"ref":"main","sha":"aaaaaaa"},"head":{"ref":"f","sha":"bbbbbbb"}}"#;
+
+    type Composed = (Vec<FileEntry>, Used, Vec<String>);
+
+    /// The desktop's composition of a whole diff.
+    fn desktop(diff: &str) -> Composed {
+        let mut scanned = patch::scan(diff);
+        scanned.sort_by(|a, b| a.path.cmp(&b.path));
+        let items = scanned
+            .iter()
+            .map(|file| (file.clone(), &diff[file.range.clone()]));
+        let mut used = Used::default();
+        let batch = super::admit(
+            items,
+            &Budget::DEFAULT,
+            &mut used,
+            0,
+            Evidence::Pinned,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let mut kept: Vec<_> = batch.deferred.into_keys().collect();
+        kept.sort();
+        (batch.entries, used, kept)
+    }
+
+    /// Core's, for the iPad, over the same diff.
+    fn core_composed(diff: &str) -> Composed {
+        let get = |path: &str, _: &[(&str, &str)], _: &str, _: usize| {
+            Ok(prmarmot_core::github::TextBody::Complete(
+                if path.contains("/compare/") {
+                    diff
+                } else {
+                    PULL
+                }
+                .to_owned(),
+            ))
+        };
+        let opened =
+            prmarmot_core::reader::load::open(&get, "o/r", 7, None, &Budget::DEFAULT, &|| false)
+                .unwrap();
+        let mut kept: Vec<_> = opened.batch.deferred.into_keys().collect();
+        kept.sort();
+        (opened.batch.entries, opened.used, kept)
+    }
+
+    #[test]
+    fn the_compositions_agree_on_a_mixed_diff() {
+        let mut diff = String::new();
+        for patch in [
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,5 @@ fn f()\n a\n-b\n+c\n+d\n\n e\n",
+            "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+            "diff --git a/bad b/bad\n--- a/bad\n+++ b/bad\n@@ -1,1 +1,1 @@\n a\n b\n",
+            "diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n",
+            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
+        ] {
+            diff.push_str(patch);
+        }
+        let (desktop, core) = (desktop(&diff), core_composed(&diff));
+        assert_eq!(desktop, core);
+        assert!(core.0.iter().any(|e| e.state == FileState::Unsupported));
+    }
+
+    /// `PRMARMOT_LINES_PARITY=<dir of one-file .patch files>`.
+    #[test]
+    #[ignore]
+    fn a_corpus_reads_alike() {
+        let dir = std::env::var("PRMARMOT_LINES_PARITY").expect("PRMARMOT_LINES_PARITY");
+        let (mut checked, mut refused, mut differ) = (0, 0, Vec::new());
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(patch) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            checked += 1;
+            if kit(&patch).is_none() {
+                refused += 1;
+            }
+            if let Err(why) = agree(&patch) {
+                differ.push(format!("{}: {why}", path.display()));
+            }
+        }
+        eprintln!(
+            "checked {checked}, kit refused {refused}, differ {}",
+            differ.len()
+        );
+        for line in differ.iter().take(20) {
+            eprintln!("{line}");
+        }
+        // And the compositions, forty files to a diff.
+        let dir = std::env::var("PRMARMOT_LINES_PARITY").unwrap();
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let (mut whole, mut diffs, mut composed_differ) = (String::new(), 0, 0);
+        for (i, path) in paths.iter().enumerate() {
+            whole.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+            if (i + 1) % 40 == 0 || i + 1 == paths.len() {
+                diffs += 1;
+                if desktop(&whole) != core_composed(&whole) {
+                    composed_differ += 1;
+                }
+                whole.clear();
+            }
+        }
+        eprintln!("compositions: {diffs} diffs, differ {composed_differ}");
+        assert_eq!(composed_differ, 0);
+        assert!(differ.is_empty());
+    }
+}
