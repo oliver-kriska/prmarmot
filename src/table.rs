@@ -167,12 +167,22 @@ const READ_MIN_TITLE: f32 = 28.0;
 
 /// The title a row keeps beside "Review first": all of it when shorter,
 /// else at least this much, or the words give way.
-const FIRST_MIN_TITLE: f32 = 96.0;
+const FIRST_MIN_TITLE: f32 = 120.0;
 
-/// Whether "Review first" (`cue_w`, gap included) fits beside the title in
-/// `avail`, the room the title would have without it.
-fn keeps_title_beside_cue(avail: Pixels, cue_w: Pixels, title_w: Pixels) -> bool {
-    avail - cue_w >= title_w.min(px(FIRST_MIN_TITLE))
+/// Whether "Review first" (`cue_w`, gap included) is drawn beside the title
+/// (Amp, hub 1549): `avail` is the Title cell's room after the layer prefix
+/// and the issue tag, `read_w` the Diff/Resume button's room, reserved
+/// whether or not the button is drawn so hover and selection never flip the
+/// cue. Too little title left, and the cue is dropped whole.
+fn review_first_fits(avail: Pixels, read_w: Pixels, cue_w: Pixels, title_w: Pixels) -> bool {
+    avail - read_w - cue_w >= title_w.min(px(FIRST_MIN_TITLE))
+}
+
+/// Whether the builds-on fact (`fact_w`, its " · " included) is drawn whole
+/// in `room`, what the Note cell has left after the Note's own words; it is
+/// never cut (Amp, hub 1549).
+fn fact_fits(room: Pixels, fact_w: Pixels) -> bool {
+    fact_w <= room
 }
 
 /// The font size (px) cells actually render at — see `CELL_FONT_REM`.
@@ -962,6 +972,21 @@ pub struct BoardTableDelegate {
     /// The caret row (the table's selected row), for Glacier's rail; the
     /// framework paints the caret's fill itself.
     caret: Option<usize>,
+    /// What the last frame drew for each row, for the headless shots.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) shots_drawn: HashMap<String, ShotsDrawn>,
+}
+
+/// One row's Title and Note as last drawn (headless shots only).
+#[cfg(all(test, feature = "shots"))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShotsDrawn {
+    /// "Review first" beside the title.
+    pub cue: bool,
+    /// The title text, as elided.
+    pub title: String,
+    /// The builds-on fact, with its " · ", when drawn.
+    pub fact: Option<String>,
 }
 
 impl BoardTableDelegate {
@@ -1007,6 +1032,8 @@ impl BoardTableDelegate {
             text_widths: RefCell::default(),
             copy_menu_open: Rc::new(Cell::new(None)),
             caret: None,
+            #[cfg(all(test, feature = "shots"))]
+            shots_drawn: HashMap::new(),
         }
     }
 
@@ -2290,13 +2317,15 @@ impl BoardTableDelegate {
         // The title comes before the cue (Amp, hub 1543): a Title column too
         // narrow to keep some of the title beside it drops the words, which
         // the tooltip, Details and the spoken title still carry.
-        let title_w = if first {
-            measure_width_weighted(window, &row.title, title_weight)
-        } else {
-            px(0.)
-        };
         if first {
-            if keeps_title_beside_cue(avail, first_w, title_w) {
+            let title_w = measure_width_weighted(window, &row.title, title_weight);
+            let read_w = if self.reads_changes {
+                let label = prmarmot_core::reader::entry::row_action(reading);
+                measure_width_weighted(window, label, None) + px(2.0 * (READ_PAD_X + 1.0) + GAP_1)
+            } else {
+                px(0.)
+            };
+            if review_first_fits(avail, read_w, first_w, title_w) {
                 avail -= first_w;
             } else {
                 first = false;
@@ -2313,11 +2342,6 @@ impl BoardTableDelegate {
                 avail = left;
                 Some(label)
             });
-        // Diff on the hovered or selected row comes before the cue too.
-        if first && read.is_some() && !keeps_title_beside_cue(avail + first_w, first_w, title_w) {
-            first = false;
-            avail += first_w;
-        }
         let read_edge = if crate::skin::colour_set(cx) {
             theme.border
         } else {
@@ -2367,6 +2391,12 @@ impl BoardTableDelegate {
             avail,
             title_weight,
         );
+        #[cfg(all(test, feature = "shots"))]
+        {
+            let drawn = self.shots_drawn.entry(row.id.clone()).or_default();
+            drawn.cue = first;
+            drawn.title = title.clone();
+        }
         let inner = match (&row.issue, &row.issue_url) {
             // A linked issue is a single-click link of its own
             // (critique #5): the tag opens the tracker, not the PR.
@@ -2463,6 +2493,7 @@ impl BoardTableDelegate {
             tail,
             wait,
             size,
+            fact,
             tooltip,
         } = self.note_parts(row);
         let (dot_color, primary_color) = note_tone_colors(tone, theme);
@@ -2528,12 +2559,26 @@ impl BoardTableDelegate {
                 .child(primary)
         });
         let tail_room = room - primary_w;
+        let mut left = tail_room;
         // Below a few characters' room the tail would be a bare "…".
         if !tail.is_empty() && tail_room >= px(TAIL_MIN) {
             let tail = self
                 .fits
                 .elide(window, (at, CellPart::NoteTail), &tail, tail_room, None);
+            left = tail_room - measure_width(window, &tail) - px(GAP_1P5);
             cell = cell.child(div().flex_shrink_0().text_color(muted).child(tail));
+        } else if !tail.is_empty() {
+            left = px(0.);
+        }
+        // The Note's own words first; the fact whole after them, or not at
+        // all (its words stay in the tooltip, Details and the spoken text).
+        let fact = fact.filter(|fact| fact_fits(left, measure_width(window, fact)));
+        #[cfg(all(test, feature = "shots"))]
+        {
+            self.shots_drawn.entry(row.id.clone()).or_default().fact = fact.clone();
+        }
+        if let Some(fact) = fact {
+            cell = cell.child(div().flex_shrink_0().text_color(muted).child(fact));
         }
         if let Some((label, stale)) = wait {
             cell = cell.child(
@@ -2563,6 +2608,9 @@ struct NoteParts {
     wait: Option<(String, bool)>,
     /// The size band, in the views that pick a review.
     size: Option<String>,
+    /// What an approved upper layer builds on, with its " · ": drawn whole
+    /// after the tail when it fits, else left out (`fact_fits`).
+    fact: Option<String>,
     tooltip: String,
 }
 
@@ -2632,26 +2680,28 @@ impl BoardTableDelegate {
         }
         // The lower layer an approved PR builds on: a neutral fact after the
         // Note's own words, muted like them, never its tone or its order.
-        if let Some(fact) = self
+        let fact = self
             .orders
             .get(&row.id)
             .and_then(|order| self.noun.builds_on_fact(self.mode, row, order))
-        {
-            if !primary.is_empty() || !tail.is_empty() {
-                tail.push_str(" · ");
-            }
-            tail.push_str(&fact);
-            if !tooltip.is_empty() {
-                tooltip.push('\n');
-            }
-            tooltip.push_str(&fact);
-        }
+            .map(|fact| {
+                if !tooltip.is_empty() {
+                    tooltip.push('\n');
+                }
+                tooltip.push_str(&fact);
+                if primary.is_empty() && tail.is_empty() {
+                    fact
+                } else {
+                    format!(" · {fact}")
+                }
+            });
         NoteParts {
             tone,
             primary,
             tail,
             wait,
             size,
+            fact,
             tooltip,
         }
     }
@@ -2715,9 +2765,11 @@ impl BoardTableDelegate {
                     tail,
                     wait,
                     size,
+                    fact,
                     ..
                 } = self.note_parts(row);
                 let mut text = primary + &tail;
+                text.extend(fact);
                 text.extend(wait.map(|(label, _)| label));
                 text.extend(size);
                 text
@@ -4176,23 +4228,53 @@ mod tests {
     }
 
     #[test]
-    fn the_title_keeps_its_room_before_review_first() {
-        let cue = px(80.);
+    fn review_first_drops_whole_when_it_would_crowd_the_title() {
+        let (cue, read) = (px(71.), px(48.));
+        // 900 pt: a 175 pt Title cell keeps the title and drops the cue.
+        assert!(!review_first_fits(px(175.), read, cue, px(560.)));
+        // 1440 pt: room for the title's first words, the button and the cue.
+        assert!(review_first_fits(px(330.), read, cue, px(560.)));
         // A short title fits whole beside the cue.
-        assert!(keeps_title_beside_cue(px(200.), cue, px(90.)));
-        // A long one keeps at least FIRST_MIN_TITLE.
-        assert!(keeps_title_beside_cue(
-            px(80. + FIRST_MIN_TITLE),
-            cue,
-            px(600.)
-        ));
-        // Narrower than that, the cue gives way.
-        assert!(!keeps_title_beside_cue(
-            px(80. + FIRST_MIN_TITLE - 1.),
-            cue,
-            px(600.)
-        ));
-        assert!(!keeps_title_beside_cue(px(150.), cue, px(90.)));
+        assert!(review_first_fits(px(240.), read, cue, px(100.)));
+        // The button's room is reserved whether or not it is drawn: the
+        // decision has no hover or selection input, so it cannot flip.
+        let at_edge = px(FIRST_MIN_TITLE) + read + cue;
+        assert!(review_first_fits(at_edge, read, cue, px(560.)));
+        assert!(!review_first_fits(at_edge - px(1.), read, cue, px(560.)));
+    }
+
+    #[test]
+    fn the_fact_is_drawn_whole_or_not_at_all() {
+        assert!(fact_fits(px(160.), px(160.)));
+        assert!(!fact_fits(px(159.), px(160.)));
+        assert!(!fact_fits(px(0.), px(160.)));
+    }
+
+    #[test]
+    fn the_fact_is_its_own_part_and_the_note_keeps_its_words() {
+        let mut upper = stack_layer(42, 2, Category::Await);
+        upper.review_state = ReviewState::Approved;
+        upper.note = "🟢 approved — mergeable".into();
+        let all = [stack_layer(41, 1, Category::Action), upper];
+        let d = ordered_board(Mode::Authored, &all, &[41, 42], &[]);
+        let mut plain = BoardTableDelegate::new(Mode::Authored, false);
+        plain.set_rows(all.to_vec());
+        let with = d.note_parts(&all[1]);
+        let without = plain.note_parts(&all[1]);
+        // The Note's own words are unchanged; the fact is separate.
+        assert_eq!(with.primary, without.primary);
+        assert_eq!(with.tail, without.tail);
+        assert_eq!(with.fact.as_deref(), Some(" · Lower layer #41 is open"));
+        // The tooltip and the spoken text carry it however narrow the cell.
+        assert!(with.tooltip.ends_with("\nLower layer #41 is open"));
+        assert!(spoken(&d, 42, ColumnKind::Note).contains("Lower layer #41 is open"));
+        // And the spoken title carries the cue's reason, drawn or not.
+        let chain = [
+            stack_layer(41, 1, Category::Todo),
+            stack_layer(43, 2, Category::Todo),
+        ];
+        let d = ordered_board(Mode::Review, &chain, &[41, 43], &[]);
+        assert!(spoken(&d, 41, ColumnKind::Title).contains("Review this before #43."));
     }
 
     #[test]
