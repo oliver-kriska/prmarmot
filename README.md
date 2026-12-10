@@ -1116,3 +1116,6 @@ verified in the macOS development environment.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Colour values taken from Primer Primitives (MIT) are listed with their licence in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
