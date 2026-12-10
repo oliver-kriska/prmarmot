@@ -55,7 +55,10 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   under **Pinned**, pins or unpins the current one, and ends with **Refresh repositories**; a failed discovery
   keeps the known repositories and offers **Retry repositories**. The reader's **More** groups its steps under
   **Navigate** and the comment modes under **Comments**, and scrolls in a short window with every item in keyboard
-  reach. A search that matches nothing suggests loading more only when there is more to load.
+  reach. A search that matches nothing suggests loading more only when there is more to load. Settings → **Reading
+  changes** opens on a working sample of the diff, with Syntax colouring and Diff colours right under it and
+  Layout, Include resolved threads and Comments under a quiet **Reader** name below; each control sits at its
+  row's right edge, `Tab` reaches each setting once, and a focused row scrolls into view with its help.
 - **PR Marmot for iPad** has been on the App Store since 2026-10-30; 1.0.1 went live on 2026-11-04 under the
   store name "PR Marmot: Pull Request Board". The diff reader for iPad is in progress (row 24 below).
 - **Gate G0 passed (2026-09-20):** a 37.4 h unattended soak of the installed v0.9.1 held a mean physical
