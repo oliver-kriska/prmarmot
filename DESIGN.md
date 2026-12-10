@@ -27,8 +27,8 @@ ramp, one blue accent, status hues as dots/short text only (never filled slabs).
 - Raised/hover `#F1F3F5` · Border `#DEE2E6` · Muted body text `#6C757D`
 - Chrome + zebra `#F8F9FA` (gray.0)
 - Accent: primary `#1C7ED6` (blue.7 fills), link `#1971C2` (blue.8 — blue.7 text fails AA)
-- Status: danger `#C92A2A` · warning `#9A6700` · success `#1A7F37` (warning/success are GitHub
-  Primer values — open-color yellow/green have no AA step on white)
+- Status: danger `#C92A2A` · warning `#8F5F00` · success `#1A7F37` (success is GitHub Primer's value
+  and warning a step darker than Primer's `#9A6700` — open-color yellow/green have no AA step on white)
 - Selection: `#228BE6 @ 10 %` fill + `@ 50 %` border
 
 Row-category treatment: action/todo rows get a `danger` wash at whisper alpha; draft rows are
