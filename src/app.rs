@@ -2829,7 +2829,11 @@ impl RootView {
         let row = rows
             .iter()
             .find(|row| row.repo == repo && row.number == number)?;
-        prmarmot_core::reader::layers::Layers::of(row, rows)
+        prmarmot_core::reader::layers::Layers::of_for(
+            self.state.read(cx).transport.noun(),
+            row,
+            rows,
+        )
     }
 
     /// A layer switch (R49): save this reader's place, release it, and

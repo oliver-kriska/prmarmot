@@ -31,14 +31,20 @@ impl ReaderView {
         };
         match step {
             Step::To(layer) => cx.emit(ReaderEvent::OpenLayer(layer.number)),
-            Step::Choose(children) => self.choose_child(children, window, cx),
+            Step::Choose(children) => self.choose_child(children, layers.sign(), window, cx),
             Step::Unavailable => {}
         }
     }
 
     /// The fork's chooser: one button per loaded child, focus back to the
     /// code when it closes without a choice (R51).
-    fn choose_child(&mut self, children: Vec<Layer>, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_child(
+        &mut self,
+        children: Vec<Layer>,
+        sign: char,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -52,7 +58,7 @@ impl ReaderView {
                 let number = child.number;
                 list = list.child(
                     Button::new(("layer-child", ix))
-                        .label(format!("#{}  {}", child.number, child.title))
+                        .label(format!("{sign}{}  {}", child.number, child.title))
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             let _ =

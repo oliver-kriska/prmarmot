@@ -647,15 +647,22 @@ impl RootView {
         });
         // Continue as a small button draws it: the label at text_sm, its
         // padding and border; the chevron a square small icon button.
+        let sign = state.transport.noun().prefix();
         let cont = state.recent_places().first().map(|last| {
             let rem = window.rem_size();
             let text = gpui::rems(0.875).to_pixels(rem);
             let chrome = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
             ContinueWidths {
-                full: measure(&continue_label(last.number, false), text, style.font_weight)
-                    + chrome,
-                short: measure(&continue_label(last.number, true), text, style.font_weight)
-                    + chrome,
+                full: measure(
+                    &continue_label(sign, last.number, false),
+                    text,
+                    style.font_weight,
+                ) + chrome,
+                short: measure(
+                    &continue_label(sign, last.number, true),
+                    text,
+                    style.font_weight,
+                ) + chrome,
                 chevron: f32::from(gpui::rems(1.5).to_pixels(rem)),
             }
         });
@@ -864,9 +871,10 @@ impl RootView {
         }
         let recent = self.state.read(cx).recent_places();
         let last = recent.first()?.clone();
-        let label = continue_label(last.number, fit.short);
+        let sign = self.noun(cx).prefix();
+        let label = continue_label(sign, last.number, fit.short);
         // The whole destination, however short the label.
-        let name = format!("Continue reading {} #{}", last.repo, last.number);
+        let name = format!("Continue reading {} {sign}{}", last.repo, last.number);
         let view = cx.entity().downgrade();
         let open_last = {
             let view = view.clone();
@@ -2227,12 +2235,13 @@ pub(crate) fn header_status_text(
     }
 }
 
-/// Continue's label: "Continue #123", or "Continue" when the header is tight.
-pub(crate) fn continue_label(number: u64, short: bool) -> String {
+/// Continue's label: "Continue #123" (`!123` on GitLab), or "Continue" when
+/// the header is tight.
+pub(crate) fn continue_label(sign: char, number: u64, short: bool) -> String {
     if short {
         "Continue".to_owned()
     } else {
-        format!("Continue #{number}")
+        format!("Continue {sign}{number}")
     }
 }
 
@@ -2601,7 +2610,7 @@ pub(crate) fn recent_reads_menu(
                 let view = forget_view.clone();
                 let id = place.pr_id.clone();
                 sub = sub.item(
-                    PopupMenuItem::new(format!("{} #{}", place.repo, place.number)).on_click(
+                    PopupMenuItem::new(format!("{} {sign}{}", place.repo, place.number)).on_click(
                         move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 this.state
