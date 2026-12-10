@@ -115,9 +115,12 @@ historical release assets keep their old names.
 
 - [x] **1a. Notarized `.app`**: Developer ID signing, hardened runtime, `notarytool`, stapled, verified with `spctl`.
 - [x] **1b. Homebrew tap + cask**: `brew install --cask oliver-kriska/tap/prmarmot`; the release workflow updates the cask.
-- [x] **1c. In-app update that runs Homebrew** (v0.6.0; checks without `gh` since v0.9.1): daily check via the existing transport; "Update" banner; on the
-      Homebrew channel the app quits before the binary is replaced (a detached helper runs `brew upgrade` and
-      relaunches); failure path reopens the old app and shows the error; "Check for updates automatically" preference.
+- [x] **1c. In-app update check** (v0.6.0; checks without `gh` since v0.9.1): daily check via the existing transport;
+      "Update" banner; "Check for updates automatically" preference; **PR Marmot → Check for Updates…** asks at
+      once (v0.21.0). A direct install's banner opens the release page. On the Homebrew channel a detached helper
+      ran `brew upgrade` and relaunched the app up to v0.20.0; since v0.21.0 the app runs no brew and starts no
+      helper: the banner and the dialog say to quit PR Marmot and run
+      `brew update && brew upgrade --cask prmarmot && open -a prmarmot`, and **Copy command** puts it on the clipboard.
 - [ ] **1d. Website `prmarmot.dev`**: static; hero, one-line install, "No account. No server. No GitHub App to
       approve.", what the Note does, comparison with github.com/pulls, changelog, privacy; "Join the waitlist"
       links to the pinned Discussion; privacy-respecting analytics only.
