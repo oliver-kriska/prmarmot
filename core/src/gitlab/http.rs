@@ -408,14 +408,19 @@ impl GithubTransport for GlabTransport {
         vars: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<Option<Value>, GhError> {
-        let limit = max_bytes.min(MAX_BYTES) + REST_HEADER_BYTES + 1;
+        let cap = max_bytes.min(MAX_BYTES);
+        let limit = cap + REST_HEADER_BYTES + 1;
         let mut cmd = self.graphql_command(query, vars, &[])?;
         let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
             .map_err(|_| {
                 GhError::Network("Could not run glab; check it is installed on PATH".into())
             })?
             .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
-        if output.stdout.len() >= limit {
+        // The allowance is for glab's status and headers: the answer itself
+        // is held to the ceiling, as over HTTPS.
+        if output.stdout.len() >= limit
+            || split_included(&output.stdout).is_some_and(|(_, _, body)| body.len() > cap)
+        {
             return Ok(None);
         }
         self.graphql_answer(&output.stdout).map(Some)
@@ -875,6 +880,16 @@ mod tests {
             "a".repeat(REST_HEADER_BYTES + 200)
         );
         let (glab, dir) = fake_glab("long", long.as_bytes());
+        assert_eq!(glab.graphql_bounded("query { x }", &[], 100).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Over the ceiling by less than the headers' allowance: still none
+        // of it, the same answer HTTPS gives.
+        let over = format!(
+            "HTTP/2.0 200 OK\r\n\r\n{{\"data\":{{\"x\":\"{}\"}}}}",
+            "a".repeat(120)
+        );
+        let (glab, dir) = fake_glab("over", over.as_bytes());
         assert_eq!(glab.graphql_bounded("query { x }", &[], 100).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
 
