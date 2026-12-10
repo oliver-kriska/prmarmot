@@ -1,0 +1,262 @@
+//! Open MR…: a GitLab merge request named by a link or a reference, read
+//! the same way as Open PR… on GitHub (`crate::reader::open`). Parsing only:
+//! nothing here fetches.
+
+use crate::reader::open::{PullRef, Refusal, MAX_INPUT_BYTES};
+
+use super::valid_project_path;
+
+/// Reads `input` as a merge request on `host` (the signed-in one):
+///
+/// - a merge request link, with or without its scheme, including a copied
+///   `/diffs`, `/commits` or `/pipelines` page, a query or a fragment, and
+///   the older form without `/-/`;
+/// - `group/subgroup/project!123`;
+/// - `!123` or `123`, meaning `here` (the board's one project, or the
+///   project of the merge request the reader shows). `#123` names an issue
+///   on GitLab, so it is refused.
+pub fn parse(input: &str, host: &str, here: Option<&str>) -> Result<PullRef, Refusal> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(Refusal::Empty);
+    }
+    if input.len() > MAX_INPUT_BYTES || input.chars().any(char::is_whitespace) {
+        return Err(Refusal::NotAPullRequest);
+    }
+    if let Some(number) = input.strip_prefix('!').or(Some(input)).and_then(number) {
+        return match here.filter(|project| valid_project_path(project)) {
+            Some(project) => Ok(PullRef {
+                repo: project.to_owned(),
+                number,
+            }),
+            None => Err(Refusal::NeedsRepository),
+        };
+    }
+    if let Some((project, num)) = input.rsplit_once('!') {
+        if !project.contains("://") && valid_project_path(project) {
+            return number(num)
+                .map(|number| PullRef {
+                    repo: project.to_owned(),
+                    number,
+                })
+                .ok_or(Refusal::NotAPullRequest);
+        }
+    }
+    link(input, host)
+}
+
+/// `[scheme://]HOST/group/…/project/-/merge_requests/N[/…][?…][#…]`, or the
+/// same without `-`.
+fn link(input: &str, host: &str) -> Result<PullRef, Refusal> {
+    let rest = match input.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") =>
+        {
+            rest
+        }
+        Some(_) => return Err(Refusal::NotAPullRequest),
+        None => input,
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // Without a scheme, only something that looks like a host is one.
+    if !input.contains("://") && !authority.contains('.') {
+        return Err(Refusal::NotAPullRequest);
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let at = segments
+        .iter()
+        .position(|segment| *segment == "merge_requests")
+        .ok_or(Refusal::NotAPullRequest)?;
+    let project_end = match at.checked_sub(1).map(|i| segments[i]) {
+        Some("-") => at - 1,
+        _ => at,
+    };
+    let project = segments[..project_end].join("/");
+    let number = segments
+        .get(at + 1)
+        .and_then(|num| number(num))
+        .filter(|_| valid_project_path(&project))
+        .ok_or(Refusal::NotAPullRequest)?;
+    let authority = authority.to_ascii_lowercase();
+    if authority != host.to_ascii_lowercase() {
+        return Err(Refusal::OtherHost {
+            host: authority,
+            current: host.to_owned(),
+        });
+    }
+    Ok(PullRef {
+        repo: project,
+        number,
+    })
+}
+
+/// A merge request number (its iid): digits only, not zero.
+fn number(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 19 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mr(project: &str, number: u64) -> Result<PullRef, Refusal> {
+        Ok(PullRef {
+            repo: project.into(),
+            number,
+        })
+    }
+
+    #[test]
+    fn links_and_references_name_one_merge_request() {
+        let host = "gitlab.example";
+        for input in [
+            "https://gitlab.example/team/sub/app/-/merge_requests/42",
+            "https://gitlab.example/team/sub/app/-/merge_requests/42/diffs",
+            "https://gitlab.example/team/sub/app/-/merge_requests/42/diffs#note_9",
+            "https://gitlab.example/team/sub/app/-/merge_requests/42/commits?w=1",
+            "http://GitLab.Example/team/sub/app/-/merge_requests/42",
+            "gitlab.example/team/sub/app/-/merge_requests/42",
+            "https://gitlab.example/team/sub/app/merge_requests/42",
+            "  team/sub/app!42 ",
+        ] {
+            assert_eq!(parse(input, host, None), mr("team/sub/app", 42), "{input}");
+        }
+        assert_eq!(parse("team/app.js!7", host, None), mr("team/app.js", 7));
+    }
+
+    #[test]
+    fn a_bare_number_means_the_named_project_and_a_hash_is_an_issue() {
+        let host = "gitlab.example";
+        assert_eq!(parse("!12", host, Some("team/app")), mr("team/app", 12));
+        assert_eq!(parse("12", host, Some("team/app")), mr("team/app", 12));
+        assert_eq!(parse("!12", host, None), Err(Refusal::NeedsRepository));
+        assert_eq!(
+            parse("#12", host, Some("team/app")),
+            Err(Refusal::NotAPullRequest)
+        );
+    }
+
+    #[test]
+    fn other_hosts_and_other_links_are_refused() {
+        let host = "gitlab.example";
+        assert_eq!(
+            parse("https://gitlab.com/team/app/-/merge_requests/3", host, None),
+            Err(Refusal::OtherHost {
+                host: "gitlab.com".into(),
+                current: host.into()
+            })
+        );
+        for input in [
+            "https://gitlab.example/team/app/-/issues/3",
+            "https://gitlab.example/team/app/-/merge_requests/0",
+            "https://gitlab.example/team/app/-/merge_requests/",
+            "https://gitlab.example/app/-/merge_requests/3",
+            "https://gitlab.example/-/merge_requests/3",
+            "https://gitlab.example/team/../app/-/merge_requests/3",
+            "ftp://gitlab.example/team/app/-/merge_requests/3",
+            "team/app#3",
+            "team!3",
+            "team/app!3x",
+            "https://github.com/team/app/pull/3",
+            "team/app !3",
+        ] {
+            assert_eq!(
+                parse(input, host, None),
+                Err(Refusal::NotAPullRequest),
+                "{input}"
+            );
+        }
+        let long = format!("team/app!{}", "1".repeat(MAX_INPUT_BYTES));
+        assert_eq!(parse(&long, host, None), Err(Refusal::NotAPullRequest));
+        assert_eq!(parse(" ", host, None), Err(Refusal::Empty));
+    }
+
+    struct Never;
+
+    impl crate::github::GithubTransport for Never {
+        fn graphql(
+            &self,
+            _: &str,
+            _: &[(&str, &str)],
+        ) -> Result<serde_json::Value, crate::github::GhError> {
+            unreachable!("parsing never fetches")
+        }
+    }
+
+    /// The provider reads its own links: GitLab's sheet takes a merge
+    /// request link and refuses a pull request one, GitHub's the reverse.
+    #[test]
+    fn each_provider_reads_its_own_links() {
+        use crate::provider::{Provider, RequestNoun};
+        let gitlab = super::super::GitlabProvider::new(std::sync::Arc::new(Never));
+        assert!(gitlab.opens_links());
+        let link = "https://gitlab.example/team/app/-/merge_requests/7";
+        let pulled = gitlab.open_reference(link, "gitlab.example", None).unwrap();
+        assert_eq!(pulled.label_for(RequestNoun::Merge), "team/app!7");
+        assert_eq!(pulled.url_for(RequestNoun::Merge, "gitlab.example"), link);
+        assert_eq!(
+            gitlab.open_reference(
+                "https://gitlab.example/team/app/pull/7",
+                "gitlab.example",
+                None
+            ),
+            Err(Refusal::NotAPullRequest)
+        );
+        let github = crate::github::provider::GithubProvider::for_cli("github.com");
+        assert_eq!(
+            github.open_reference("https://github.com/team/app/pull/7", "github.com", None),
+            crate::reader::open::parse("https://github.com/team/app/pull/7", "github.com", None)
+        );
+        assert_eq!(
+            github.open_reference("team/app!7", "github.com", None),
+            Err(Refusal::NotAPullRequest)
+        );
+        assert_eq!(
+            Refusal::NeedsRepository
+                .sentence_for(RequestNoun::Merge)
+                .as_deref(),
+            Some("Add the project, for example group/project!123.")
+        );
+        assert_eq!(
+            Refusal::NotAPullRequest.sentence(),
+            Refusal::NotAPullRequest.sentence_for(RequestNoun::Pull)
+        );
+    }
+}
+
+/// A real merge request link, parsed and then read by the reader's identity
+/// request, through the signed-in `glab`: `cargo test -p prmarmot-core
+/// --features http --lib gitlab::open::live -- --ignored --nocapture`.
+#[cfg(all(test, feature = "http"))]
+mod live {
+    use crate::gitlab::http::GlabTransport;
+    use crate::gitlab::GitlabProvider;
+    use crate::provider::{Provider, RequestNoun};
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn a_public_link_opens_its_merge_request() {
+        let provider = GitlabProvider::new(std::sync::Arc::new(
+            GlabTransport::new("gitlab.com").unwrap(),
+        ));
+        let link = "https://gitlab.com/gitlab-org/gitlab/-/merge_requests/272273/diffs";
+        let named = provider.open_reference(link, "gitlab.com", None).unwrap();
+        let pull = provider.reader_identity(&named.repo, named.number).unwrap();
+        println!(
+            "{} -> {} {:?} {} files, {}",
+            named.label_for(RequestNoun::Merge),
+            pull.reference_for(RequestNoun::Merge),
+            pull.state,
+            pull.changed_files,
+            pull.html_url
+        );
+        assert_eq!(
+            (pull.repo.as_str(), pull.number),
+            ("gitlab-org/gitlab", 272273)
+        );
+    }
+}

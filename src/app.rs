@@ -2692,6 +2692,7 @@ impl RootView {
         if !provider.opens_links() {
             return;
         }
+        let noun = provider.noun();
         let host = state
             .reading
             .as_ref()
@@ -2730,7 +2731,7 @@ impl RootView {
         window.open_dialog(cx, move |dialog, _, _| {
             let focus = focus.clone();
             dialog
-                .title(prmarmot_core::reader::copy::OPEN_PR)
+                .title(prmarmot_core::reader::copy::open_request(noun))
                 .w(px(468.))
                 .close_button(true)
                 .child(content.clone())
@@ -2756,7 +2757,9 @@ impl RootView {
             .as_ref()
             .map(|reading| reading.namespace().host.clone())
             .unwrap_or_else(|| "github.com".into());
-        prmarmot_core::reader::open::parse(&text, &host, state.scope.repository())
+        state
+            .transport
+            .open_reference(&text, &host, state.scope.repository())
             .is_ok()
             .then_some(text)
     }
@@ -4370,7 +4373,9 @@ mod tests {
                     check(what, keys, mac);
                 }
             }
-            for (what, keys) in crate::reader::more::shortcut_lines(mac) {
+            for (what, keys) in
+                crate::reader::more::shortcut_lines(mac, prmarmot_core::provider::RequestNoun::Pull)
+            {
                 check(what, keys, mac);
             }
         }
@@ -4394,7 +4399,8 @@ mod tests {
         let other = chrome::board_sheet_lines(RequestNoun::Pull, false, "views", true);
         assert!(other.contains(&("Search loaded PRs", "/ or Ctrl+F")));
         assert!(chrome::multi_select_hints(2).contains(&("Shift+Y".into(), "copy list".into())));
-        let reader = crate::reader::more::shortcut_lines(false);
+        let reader =
+            crate::reader::more::shortcut_lines(false, prmarmot_core::provider::RequestNoun::Pull);
         assert!(reader.contains(&("Toggle Viewed (code focused)", "v")));
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
     }

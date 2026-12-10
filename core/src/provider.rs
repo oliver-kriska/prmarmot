@@ -212,6 +212,17 @@ pub trait Provider: Send + Sync {
         self.reads_changes()
     }
 
+    /// What Open PR… reads `input` as on `host`; `here` is what a bare
+    /// number means. The default is GitHub's links and `owner/repo#123`.
+    fn open_reference(
+        &self,
+        input: &str,
+        host: &str,
+        here: Option<&str>,
+    ) -> Result<crate::reader::open::PullRef, crate::reader::open::Refusal> {
+        crate::reader::open::parse(input, host, here)
+    }
+
     /// Whether the reader may seed its Viewed checkboxes from marks the
     /// viewer made on the provider's own site. A provider without such marks
     /// is never asked, so a refusal is never reported for it.

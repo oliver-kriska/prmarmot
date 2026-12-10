@@ -24,7 +24,18 @@ impl PullRef {
 
     /// The pull request's page on `host`.
     pub fn url(&self, host: &str) -> String {
-        format!("https://{host}/{}/pull/{}", self.repo, self.number)
+        self.url_for(crate::provider::RequestNoun::Pull, host)
+    }
+
+    /// [`Self::label`] with the provider's sign: `group/app!12`.
+    pub fn label_for(&self, noun: crate::provider::RequestNoun) -> String {
+        format!("{}{}{}", self.repo, noun.prefix(), self.number)
+    }
+
+    /// [`Self::url`] in the provider's form (`/-/merge_requests/N`).
+    pub fn url_for(&self, noun: crate::provider::RequestNoun, host: &str) -> String {
+        let kind = noun.choose("pull", "-/merge_requests");
+        format!("https://{host}/{}/{kind}/{}", self.repo, self.number)
     }
 }
 
@@ -44,11 +55,16 @@ pub enum Refusal {
 impl Refusal {
     /// The sentence under the field, if any ([`Refusal::Empty`] says none).
     pub fn sentence(&self) -> Option<String> {
+        self.sentence_for(crate::provider::RequestNoun::Pull)
+    }
+
+    /// [`Self::sentence`] in the provider's noun.
+    pub fn sentence_for(&self, noun: crate::provider::RequestNoun) -> Option<String> {
         match self {
             Self::Empty => None,
-            Self::NotAPullRequest => Some(super::copy::NOT_A_PULL_REQUEST.to_owned()),
+            Self::NotAPullRequest => Some(super::copy::not_a_request(noun).to_owned()),
             Self::OtherHost { host, current } => Some(super::copy::other_host(host, current)),
-            Self::NeedsRepository => Some(super::copy::NEEDS_REPOSITORY.to_owned()),
+            Self::NeedsRepository => Some(super::copy::needs_project(noun).to_owned()),
         }
     }
 }

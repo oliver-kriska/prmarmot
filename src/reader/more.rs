@@ -17,7 +17,7 @@ use super::{threads, Body, Comments, ReaderEvent, ReaderView};
 /// toolbar and the menu's margins.
 pub(crate) fn fill_menu(
     mut menu: PopupMenu,
-    narrow: bool,
+    (narrow, noun): (bool, prmarmot_core::provider::RequestNoun),
     state: impl Fn(MoreItem) -> (bool, bool),
     choose: impl Fn(MoreItem, &mut Window, &mut App) + Clone + 'static,
     recent: Option<Rc<super::MenuBuilder>>,
@@ -57,7 +57,7 @@ pub(crate) fn fill_menu(
         }
         let choose = choose.clone();
         menu = menu.item(
-            PopupMenuItem::new(item.label())
+            PopupMenuItem::new(item.label_for(noun))
                 .checked(checked)
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| choose(item, window, cx)),
@@ -270,6 +270,14 @@ impl MoreItem {
             Self::Shortcuts => "Keyboard shortcuts",
         }
     }
+
+    /// [`Self::label`], with Open PR… in the provider's noun.
+    pub fn label_for(self, noun: prmarmot_core::provider::RequestNoun) -> &'static str {
+        match self {
+            Self::OpenPr => copy::open_request(noun),
+            other => other.label(),
+        }
+    }
 }
 
 /// The footer's steps for the list beside the code: changes and files with
@@ -288,7 +296,10 @@ pub fn footer_items(threads: bool, narrow: bool) -> &'static [MoreItem] {
 /// today. Keys as typed (Amp, hub 1364): a bare letter in lowercase, Shift
 /// spelled out as `Shift+`, never a capital to mean Shift; ⌘ stays on macOS,
 /// `Ctrl+` elsewhere.
-pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
+pub fn shortcut_lines(
+    mac: bool,
+    noun: prmarmot_core::provider::RequestNoun,
+) -> Vec<(&'static str, &'static str)> {
     // Each pair is core's two labels, composed once for the process.
     static CHANGES: LazyLock<String> =
         LazyLock::new(|| step_pair(copy::PREVIOUS_CHANGE, copy::NEXT_CHANGE));
@@ -309,7 +320,7 @@ pub fn shortcut_lines(mac: bool) -> Vec<(&'static str, &'static str)> {
         (copy::FIND_IN_CHANGES, if mac { "⌘F" } else { "Ctrl+F" }),
         ("Next / previous match (in Find)", "Enter / Shift+Enter"),
         (copy::RELOAD_CHANGES, if mac { "⌘R" } else { "Ctrl+R" }),
-        (copy::OPEN_PR, if mac { "⌘O" } else { "Ctrl+O" }),
+        (copy::open_request(noun), if mac { "⌘O" } else { "Ctrl+O" }),
         ("Close find, the picker, or the reader", "Esc"),
     ]
 }
@@ -605,8 +616,19 @@ mod tests {
 
     #[test]
     fn the_sheet_names_the_platform_modifier_and_the_layer_keys() {
-        let mac = shortcut_lines(true);
-        let other = shortcut_lines(false);
+        let mac = shortcut_lines(true, prmarmot_core::provider::RequestNoun::Pull);
+        let other = shortcut_lines(false, prmarmot_core::provider::RequestNoun::Pull);
+        // The provider owns the noun: Open MR… on a merge request's reader.
+        let merge = shortcut_lines(true, prmarmot_core::provider::RequestNoun::Merge);
+        assert!(merge.contains(&("Open MR\u{2026}", "⌘O")));
+        assert_eq!(
+            MoreItem::OpenPr.label_for(prmarmot_core::provider::RequestNoun::Merge),
+            "Open MR\u{2026}"
+        );
+        assert_eq!(
+            MoreItem::Reload.label_for(prmarmot_core::provider::RequestNoun::Merge),
+            MoreItem::Reload.label()
+        );
         assert!(mac.contains(&("Find in loaded changes", "⌘F")));
         assert!(other.contains(&("Find in loaded changes", "Ctrl+F")));
         assert!(other.contains(&("Reload changes", "Ctrl+R")));

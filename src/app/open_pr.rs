@@ -20,7 +20,7 @@ use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::comparison::PullIdentity;
 use prmarmot_core::reader::copy;
-use prmarmot_core::reader::open::{self, PullRef};
+use prmarmot_core::reader::open::{PullRef, Refusal};
 
 use crate::design::type_size;
 
@@ -62,8 +62,9 @@ impl OpenPrSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let field = copy::open_request_field(provider.noun());
         let input = cx.new(|cx| {
-            let state = InputState::new(window, cx).placeholder(copy::OPEN_PR_FIELD);
+            let state = InputState::new(window, cx).placeholder(field);
             match prefill {
                 Some(text) => state.default_value(text),
                 None => state,
@@ -101,8 +102,8 @@ impl OpenPrSheet {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    fn parsed(&self, cx: &App) -> Result<PullRef, open::Refusal> {
-        open::parse(
+    fn parsed(&self, cx: &App) -> Result<PullRef, Refusal> {
+        self.provider.open_reference(
             &self.input.read(cx).value(),
             &self.host,
             self.here.as_deref(),
@@ -152,20 +153,23 @@ impl OpenPrSheet {
     /// read under way, or why it failed.
     fn sentence(&self, cx: &App) -> Option<(SharedString, bool)> {
         match &self.status {
-            Status::Loading(reference) => Some((copy::opening(&reference.label()).into(), false)),
+            Status::Loading(reference) => Some((
+                copy::opening(&reference.label_for(self.provider.noun())).into(),
+                false,
+            )),
             Status::Failed { reference, error } => {
                 let text = match error {
                     ReaderError::Gh(prmarmot_core::github::GhError::Timeout(_)) => {
-                        copy::failure(error, "pull request")
+                        copy::failure(error, self.provider.noun().long())
                     }
-                    _ => copy::could_not_read(&reference.label()),
+                    _ => copy::could_not_read(&reference.label_for(self.provider.noun())),
                 };
                 Some((text.into(), true))
             }
             Status::Editing => self
                 .parsed(cx)
                 .err()
-                .and_then(|refusal| refusal.sentence())
+                .and_then(|refusal| refusal.sentence_for(self.provider.noun()))
                 .map(|text| (text.into(), true)),
         }
     }
@@ -182,14 +186,17 @@ impl Render for OpenPrSheet {
                 div()
                     .text_size(type_size::SMALL)
                     .text_color(theme.muted_foreground)
-                    .child(copy::OPEN_PR_FIELD),
+                    .child(copy::open_request_field(self.provider.noun())),
             )
             .child(Input::new(&self.input).disabled(loading))
             .child(
                 div()
                     .text_size(type_size::SMALL)
                     .text_color(theme.muted_foreground)
-                    .child(copy::open_pr_help(self.here.as_deref())),
+                    .child(copy::open_request_help(
+                        self.provider.noun(),
+                        self.here.as_deref(),
+                    )),
             );
         if let Some((text, problem)) = self.sentence(cx) {
             body = body.child(
@@ -206,7 +213,7 @@ impl Render for OpenPrSheet {
         }
         let mut actions = h_flex().mt_2().gap_2().justify_end();
         if let Status::Failed { reference, error } = &self.status {
-            let url = reference.url(&self.host);
+            let url = reference.url_for(self.provider.noun(), &self.host);
             actions = actions.child(
                 crate::skin::quiet(Button::new("open-pr-edit"), cx)
                     .label(copy::EDIT_LINK)

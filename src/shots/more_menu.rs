@@ -46,7 +46,7 @@ fn press(height: f32, keys: &[bool]) -> (f32, Vec<MoreItem>) {
                 let record = record.clone();
                 fill_menu(
                     popup,
-                    false,
+                    (false, prmarmot_core::provider::RequestNoun::Pull),
                     |_| (true, false),
                     move |item, _, _| record.borrow_mut().push(item),
                     None,
