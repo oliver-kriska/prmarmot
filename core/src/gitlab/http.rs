@@ -749,11 +749,7 @@ mod tests {
         let host = listener.local_addr().unwrap().to_string();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut seen = String::new();
-            while !seen.ends_with("\r\n\r\n") {
-                assert_ne!(reader.read_line(&mut seen).unwrap(), 0);
-            }
+            let seen = read_request(&socket);
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -791,22 +787,50 @@ mod tests {
         (transport, dir)
     }
 
-    /// glab's bounded GraphQL read without a live call: the read-only query
-    /// and its variables go to `glab api graphql --include` for the host; an
-    /// answer within the ceiling is kept, a longer one is not (`None`), a
-    /// 401 is glab's signed-out error, and a mutation never runs glab.
-    #[cfg(unix)]
     /// gitlab.com's answer when a GraphQL query ran past its limit, written
     /// by hand from the shape it sends: HTTP 503 and one error.
     const TIMED_OUT_BODY: &str = r#"{"errors":[{"message":"Request timed out. Please try a less complex query or a smaller set of records."}]}"#;
 
-    /// GitLab's time limit reads as the sentence every front end shows for
-    /// a provider that did not finish a request, from glab and from HTTPS
-    /// alike; any other 503 keeps its plain status.
+    /// The sentence every front end shows for a provider that did not
+    /// finish a request, in GitLab's name.
+    fn did_not_finish() -> String {
+        GhError::GraphqlErrors(vec!["timeout".into()])
+            .stream_message_for(crate::provider::GITLAB_NAME)
+    }
+
+    /// One whole HTTP request off `socket`: the request line and headers,
+    /// then `Content-Length` bytes of body. A fixture must read all of it
+    /// before it answers and closes: closing with a body still unread can
+    /// reset the connection, and the client then sees a network failure
+    /// instead of the answer (one run in about sixteen, on 2026-12-11).
+    fn read_request(socket: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(socket);
+        let mut seen = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+            seen.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        seen.push_str(&String::from_utf8_lossy(&body));
+        seen
+    }
+
+    /// GitLab's time limit through glab reads as the sentence every front
+    /// end shows for a provider that did not finish a request; any other
+    /// 503 keeps its plain status.
+    #[cfg(unix)]
     #[test]
-    fn gitlabs_time_limit_is_worded_as_a_request_it_did_not_finish() {
-        let shared = GhError::GraphqlErrors(vec!["timeout".into()])
-            .stream_message_for(crate::provider::GITLAB_NAME);
+    fn glab_words_gitlabs_time_limit_as_a_request_it_did_not_finish() {
+        let shared = did_not_finish();
         let timed_out = format!("HTTP/2.0 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{TIMED_OUT_BODY}");
         let (glab, dir) = fake_glab("timed-out", timed_out.as_bytes());
         let error = glab.graphql("query { x }", &[]).unwrap_err();
@@ -819,26 +843,35 @@ mod tests {
         let error = glab.graphql("query { x }", &[]).unwrap_err();
         assert_eq!(error.to_string(), "GitLab refused the request (HTTP 503)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
+    /// The same over HTTPS, against a local server that reads the whole
+    /// POST before it answers.
+    #[test]
+    fn https_words_gitlabs_time_limit_as_a_request_it_did_not_finish() {
+        let shared = did_not_finish();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let transport =
             HttpTransport::new(&listener.local_addr().unwrap().to_string(), None, "test").unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut line = String::new();
-            while line != "\r\n" {
-                line.clear();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            }
+            assert!(read_request(&socket).starts_with("POST /api/graphql "));
             write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TIMED_OUT_BODY}", TIMED_OUT_BODY.len()).unwrap();
         });
         let error = transport.graphql("query { x }", &[]).unwrap_err();
         server.join().unwrap();
-        assert!(matches!(error, GhError::Http { status: 503, .. }));
+        assert!(
+            matches!(error, GhError::Http { status: 503, .. }),
+            "{error:?}"
+        );
         assert_eq!(error.message_for(crate::provider::GITLAB_NAME), shared);
     }
 
+    /// glab's bounded GraphQL read without a live call: the read-only query
+    /// and its variables go to `glab api graphql --include` for the host; an
+    /// answer within the ceiling is kept, a longer one is not (`None`), a
+    /// 401 is glab's signed-out error, and a mutation never runs glab.
+    #[cfg(unix)]
     #[test]
     fn glab_graphql_bounded_keeps_an_answer_within_its_ceiling() {
         let body = r#"{"data":{"project":null}}"#;
