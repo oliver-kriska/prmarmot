@@ -1523,6 +1523,12 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("1 snoozed MR hidden"), "{md}");
+        // A native stack is named from its first merge request in the
+        // human output; JSON is unchanged.
+        assert!(md.contains("Stack from !99"), "{md}");
+        assert!(!md.contains("Stack #99"), "{md}");
+        let text = table(&view, 120, Paint::new(false), false);
+        assert!(text.contains("Stack from !99 · 2 layers"), "{text}");
         assert_eq!(board_json(&view), legacy_json);
 
         view.scope = BoardScope::Repository("group:acme".into());

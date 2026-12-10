@@ -75,18 +75,19 @@ pub struct OnboardingView {
 impl OnboardingView {
     pub fn new(settings: AuthSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let host = settings.host.clone();
+        let (token_placeholder, host_placeholder) = placeholders(settings.provider);
         Self {
             settings,
             step: Step::Choose,
             token_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("ghp_… or github_pat_…")
+                    .placeholder(token_placeholder)
             }),
             host_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(host)
-                    .placeholder("github.com")
+                    .placeholder(host_placeholder)
             }),
             message: None,
             attempt: 0,
@@ -95,6 +96,32 @@ impl OnboardingView {
 
     pub fn provider(&self) -> prmarmot_local::config::ProviderKind {
         self.settings.provider
+    }
+
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_set_provider(&mut self, provider: prmarmot_local::config::ProviderKind) {
+        self.settings.provider = provider;
+    }
+
+    /// Show the token step, or the host step; `clear_host` empties the
+    /// host field as a person deleting it would. Returns the host field's
+    /// value before that.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_show(
+        &mut self,
+        token: bool,
+        clear_host: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.step = if token { Step::Token } else { Step::Host };
+        let host = self.host_input.read(cx).value().to_string();
+        if clear_host {
+            self.host_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+        host
     }
 
     fn user_agent(&self) -> String {
@@ -503,5 +530,36 @@ impl Render for OnboardingView {
                     .child(message),
             )
         })
+    }
+}
+
+/// The token and host fields' placeholders, shown only while a field is
+/// empty. GitHub's name its token prefixes and github.com; GitLab's say
+/// "Personal access token" (a prefix would read as a requirement) and
+/// gitlab.com. The configured host stays the host field's value.
+fn placeholders(provider: prmarmot_local::config::ProviderKind) -> (&'static str, &'static str) {
+    match provider {
+        prmarmot_local::config::ProviderKind::Gitlab => ("Personal access token", "gitlab.com"),
+        _ => ("ghp_… or github_pat_…", "github.com"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placeholders;
+    use prmarmot_local::config::ProviderKind;
+
+    #[test]
+    fn a_gitlab_sign_in_suggests_a_token_and_gitlab_com() {
+        assert_eq!(
+            placeholders(ProviderKind::Gitlab),
+            ("Personal access token", "gitlab.com")
+        );
+        for provider in [ProviderKind::Github, ProviderKind::Pushin] {
+            assert_eq!(
+                placeholders(provider),
+                ("ghp_… or github_pat_…", "github.com")
+            );
+        }
     }
 }

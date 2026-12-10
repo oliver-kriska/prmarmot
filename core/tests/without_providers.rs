@@ -65,7 +65,10 @@ fn every_noun_reads_as_a_pull_request() {
             noun.choose("Watched PR merged", "Watched MR merged"),
             "Watched PR merged"
         );
+        // GitLab's "Stack from !12" needs the feature: no "from" here.
+        assert!(!noun.stack_name(12).contains("from"));
     }
+    assert_eq!(RequestNoun::Pull.stack_name(12), "Stack #12");
 }
 
 /// The Note's author phrase is the one place the noun was chosen outside
@@ -109,4 +112,18 @@ fn is_conflict_on_a_github_row_is_unchanged() {
     let search = Search::new("is:conflict", &[]);
     row.conflict = true;
     assert_eq!(search.excluded_unknown_conflicts(&[row]), 0);
+}
+
+/// The search text keeps `#7` for every row, whatever its id: GitLab's
+/// `!7` needs the feature.
+#[test]
+fn a_rows_number_is_searched_with_a_hash() {
+    let row = BoardRow {
+        id: "gid://gitlab/MergeRequest/700".into(),
+        number: 7,
+        title: "Group the board".into(),
+        ..Default::default()
+    };
+    assert!(matches_filter(&row, "#7", rule()));
+    assert!(!matches_filter(&row, "!7", rule()));
 }

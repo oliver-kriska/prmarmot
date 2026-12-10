@@ -88,6 +88,11 @@ pub fn valid_project_path(path: &str) -> bool {
     path.contains('/') && valid_group_path(path)
 }
 
+/// A GitLab board row's id: `gid://gitlab/MergeRequest/N`.
+pub fn is_merge_request_id(id: &str) -> bool {
+    valid_gid(id)
+}
+
 fn valid_gid(id: &str) -> bool {
     id.strip_prefix("gid://gitlab/MergeRequest/")
         .is_some_and(|s| {

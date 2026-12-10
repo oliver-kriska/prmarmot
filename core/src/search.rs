@@ -151,6 +151,24 @@ fn unchecked_conflict(_row: &BoardRow) -> bool {
     false
 }
 
+/// The sign a row's number is searched with: `!7` on a GitLab row, as
+/// GitLab writes a merge request, `#7` elsewhere. A `#7` typed on GitLab
+/// stays ordinary text ("Fixes #7" in a title), and a bare `7` matches
+/// either way. Without `providers` every row is GitHub's: `#`.
+#[cfg(feature = "providers")]
+fn request_sign(row: &BoardRow) -> char {
+    if crate::gitlab::is_merge_request_id(&row.id) {
+        '!'
+    } else {
+        '#'
+    }
+}
+
+#[cfg(not(feature = "providers"))]
+fn request_sign(_row: &BoardRow) -> char {
+    '#'
+}
+
 fn same_text(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -634,7 +652,8 @@ impl Search {
             None => text
                 .get_or_insert_with(|| {
                     format!(
-                        "#{} {} {} {} {} {} {}",
+                        "{}{} {} {} {} {} {} {}",
+                        request_sign(row),
                         row.number,
                         row.repo,
                         row.title,
@@ -1115,6 +1134,26 @@ mod tests {
         let remote = RemoteFilter::from_chips(std::slice::from_ref(&chip));
         assert!(!remote.sends(&chip), "checked locally");
         assert_eq!(local_only_terms("", &[chip], &remote), ["ci:fail"]);
+    }
+
+    /// On GitLab the row's number is searched as `!7`; `#7` is not the
+    /// merge request, only text that says it ("Fixes #7"); a bare `7`
+    /// matches as before. GitHub and Pushin rows keep `#7`.
+    #[test]
+    fn a_gitlab_rows_number_is_searched_with_its_sign() {
+        let mut r = row(7, Category::Action);
+        r.title = "Group the board".into();
+        assert!(filtered(&r, "#7") && filtered(&r, "7") && !filtered(&r, "!7"));
+        r.id = "pushin:acme/widgets#7".into();
+        assert!(filtered(&r, "#7") && !filtered(&r, "!7"));
+
+        r.id = "gid://gitlab/MergeRequest/700".into();
+        assert!(filtered(&r, "!7"));
+        assert!(filtered(&r, "7"));
+        assert!(!filtered(&r, "#7"));
+        assert!(!filtered(&r, "!8"));
+        r.title = "Fixes #7".into();
+        assert!(filtered(&r, "#7"), "literal text still matches");
     }
 
     #[test]

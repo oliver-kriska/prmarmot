@@ -940,6 +940,12 @@ fn parse_pr(value: &str, gitlab: bool) -> Result<(PrRef, Option<String>), String
             }
         }
         None => {
+            // On GitLab `#` names an issue: say so, with the reference to use.
+            if gitlab {
+                if let Some(sentence) = prmarmot_core::gitlab::open::project_issue_sentence(value) {
+                    return Err(sentence);
+                }
+            }
             let (repo, number) = if gitlab {
                 value.rsplit_once(['#', '!'])
             } else {
@@ -1207,6 +1213,22 @@ mod tests {
         assert!(gitlab_error("watch all").contains("every open MR"));
         assert!(gitlab_error("watch --pr org/sub/project!7 --all-repos")
             .starts_with("--pr follows one merge request"));
+        // `#` names an issue on GitLab: refused before anything is fetched,
+        // with the reference to use instead.
+        let issue = "org/sub/project#7 refers to an issue. \
+            To open a merge request, use org/sub/project!7.";
+        assert_eq!(gitlab_error("pr org/sub/project#7"), issue);
+        assert_eq!(gitlab_error("watch --pr org/sub/project#7"), issue);
+        // GitHub and Pushin read `#` as their own request, as before.
+        let pushin = FileConfig::from_toml_str("[auth]\nprovider='pushin'").unwrap();
+        for file in [&FileConfig::default(), &pushin] {
+            for line in ["pr org/project#7", "watch --pr org/project#7"] {
+                assert!(
+                    parse(line.split_whitespace().map(str::to_owned), file).is_ok(),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -537,8 +537,8 @@ impl RequestNoun {
                     }
                 } else {
                     format!(
-                        "#{} · Layer {} of {} · Base: {}",
-                        stack.number,
+                        "{} · Layer {} of {} · Base: {}",
+                        self.stack_number(stack.number),
                         stack
                             .position
                             .map(|p| p.to_string())
@@ -1023,6 +1023,6 @@ mod tests {
             .starts_with("acme/widgets!42 PR Marmot fixes #12\n"));
         assert!(items[4]
             .1
-            .contains("Based on !8\nStack #1 · Layer 2 of 2 · Base: feature/PR-9"));
+            .contains("Based on !8\nStack from !1 · Layer 2 of 2 · Base: feature/PR-9"));
     }
 }

@@ -203,10 +203,15 @@ impl Layers {
 
     pub fn label(&self) -> String {
         match self {
-            Layers::Native { stack, size, .. } => match self.at() {
-                Some(at) => format!("Stack #{stack} \u{b7} Layer {at} of {size}"),
-                None => format!("Stack #{stack} \u{b7} {size} layers \u{b7} position unknown"),
-            },
+            Layers::Native {
+                noun, stack, size, ..
+            } => {
+                let stack = noun.stack_name(*stack);
+                match self.at() {
+                    Some(at) => format!("{stack} \u{b7} Layer {at} of {size}"),
+                    None => format!("{stack} \u{b7} {size} layers \u{b7} position unknown"),
+                }
+            }
             Layers::Tree { .. } => "Branch tree".into(),
         }
     }
@@ -225,12 +230,14 @@ impl Layers {
         let sign = self.sign();
         match self {
             Layers::Native {
+                noun,
                 stack,
                 size,
                 loaded,
                 ..
             } => format!(
-                "Stack #{stack} \u{b7} {} of {size} layers loaded",
+                "{} \u{b7} {} of {size} layers loaded",
+                noun.stack_name(*stack),
                 loaded.len()
             ),
             Layers::Tree { noun, parent, .. } => match parent {
@@ -411,15 +418,19 @@ mod tests {
         assert_eq!(menu[3].target.as_ref().unwrap().number, 44);
     }
 
-    /// On GitLab every merge request these layers name is `!N`, and a
-    /// tree's root is among loaded MRs; a native stack's own number keeps
-    /// `#`. GitHub's words are what `of` always gave.
+    /// On GitLab every merge request these layers name is `!N`, a tree's
+    /// root is among loaded MRs, and a native stack is named from its first
+    /// merge request. GitHub's words are what `of` always gave.
     #[test]
     fn gitlab_layers_name_merge_requests_with_their_sign() {
         let rows = vec![row(41, 7, 3, Some(1)), row(42, 7, 3, Some(2))];
         let stack = Layers::of_for(RequestNoun::Merge, &rows[1], &rows).unwrap();
         assert_eq!(stack.sign(), '!');
-        assert_eq!(stack.label(), "Stack #7 \u{b7} Layer 2 of 3");
+        assert_eq!(stack.label(), "Stack from !7 \u{b7} Layer 2 of 3");
+        assert_eq!(
+            Layers::of(&rows[1], &rows).unwrap().label(),
+            "Stack #7 \u{b7} Layer 2 of 3"
+        );
         let labels: Vec<String> = stack.menu(42).into_iter().map(|e| e.label).collect();
         assert_eq!(
             labels,
