@@ -6,6 +6,7 @@
 pub mod http;
 mod model;
 mod query;
+mod report;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -643,10 +644,10 @@ impl Provider for GitlabProvider {
 
     fn fetch_report(
         &self,
-        _scope: &BoardScope,
-        _me: &str,
-        _since: DateTime<Utc>,
+        scope: &BoardScope,
+        me: &str,
+        since: DateTime<Utc>,
     ) -> Result<ReportFetch, GhError> {
-        Err(invalid("reports are not supported"))
+        report::fetch(self.transport.as_ref(), scope, me, since, &self.signed_out)
     }
 }

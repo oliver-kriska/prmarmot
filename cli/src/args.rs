@@ -157,6 +157,18 @@ pub fn usage(provider: ProviderKind) -> String {
     let name = provider.display_name();
     let reference = pr_reference(provider == ProviderKind::Gitlab);
     let noun = provider.noun().short();
+    // GitLab has the standup report; Pushin does not yet.
+    let gitlab = provider == ProviderKind::Gitlab;
+    let report = if gitlab {
+        "\n  prmarmot-cli report [--since 1d] [options]\n                                         Standup: merged, opened, still needs you"
+    } else {
+        ""
+    };
+    let no_report = if gitlab {
+        String::new()
+    } else {
+        format!("\nStandup reports are unavailable on {name}.")
+    };
     format!(
         "\
 prmarmot-cli — PR Marmot's views for {name}
@@ -165,7 +177,7 @@ Usage:
   prmarmot-cli mine   [options]          {noun}s you authored
   prmarmot-cli review [options]          Review queue
   prmarmot-cli all    [options]          Every open {noun} in one repository
-  prmarmot-cli pr {reference} [options]  One {noun} in full
+  prmarmot-cli pr {reference} [options]  One {noun} in full{report}
   prmarmot-cli watch [mine|review] [options]
   prmarmot-cli watch --pr {reference} [--until CONDITION] [--timeout 30m]
   prmarmot-cli auth login --with-token   Read and store a token from standard input
@@ -173,8 +185,7 @@ Usage:
   prmarmot-cli skill [install [--agent AGENT | --dir DIR] [--force]]
   prmarmot-cli completions bash|zsh|fish
 
-{scope}
-Standup reports are unavailable on {name}.
+{scope}{no_report}
 
 Sign-in: --host HOST ({host}); --auth MODE ({}).
 {sign_in}
@@ -1188,6 +1199,10 @@ mod tests {
             };
             assert!(help.contains(&format!("{noun}s you authored")));
             assert!(help.contains(&format!("One {noun} in full")));
+            // GitLab has the standup report; Pushin says it has none.
+            let gitlab = provider == ProviderKind::Gitlab;
+            assert_eq!(help.contains("prmarmot-cli report [--since 1d]"), gitlab);
+            assert_eq!(help.contains("Standup reports are unavailable"), !gitlab);
         }
     }
 

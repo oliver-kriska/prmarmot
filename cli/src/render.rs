@@ -536,13 +536,18 @@ struct ReportSection {
     more_in: &'static str,
 }
 
+/// `owner/name#12`, or `group/project!12` where the forge says so.
+fn reference(view: &ReportView, repo: &str, number: u64) -> String {
+    format!("{repo}{}{number}", view.noun.prefix())
+}
+
 fn report_sections(view: &ReportView) -> Vec<ReportSection> {
     let merged: Vec<ReportLine> = view
         .merged
         .iter()
         .map(|pr| {
             (
-                format!("{}#{}", pr.repo, pr.number),
+                reference(view, &pr.repo, pr.number),
                 pr.title.clone(),
                 merged_detail(pr, &view.viewer),
                 pr.url.clone(),
@@ -554,7 +559,7 @@ fn report_sections(view: &ReportView) -> Vec<ReportSection> {
         .iter()
         .map(|pr| {
             (
-                format!("{}#{}", pr.repo, pr.number),
+                reference(view, &pr.repo, pr.number),
                 pr.title.clone(),
                 opened_detail(pr, view),
                 pr.url.clone(),
@@ -567,7 +572,7 @@ fn report_sections(view: &ReportView) -> Vec<ReportSection> {
         .take(MAX_REPORT_BLOCKED)
         .map(|(row, marks)| {
             (
-                format!("{}#{}", row.repo, row.number),
+                reference(view, &row.repo, row.number),
                 row.title.clone(),
                 blocked_detail(row, marks),
                 row.url.clone(),
@@ -581,7 +586,7 @@ fn report_sections(view: &ReportView) -> Vec<ReportSection> {
         .take(MAX_REPORT_BLOCKED)
         .map(|(row, marks)| {
             (
-                format!("{}#{}", row.repo, row.number),
+                reference(view, &row.repo, row.number),
                 row.title.clone(),
                 waiting_detail(row, marks, view.generated_at),
                 row.url.clone(),
@@ -632,7 +637,8 @@ pub fn report_title(view: &ReportView) -> String {
         BoardScope::Repository(repo) => repo.clone(),
     };
     format!(
-        "PR report · since {} · {} · {}",
+        "{} report · since {} · {} · {}",
+        view.noun.short(),
         view.since
             .with_timezone(&Local)
             .format("%Y-%m-%d %H:%M %:z"),
@@ -642,15 +648,18 @@ pub fn report_title(view: &ReportView) -> String {
 }
 
 /// What the report could not read in full, one sentence each.
-fn report_footers(view: &ReportView) -> Vec<&'static str> {
+fn report_footers(view: &ReportView) -> Vec<String> {
     let mut footers = Vec::new();
     if view.truncated {
-        footers.push("More than a page matched; Merged and Opened show the first 100 each.");
+        footers.push(
+            "More than a page matched; Merged and Opened show the first 100 each.".to_owned(),
+        );
     }
     if view.open_truncated {
-        footers.push(
-            "Your open PRs filled more than a page; Still need you and Awaiting review come from the first page (`prmarmot-cli mine` lists them all).",
-        );
+        footers.push(format!(
+            "Your open {}s filled more than a page; Still need you and Awaiting review come from the first page (`prmarmot-cli mine` lists them all).",
+            view.noun.short()
+        ));
     }
     footers
 }
@@ -2079,6 +2088,66 @@ mod tests {
 
         let text = report_text(&view, Paint::new(false));
         assert!(text.contains("\nMerged (2)\n  acme/widgets#7  Ship | it — yours, merged 2026-10-01\n    https://github.com/acme/widgets/pull/7\n"), "{text}");
+    }
+
+    #[test]
+    fn a_merge_request_report_names_merge_requests_and_their_references() {
+        use prmarmot_core::board::BoardFetch;
+        use prmarmot_core::provider::RequestNoun;
+        use prmarmot_core::report::{ReportFetch, ReportPr};
+        let attention = AttentionState::empty(SnapshotNamespace::new("gitlab.com", "me"));
+        let mut blocked = row(10, Category::Action);
+        blocked.repo = "forge/tools/widget".into();
+        let report = ReportFetch {
+            merged: vec![ReportPr {
+                repo: "forge/tools/widget".into(),
+                number: 12,
+                title: "Ship it".into(),
+                url: "https://gitlab.example.test/forge/tools/widget/-/merge_requests/12".into(),
+                author: Some("me".into()),
+                state: PrState::Merged,
+                created_at: None,
+                merged_at: Some("2026-10-01T10:00:00Z".into()),
+            }],
+            merged_total: 1,
+            ..ReportFetch::default()
+        };
+        let board = BoardFetch {
+            rows: vec![blocked],
+            truncated: true,
+            ..fetch_of(Vec::new())
+        };
+        let now = Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap();
+        let mut view = crate::view::report_view(
+            report,
+            board,
+            now,
+            BoardScope::Repository("forge/tools/widget".into()),
+            &attention,
+            "me".into(),
+            prmarmot_core::pickup::DEFAULT_STALE_AFTER_DAYS,
+            now,
+        );
+        view.noun = RequestNoun::Merge;
+        let markdown = report_markdown(&view);
+        assert!(markdown.starts_with("# MR report · since "), "{markdown}");
+        assert!(
+            markdown.contains("## Merged (1)\n\n- [forge/tools/widget!12](https://gitlab.example.test/forge/tools/widget/-/merge_requests/12) Ship it — yours, merged 2026-10-01\n"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("## Still need you (1)\n\n- [forge/tools/widget!10]"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.ends_with("_Your open MRs filled more than a page; Still need you and Awaiting review come from the first page (`prmarmot-cli mine` lists them all)._\n"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("widget#"), "{markdown}");
+        // The JSON keeps its keys and plain numbers.
+        let value = report_json(&view);
+        assert_eq!(value["merged"][0]["number"], 12);
+        assert_eq!(value["merged"][0]["repo"], "forge/tools/widget");
     }
 
     #[test]
