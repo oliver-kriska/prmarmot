@@ -1348,6 +1348,20 @@ mod tests {
         assert!(!added.resolved);
     }
 
+    /// The board's JSON prints `outdated_threads` for GitLab: this reader
+    /// tells an outdated thread from a current one (and quotes its lines,
+    /// [`add_excerpts`]), so the provider says it can.
+    #[test]
+    fn gitlab_says_it_tells_outdated_threads() {
+        use crate::provider::Provider;
+        let script = Script::new(vec![mr(HEAD, "1".into()), paged(discussions(), None)]);
+        let page = threads(&script, REPO, 7, URL, None).unwrap();
+        assert!(page.threads.iter().any(|t| t.outdated));
+        assert!(page.threads.iter().any(|t| !t.outdated));
+        let provider = crate::gitlab::GitlabProvider::new(std::sync::Arc::new(Script::new(vec![])));
+        assert!(provider.capabilities().outdated_threads);
+    }
+
     #[test]
     fn a_page_of_system_notes_reads_on_and_the_next_page_is_the_cursor() {
         let empty =

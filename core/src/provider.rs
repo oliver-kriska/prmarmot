@@ -149,7 +149,7 @@ impl Capabilities {
         assignees: true, // the report reads the merge requests assigned to you
         bot_identity: true,
         device_flow: false,
-        outdated_threads: false,
+        outdated_threads: true, // the reader marks them and quotes their lines
     };
 
     pub const GITHUB: Self = Self {
