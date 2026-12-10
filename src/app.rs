@@ -4360,6 +4360,12 @@ mod tests {
         };
         let fit = full(75. + 1. + floor);
         assert!(!fit.tabs_fit && fit.cont == ContinueFit::FULL && !fit.status_below);
+        // What the picker gives exactly leaves the tabs whole, whatever
+        // residue the subtraction leaves.
+        for room in [75.3, 41.7, 33.33, 0.1, -3.9] {
+            let fit = full(room);
+            assert!(fit.picker > PICKER_FLOOR && !fit.tabs_fit, "{room} {fit:?}");
+        }
         let fit = full(75. + 1. + floor - 1.);
         assert!(fit.tabs_fit && fit.cont == ContinueFit::FULL);
         let fit = full(75. + 1. + floor - tabs - 1.);

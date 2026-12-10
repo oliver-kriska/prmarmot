@@ -1859,7 +1859,9 @@ pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give])
     let short =
         |fit: &HeaderFit| need(fit) + 1. - (room + fit.given(parts.cont, parts.tabs, parts.status));
     for give in gives {
-        if short(&fit) <= 0. {
+        // A hundredth of a point: what the picker gave exactly may leave a
+        // float's residue, which must not narrow the tabs.
+        if short(&fit) <= 0.01 {
             break;
         }
         match give {
