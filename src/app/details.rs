@@ -5,6 +5,37 @@ use super::*;
 /// Details, under a lower layer the board's filter hides.
 const OUTSIDE_THIS_FILTER: &str = "Outside this filter";
 
+/// Where Details' lower-layer reference leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ParentReach {
+    /// On the board (perhaps in a folded section): a Show chip selects it.
+    Show { id: String, number: u64 },
+    /// Loaded, but the board's filter hides it.
+    OutsideFilter,
+}
+
+/// The PR `row` builds on, when it is loaded: shown on the board, or loaded
+/// and filtered out. `None` when nothing is named or it is not loaded.
+pub(super) fn parent_reach(
+    row: &BoardRow,
+    order: &prmarmot_core::stack_order::StackOrder,
+    loaded: &[BoardRow],
+    shown: impl Fn(&str) -> bool,
+) -> Option<ParentReach> {
+    let on = order.builds_on?;
+    let parent = loaded
+        .iter()
+        .find(|other| other.repo == row.repo && other.number == on.number)?;
+    Some(if shown(&parent.id) {
+        ParentReach::Show {
+            id: parent.id.clone(),
+            number: parent.number,
+        }
+    } else {
+        ParentReach::OutsideFilter
+    })
+}
+
 impl RootView {
     /// Details' rows: core's facts as a muted label beside its value (the
     /// Note first, unlabelled), a hairline between them, then the attention
@@ -33,13 +64,7 @@ impl RootView {
         );
         // The PR this one builds on, when it is loaded: shown on the board
         // (perhaps in a folded section), or loaded but filtered out.
-        let parent = order.builds_on.and_then(|on| {
-            state
-                .rows
-                .iter()
-                .find(|other| other.repo == row.repo && other.number == on.number)
-                .map(|other| (other.id.clone(), table.row_by_id(&other.id).is_some()))
-        });
+        let parent = parent_reach(row, &order, &state.rows, |id| table.row_by_id(id).is_some());
         let mut parent_named = false;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut health: Vec<AnyElement> = Vec::new();
@@ -117,15 +142,17 @@ impl RootView {
                     .then(|| parent.clone())
                     .flatten();
                     parent_named |= reach.is_some();
-                    let reach = reach.map(|(id, shown)| {
-                        if !shown {
-                            return div()
-                                .text_size(type_size::SMALL)
-                                .text_color(theme.muted_foreground)
-                                .child(OUTSIDE_THIS_FILTER)
-                                .into_any_element();
-                        }
-                        let number = order.builds_on.map_or(0, |on| on.number);
+                    let reach = reach.map(|reach| {
+                        let (id, number) = match reach {
+                            ParentReach::OutsideFilter => {
+                                return div()
+                                    .text_size(type_size::SMALL)
+                                    .text_color(theme.muted_foreground)
+                                    .child(OUTSIDE_THIS_FILTER)
+                                    .into_any_element();
+                            }
+                            ParentReach::Show { id, number } => (id, number),
+                        };
                         let text = format!("Show {}{number}", self.noun(cx).prefix());
                         let tip = format!("Select {}{number} on the board", self.noun(cx).prefix());
                         label_chip(theme, crate::skin::glacier(cx), cx)
@@ -499,5 +526,62 @@ impl RootView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prmarmot_core::board::{Category, StackInfo};
+    use prmarmot_core::stack_order::{stack_orders, StackOrder};
+
+    fn layer(number: u64, position: u64) -> BoardRow {
+        BoardRow {
+            id: format!("PR_{number}"),
+            repo: "acme/widgets".into(),
+            number,
+            category: Category::Await,
+            stack: Some(StackInfo {
+                number: 7,
+                size: 2,
+                base_ref_name: "main".into(),
+                position: Some(position),
+                branch: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn upper_order(loaded: &[BoardRow]) -> StackOrder {
+        stack_orders(loaded, Mode::Authored, |_| false)[1].clone()
+    }
+
+    #[test]
+    fn a_shown_lower_layer_is_offered_as_show() {
+        let loaded = [layer(41, 1), layer(43, 2)];
+        let order = upper_order(&loaded);
+        assert_eq!(
+            parent_reach(&loaded[1], &order, &loaded, |_| true),
+            Some(ParentReach::Show {
+                id: "PR_41".into(),
+                number: 41
+            })
+        );
+    }
+
+    #[test]
+    fn a_filtered_out_lower_layer_reads_outside_this_filter() {
+        let loaded = [layer(41, 1), layer(43, 2)];
+        let order = upper_order(&loaded);
+        assert_eq!(
+            parent_reach(&loaded[1], &order, &loaded, |id| id != "PR_41"),
+            Some(ParentReach::OutsideFilter)
+        );
+        assert_eq!(OUTSIDE_THIS_FILTER, "Outside this filter");
+        // Nothing named, nothing offered.
+        assert_eq!(
+            parent_reach(&loaded[0], &StackOrder::default(), &loaded, |_| true),
+            None
+        );
     }
 }

@@ -1086,7 +1086,7 @@ pub fn review_first_detail(order: StackOrder) -> Option<String> {
 }
 
 /// The neutral fact beside the Note of an approved PR that builds on an
-/// open loaded PR: "Lower layer #41 is open" or "Targets #41’s branch".
+/// open loaded PR: "Lower layer #41 is open" or "Targets #41's branch".
 /// `None` outside the Approved band.
 #[uniffi::export]
 pub fn builds_on_fact(row: PullRequest, mode: Mode, order: StackOrder) -> Option<String> {

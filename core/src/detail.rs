@@ -474,8 +474,8 @@ impl RequestNoun {
                 DetailKind::Stack,
                 Some(BASED_ON_LABEL),
                 match order.and_then(|order| order.merge_target.as_deref()) {
-                    Some(target) => format!("{prefix}{number} · Open. Merge target: {target}."),
-                    None => format!("{prefix}{number} · Open."),
+                    Some(target) => format!("{prefix}{number} · Open. Merge target: {target}"),
+                    None => format!("{prefix}{number} · Open"),
                 },
             )),
             None => {}
@@ -502,7 +502,7 @@ impl RequestNoun {
             fields.push(field(
                 DetailKind::Stack,
                 None,
-                format!("Layer {slot} isn’t loaded"),
+                format!("Layer {slot} isn't loaded"),
             ));
         }
         if let Some(stack) = &row.stack {
@@ -515,8 +515,15 @@ impl RequestNoun {
                 }),
                 if let Some(layer) = stack.branch {
                     match layer.parent {
-                        // Named above with its state and the merge target.
-                        Some(parent) if named(parent) => format!("{prefix}{}", stack.number),
+                        // The line above named this parent and this merge
+                        // target: the tree's number says the rest.
+                        Some(parent)
+                            if named(parent)
+                                && order.and_then(|order| order.merge_target.as_deref())
+                                    == Some(stack.base_ref_name.as_str()) =>
+                        {
+                            format!("{prefix}{}", stack.number)
+                        }
                         parent => {
                             let relation = parent.map_or_else(
                                 || format!("Root among loaded {}s", self.short()),

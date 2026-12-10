@@ -357,7 +357,7 @@ fn an_approved_upper_row_states_what_it_builds_on_without_a_verdict() {
     let orders = super::stack_orders(&rows, Mode::AllOpen, |_| false);
     assert_eq!(
         builds_on_fact(Mode::AllOpen, &rows[1], &orders[1]).as_deref(),
-        Some("Targets #41’s branch")
+        Some("Targets #41's branch")
     );
     // No loaded row proves an open lower layer: nothing is said.
     let alone = vec![approved(layer(43, Category::Await, Some(2), 2))];
@@ -436,7 +436,7 @@ fn details_name_the_open_pr_once_with_its_state() {
         stack_lines(&rows[1], Mode::Authored, &orders[1]),
         [
             "Lower layer: #41 · Open",
-            "Layer 2 isn’t loaded",
+            "Layer 2 isn't loaded",
             "Stack #7 · Layer 3 of 3 · Base: main"
         ]
     );
@@ -451,7 +451,7 @@ fn details_name_the_open_pr_once_with_its_state() {
     assert_eq!(
         stack_lines(&rows[1], Mode::Authored, &orders[1]),
         [
-            "Based on #41 · Open. Merge target: feature/41.",
+            "Based on #41 · Open. Merge target: feature/41",
             "Branch tree #90"
         ]
     );
@@ -503,4 +503,49 @@ fn details_without_an_order_read_as_before() {
     assert!(plain
         .iter()
         .any(|l| l == "Branch tree #90 · Based on #41 · Base: feature/41"));
+}
+
+#[test]
+fn a_gap_is_known_only_when_every_loaded_layer_has_its_own_place() {
+    // Positions 1, 1, 3 of 3: the duplicate could be layer 2, so the gap
+    // below #45 is not known to be empty.
+    let rows = vec![
+        layer(41, Category::Await, Some(1), 3),
+        layer(42, Category::Await, Some(1), 3),
+        layer(45, Category::Await, Some(3), 3),
+    ];
+    let orders = computed(&rows, Mode::Authored);
+    assert_eq!(orders[2].unloaded_below, None);
+    assert!(!stack_lines(&rows[2], Mode::Authored, &orders[2])
+        .iter()
+        .any(|line| line.contains("isn't loaded")));
+
+    // Positions 1, 3 of 3: layer 2 is known to be missing.
+    let rows = vec![
+        layer(41, Category::Await, Some(1), 3),
+        layer(45, Category::Await, Some(3), 3),
+    ];
+    let orders = computed(&rows, Mode::Authored);
+    assert_eq!(orders[1].unloaded_below, Some(2));
+    assert!(stack_lines(&rows[1], Mode::Authored, &orders[1])
+        .contains(&"Layer 2 isn't loaded".to_string()));
+}
+
+#[test]
+fn the_tree_line_stays_short_only_when_the_line_above_names_its_target() {
+    // A tree whose recorded base no longer matches the PR's merge target
+    // keeps its whole line.
+    let mut upper = branch(43, Category::Await, Some(41), 1);
+    if let Some(stack) = upper.stack.as_mut() {
+        stack.base_ref_name = "feature/old".into();
+    }
+    let rows = vec![branch(41, Category::Await, None, 0), upper];
+    let orders = computed(&rows, Mode::Authored);
+    assert_eq!(
+        stack_lines(&rows[1], Mode::Authored, &orders[1]),
+        [
+            "Based on #41 · Open. Merge target: feature/41",
+            "Branch tree #90 · Based on #41 · Base: feature/old"
+        ]
+    );
 }
