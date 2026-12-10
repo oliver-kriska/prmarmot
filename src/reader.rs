@@ -47,7 +47,7 @@ use gpui_component::diff::{
     DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::menu::DropdownMenu;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
@@ -3377,40 +3377,25 @@ impl ReaderView {
                     .ghost()
                     .label("More")
                     .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, window, cx| {
+                    .dropdown_menu(move |menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
-                        let entries = more::more_entries(narrow);
-                        let shortcuts = entries.len() - 1;
-                        for (ix, entry) in entries.into_iter().enumerate() {
-                            // Narrow: Recent reads goes in before Shortcuts.
-                            if ix == shortcuts {
-                                if let Some(recent) = recent.clone() {
-                                    menu = menu.submenu(
-                                        "Recent reads",
-                                        window,
-                                        cx,
-                                        move |menu, window, cx| (recent.menu)(menu, window, cx),
-                                    );
-                                }
-                            }
-                            let Some(item) = entry else {
-                                menu = menu.separator();
-                                continue;
-                            };
-                            let view = view.clone();
-                            let enabled = bounds.is_some_and(|b| more::enabled(item, b));
-                            let checked = bounds.is_some_and(|b| more::checked(item, b));
-                            menu = menu.item(
-                                PopupMenuItem::new(item.label())
-                                    .checked(checked)
-                                    .disabled(!enabled)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = view
-                                            .update(cx, |this, cx| this.run_more(item, window, cx));
-                                    }),
-                            );
-                        }
-                        menu
+                        let view = view.clone();
+                        more::fill_menu(
+                            menu,
+                            narrow,
+                            |item| {
+                                (
+                                    bounds.is_some_and(|b| more::enabled(item, b)),
+                                    bounds.is_some_and(|b| more::checked(item, b)),
+                                )
+                            },
+                            move |item, window, cx| {
+                                let _ = view.update(cx, |this, cx| this.run_more(item, window, cx));
+                            },
+                            recent.clone().map(|recent| recent.menu),
+                            window,
+                            cx,
+                        )
                     })
             })
     }

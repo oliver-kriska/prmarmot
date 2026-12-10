@@ -134,6 +134,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         None,
         &[],
         false,
+        noun,
     );
 }
 
@@ -141,16 +142,30 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
-/// View → Open PR… and Read Changes: offered only where the provider reads
-/// changes; Read Changes not while a reader is open (Open PR… is).
-fn reader_menu_items(reading: bool, reads_changes: bool) -> [MenuItem; 2] {
+/// View → Open PR… and Read Selected PR's Changes: offered only where the
+/// provider reads changes; reading the selected PR not while a reader is
+/// open (Open PR… is). The name says the selected PR, against Continue Last
+/// Read across PRs (Amp, hub 1562 6a).
+fn reader_menu_items(reading: bool, reads_changes: bool, noun: RequestNoun) -> [MenuItem; 2] {
     [
         MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
             .disabled(!reads_changes),
-        MenuItem::action("Read Changes", app::ReadChanges).disabled(reading || !reads_changes),
+        MenuItem::action(read_selected_label(noun), app::ReadChanges)
+            .disabled(reading || !reads_changes),
     ]
 }
 
+/// View → Read Selected PR's Changes, in the provider's noun.
+fn read_selected_label(noun: RequestNoun) -> String {
+    format!("Read Selected {}'s Changes", noun.short())
+}
+
+/// View → Continue Last Read: the last place across PRs (`Shift+D`).
+const CONTINUE_LAST_READ: &str = "Continue Last Read";
+
+// One argument per thing the menu bar follows; the window keeps them as
+// one key (`MenuKey`) to redraw only on a change.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_app_menus(
     cx: &mut App,
     mode: Mode,
@@ -162,9 +177,9 @@ pub(crate) fn set_app_menus(
     recent: &[String],
     // Whether this provider has a reader at all.
     reads_changes: bool,
+    noun: RequestNoun,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes);
     cx.set_menus(vec![
         Menu {
             name: "PR Marmot".into(),
@@ -197,41 +212,15 @@ pub(crate) fn set_app_menus(
         },
         Menu {
             name: "View".into(),
-            items: vec![
-                MenuItem::action(first_view, app::ShowFirstView).checked(mode == Mode::Authored),
-                MenuItem::action("Review queue", app::ShowReviewQueue)
-                    .checked(mode == Mode::Review),
-                MenuItem::action("All open", app::ShowAllOpen)
-                    .checked(mode == Mode::AllOpen)
-                    .disabled(all_repos),
-                MenuItem::separator(),
-                MenuItem::action(
-                    app::RootView::refresh_menu_label(reading.is_some()),
-                    app::RefreshBoard,
-                ),
-                MenuItem::separator(),
-                MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
-                    .checked(reading.is_some_and(|r| r.0))
-                    .disabled(reading.is_none()),
-                MenuItem::action("Expand All Comments", app::ExpandAllComments)
-                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Expanded))
-                    .disabled(reading.is_none()),
-                MenuItem::action("Collapse All Comments", app::CollapseAllComments)
-                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Collapsed))
-                    .disabled(reading.is_none()),
-                MenuItem::action("Hide All Comments", app::HideAllComments)
-                    .checked(reading.is_some_and(|r| r.1 == reader::Comments::Hidden))
-                    .disabled(reading.is_none()),
-                open_pr,
-                read_changes,
-                MenuItem::action("Continue reading", app::ContinueReading)
-                    .disabled(recent.is_empty()),
-                MenuItem::submenu(Menu {
-                    name: "Recent reads".into(),
-                    items: recent_reads_items(recent),
-                    disabled: recent.is_empty(),
-                }),
-            ],
+            items: view_menu_items(
+                mode,
+                all_repos,
+                first_view,
+                reading,
+                recent,
+                reads_changes,
+                noun,
+            ),
             disabled: false,
         },
         Menu {
@@ -538,6 +527,56 @@ fn consume_update_failure(paths: &config::UpdatePaths) -> Option<String> {
         .map(|receipt| receipt.message)
 }
 
+/// The View menu (Amp, hub 1406): the queues and Refresh together; then
+/// Open PR…, reading the selected PR, continuing the last read and Recent
+/// reads; and only while a reader is open, its comment options. On the
+/// board those options would all be disabled, so they are left out.
+fn view_menu_items(
+    mode: Mode,
+    all_repos: bool,
+    first_view: &'static str,
+    reading: Option<(bool, reader::Comments)>,
+    recent: &[String],
+    reads_changes: bool,
+    noun: RequestNoun,
+) -> Vec<MenuItem> {
+    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes, noun);
+    let mut items = vec![
+        MenuItem::action(first_view, app::ShowFirstView).checked(mode == Mode::Authored),
+        MenuItem::action("Review queue", app::ShowReviewQueue).checked(mode == Mode::Review),
+        MenuItem::action("All open", app::ShowAllOpen)
+            .checked(mode == Mode::AllOpen)
+            .disabled(all_repos),
+        MenuItem::action(
+            app::RootView::refresh_menu_label(reading.is_some()),
+            app::RefreshBoard,
+        ),
+        MenuItem::separator(),
+        open_pr,
+        read_changes,
+        MenuItem::action(CONTINUE_LAST_READ, app::ContinueReading).disabled(recent.is_empty()),
+        MenuItem::submenu(Menu {
+            name: "Recent reads".into(),
+            items: recent_reads_items(recent),
+            disabled: recent.is_empty(),
+        }),
+    ];
+    if let Some((resolved, comments)) = reading {
+        items.extend([
+            MenuItem::separator(),
+            MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
+                .checked(resolved),
+            MenuItem::action("Expand All Comments", app::ExpandAllComments)
+                .checked(comments == reader::Comments::Expanded),
+            MenuItem::action("Collapse All Comments", app::CollapseAllComments)
+                .checked(comments == reader::Comments::Collapsed),
+            MenuItem::action("Hide All Comments", app::HideAllComments)
+                .checked(comments == reader::Comments::Hidden),
+        ]);
+    }
+    items
+}
+
 /// View → Recent reads: every saved place, then Forget this place and Clear
 /// reading history for this account (R36, R45).
 fn recent_reads_items(recent: &[String]) -> Vec<MenuItem> {
@@ -600,6 +639,68 @@ mod cli_tests {
         ));
     }
 
+    /// Amp, hub 1406: the queues and Refresh, then the reading routes,
+    /// then the reader's comment options only while reading.
+    #[test]
+    fn the_view_menu_groups_the_queues_then_reading_and_comments_only_while_reading() {
+        let names = |items: &[MenuItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| match item {
+                    MenuItem::Action { name, .. } => name.to_string(),
+                    MenuItem::Submenu(menu) => format!("{} >", menu.name),
+                    MenuItem::Separator => "--".into(),
+                    _ => "?".into(),
+                })
+                .collect()
+        };
+        let recent = vec!["tools/demo #41".to_owned()];
+        let board = view_menu_items(
+            Mode::Review,
+            false,
+            "My PRs",
+            None,
+            &recent,
+            true,
+            RequestNoun::Pull,
+        );
+        let refresh = app::RootView::refresh_menu_label(false);
+        assert_eq!(
+            names(&board),
+            [
+                "My PRs",
+                "Review queue",
+                "All open",
+                refresh,
+                "--",
+                "Open PR\u{2026}",
+                "Read Selected PR's Changes",
+                "Continue Last Read",
+                "Recent reads >",
+            ]
+        );
+        let reading = view_menu_items(
+            Mode::Review,
+            false,
+            "My PRs",
+            Some((false, reader::Comments::Expanded)),
+            &recent,
+            true,
+            RequestNoun::Pull,
+        );
+        let tail: Vec<String> = names(&reading).split_off(9);
+        assert_eq!(
+            tail,
+            [
+                "--",
+                "Include Resolved Threads",
+                "Expand All Comments",
+                "Collapse All Comments",
+                "Hide All Comments",
+            ]
+        );
+    }
+
     /// Hub 1411 Task 4: Open PR… is offered from the board and the reader,
     /// and never where the provider cannot read changes.
     #[test]
@@ -609,11 +710,18 @@ mod cli_tests {
             _ => panic!("not an action"),
         };
         for reading in [false, true] {
-            let [open_pr, read_changes] = reader_menu_items(reading, true);
+            let [open_pr, read_changes] = reader_menu_items(reading, true, RequestNoun::Pull);
             assert!(!disabled(&open_pr), "reading: {reading}");
             assert_eq!(disabled(&read_changes), reading);
-            let [open_pr, read_changes] = reader_menu_items(reading, false);
+            let [open_pr, read_changes] = reader_menu_items(reading, false, RequestNoun::Pull);
             assert!(disabled(&open_pr) && disabled(&read_changes));
+        }
+        // The provider owns the noun in the menu's name.
+        for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+            assert_eq!(
+                read_selected_label(noun),
+                format!("Read Selected {}'s Changes", noun.short())
+            );
         }
     }
 
@@ -684,7 +792,7 @@ mod key_tests {
                 !bindings
                     .iter()
                     .any(|b| b.action().partial_eq(&app::ReadChanges)),
-                "View > Read Changes would show and fire this key from anywhere"
+                "View > Read Selected PR's Changes would show and fire this key from anywhere"
             );
             let keys: Vec<_> = bindings
                 .iter()

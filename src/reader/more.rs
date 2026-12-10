@@ -2,10 +2,66 @@
 //! the reader rows of the shortcuts table and the "Reader toolbar/More"
 //! menu list). One list each, so the menu, the sheet and the tests agree.
 
-use gpui::{App, Context, Window};
+use std::rc::Rc;
+
+use gpui::{px, App, Context, Window};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use prmarmot_core::reader::{copy, files};
 
 use super::{threads, Body, Comments, ReaderEvent, ReaderView};
+
+/// Fills More's menu from [`more_entries`]: a heading names its group and is
+/// never chosen (the menu's arrow keys pass over it), and the menu scrolls
+/// only where the window is too short for it, keeping 96 pt for the
+/// toolbar and the menu's margins.
+pub(crate) fn fill_menu(
+    mut menu: PopupMenu,
+    narrow: bool,
+    state: impl Fn(MoreItem) -> (bool, bool),
+    choose: impl Fn(MoreItem, &mut Window, &mut App) + Clone + 'static,
+    recent: Option<Rc<super::MenuBuilder>>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    for entry in more_entries(narrow) {
+        let item = match entry {
+            MoreEntry::Item(item) => item,
+            MoreEntry::Separator => {
+                menu = menu.separator();
+                continue;
+            }
+            // A group's name, never chosen (hub 1562 5a).
+            MoreEntry::Heading(text) => {
+                menu = menu.label(text);
+                continue;
+            }
+            MoreEntry::RecentReads => {
+                if let Some(recent) = recent.clone() {
+                    menu = menu.submenu("Recent reads", window, cx, move |menu, window, cx| {
+                        recent(menu, window, cx)
+                    });
+                }
+                continue;
+            }
+        };
+        let (enabled, checked) = state(item);
+        let choose = choose.clone();
+        menu = menu.item(
+            PopupMenuItem::new(item.label())
+                .checked(checked)
+                .disabled(!enabled)
+                .on_click(move |_, window, cx| choose(item, window, cx)),
+        );
+    }
+    // The headings add two lines: at the window's least height the menu
+    // scrolls to its last item rather than run off the window.
+    let room = window.viewport_size().height - px(MORE_MARGIN);
+    menu.scrollable(true).max_h(room)
+}
+
+/// What More leaves of the window's height: the toolbar above it and the
+/// menu's margins.
+pub(crate) const MORE_MARGIN: f32 = 96.;
 
 /// A More menu entry. Back to board, Unified and Split stay on the toolbar
 /// itself; everything else the spec lists for More is here.
@@ -33,22 +89,56 @@ pub enum MoreItem {
     Shortcuts,
 }
 
-/// More in order for the window's width; `None` draws a separator.
-pub fn more_entries(narrow: bool) -> Vec<Option<MoreItem>> {
+/// One line of More.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoreEntry {
+    Item(MoreItem),
+    /// A group's name: drawn, never chosen, skipped by the arrow keys.
+    Heading(&'static str),
+    Separator,
+    /// The Recent reads submenu, where the window has any (narrow only: wide,
+    /// it is on the toolbar).
+    RecentReads,
+}
+
+/// The headings of More's two groups of choices (Amp, hub 1562 5a).
+pub const NAVIGATE: &str = "Navigate";
+pub const COMMENTS: &str = "Comments";
+
+/// More in order for the window's width (Amp, hub 1562 5a/5b): Find; the
+/// steps under Navigate; the comment modes under Comments; the file folds;
+/// Open PR… (narrow, beside Reload, Open in browser and Recent reads, which
+/// leave the toolbar for More); and Reading settings… and Keyboard
+/// shortcuts last.
+pub fn more_entries(narrow: bool) -> Vec<MoreEntry> {
     let mut entries = MORE.to_vec();
+    let at = entries
+        .iter()
+        .position(|entry| *entry == MoreEntry::Item(MoreItem::OpenPr))
+        .unwrap_or(entries.len());
     if narrow {
-        // Reload and Open in browser leave the toolbar for More, in their
-        // own group before the last (Recent reads joins them as a submenu).
-        let at = entries
-            .iter()
-            .position(|entry| *entry == Some(MoreItem::ReadingSettings))
-            .unwrap_or(entries.len());
         entries.splice(
             at..at,
-            [Some(MoreItem::Reload), Some(MoreItem::OpenInBrowser), None],
+            [
+                MoreEntry::Item(MoreItem::Reload),
+                MoreEntry::Item(MoreItem::OpenInBrowser),
+                MoreEntry::RecentReads,
+            ],
         );
     }
     entries
+}
+
+/// More's items in order, without its headings, separators and submenu.
+#[cfg(test)]
+fn items(entries: &[MoreEntry]) -> Vec<MoreItem> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            MoreEntry::Item(item) => Some(*item),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether an entry carries a check: the comments mode in force.
@@ -116,30 +206,33 @@ fn grouped(n: usize) -> String {
     out
 }
 
-/// The menu in order; `None` draws a separator.
-const MORE: &[Option<MoreItem>] = &[
-    Some(MoreItem::FindFile),
-    Some(MoreItem::FindInChanges),
-    None,
-    Some(MoreItem::PreviousFile),
-    Some(MoreItem::NextFile),
-    Some(MoreItem::PreviousChange),
-    Some(MoreItem::NextChange),
-    Some(MoreItem::PreviousThread),
-    Some(MoreItem::NextThread),
-    None,
+/// The menu in order, wide; narrow adds its group before Open PR….
+const MORE: &[MoreEntry] = &[
+    MoreEntry::Item(MoreItem::FindFile),
+    MoreEntry::Item(MoreItem::FindInChanges),
+    MoreEntry::Separator,
+    MoreEntry::Heading(NAVIGATE),
+    MoreEntry::Item(MoreItem::PreviousFile),
+    MoreEntry::Item(MoreItem::NextFile),
+    MoreEntry::Item(MoreItem::PreviousChange),
+    MoreEntry::Item(MoreItem::NextChange),
+    MoreEntry::Item(MoreItem::PreviousThread),
+    MoreEntry::Item(MoreItem::NextThread),
+    MoreEntry::Separator,
     // Comments (this visit): one checked.
-    Some(MoreItem::ExpandComments),
-    Some(MoreItem::CollapseComments),
-    Some(MoreItem::HideComments),
-    None,
-    Some(MoreItem::CollapseLoaded),
-    Some(MoreItem::ExpandLoaded),
-    None,
-    Some(MoreItem::ReadingSettings),
-    // Narrow, Recent reads goes in after it, before Shortcuts.
-    Some(MoreItem::OpenPr),
-    Some(MoreItem::Shortcuts),
+    MoreEntry::Heading(COMMENTS),
+    MoreEntry::Item(MoreItem::ExpandComments),
+    MoreEntry::Item(MoreItem::CollapseComments),
+    MoreEntry::Item(MoreItem::HideComments),
+    MoreEntry::Separator,
+    MoreEntry::Item(MoreItem::CollapseLoaded),
+    MoreEntry::Item(MoreItem::ExpandLoaded),
+    MoreEntry::Separator,
+    // Hub 1411 Task 4: Open PR… beside Recent reads (and, narrow, Reload).
+    MoreEntry::Item(MoreItem::OpenPr),
+    MoreEntry::Separator,
+    MoreEntry::Item(MoreItem::ReadingSettings),
+    MoreEntry::Item(MoreItem::Shortcuts),
 ];
 
 impl MoreItem {
@@ -322,10 +415,9 @@ mod tests {
             threads: (true, true),
             comments: Comments::Expanded,
         };
-        assert!(more_entries(true)
-            .iter()
-            .flatten()
-            .all(|&item| enabled(item, middle)));
+        assert!(items(&more_entries(true))
+            .into_iter()
+            .all(|item| enabled(item, middle)));
         let first = Bounds {
             files: (false, true),
             threads: (false, true),
@@ -350,10 +442,9 @@ mod tests {
             threads: (false, false),
             comments: Comments::Expanded,
         };
-        let offered: Vec<&str> = more_entries(true)
-            .iter()
-            .flatten()
-            .filter(|&&item| enabled(item, loading))
+        let offered: Vec<&str> = items(&more_entries(true))
+            .into_iter()
+            .filter(|&item| enabled(item, loading))
             .map(|item| item.label())
             .collect();
         assert_eq!(
@@ -361,8 +452,8 @@ mod tests {
             [
                 "Reload changes",
                 "Open in browser",
-                "Reading settings\u{2026}",
                 "Open PR\u{2026}",
+                "Reading settings\u{2026}",
                 "Keyboard shortcuts"
             ]
         );
@@ -373,51 +464,68 @@ mod tests {
         let labels = |narrow| -> Vec<&str> {
             more_entries(narrow)
                 .iter()
-                .flatten()
-                .map(|item| item.label())
+                .map(|entry| match entry {
+                    MoreEntry::Item(item) => item.label(),
+                    MoreEntry::Heading(text) => text,
+                    MoreEntry::RecentReads => "Recent reads >",
+                    MoreEntry::Separator => "--",
+                })
                 .collect()
         };
         // Design 1169 #6: Find, Navigate, Comments, file folds, Shortcuts.
         // Hub 1203 B: Files and Threads are labelled controls at every
-        // width, so More does not repeat them. Hub 1198 #5: Reading
-        // settings in the last group, just before Keyboard shortcuts.
-        let wide = [
+        // width, so More does not repeat them. Hub 1562 5a: the steps and
+        // the comment modes under headings, in the same menu; 5b: Open PR…
+        // beside Recent reads and Reload, then Reading settings… and
+        // Keyboard shortcuts last.
+        let head = [
             "Find file by path",
             "Find in loaded changes",
+            "--",
+            "Navigate",
             "Previous file",
             "Next file",
             "Previous change",
             "Next change",
             "Previous thread",
             "Next thread",
+            "--",
+            "Comments",
             "Expand all comments",
             "Collapse all comments",
             "Hide all comments",
+            "--",
             "Collapse loaded files",
             "Expand loaded files",
-            "Reading settings\u{2026}",
-            // Hub 1411 Task 4: Open PR… beside Recent reads.
+            "--",
+        ];
+        let tail = [
             "Open PR\u{2026}",
+            "--",
+            "Reading settings\u{2026}",
             "Keyboard shortcuts",
         ];
-        assert_eq!(labels(false), wide);
-        // Narrow: Reload and Open in browser move in, in their own group
-        // before the last one.
-        let mut narrow = wide[..wide.len() - 3].to_vec();
-        narrow.extend([
-            "Reload changes",
-            "Open in browser",
-            "Reading settings\u{2026}",
-            "Open PR\u{2026}",
-            "Keyboard shortcuts",
-        ]);
+        assert_eq!(labels(false), [&head[..], &tail[..]].concat());
+        // Narrow: Reload, Open in browser and Recent reads move in, in the
+        // group of Open PR….
+        let narrow = [
+            &head[..],
+            &["Reload changes", "Open in browser", "Recent reads >"][..],
+            &tail[..],
+        ]
+        .concat();
         assert_eq!(labels(true), narrow);
         for list in [more_entries(false), more_entries(true)] {
-            // No separator at either end or twice in a row.
-            assert!(list.first().unwrap().is_some() && list.last().unwrap().is_some());
-            assert!(list
-                .windows(2)
-                .all(|pair| pair[0].is_some() || pair[1].is_some()));
+            // No separator at either end or twice in a row; a heading always
+            // heads something.
+            assert!(!matches!(list.first(), Some(MoreEntry::Separator)));
+            assert!(!matches!(list.last(), Some(MoreEntry::Separator)));
+            assert!(list.windows(2).all(|pair| !matches!(
+                pair,
+                [MoreEntry::Separator, MoreEntry::Separator]
+                    | [MoreEntry::Heading(_), MoreEntry::Separator]
+                    | [MoreEntry::Heading(_), MoreEntry::Heading(_)]
+            )));
         }
     }
 

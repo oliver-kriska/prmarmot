@@ -1,8 +1,10 @@
 //! Root view: header (repo, counts, sync + rate-limit status) over the board
 //! table, the auto-refresh loop, and the keyboard/mouse actions.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::state::QueueKey;
@@ -17,13 +19,12 @@ use gpui_base::SelectableText;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_component::searchable_list::SearchableListDelegate as _;
+use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::table::{Column, DataTable, TableEvent, TableState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{
-    h_flex, v_flex, ActiveTheme, Disableable, IndexPath, Sizable, TitleBar, WindowExt,
-};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, TitleBar, WindowExt};
 use prmarmot_core::board::{BoardRow, BoardScope, Mode};
 use prmarmot_core::layout::{SectionKind, SectionOrder, Sort, COLLAPSIBLE_SECTIONS};
 use prmarmot_core::provider::RequestNoun;
@@ -32,6 +33,7 @@ use prmarmot_core::search::{
 };
 use prmarmot_core::status::unavailable_filter_text;
 use prmarmot_local::config::{collapse_view, DetailsPosition, DEFAULT_COLLAPSED};
+use repo_list::{RepoAction, RepoList, RepoListInput};
 
 use crate::design::type_size;
 use crate::state::{AppState, SetupStatus};
@@ -42,10 +44,11 @@ use crate::table::{
 use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
-mod chrome;
+pub(crate) mod chrome;
 mod details;
 pub(crate) mod open_pr;
 mod pump;
+pub(crate) mod repo_list;
 mod setup;
 mod updates;
 
@@ -333,17 +336,26 @@ pub struct RootView {
     reader_comments: crate::reader::Comments,
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
-    repo_select: Entity<SelectState<SearchableVec<String>>>,
+    repo_select: Entity<SelectState<RepoList>>,
+    /// The repositories the picker lists after All repositories:
+    /// configured, discovered and current, in its order.
+    repo_names: Vec<String>,
+    /// The picker action chosen (Refresh repositories), taken when the
+    /// picker confirms.
+    repo_action: Rc<Cell<Option<RepoAction>>>,
+    /// Why the last discovery failed, for the footer's Retry repositories.
+    repo_error: Option<String>,
     configured_repos: Vec<String>,
     pinned_repos: Vec<String>,
     search_open: bool,
     discovering_repos: bool,
-    /// Discovery has run once (or is running); later runs are the Repos
-    /// button's.
+    /// Discovery has run once (or is running); later runs are the picker's
+    /// Refresh repositories and the footer's Retry repositories.
     repos_discovered: bool,
     repo_status: String,
-    /// "N repositories" after discovery: the Repos button's tooltip, and
-    /// what the footer's status text is skipped for when it says the same.
+    /// "N repositories" after discovery: the heading over the picker's
+    /// Refresh repositories, and what the footer's status text is skipped
+    /// for when it says the same.
     repo_count: String,
     search: Entity<InputState>,
     /// The view the search box's placeholder was last written for.
@@ -389,6 +401,21 @@ pub struct RootView {
     width_class: TableWidthClass,
     /// Last-seen viewport width (px), the basis for the elastic Title/Note split.
     viewport_width: f32,
+    /// The header count slot's width with the picker at full width, as the
+    /// last layout found it (`chrome::fit_header`).
+    header_room: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// Whether the filter row was compact when last drawn (it comes back
+    /// wide only with room to spare).
+    tools_compact: Cell<bool>,
+    /// The bottom Details bar's title slot, as the last layout found it.
+    detail_bar_room: Rc<Cell<Option<f32>>>,
+    /// Whether the bottom Details bar has room for the heading and its label
+    /// chips whole; otherwise the chips are a row of the pane (Amp, hub 1562
+    /// 2a). Worked out each frame before the pane is drawn.
+    detail_chips_in_bar: bool,
+    /// Whether the bottom bar's heading fits whole; when it must elide it is
+    /// plain text, not selectable (Amp, hub 1562 2b).
+    detail_title_whole: bool,
     /// Manually-resized column widths, remembered per (queue, width class) so a
     /// background refresh or a same-class window resize can't reset a layout the
     /// user dragged. Bounded by construction: 3 views × 3 classes × 2 scopes
@@ -446,6 +473,42 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
+    /// Laid-out bounds of the elements a probe marks, by name, from the last
+    /// frame (headless shots: layout state, not pixels).
+    pub(crate) static SHOTS_BOUNDS: std::cell::RefCell<
+        std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// In the headless shots, a child that records its parent's laid-out
+/// bounds under `key` (the parent must be `relative`); nothing elsewhere.
+#[allow(unused_variables)]
+pub(crate) fn shots_probe(key: &'static str) -> Option<AnyElement> {
+    #[cfg(all(test, feature = "shots"))]
+    {
+        Some(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    SHOTS_BOUNDS.with(|map| map.borrow_mut().insert(key, bounds));
+                },
+                |_, _, _, _| {},
+            )
+            // At the border box's corner, not after the padding.
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(all(test, feature = "shots")))]
+    {
+        None
+    }
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
     /// The board window's view, for the headless shots.
     pub(crate) static SHOTS_ROOT: std::cell::RefCell<Option<gpui::WeakEntity<RootView>>> =
         const { std::cell::RefCell::new(None) };
@@ -457,6 +520,63 @@ impl RootView {
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);
         cx.notify();
+    }
+
+    /// Turn Filters' choices on, as their menu does.
+    pub(crate) fn shots_quick_filters(
+        &mut self,
+        filters: &[QuickFilter],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for filter in filters {
+            self.toggle_quick_filter(*filter, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Choose an order, as Sort's menu does.
+    pub(crate) fn shots_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.set_sort(sort, cx);
+        cx.notify();
+    }
+
+    /// How many of Filters' choices are on.
+    pub(crate) fn shots_filters_on(&self) -> usize {
+        quick_filters_on(&self.filter_chips)
+    }
+
+    /// Whether the bottom Details bar drew the label chips beside the
+    /// heading.
+    pub(crate) fn shots_detail_chips_in_bar(&self) -> (bool, bool) {
+        (self.detail_chips_in_bar, self.detail_title_whole)
+    }
+
+    /// Discovery failed with `err`, as a refused `user/repos` does.
+    pub(crate) fn shots_discovery_failed(&mut self, err: &str, cx: &mut Context<Self>) {
+        self.discovery_failed(err.to_owned());
+        cx.notify();
+    }
+
+    /// The repository picker's rows, by section heading.
+    /// Choose one of the picker's actions, as its row does.
+    pub(crate) fn shots_repo_action(
+        &mut self,
+        action: RepoAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_repo_action(action, window, cx);
+        cx.notify();
+    }
+
+    /// Whether discovery is running, and why it last failed.
+    pub(crate) fn shots_discovery(&self) -> (bool, Option<String>) {
+        (self.discovering_repos, self.repo_error.clone())
+    }
+
+    pub(crate) fn shots_repo_outline(&self, cx: &App) -> Vec<(Option<String>, Vec<String>)> {
+        self.repo_list(cx).outline()
     }
 
     /// Scroll Details to its last line, as the pane's own scrolling does.
@@ -566,7 +686,10 @@ impl RootView {
             window,
             cx,
         );
-        let repo_select = Self::build_repo_select(&state, launch.repos.clone(), window, cx);
+        let repo_action: Rc<Cell<Option<RepoAction>>> = Rc::default();
+        let repo_names = launch.repos.clone();
+        let repo_select =
+            Self::build_repo_select(&state, &repo_names, repo_action.clone(), window, cx);
         let search = Self::build_search(mode, noun, window, cx);
 
         // Theme: apply the configured preference, and while in System mode
@@ -675,6 +798,9 @@ impl RootView {
             state,
             table,
             repo_select,
+            repo_names,
+            repo_action,
+            repo_error: None,
             configured_repos: launch.repos,
             pinned_repos: launch.pinned_repos,
             search_open: false,
@@ -706,6 +832,11 @@ impl RootView {
             selection_anchor: None,
             width_class: initial_class,
             viewport_width: initial_width,
+            header_room: Default::default(),
+            tools_compact: Cell::new(false),
+            detail_bar_room: Default::default(),
+            detail_chips_in_bar: true,
+            detail_title_whole: true,
             col_overrides: HashMap::new(),
             content_need: None,
             needs_you_danger: false,
@@ -848,6 +979,33 @@ impl RootView {
     /// Turn `sort` on for the view on screen, or off (back to the longest
     /// wait) when it is already on, and remember it in `[sort]`. One sort is
     /// on at a time, so Recent first and Smallest first turn each other off.
+    /// Sort's choice (Amp, hub 1562 3c): `sort` for the view on screen,
+    /// remembered; choosing the order already in force does nothing.
+    pub(super) fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        if self.sort_here(state) == sort {
+            return;
+        }
+        let view = collapse_view(state.mode, state.scope.is_all());
+        self.sorts.insert(view, sort);
+        crate::config::persist_sort(view, sort);
+        self.sync_table(cx);
+    }
+
+    /// One of Filters' choices, as its pill would.
+    pub(super) fn toggle_quick_filter(
+        &mut self,
+        filter: QuickFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match filter {
+            QuickFilter::Stale => self.toggle_stale_filter(window, cx),
+            QuickFilter::Agent => self.toggle_agent_filter(window, cx),
+            QuickFilter::Approved => self.toggle_approved_filter(window, cx),
+        }
+    }
+
     pub(super) fn toggle_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let view = collapse_view(state.mode, state.scope.is_all());
@@ -1151,6 +1309,21 @@ impl RootView {
         });
     }
 
+    /// The picker's Pin or Unpin current repository: as the toolbar's
+    /// toggle, and at the pin limit it says so rather than doing nothing.
+    fn pin_from_picker(&mut self, cx: &mut Context<Self>) {
+        let pinned = self.state.read(cx).scope.repository().is_some_and(|repo| {
+            self.pinned_repos
+                .iter()
+                .any(|pin| pin.eq_ignore_ascii_case(repo))
+        });
+        if !pinned && self.pinned_repos.len() >= crate::config::MAX_PINNED_REPOS {
+            self.show_feedback_owned(pin_limit_text(), cx);
+            return;
+        }
+        self.toggle_pin(cx);
+    }
+
     fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.state.read(cx).scope.repository().map(str::to_owned) else {
             return;
@@ -1441,6 +1614,7 @@ impl RootView {
             return;
         }
         self.discovering_repos = true;
+        self.repo_error = None;
         self.repo_status = "Finding accessible repositories…".into();
         cx.notify();
         let connector = self.state.read(cx).connector();
@@ -1463,24 +1637,68 @@ impl RootView {
                         repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
                         this.repo_count = repo_count_status(repos.len(), discovery.truncated);
                         this.repo_status = this.repo_count.clone();
-                        repos.insert(0, ALL_REPOS_LABEL.to_owned());
-                        this.repo_select.update(cx, |select, cx| {
-                            select.set_items(SearchableVec::new(repos), window, cx);
-                            select.set_selected_value(&current, window, cx);
-                            cx.notify();
-                        });
+                        this.repo_names = repos;
                     }
                     Err(err) => {
                         let err =
                             err.message_for(this.onboarding.read(cx).provider().display_name());
-                        this.repo_status =
-                            format!("Repo discovery failed: {err} · retry with Repos")
+                        this.discovery_failed(err);
                     }
                 }
+                this.sync_repo_list(window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// One of the picker's actions, chosen.
+    fn run_repo_action(&mut self, action: RepoAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            RepoAction::Refresh => self.discover_repos(window, cx),
+            RepoAction::TogglePin => self.pin_from_picker(cx),
+        }
+    }
+
+    /// A failed discovery: the footer says so and offers Retry repositories,
+    /// the whole reason on hover; configured, pinned and current
+    /// repositories stay in the picker.
+    fn discovery_failed(&mut self, err: String) {
+        self.repo_status = format!("{}: {err}", chrome::REPO_DISCOVERY_FAILED);
+        self.repo_error = Some(err);
+    }
+
+    /// What the repository picker lists now (Amp, hub 1562 4b).
+    fn repo_list(&self, cx: &App) -> RepoList {
+        RepoList::new(
+            &RepoListInput {
+                all_label: ALL_REPOS_LABEL,
+                pinned: &self.pinned_repos,
+                repos: &self.repo_names,
+                count: &self.repo_count,
+                discovery: self.supports_repo_discovery(cx),
+                current: self.state.read(cx).scope.repository().map(|repo| {
+                    let pinned = self
+                        .pinned_repos
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(repo));
+                    (repo, pinned)
+                }),
+            },
+            self.repo_action.clone(),
+        )
+    }
+
+    /// Puts [`Self::repo_list`] in the picker, which keeps naming the
+    /// board's scope.
+    fn sync_repo_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.repo_list(cx);
+        let current = scope_label(&self.state.read(cx).scope);
+        self.repo_select.update(cx, |select, cx| {
+            select.set_items(list, window, cx);
+            select.set_selected_value(&current, window, cx);
+            cx.notify();
+        });
     }
 
     fn start_refresh_loop(&mut self, cx: &mut Context<Self>) {
@@ -1917,6 +2135,9 @@ impl RootView {
     ) {
         use crate::table::SelectionAction;
         use prmarmot_core::status::{SelectionDone, MAX_OPEN_TOGETHER};
+        // From the footer's "N selected" menu too: the keyboard goes back to
+        // the board (a snooze dialog returns it there when it closes).
+        self.table.focus_handle(cx).focus(window, cx);
         let rows = self.table.read(cx).delegate().multi_rows();
         if rows.is_empty() {
             return;
@@ -2281,7 +2502,7 @@ impl RootView {
         }
     }
 
-    /// View → Read Changes: the selected row's changes, on the board only,
+    /// View → Read Selected PR's Changes: the selected row's changes, on the board only,
     /// never for several rows. It has no key of its own (S2).
     fn read_changes_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.read_changes_from(false, window, cx);
@@ -2625,7 +2846,7 @@ impl RootView {
         self.show_reader(target, window, cx);
     }
 
-    /// View → Continue reading (`None`) or a Recent reads entry by position.
+    /// View → Continue Last Read (`None`) or a Recent reads entry by position.
     fn continue_reading(
         &mut self,
         index: Option<usize>,
@@ -2786,10 +3007,13 @@ impl RootView {
             reading,
             recent,
             reads_changes,
+            self.noun(cx),
         );
         if self.menus_for.as_ref() != Some(&menus) {
             let first_view = self.first_view_title(menus.1, cx);
-            crate::set_app_menus(cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4);
+            crate::set_app_menus(
+                cx, menus.0, menus.1, first_view, menus.2, &menus.3, menus.4, menus.5,
+            );
             self.menus_for = Some(menus);
         }
     }
@@ -3133,6 +3357,23 @@ use prmarmot_core::status::{
 };
 
 /// The `is:stale` chip the Stale quick filter adds and removes.
+/// Filters' three choices, each a search token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickFilter {
+    Stale,
+    Agent,
+    Approved,
+}
+
+/// How many of Filters' choices the search holds (Amp, hub 1562 3b): its
+/// tokens are the one record of them; other terms are not counted.
+pub(crate) fn quick_filters_on(chips: &[FilterChip]) -> usize {
+    [stale_chip(), agent_chip(), approved_chip()]
+        .iter()
+        .filter(|chip| chips.iter().any(|held| held.same_as(chip)))
+        .count()
+}
+
 fn stale_chip() -> FilterChip {
     FilterChip::new(Qualifier::Is, "stale")
 }
@@ -3230,27 +3471,40 @@ impl RootView {
     /// and pinned ones; discovery fills in the rest when it first opens.
     fn build_repo_select(
         state: &Entity<AppState>,
-        repos: Vec<String>,
+        repos: &[String],
+        chosen: Rc<Cell<Option<RepoAction>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<SelectState<SearchableVec<String>>> {
+    ) -> Entity<SelectState<RepoList>> {
         let current = scope_label(&state.read(cx).scope);
-        let mut picker_items = repos;
-        picker_items.retain(|repo| !repo.eq_ignore_ascii_case(ALL_REPOS_LABEL));
-        picker_items.insert(0, ALL_REPOS_LABEL.to_owned());
-        let selected = picker_items
-            .iter()
-            .position(|r| *r == current)
-            .map(IndexPath::new);
-        let select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(picker_items), selected, window, cx)
-                .searchable(true)
-        });
+        // Refresh repositories joins once the provider is known: the
+        // picker's first open lists it (`sync_repo_list`).
+        let list = RepoList::new(
+            &RepoListInput {
+                all_label: ALL_REPOS_LABEL,
+                pinned: &[],
+                repos,
+                count: "",
+                discovery: false,
+                current: None,
+            },
+            chosen,
+        );
+        let selected = list.position(&current);
+        let select = cx.new(|cx| SelectState::new(list, selected, window, cx).searchable(true));
         cx.subscribe_in(
             &select,
             window,
-            |this: &mut Self, _, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                let SelectEvent::Confirm(Some(repo)) = event else {
+            |this: &mut Self, _, event: &SelectEvent<RepoList>, window, cx| {
+                let SelectEvent::Confirm(chosen) = event;
+                if let Some(action) = this.repo_action.take() {
+                    this.run_repo_action(action, window, cx);
+                    cx.defer_in(window, |this, window, cx| {
+                        this.table.focus_handle(cx).focus(window, cx);
+                    });
+                    return;
+                }
+                let Some(repo) = chosen else {
                     return;
                 };
                 this.select_scope(scope_from_label(repo), cx);
@@ -3274,8 +3528,11 @@ impl RootView {
             move |this: &mut Self, select, window, cx| {
                 let open = select.focus_handle(cx) != trigger;
                 let closed = was_open && !open;
-                if open && !was_open && !this.repos_discovered {
-                    this.discover_repos(window, cx);
+                if open && !was_open {
+                    this.sync_repo_list(window, cx);
+                    if !this.repos_discovered {
+                        this.discover_repos(window, cx);
+                    }
                 }
                 was_open = open;
                 if let Some(current) = select.read(cx).selected_value().cloned().filter(|_| closed)
@@ -3595,6 +3852,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        (self.detail_chips_in_bar, self.detail_title_whole) = self.detail_chips_fit(window, cx);
         // Body state from truth, not `generation` (which also bumps on a switch
         // to an unseen queue and on a repo change): a queue has loaded ONLY
         // once a fetch succeeded (`last_synced`). Otherwise show the real
@@ -3763,13 +4021,17 @@ impl Render for RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_key_down(cx.listener(Self::handle_key_down))
             .when(glacier, |root| root.child(crate::skin::Chrome::grain(cx)))
-            .child(
-                TitleBar::new()
-                    .when(glacier, |bar| bar.bg(gpui::transparent_black()))
-                    .child(self.render_header(cx)),
-            )
+            .map(|root| {
+                let (header, status_line) = self.render_header(window, cx);
+                root.child(
+                    TitleBar::new()
+                        .when(glacier, |bar| bar.bg(gpui::transparent_black()))
+                        .child(header),
+                )
+                .children(status_line)
+            })
             .child(self.render_update_banners(cx))
-            .child(self.render_tools(cx))
+            .child(self.render_tools(window, cx))
             .children(self.render_freshness_notice(cx))
             // Full-bleed table (spec §5): the window IS the table; 13 px
             // cells at Size::Small density. A right-hand Details panel sits
@@ -3794,7 +4056,7 @@ impl Render for RootView {
                     })
                 }
             })
-            .child(self.render_footer(cx))
+            .child(self.render_footer(window, cx))
             .when_some(preview, |root, settings| {
                 root.child(
                     v_flex()
@@ -3833,6 +4095,7 @@ type MenuKey = (
     Option<(bool, crate::reader::Comments)>,
     Vec<String>,
     bool,
+    RequestNoun,
 );
 
 /// Whether Mod-Enter (⌘⏎, Ctrl+Enter elsewhere) reads the selected row's
@@ -3840,7 +4103,7 @@ type MenuKey = (
 /// the board, not while typing; several selected rows keep Enter's open-all
 /// and this does nothing. Plain Enter still opens the row in the browser.
 /// The key context Mod-Enter is bound in: the board's table, so the key
-/// reads changes only with a row focused, while View → Read Changes works
+/// reads changes only with a row focused, while View → Read Selected PR's Changes works
 /// from anywhere on the board (Q12).
 pub(crate) const READ_CHANGES_KEY_CONTEXT: &str = "DataTable";
 
@@ -3972,6 +4235,20 @@ mod tests {
         let keys: Vec<&str> = hints.iter().map(|(k, _)| k.as_str()).collect();
         // Hub 1241 #2: `d` is the reader control's keycap now, not a hint.
         assert_eq!(keys, ["↑↓", "⏎", "Space", "w", "s", "r"]);
+        // Enter opens the browser, never the reader (Amp, hub 1406).
+        assert_eq!(hints[1].1, "open in browser");
+        // Several rows: the count is the selection menu's button.
+        assert_eq!(chrome::selection_button_label(0), None);
+        assert_eq!(chrome::selection_button_label(1), None);
+        assert_eq!(
+            chrome::selection_button_label(3).as_deref(),
+            Some("3 selected")
+        );
+        // Enter opens at most ten, and says so (Amp, hub 1562 4a).
+        let enter = |n: usize| chrome::multi_select_hints(n)[1].1.clone();
+        assert_eq!(enter(2), "open all in browser");
+        assert_eq!(enter(10), "open all in browser");
+        assert_eq!(enter(11), "open first 10 in browser");
         use chrome::{reader_footer, Caret, ReaderFooter};
         assert_eq!(
             reader_footer(true, false, Caret::Nothing),
@@ -3999,7 +4276,7 @@ mod tests {
             mac,
             [
                 ("Read the selected PR's changes", "d / ⌘⏎"),
-                ("Continue reading", "Shift+D"),
+                ("Continue last read", "Shift+D"),
                 ("Open PR\u{2026}", "⌘O"),
             ]
         );
@@ -4048,7 +4325,7 @@ mod tests {
             check(&what, &keys, true);
         }
         let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true);
-        assert!(board.contains(&("Continue reading", "Shift+D")));
+        assert!(board.contains(&("Continue last read", "Shift+D")));
         assert!(board.contains(&("Open PR\u{2026}", "⌘O")));
         assert!(
             !chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)
@@ -4063,6 +4340,324 @@ mod tests {
         let reader = crate::reader::more::shortcut_lines(false);
         assert!(reader.contains(&("Toggle Viewed (code focused)", "v")));
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
+    }
+
+    /// Amp, hub 1549 E: at narrow widths the header gives up the loaded
+    /// count and its separator first, segments go whole, the picker shrinks
+    /// to its floor, and the attention capsule is never given up.
+    #[test]
+    fn the_header_gives_way_loaded_count_first_and_never_the_capsule() {
+        use chrome::{
+            fit_header, header_gives, ContinueFit, ContinueWidths, Give, HeaderParts, Segment,
+            PICKER_FLOOR, PICKER_WIDTH,
+        };
+        let sep = 10.;
+        let gives = header_gives(true);
+        let parts = |segments| HeaderParts {
+            segments,
+            sep,
+            partial_short: None,
+            cont: None,
+            tabs: 0.,
+            status: 0.,
+        };
+        let line = [(Segment::Count, 50.), (Segment::NeedYou, 75.)];
+        // Before the first layout, and with room: everything, as before.
+        for room in [None, Some(500.)] {
+            let fit = fit_header(room, &parts(&line), &gives);
+            assert_eq!(fit.keep, [true, true]);
+            assert_eq!(fit.picker, PICKER_WIDTH);
+        }
+        // 900 pt: the count goes with its separator, then the picker gives
+        // what the capsule still needs, plus a point to spare.
+        let fit = fit_header(Some(41.), &parts(&line), &gives);
+        assert_eq!(fit.keep, [false, true]);
+        assert_eq!(fit.picker, PICKER_WIDTH - (75. + 1. - 41.));
+        // Room for the capsule alone: the count goes, the picker stays.
+        let fit = fit_header(Some(80.), &parts(&line), &gives);
+        assert_eq!(
+            (fit.keep.as_slice(), fit.picker),
+            (&[false, true][..], PICKER_WIDTH)
+        );
+        // The order (Amp, hub 1562 1a): the count, then "partial results"
+        // for a short "Partial" by the capsule, then watched/snoozed.
+        let long = [
+            (Segment::Count, 50.),
+            (Segment::Partial, 90.),
+            (Segment::NeedYou, 75.),
+            (Segment::Followed, 110.),
+        ];
+        let partial = HeaderParts {
+            partial_short: Some(40.),
+            ..parts(&long)
+        };
+        let fit = fit_header(Some(90. + 75. + 110. + 2. * sep + 1.), &partial, &gives);
+        assert_eq!(fit.keep, [false, true, true, true]);
+        assert!(!fit.partial_short);
+        let fit = fit_header(Some(40. + 75. + 110. + 2. * sep + 1.), &partial, &gives);
+        assert_eq!(fit.keep, [false, false, true, true]);
+        assert!(fit.partial_short);
+        let fit = fit_header(Some(40. + 75. + sep + 1.), &partial, &gives);
+        assert_eq!(fit.keep, [false, false, true, false]);
+        assert!(fit.partial_short);
+        assert_eq!(fit.picker, PICKER_WIDTH);
+        // Nothing left to give but the picker, down to its floor; the
+        // capsule and "Partial" stay even when then clipped.
+        let fit = fit_header(Some(-100.), &partial, &gives);
+        assert_eq!(fit.keep, [false, false, true, false]);
+        assert!(fit.partial_short);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        // All open's "60 of 119 open" is its only sign of a partial board:
+        // when it goes, a short "Partial" takes its place by the capsule.
+        let all_open = HeaderParts {
+            partial_short: Some(40.),
+            ..parts(&line)
+        };
+        let fit = fit_header(Some(40. + sep + 75. + 1.), &all_open, &gives);
+        assert_eq!(
+            (fit.keep.as_slice(), fit.partial_short),
+            (&[false, true][..], true)
+        );
+        assert_eq!(fit.picker, PICKER_WIDTH);
+        // Continue (hub 1562 1b) gives way only past the picker's floor:
+        // the chevron, then "Continue", then the header; without a menu bar
+        // the chevron stays and Continue only shortens.
+        let cont = Some(ContinueWidths {
+            full: 100.,
+            short: 70.,
+            chevron: 24.,
+        });
+        let with = |room| {
+            fit_header(
+                Some(room),
+                &HeaderParts {
+                    cont,
+                    ..parts(&line)
+                },
+                &gives,
+            )
+        };
+        let floor = -(PICKER_WIDTH - PICKER_FLOOR);
+        let fit = with(75. + 1. + floor);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        assert!(fit.cont.shown && fit.cont.chevron && !fit.cont.short);
+        let fit = with(75. + 1. + floor - 24.);
+        assert!(fit.cont.shown && !fit.cont.chevron && !fit.cont.short);
+        let fit = with(75. + 1. + floor - 54.);
+        assert!(fit.cont.shown && !fit.cont.chevron && fit.cont.short);
+        let fit = with(75. + 1. + floor - 55.);
+        assert!(!fit.cont.shown);
+        let bare = header_gives(false);
+        assert!(!bare.contains(&Give::Chevron) && !bare.contains(&Give::DropContinue));
+        let fit = fit_header(
+            Some(-500.),
+            &HeaderParts {
+                cont,
+                ..parts(&line)
+            },
+            &bare,
+        );
+        assert!(fit.cont.shown && fit.cont.chevron && fit.cont.short);
+        // The room the next frame starts from undoes this fit's giving.
+        assert_eq!(
+            fit.room_from(10., cont, 0., 0.),
+            10. + PICKER_FLOOR - PICKER_WIDTH - 30.
+        );
+        // Hub 1580: past the picker's floor the view tabs go to their
+        // labels' widths before Continue gives anything; past Continue the
+        // sync age and budget move to the line below, and only then.
+        let (tabs, status) = (40., 150.);
+        let full = |room| {
+            fit_header(
+                Some(room),
+                &HeaderParts {
+                    cont,
+                    tabs,
+                    status,
+                    ..parts(&line)
+                },
+                &gives,
+            )
+        };
+        let fit = full(75. + 1. + floor);
+        assert!(!fit.tabs_fit && fit.cont == ContinueFit::FULL && !fit.status_below);
+        // What the picker gives exactly leaves the tabs whole, whatever
+        // residue the subtraction leaves.
+        for room in [75.3, 41.7, 33.33, 0.1, -3.9] {
+            let fit = full(room);
+            assert!(fit.picker > PICKER_FLOOR && !fit.tabs_fit, "{room} {fit:?}");
+        }
+        let fit = full(75. + 1. + floor - 1.);
+        assert!(fit.tabs_fit && fit.cont == ContinueFit::FULL);
+        let fit = full(75. + 1. + floor - tabs - 1.);
+        assert!(fit.tabs_fit && fit.cont.shown && !fit.cont.chevron);
+        // Continue whole is its gap, its button and the chevron: 136.
+        let fit = full(75. + 1. + floor - tabs - 136.);
+        assert!(!fit.cont.shown && !fit.status_below);
+        let fit = full(75. + 1. + floor - tabs - 137.);
+        assert!(!fit.cont.shown && fit.status_below);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        assert_eq!(
+            fit.room_from(500., cont, tabs, status),
+            500. - (PICKER_WIDTH - PICKER_FLOOR) - 136. - tabs - status
+        );
+        // Without a menu bar, the status moves before Continue goes.
+        let fit = fit_header(
+            Some(75. + 1. + floor - tabs - 31.),
+            &HeaderParts {
+                cont,
+                tabs,
+                status,
+                ..parts(&line)
+            },
+            &bare,
+        );
+        assert!(fit.cont.shown && fit.cont.chevron && fit.cont.short && fit.status_below);
+        assert_eq!(Segment::of("4 loaded"), Segment::Count);
+        assert_eq!(Segment::of("60 of 759 open"), Segment::Count);
+        assert_eq!(Segment::of("partial results"), Segment::Partial);
+        assert_eq!(Segment::of("nothing needs you"), Segment::NeedYou);
+        assert_eq!(Segment::of("2 watched/snoozed"), Segment::Followed);
+    }
+
+    /// Amp, hub 1574: the footer keeps Settings, Shortcuts, Retry, Enter,
+    /// Esc and the reader's control or the selection menu; it shortens the
+    /// disabled reader's sentence, then sheds whole hints in order.
+    #[test]
+    fn the_footer_sheds_whole_hints_in_the_ruled_order() {
+        use chrome::{fit_footer, footer_gives, FooterGive, FooterParts};
+        let keys = |list: Vec<(String, String)>| -> Vec<(String, f32)> {
+            list.into_iter().map(|(key, _)| (key, 50.)).collect()
+        };
+        let single = keys(chrome::single_row_hints());
+        let parts = |fixed| FooterParts {
+            hints: &single,
+            reason: Some((200., 90.)),
+            legend: 0.,
+            fixed,
+        };
+        let gives = footer_gives(false);
+        // Room for all: nothing changes, as before.
+        let fit = fit_footer(1000., &parts(300.), &gives);
+        assert!(fit.keep.iter().all(|keep| *keep) && !fit.short_reason);
+        // The sentence shortens first, then watch, snooze, refresh, details,
+        // select go, each whole; Enter stays.
+        let all = 300. + 6. * 50. + 200. + 1.;
+        let fit = fit_footer(all - 1., &parts(300.), &gives);
+        assert!(fit.short_reason && fit.keep.iter().all(|keep| *keep));
+        let drawn = |fit: &chrome::FooterFit| -> Vec<&str> {
+            single
+                .iter()
+                .zip(&fit.keep)
+                .filter(|(_, keep)| **keep)
+                .map(|((key, _), _)| key.as_str())
+                .collect()
+        };
+        let fit = fit_footer(all - 110. - 1., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["↑↓", "⏎", "Space", "s", "r"]);
+        let fit = fit_footer(all - 110. - 200., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["↑↓", "⏎"]);
+        let fit = fit_footer(0., &parts(300.), &gives);
+        assert_eq!(drawn(&fit), ["⏎"]);
+        // Several selected: the legend, then copy list, watch, snooze, copy
+        // URLs; the menu, Enter and Esc stay.
+        let multi = keys(chrome::multi_select_hints(11));
+        let fit = fit_footer(
+            0.,
+            &FooterParts {
+                hints: &multi,
+                reason: None,
+                legend: 80.,
+                fixed: 300.,
+            },
+            &footer_gives(true),
+        );
+        assert!(!fit.legend);
+        let kept: Vec<&str> = multi
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((key, _), _)| key.as_str())
+            .collect();
+        assert_eq!(kept, ["11 selected", "⏎", "Esc"]);
+        assert_eq!(footer_gives(true)[0], FooterGive::Legend);
+    }
+
+    /// Amp, hub 1562 3a–3c: the wide filter row where it fits, else the
+    /// compact one; a count that changes by a digit never toggles it back;
+    /// the Sort trigger is named and the search box widens where there is
+    /// room; Filters counts only its three choices.
+    #[test]
+    fn the_filter_row_is_wide_where_it_fits_and_compact_otherwise() {
+        use crate::app::{approved_chip, quick_filters_on, stale_chip, FilterChip, Qualifier};
+        use chrome::{filters_label, fit_tools, sort_choices, ToolsParts};
+        use prmarmot_core::board::Mode;
+        let parts = ToolsParts {
+            wide: 1200.,
+            compact: 600.,
+            sort_name: 40.,
+            search: None,
+        };
+        assert!(!fit_tools(1408., &parts, false).compact);
+        assert!(!fit_tools(1200., &parts, false).compact);
+        let fit = fit_tools(868., &parts, false);
+        assert!(fit.compact && fit.sort_named);
+        assert!(!fit_tools(630., &parts, false).sort_named);
+        // Once compact, a few points more are not enough to come back.
+        assert!(fit_tools(1210., &parts, true).compact);
+        assert!(!fit_tools(1230., &parts, true).compact);
+        // An open search box takes what is left, between its usable least
+        // and its wide width.
+        let open = ToolsParts {
+            search: Some((520., 240.)),
+            ..parts
+        };
+        let fit = fit_tools(868., &open, false);
+        assert_eq!((fit.sort_named, fit.search), (false, Some(268.)));
+        let fit = fit_tools(600. + 240. + 40. + 100., &open, false);
+        assert_eq!((fit.sort_named, fit.search), (true, Some(340.)));
+        assert_eq!(fit_tools(700., &open, false).search, Some(240.));
+        assert_eq!(fit_tools(1408., &open, false).search, Some(520.));
+        // Filters counts its three choices only.
+        let chips = [
+            stale_chip(),
+            FilterChip::new(Qualifier::Label, "bug"),
+            approved_chip(),
+        ];
+        assert_eq!(quick_filters_on(&chips), 2);
+        assert_eq!(filters_label(quick_filters_on(&chips)), "Filters 2");
+        assert_eq!(filters_label(0), "Filters");
+        assert_eq!(
+            quick_filters_on(&[FilterChip::new(Qualifier::Is, "draft")]),
+            0
+        );
+        let names = |mode| -> Vec<&str> {
+            sort_choices(mode)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        };
+        assert_eq!(names(Mode::Authored), ["Default order", "Recent first"]);
+        assert_eq!(
+            names(Mode::Review),
+            ["Default order", "Recent first", "Smallest first"]
+        );
+    }
+
+    #[test]
+    fn a_failure_with_no_room_says_its_state_whole() {
+        use chrome::header_status_text;
+        let full = || "Couldn't reach GitHub — retrying in 15s".to_owned();
+        let failed = || Some("Refresh failed".to_owned());
+        // Room for the sentence: the sentence, as before.
+        assert_eq!(header_status_text(full(), failed(), 200., 250.), full());
+        // No room: the state, whole; the reason is on hover.
+        assert_eq!(
+            header_status_text(full(), failed(), 200., 150.),
+            "Refresh failed"
+        );
+        // The sync age has no short form and stays whole anyway.
+        assert_eq!(header_status_text(full(), None, 200., 10.), full());
     }
 
     #[test]

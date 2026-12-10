@@ -90,6 +90,21 @@ pub struct HeaderCounts {
     pub filtered: bool,
 }
 
+/// The header's short mark of a board that is not complete, kept beside the
+/// attention phrase when a narrow header gives up the count that said so
+/// ("60 of 119 open"). "Nothing needs you" reads differently on such a board.
+pub const HEADER_PARTIAL_SHORT: &str = "Partial";
+
+impl HeaderCounts {
+    /// Whether the board shows less than the view holds: GitHub has more
+    /// (`truncated`), or All open has loaded fewer than it found.
+    pub fn is_partial(&self) -> bool {
+        self.truncated
+            || (self.mode == Mode::AllOpen
+                && self.total.is_some_and(|total| (self.loaded as u64) < total))
+    }
+}
+
 /// What the badge is called where the reader is looking: the desktop has a
 /// Dock, the iPad has an app icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,6 +958,17 @@ pub fn paused_text_for(reason: PauseReason, retry_in_secs: u64, provider: &str) 
     }
 }
 
+/// A failed refresh, said whole where its reason (`retrying_text` or the
+/// bare error) has no room: the reason goes to the tooltip and to
+/// assistive technology. The state may not elide; the explanation may.
+pub const REFRESH_FAILED_SHORT: &str = "Refresh failed";
+
+/// A paused refresh, said whole where [`paused_text_for`] has no room:
+/// "Paused · retry in 2m".
+pub fn paused_short_text(retry_in_secs: u64) -> String {
+    format!("Paused \u{b7} retry in {}", human_duration(retry_in_secs))
+}
+
 /// A failed check that will be tried again: `message` is the error.
 pub fn retrying_text(message: &str, retry_in_secs: u64) -> String {
     format!("{message} — retrying in {}", human_duration(retry_in_secs))
@@ -1629,6 +1655,31 @@ mod tests {
     }
 
     #[test]
+    fn a_board_is_partial_while_the_view_holds_more_than_it_loaded() {
+        let counts = |mode, loaded, total, truncated| HeaderCounts {
+            loaded,
+            truncated,
+            mode,
+            all_repos: false,
+            need_you: 0,
+            badge: 0,
+            badge_complete: true,
+            followed: 0,
+            tracked_loaded: 0,
+            tracked_total: 0,
+            total,
+            filtered: false,
+        };
+        assert!(counts(Mode::Authored, 60, None, true).is_partial());
+        assert!(!counts(Mode::Authored, 4, None, false).is_partial());
+        assert!(counts(Mode::AllOpen, 60, Some(119), false).is_partial());
+        assert!(!counts(Mode::AllOpen, 119, Some(119), false).is_partial());
+        // A total only All open asks for counts nowhere else.
+        assert!(!counts(Mode::Review, 7, Some(119), false).is_partial());
+        assert_eq!(HEADER_PARTIAL_SHORT, "Partial");
+    }
+
+    #[test]
     fn all_open_counts_against_what_github_found() {
         let all_open = |loaded, total, filtered, truncated| HeaderCounts {
             loaded,
@@ -1862,6 +1913,13 @@ mod tests {
             queue_sync_text(Mode::Authored, true, false, Some(120)),
             "synced 2m ago"
         );
+    }
+
+    #[test]
+    fn the_short_states_say_the_state_whole() {
+        assert_eq!(REFRESH_FAILED_SHORT, "Refresh failed");
+        assert_eq!(paused_short_text(120), "Paused · retry in 2m");
+        assert_eq!(paused_short_text(15), "Paused · retry in 15s");
     }
 
     #[test]

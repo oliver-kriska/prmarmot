@@ -4,7 +4,11 @@
 use super::*;
 
 impl RootView {
-    pub(super) fn render_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tools(&self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
+        let fit = self.fit_tools(window, cx);
+        let compact = fit.compact;
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TOOLS.with(|slot| *slot.borrow_mut() = Some(fit));
         let state = self.state.read(cx);
         let noun = self.noun(cx);
         // The pill and the Snoozed header's chevron are one switch.
@@ -23,7 +27,7 @@ impl RootView {
             .border_b_1()
             .border_color(cx.theme().border)
             // The app root paints Glacier's chrome once, including its tint.
-            .when(!self.search_open, |bar| {
+            .when(!self.search_open && !compact, |bar| {
                 bar.child(
                     h_flex()
                         .id("pinned-repos")
@@ -102,7 +106,9 @@ impl RootView {
                             })),
                     )
                 })
-                .child(
+            })
+            .when(!self.search_open, |bar| {
+                bar.child(
                     Button::new("open-search")
                         .small()
                         // The key as a keycap beside the word, in both skins
@@ -124,7 +130,7 @@ impl RootView {
                 )
             })
             .when(self.search_open, |bar| {
-                bar.child(self.render_search_box(cx))
+                bar.child(self.render_search_box(fit.search, cx))
             })
             // Open PR…'s pointer route, beside Search and apart from what it
             // filters (hub 1411, Task 4). Typing here never fetches; the
@@ -188,7 +194,13 @@ impl RootView {
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
             )
-            .child({
+            // Compact (Amp, hub 1562 3b–3d): Stale, Agents and Approved under
+            // Filters, the orders under Sort, and Snoozed's own chevron.
+            .when(compact, |bar| {
+                bar.child(self.render_filters_menu(cx))
+                    .child(self.render_sort_menu(fit.sort_named, cx))
+            })
+            .when(!compact, |bar| bar.child({
                 let stale_on = self.stale_filtering();
                 view_toggle(
                     "stale-filter",
@@ -206,8 +218,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_stale_filter(window, cx);
                 }))
-            })
-            .child({
+            }))
+            .when(!compact, |bar| bar.child({
                 let agent_on = self.agent_filtering();
                 view_toggle(
                     "agent-filter",
@@ -221,8 +233,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_agent_filter(window, cx);
                 }))
-            })
-            .child({
+            }))
+            .when(!compact, |bar| bar.child({
                 let approved_on = self.approved_filtering();
                 view_toggle(
                     "approved-filter",
@@ -236,8 +248,8 @@ impl RootView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_approved_filter(window, cx);
                 }))
-            })
-            .child(
+            }))
+            .when(!compact, |bar| bar.child(
                 view_toggle(
                     "snoozed-toggle",
                     "Snoozed",
@@ -251,8 +263,8 @@ impl RootView {
                     this.toggle_section(SectionKind::Snoozed, cx);
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
-            )
-            .child(
+            ))
+            .when(!compact, |bar| bar.child(
                 view_toggle(
                     "recent-first",
                     RECENT_FIRST_TOGGLE_LABEL,
@@ -266,12 +278,12 @@ impl RootView {
                     this.toggle_sort(Sort::Updated, cx);
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
-            )
-            .when(state.mode == Mode::Review, |bar| {
+            ))
+            .when(state.mode == Mode::Review && !compact, |bar| {
                 bar.child(
                     view_toggle(
                         "smallest-first",
-                        "Smallest first",
+                        SMALLEST_FIRST,
                         0,
                         sort == Sort::Smallest,
                         None,
@@ -288,7 +300,7 @@ impl RootView {
                     })),
                 )
             })
-            .when(self.search_open, |bar| bar.child(div().flex_1()))
+            .when(self.search_open || compact, |bar| bar.child(div().flex_1()))
             .when(state.truncated, |bar| {
                 bar.child(
                     Button::new("load-more")
@@ -329,6 +341,11 @@ impl RootView {
                     .bg(cx.theme().border),
             )
             .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(crate::app::shots_probe("tools-details"))
+                    .child(
                 Button::new("show-details")
                     .small()
                     .when(glacier, |button| button.outline())
@@ -346,6 +363,7 @@ impl RootView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_details(window, cx);
                     })),
+                    ),
             )
     }
 
@@ -419,7 +437,13 @@ impl RootView {
         )
     }
 
-    pub(super) fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The header's row, and the quiet line below it that holds the sync
+    /// age and budget when the row has no room left for them.
+    pub(super) fn render_header(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> (impl IntoElement, Option<gpui::AnyElement>) {
         let state = self.state.read(cx);
         let noun = self.noun(cx);
         let theme = cx.theme();
@@ -428,21 +452,22 @@ impl RootView {
         // redundant and truncates at narrow widths (design review). This frees
         // titlebar room. "Loaded", not "shown": search, Changed, and a
         // collapsed Snoozed group hide rows; the tools bar says how many.
+        let header_counts = HeaderCounts {
+            loaded: state.rows.len(),
+            truncated: state.truncated,
+            mode: state.mode,
+            all_repos: state.scope.is_all(),
+            need_you: self.counts.needs_you,
+            badge: state.badge_count,
+            badge_complete: state.badge_coverage_complete,
+            followed: self.counts.followed,
+            tracked_loaded: state.tracked_loaded,
+            tracked_total: state.tracked_total,
+            total: state.total,
+            filtered: !state.rows_filter.is_empty(),
+        };
         let (counts, counts_tip) = noun.header_counts_for(
-            &HeaderCounts {
-                loaded: state.rows.len(),
-                truncated: state.truncated,
-                mode: state.mode,
-                all_repos: state.scope.is_all(),
-                need_you: self.counts.needs_you,
-                badge: state.badge_count,
-                badge_complete: state.badge_coverage_complete,
-                followed: self.counts.followed,
-                tracked_loaded: state.tracked_loaded,
-                tracked_total: state.tracked_total,
-                total: state.total,
-                filtered: !state.rows_filter.is_empty(),
-            },
+            &header_counts,
             BadgeName::Dock,
             state.transport.display_name(),
             state.pagination_can_load_more(),
@@ -453,6 +478,12 @@ impl RootView {
         // — a spinner would defeat the idle-GPU half of the spike gate.
         let github =
             self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Github;
+        // The queue's sync age is kept whole (Amp, hub 1549 E); an error,
+        // a pause or progress may be long and still shortens.
+        let mut sync_age = false;
+        // A failure or a pause also has a whole short state for when its
+        // sentence has no room (Amp, hub 1562 1c).
+        let mut short_state: Option<String> = None;
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
             (
                 if github {
@@ -474,12 +505,17 @@ impl RootView {
                 theme.warning,
             )
         } else if let Some(err) = state.error_text() {
+            short_state = Some(prmarmot_core::status::REFRESH_FAILED_SHORT.to_owned());
             (err, theme.danger)
         } else if let Some(paused) = state.pause_text() {
+            short_state = state
+                .backoff_remaining()
+                .map(prmarmot_core::status::paused_short_text);
             (paused, theme.warning)
         } else if let Some(progress) = state.fetch_progress_text() {
             (progress, theme.muted_foreground)
         } else {
+            sync_age = true;
             (
                 noun.queue_sync_text(
                     state.mode,
@@ -515,19 +551,222 @@ impl RootView {
         // appearing subordinate. Keyboard 1/2/3 and v remain accelerators.
         // All open needs one repository, so with all of them it stays in
         // place, disabled, and says why on hover rather than disappearing.
+        // What the count line needs, segment by segment, measured as drawn:
+        // the words at BODY, the capsule at SMALL (semibold when lit) with
+        // its padding and, while on, its check mark.
+        let style = window.text_style();
+        let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+            let mut run_style = style.clone();
+            run_style.font_weight = weight;
+            let run = run_style.to_run(text.len());
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, size, &[run], None)
+                    .width,
+            )
+        };
+        let capsule_w = {
+            let count = self.counts.needs_you;
+            let phrase = match count {
+                0 => "nothing needs you".to_owned(),
+                1 => "1 needs you".to_owned(),
+                n => format!("{n} need you"),
+            };
+            let weight = if count > 0 {
+                FontWeight::SEMIBOLD
+            } else {
+                style.font_weight
+            };
+            let mut w =
+                measure(&phrase, type_size::SMALL, weight) + 2. * crate::skin::CAPSULE_PAD_X;
+            if self.needs_you_only {
+                w += measure("✓", type_size::CAPTION, style.font_weight) + 6.;
+            }
+            w
+        };
+        let segments: Vec<(Segment, f32)> = counts
+            .split(" · ")
+            .map(|text| match Segment::of(text) {
+                Segment::NeedYou => (Segment::NeedYou, capsule_w),
+                kind => (kind, measure(text, type_size::BODY, style.font_weight)),
+            })
+            .collect();
+        let sep_w = measure(" · ", type_size::BODY, style.font_weight);
+        // The status box is at most 28 % of the window, the budget beside it.
+        let status_full = status_text.clone();
+        let status_text = {
+            let budget_w = state.rate.as_ref().map_or(0., |r| {
+                measure(&r.label(), type_size::SMALL, style.font_weight) + HEADER_GAP
+            });
+            header_status_text(
+                status_text,
+                short_state,
+                measure(&status_full, type_size::SMALL, style.font_weight),
+                self.viewport_width * 0.28 - budget_w,
+            )
+        };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_STATUS.with(|slot| *slot.borrow_mut() = Some(status_text.clone()));
+        // The sync age and budget as a group, in the row: its width as drawn
+        // (an error or pause no wider than its box) and the gap before it.
+        let status_w = {
+            let budget_w = state.rate.as_ref().map_or(0., |r| {
+                measure(&r.label(), type_size::SMALL, style.font_weight) + HEADER_GAP
+            });
+            let text_w = measure(&status_text, type_size::SMALL, style.font_weight);
+            let group = text_w + budget_w;
+            HEADER_GAP
+                + if sync_age {
+                    group
+                } else {
+                    group.min(self.viewport_width * 0.28)
+                }
+        };
+        // The view tabs at their labels' widths, each measured at the
+        // selected weight (Amp, hub 1580).
         let all_repos = state.scope.is_all();
+        let tab_widths = {
+            let text = gpui::rems(0.875).to_pixels(window.rem_size());
+            [
+                self.first_view_title(all_repos, cx),
+                "Review queue",
+                "All open",
+            ]
+            .map(|label| tab_content_width(measure(label, text, FontWeight::SEMIBOLD)))
+        };
+        let tabs_given = (3. * TAB_WIDTH - tab_widths.iter().sum::<f32>()).max(0.);
+        // A partial board keeps a short "Partial" beside the capsule when
+        // the words that said so go (Amp, hub 1562 1a).
+        let partial_short = header_counts.is_partial().then(|| {
+            measure(
+                prmarmot_core::status::HEADER_PARTIAL_SHORT,
+                type_size::BODY,
+                style.font_weight,
+            )
+        });
+        // Continue as a small button draws it: the label at text_sm, its
+        // padding and border; the chevron a square small icon button.
+        let cont = state.recent_places().first().map(|last| {
+            let rem = window.rem_size();
+            let text = gpui::rems(0.875).to_pixels(rem);
+            let chrome = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+            ContinueWidths {
+                full: measure(&continue_label(last.number, false), text, style.font_weight)
+                    + chrome,
+                short: measure(&continue_label(last.number, true), text, style.font_weight)
+                    + chrome,
+                chevron: f32::from(gpui::rems(1.5).to_pixels(rem)),
+            }
+        });
+        let fit = fit_header(
+            self.header_room.get(),
+            &HeaderParts {
+                segments: &segments,
+                sep: sep_w,
+                partial_short,
+                cont,
+                tabs: tabs_given,
+                status: status_w,
+            },
+            &header_gives(menu_bar()),
+        );
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_HEADER.with(|slot| *slot.borrow_mut() = Some((counts.clone(), fit.clone())));
+        // The line as drawn: the kept parts, and "Partial" before the
+        // capsule when the count that said so went.
+        let drawn: Vec<String> = {
+            let mut drawn = Vec::new();
+            for (text, keep) in counts.split(" · ").zip(&fit.keep) {
+                if fit.partial_short && is_need_you_segment(text) {
+                    drawn.push(prmarmot_core::status::HEADER_PARTIAL_SHORT.to_owned());
+                }
+                if *keep {
+                    drawn.push(text.to_owned());
+                }
+            }
+            drawn
+        };
+        // Whatever the line gave up is still in its tooltip.
+        let counts_tip = if fit.keep.iter().all(|keep| *keep) {
+            counts_tip
+        } else {
+            format!("{counts}\n{counts_tip}")
+        };
+        // The slot's laid-out width, with the picker and Continue at full
+        // size, for the next frame's fit; a change redraws the header once.
+        let room_probe = {
+            let room = self.header_room.clone();
+            let view = cx.entity().downgrade();
+            let laid = fit.clone();
+            gpui::canvas(
+                move |bounds, _, cx| {
+                    let now =
+                        laid.room_from(f32::from(bounds.size.width), cont, tabs_given, status_w);
+                    if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
+                        room.set(Some(now));
+                        cx.defer(move |cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let widths = if fit.tabs_fit {
+            tab_widths
+        } else {
+            [TAB_WIDTH; 3]
+        };
         let view_switcher = if crate::skin::glacier(cx) {
-            self.render_view_segments(state.mode, all_repos, cx)
+            self.render_view_segments(state.mode, all_repos, widths, cx)
                 .into_any_element()
         } else {
-            self.render_view_tabs(state.mode, all_repos, cx)
+            self.render_view_tabs(state.mode, all_repos, widths, cx)
                 .into_any_element()
         };
 
+        let mut status_group = Some(
+            h_flex()
+                .flex_shrink_0()
+                .when(!sync_age, |status| {
+                    status.max_w(px(self.viewport_width * 0.28))
+                })
+                .gap_3()
+                .text_size(type_size::SMALL)
+                .text_color(theme.muted_foreground)
+                .font_features(crate::design::tabular_numbers())
+                .child(
+                    div()
+                        .id("sync-status")
+                        .relative()
+                        .children(crate::app::shots_probe("sync-status"))
+                        .map(|sync| {
+                            if sync_age {
+                                sync.flex_shrink_0().whitespace_nowrap()
+                            } else {
+                                sync.min_w_0().truncate()
+                            }
+                        })
+                        .text_color(status_color)
+                        // The whole reason, however short the state.
+                        .aria_label(status_full.clone())
+                        .child(status_text)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(format!("{status_full}\n{SYNC_STATUS_NOTE}"))
+                                .build(window, cx)
+                        }),
+                )
+                .when_some(budget, |this, b| this.child(b)),
+        );
         // One-line toolbar living INSIDE the transparent titlebar: repository
         // identity, primary queue scope, flexible counts, then sync status.
         // An error replaces the sync text — it IS the sync status then.
-        h_flex()
+        let row = h_flex()
             .flex_1()
             .min_w_0()
             // TitleBar's inner container does not shrink to its viewport in 0.6.
@@ -540,7 +779,8 @@ impl RootView {
             .items_center()
             .child(
                 div()
-                    .w(px(220.))
+                    .id("repo-picker")
+                    .w(px(fit.picker))
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
@@ -548,22 +788,35 @@ impl RootView {
                             .small()
                             .menu_width(px(420.))
                             .search_placeholder("Search accessible repositories…")
-                            .accessibility_label("Repository"),
-                    ),
+                            .accessibility_label(if fit.picker < PICKER_WIDTH {
+                                format!("Repository, {}", scope_label(&state.scope))
+                            } else {
+                                "Repository".to_owned()
+                            }),
+                    )
+                    // A narrowed picker may cut the name: whole on hover.
+                    .when(fit.picker < PICKER_WIDTH, |picker| {
+                        let name = scope_label(&state.scope);
+                        picker
+                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                    }),
             )
             .child(view_switcher)
-            .children(self.render_continue(cx))
+            .children(self.render_continue(fit.cont, cx))
             .child(
                 div()
                     .id("header-counts")
+                    .relative()
                     .min_w_0()
                     .flex_1()
                     .truncate()
+                    .child(room_probe)
                     .text_size(type_size::BODY)
                     .text_color(theme.muted_foreground)
                     .font_features(crate::design::tabular_numbers())
+                    .children(crate::app::shots_probe("header-counts"))
                     .child(counts_line(
-                        &counts,
+                        &drawn,
                         needs_you_control(
                             self.counts.needs_you,
                             self.needs_you_only,
@@ -571,6 +824,8 @@ impl RootView {
                             noun,
                             cx,
                         )
+                        .relative()
+                        .children(crate::app::shots_probe("need-you"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.needs_you_only = !this.needs_you_only;
                             this.sync_table(cx);
@@ -580,42 +835,37 @@ impl RootView {
                     ))
                     .tooltip(move |window, cx| Tooltip::new(counts_tip.clone()).build(window, cx)),
             )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .max_w(px(self.viewport_width * 0.28))
-                    .gap_3()
-                    .text_size(type_size::SMALL)
-                    .text_color(theme.muted_foreground)
-                    .font_features(crate::design::tabular_numbers())
-                    .child(
-                        div()
-                            .id("sync-status")
-                            .min_w_0()
-                            .truncate()
-                            .text_color(status_color)
-                            .child(status_text.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!("{status_text}\n{SYNC_STATUS_NOTE}"))
-                                    .build(window, cx)
-                            }),
-                    )
-                    .when_some(budget, |this, b| this.child(b)),
-            )
+            .when(!fit.status_below, |row| {
+                row.child(status_group.take().expect("the status"))
+            });
+        let below = status_group.map(|group| {
+            // A quiet line directly below the header, at the header's right
+            // edge (Amp, hub 1580).
+            h_flex()
+                .id("status-line")
+                .relative()
+                .flex_shrink_0()
+                .justify_end()
+                .px(px(crate::design::HEADER_PAD_X))
+                .pb(px(4.))
+                .children(crate::app::shots_probe("status-line"))
+                .child(group)
+                .into_any_element()
+        });
+        (row, below)
     }
 
     /// Continue and Recent reads (spec §2 slot D, R35-R36, R45): the last
     /// deliberately visited place of this account, and the menu of every
     /// saved one. Hidden while there is none.
-    fn render_continue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn render_continue(&self, fit: ContinueFit, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if !fit.shown {
+            return None;
+        }
         let recent = self.state.read(cx).recent_places();
         let last = recent.first()?.clone();
-        let narrow = self.viewport_width < 1100.;
-        let label = if narrow {
-            "Continue".to_owned()
-        } else {
-            format!("Continue #{}", last.number)
-        };
+        let label = continue_label(last.number, fit.short);
+        // The whole destination, however short the label.
         let name = format!("Continue reading {} #{}", last.repo, last.number);
         let view = cx.entity().downgrade();
         let open_last = {
@@ -634,19 +884,22 @@ impl RootView {
                     Button::new("continue-reading")
                         .small()
                         .label(label)
+                        .accessibility_label(name.clone())
                         .tooltip(name.clone())
                         .on_click(open_last),
                 )
-                .child(
-                    Button::new("recent-reads")
-                        .small()
-                        .ghost()
-                        .icon(gpui_component::IconName::ChevronDown)
-                        .tooltip("Recent reads")
-                        .dropdown_menu(move |menu, window, cx| {
-                            recent_reads_menu(menu_view.clone(), menu, window, cx)
-                        }),
-                ),
+                .when(fit.chevron, |cont| {
+                    cont.child(
+                        Button::new("recent-reads")
+                            .small()
+                            .ghost()
+                            .icon(gpui_component::IconName::ChevronDown)
+                            .tooltip("Recent reads")
+                            .dropdown_menu(move |menu, window, cx| {
+                                recent_reads_menu(menu_view.clone(), menu, window, cx)
+                            }),
+                    )
+                }),
         )
     }
 
@@ -707,7 +960,15 @@ impl RootView {
     }
 
     /// Classic's view switcher: gpui-component's segmented tab bar.
-    fn render_view_tabs(&self, mode: Mode, all_repos: bool, cx: &Context<Self>) -> TabBar {
+    fn render_view_tabs(
+        &self,
+        mode: Mode,
+        all_repos: bool,
+        widths: [f32; 3],
+        cx: &Context<Self>,
+    ) -> TabBar {
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TABS.with(|slot| *slot.borrow_mut() = Some(widths));
         let noun = self.noun(cx);
         let selected_mode = match mode {
             Mode::Authored => 0,
@@ -721,24 +982,27 @@ impl RootView {
             .child(
                 Tab::new()
                     .label(self.first_view_title(all_repos, cx))
-                    .w(px(104.))
+                    .w(px(widths[0]))
                     .font_weight(if mode == Mode::Authored {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     }),
             )
-            .child(Tab::new().label("Review queue").w(px(104.)).font_weight(
-                if mode == Mode::Review {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                },
-            ))
+            .child(
+                Tab::new()
+                    .label("Review queue")
+                    .w(px(widths[1]))
+                    .font_weight(if mode == Mode::Review {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    }),
+            )
             .child(
                 Tab::new()
                     .label("All open")
-                    .w(px(104.))
+                    .w(px(widths[2]))
                     .disabled(all_repos)
                     .when(all_repos, |tab| {
                         tab.tooltip(move |window, cx| {
@@ -770,40 +1034,44 @@ impl RootView {
         &self,
         mode: Mode,
         all_repos: bool,
+        widths: [f32; 3],
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TABS.with(|slot| *slot.borrow_mut() = Some(widths));
         let theme = cx.theme();
         let noun = self.noun(cx);
-        let segment = |id: &'static str, label: SharedString, target: Mode, disabled: bool| {
-            let selected = mode == target;
-            Button::new(id)
-                .small()
-                .ghost()
-                .toggled(selected)
-                .w(px(104.))
-                .label(label)
-                .disabled(disabled)
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    theme.tab_active_foreground
-                } else {
-                    theme.tab_foreground
-                })
-                .when(selected, |button| {
-                    button
-                        .bg(crate::skin::raised_tab_bg(cx))
-                        .rounded(px(crate::skin::CONTROL_RADIUS - 2.))
-                        .shadow_sm()
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_mode(target, cx);
-                    this.table.focus_handle(cx).focus(window, cx);
-                }))
-        };
+        let segment =
+            |id: &'static str, label: SharedString, target: Mode, disabled: bool, width: f32| {
+                let selected = mode == target;
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .toggled(selected)
+                    .w(px(width))
+                    .label(label)
+                    .disabled(disabled)
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        theme.tab_active_foreground
+                    } else {
+                        theme.tab_foreground
+                    })
+                    .when(selected, |button| {
+                        button
+                            .bg(crate::skin::raised_tab_bg(cx))
+                            .rounded(px(crate::skin::CONTROL_RADIUS - 2.))
+                            .shadow_sm()
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_mode(target, cx);
+                        this.table.focus_handle(cx).focus(window, cx);
+                    }))
+            };
         h_flex()
             .id("view-switcher")
             .p(px(2.))
@@ -816,22 +1084,34 @@ impl RootView {
                 self.first_view_title(all_repos, cx).into(),
                 Mode::Authored,
                 false,
+                widths[0],
             ))
             .child(segment(
                 "view-review",
                 "Review queue".into(),
                 Mode::Review,
                 false,
+                widths[1],
             ))
             .child(
-                segment("view-all-open", "All open".into(), Mode::AllOpen, all_repos)
-                    .when(all_repos, |button| {
-                        button.tooltip(noun.all_open_needs_repository())
-                    }),
+                segment(
+                    "view-all-open",
+                    "All open".into(),
+                    Mode::AllOpen,
+                    all_repos,
+                    widths[2],
+                )
+                .when(all_repos, |button| {
+                    button.tooltip(noun.all_open_needs_repository())
+                }),
             )
     }
 
-    pub(super) fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         // With several rows selected, the keys act on all of them, and the
         // first "key" is the count.
@@ -852,10 +1132,125 @@ impl RootView {
         } else {
             single_row_hints()
         };
+        // The row measured as drawn (Amp, hub 1574): what is never given up,
+        // each hint whole, the disabled reader's sentence and the selection
+        // menu's legend; then the fit sheds whole hints in the ruled order.
+        let glacier = crate::skin::glacier(cx);
+        let fit = {
+            let style = window.text_style();
+            let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+                let mut run_style = style.clone();
+                run_style.font_weight = weight;
+                let run = run_style.to_run(text.len());
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(text, size, &[run], None)
+                        .width,
+                )
+            };
+            let rem = window.rem_size();
+            let text_sm = gpui::rems(0.875).to_pixels(rem);
+            let pad = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+            let normal = style.font_weight;
+            let button = |label: &str| measure(label, text_sm, normal) + pad;
+            let key_w = |key: &str| measure(key, type_size::CAPTION, FontWeight::MEDIUM) + 10.;
+            let gap = FOOTER_GAP;
+            let widths: Vec<(String, f32)> = hints
+                .iter()
+                .enumerate()
+                .map(|(ix, (key, label))| {
+                    let w = if ix == 0 && selected > 1 {
+                        button(&format!("{key}\u{2009}\u{25be}"))
+                    } else {
+                        key_w(key) + 4. + measure(label, type_size::SMALL, normal)
+                    };
+                    (key.clone(), w + gap)
+                })
+                .collect();
+            let legend = if selected > 1 {
+                2. + measure(&hints[0].1, type_size::SMALL, normal)
+            } else {
+                0.
+            };
+            let (control, reason) = match reader {
+                ReaderFooter::Hidden => (0., None),
+                ReaderFooter::Disabled => (
+                    button(prmarmot_core::reader::entry::footer_action(false)) + 4. + gap,
+                    Some((
+                        measure(
+                            prmarmot_core::reader::entry::footer_none(noun),
+                            type_size::SMALL,
+                            normal,
+                        ),
+                        measure(
+                            prmarmot_core::reader::entry::footer_none_short(noun),
+                            type_size::SMALL,
+                            normal,
+                        ),
+                    )),
+                ),
+                ReaderFooter::Ready { saved } => (
+                    button(prmarmot_core::reader::entry::footer_action(saved))
+                        + 4.
+                        + key_w("d")
+                        + gap,
+                    None,
+                ),
+            };
+            let state = self.state.read(cx);
+            // Shortcuts, the spacer, then what the right end holds.
+            let mut fixed = control + button("Shortcuts") + gap + gap;
+            if let Some(message) = &self.feedback {
+                fixed += measure(message, type_size::SMALL, normal) + gap;
+            }
+            if let Some(error) = state
+                .attention
+                .as_ref()
+                .and_then(|attention| attention.storage_error.as_deref())
+            {
+                fixed += measure(error, type_size::CAPTION, normal).min(260.) + gap;
+            }
+            if state.notification_error.is_some() {
+                fixed += button("Enable notifications\u{2026}") + gap;
+            }
+            if self.repo_status != self.repo_count {
+                // A failure keeps its state whole; its reason may elide.
+                if self.repo_error.is_some() {
+                    fixed += measure(REPO_DISCOVERY_FAILED, type_size::CAPTION, normal);
+                }
+                fixed += gap;
+            }
+            if self.repo_error.is_some() {
+                fixed += button(RETRY_REPOS) + gap;
+            }
+            fixed += button("Settings");
+            if glacier {
+                // The keys' tray and its padding.
+                fixed += 16.;
+            }
+            fit_footer(
+                self.viewport_width - 2. * crate::design::HEADER_PAD_X,
+                &FooterParts {
+                    hints: &widths,
+                    reason,
+                    legend,
+                    fixed,
+                },
+                &footer_gives(selected > 1),
+            )
+        };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_FOOTER.with(|slot| *slot.borrow_mut() = Some(fit.clone()));
+        let hints: Vec<(String, String)> = hints
+            .into_iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(hint, _)| hint)
+            .collect();
         // Keycap legend (spec §6): reference material lives at the bottom,
         // status at the top — the gh-dash/native pattern. Glacier groups
         // the keycaps in one tray.
-        let glacier = crate::skin::glacier(cx);
         let mut bar = h_flex()
             .flex_shrink_0()
             .px(px(crate::design::HEADER_PAD_X))
@@ -883,8 +1278,19 @@ impl RootView {
             ReaderFooter::Hidden => None,
             ReaderFooter::Disabled => Some(
                 h_flex()
+                    .id("footer-reader")
+                    .relative()
+                    .children(crate::app::shots_probe("footer-reader"))
                     .gap_1()
                     .items_center()
+                    // Short, the whole sentence is the group's description
+                    // and its tooltip (Amp, hub 1574).
+                    .when(fit.short_reason, |group| {
+                        let full = prmarmot_core::reader::entry::footer_none(noun);
+                        group
+                            .aria_description(full)
+                            .tooltip(move |window, cx| Tooltip::new(full).build(window, cx))
+                    })
                     .child(
                         Button::new("footer-read-changes")
                             .small()
@@ -896,7 +1302,13 @@ impl RootView {
                         div()
                             .text_size(type_size::SMALL)
                             .text_color(theme.muted_foreground)
-                            .child(prmarmot_core::reader::entry::footer_none(noun)),
+                            .child(if fit.short_reason {
+                                SharedString::from(prmarmot_core::reader::entry::footer_none_short(
+                                    noun,
+                                ))
+                            } else {
+                                prmarmot_core::reader::entry::footer_none(noun).into()
+                            }),
                     ),
             ),
             ReaderFooter::Ready { saved } => {
@@ -907,6 +1319,7 @@ impl RootView {
                 });
                 Some(
                     h_flex()
+                        .id("footer-reader")
                         .gap_1()
                         .items_center()
                         .child(
@@ -925,7 +1338,59 @@ impl RootView {
             }
         };
         let mut control = control;
-        let split = if selected > 1 { usize::MAX } else { 3 };
+        // After Space, where the `d` hint was: after however many of
+        // select, open and details are drawn.
+        let split = if selected > 1 {
+            usize::MAX
+        } else {
+            hints
+                .iter()
+                .position(|(key, _)| key == "Space")
+                .map_or_else(
+                    || {
+                        hints
+                            .iter()
+                            .position(|(key, _)| key == "⏎")
+                            .map_or(0, |ix| ix + 1)
+                    },
+                    |ix| ix + 1,
+                )
+        };
+        // The count opens the selection's menu, the right-click one, so the
+        // batch actions are a click away (Amp, hub 1406).
+        let selection_button = selection_button_label(selected);
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_SELECTION_BUTTON.with(|slot| *slot.borrow_mut() = selection_button.clone());
+        let mut selection_button = selection_button.map(|label| {
+            let table = self.table.downgrade();
+            // A small button like the footer's others, its caret a
+            // character ("3 selected ▾", Amp's words, hub 1574).
+            Button::new("selection-menu")
+                .small()
+                .map(|button| crate::skin::quiet(button, cx))
+                .label(format!("{label}\u{2009}\u{25be}"))
+                .accessibility_label(label)
+                .dropdown_menu(move |menu, _, cx| match table.upgrade() {
+                    Some(table) => table.read(cx).delegate().selection_menu(menu),
+                    None => menu,
+                })
+        });
+        let legend = fit.legend;
+        let mut hint = |key: String, label: String| match selection_button.take() {
+            Some(button) => h_flex()
+                .gap_0p5()
+                .items_center()
+                .child(button)
+                .when(legend, |hint| {
+                    hint.child(
+                        div()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                }),
+            None => hint(key, label),
+        };
         if glacier {
             let mut tray = h_flex()
                 .h(px(crate::skin::CONTROL_HEIGHT))
@@ -942,6 +1407,10 @@ impl RootView {
                 }
                 tray = tray.child(hint(key, label));
             }
+            // After the last hint drawn, when those after it were shed.
+            if let Some(control) = control.take() {
+                tray = tray.child(control);
+            }
             bar = bar.child(tray);
         } else {
             for (ix, (key, label)) in hints.into_iter().enumerate() {
@@ -951,6 +1420,9 @@ impl RootView {
                     }
                 }
                 bar = bar.child(hint(key, label));
+            }
+            if let Some(control) = control.take() {
+                bar = bar.child(control);
             }
         }
         bar.child(
@@ -1004,51 +1476,339 @@ impl RootView {
                 )
             },
         )
-        // The repository count lives on the Repos button; the status text
-        // says only what the button can't ("Finding…", a failure, a pin).
+        // The repository count heads the picker's Refresh repositories;
+        // the status text says only what the picker can't ("Finding…", a
+        // failure, a pin). A failure may elide here; its whole reason is
+        // on hover (Amp, hub 1562 4b).
         .when(self.repo_status != self.repo_count, |bar| {
+            let status = self.repo_status.clone();
+            // A failure's state stays whole; its reason may elide (Amp,
+            // hub 1574).
+            let reason = self
+                .repo_error
+                .is_some()
+                .then(|| status.strip_prefix(REPO_DISCOVERY_FAILED))
+                .flatten()
+                .map(str::to_owned);
             bar.child(
-                div()
+                h_flex()
+                    .id("repo-status")
                     .min_w_0()
-                    .truncate()
                     .text_size(type_size::CAPTION)
                     .text_color(theme.muted_foreground)
-                    .child(self.repo_status.clone()),
+                    .map(|line| match reason {
+                        Some(reason) => line
+                            .child(div().flex_shrink_0().child(REPO_DISCOVERY_FAILED))
+                            .child(div().min_w_0().truncate().child(reason)),
+                        None => line.child(div().min_w_0().truncate().child(status.clone())),
+                    })
+                    .when(self.repo_error.is_some(), |text| {
+                        text.aria_label(status.clone()).tooltip(move |window, cx| {
+                            Tooltip::new(status.clone()).build(window, cx)
+                        })
+                    }),
             )
         })
-        .when(self.supports_repo_discovery(cx), |bar| {
+        .when_some(self.repo_error.clone(), |bar, error| {
             bar.child(
-                Button::new("discover-repos")
-                    .small()
-                    .map(|button| {
-                        if crate::skin::glacier(cx) {
-                            button.ghost()
-                        } else {
-                            crate::skin::quiet(button, cx)
-                        }
-                    })
-                    .label("Repos")
-                    .tooltip(if self.repo_count.is_empty() {
-                        "Find the repositories you can read".to_owned()
-                    } else {
-                        format!("{} · click to look again", self.repo_count)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.discover_repos(window, cx))),
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(crate::app::shots_probe("retry-repos"))
+                    .child(
+                        Button::new("retry-repos")
+                            .small()
+                            .map(|button| crate::skin::quiet(button, cx))
+                            .label(RETRY_REPOS)
+                            .tooltip(error)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.discover_repos(window, cx)),
+                            ),
+                    ),
             )
         })
         .child(
-            Button::new("configuration")
-                .small()
-                .map(|button| crate::skin::quiet(button, cx))
-                .label("Settings")
-                .tooltip("Reviewer suggestions, refresh interval and appearance")
-                .on_click(cx.listener(|this, _, window, cx| this.show_config(window, cx))),
+            div()
+                .relative()
+                .flex_shrink_0()
+                .children(crate::app::shots_probe("footer-settings"))
+                .child(
+                    Button::new("configuration")
+                        .small()
+                        .map(|button| crate::skin::quiet(button, cx))
+                        .label("Settings")
+                        .tooltip("Reviewer suggestions, refresh interval and appearance")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_config(window, cx))),
+                ),
         )
     }
 
     /// One search box: a search glyph, the label tokens (each removable),
     /// the typed words, and one × that clears everything and closes it.
-    pub(super) fn render_search_box(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The filter row measured as drawn and fitted (Amp, hub 1562 3a).
+    fn fit_tools(&self, window: &mut Window, cx: &Context<Self>) -> ToolsFit {
+        let state = self.state.read(cx);
+        let style = window.text_style();
+        let measure = |text: &str, size: Pixels, weight: FontWeight| -> f32 {
+            let mut run_style = style.clone();
+            run_style.font_weight = weight;
+            let run = run_style.to_run(text.len());
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, size, &[run], None)
+                    .width,
+            )
+        };
+        let rem = window.rem_size();
+        let text_sm = gpui::rems(0.875).to_pixels(rem);
+        let text_xs = gpui::rems(0.75).to_pixels(rem);
+        let normal = style.font_weight;
+        let pad = 2. * f32::from(gpui::rems(0.5).to_pixels(rem)) + 2.;
+        let gap = 8.;
+        let button = |label: &str| measure(label, text_sm, normal) + pad;
+        let key = |key: &str| measure(key, type_size::CAPTION, FontWeight::MEDIUM) + 10.;
+        let check = measure("✓", type_size::CAPTION, normal) + 6.;
+        // A pill as `view_toggle` draws it. A count that changes by a digit
+        // is absorbed by the row's hysteresis, not reserved.
+        let pill = |label: &str, count: usize, on: bool, dot: bool| {
+            pad + if on { check } else { 0. }
+                + measure(label, text_sm, normal)
+                + if dot && count > 0 {
+                    crate::design::STATUS_DOT + 6.
+                } else {
+                    0.
+                }
+                + if count > 0 {
+                    6. + measure(&count.to_string(), type_size::CAPTION, normal)
+                } else {
+                    0.
+                }
+        };
+        let caret = "\u{2009}\u{25be}";
+        let reads = state.transport.reads_changes();
+        let open_pr = if reads {
+            measure(prmarmot_core::reader::copy::OPEN_PR, text_xs, normal) + 10. + gap
+        } else {
+            0.
+        };
+        let search_button = pad + measure("Search", text_sm, normal) + 6. + key("/") + gap;
+        let rows = state.rows.len();
+        // "N of M loaded" while anything filters; with Search open it may at
+        // any keystroke, so the open row always counts it.
+        let loaded_w = measure(
+            &format!("{rows} of {rows} loaded"),
+            type_size::SMALL,
+            normal,
+        ) + gap;
+        let loaded = if self.filtering() || self.changed_only || self.needs_you_only {
+            loaded_w
+        } else {
+            0.
+        };
+        let sep = 1. + gap;
+        // Paging while GitHub has more, at its widest everyday label, so a
+        // refresh's "Loading…" never changes the row.
+        let paging = if state.truncated {
+            let mut labels = vec!["Load more", "Loading\u{2026}", "Refresh to retry"];
+            if state.page_limit_reached() {
+                labels.push("Page limit reached");
+            }
+            labels.into_iter().map(button).fold(0., f32::max) + gap
+        } else {
+            0.
+        };
+        let details = button("Hide details")
+            .max(pad + measure("Details", text_sm, normal) + 6. + key("Space"));
+        let box_wide = search_box_width(self.filter_chips.len());
+        // The wide row, with Search open or not, whichever is wider; the pin
+        // shortcuts are not counted.
+        let pinned = state.scope.repository().is_some_and(|repo| {
+            self.pinned_repos
+                .iter()
+                .any(|pin| pin.eq_ignore_ascii_case(repo))
+        });
+        let closed = if state.scope.repository().is_some() {
+            pad + if pinned { check } else { 0. }
+                + measure(if pinned { "Pinned" } else { "Pin" }, text_sm, normal)
+                + gap
+        } else {
+            0.
+        } + search_button
+            + loaded;
+        let open = box_wide + gap + open_pr + loaded_w;
+        let sort = self.sort_here(state);
+        let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
+        let changed = pill("Changed", self.counts.changed, self.changed_only, true) + gap;
+        let mut wide = closed.max(open) + sep + sep + paging + details + 8. + changed;
+        for (label, count, on) in [
+            (
+                STALE_TOGGLE_LABEL,
+                self.counts.stale,
+                self.stale_filtering(),
+            ),
+            (
+                AGENT_TOGGLE_LABEL,
+                self.counts.agent,
+                self.agent_filtering(),
+            ),
+            (
+                APPROVED_TOGGLE_LABEL,
+                self.counts.approved,
+                self.approved_filtering(),
+            ),
+            ("Snoozed", self.counts.snoozed, snoozed_shown),
+        ] {
+            wide += pill(label, count, on, false) + gap;
+        }
+        wide += pill(RECENT_FIRST_TOGGLE_LABEL, 0, sort == Sort::Updated, false) + gap;
+        if state.mode == Mode::Review {
+            wide += pill(SMALLEST_FIRST, 0, sort == Sort::Smallest, false) + gap;
+        }
+        // The compact row: Search (its box apart), Changed, Filters, Sort,
+        // the spacer, paging and Details.
+        let sort_w = |label: &str| button(&format!("{label}{caret}"));
+        let compact = if self.search_open {
+            open_pr + loaded_w
+        } else {
+            search_button + loaded
+        } + sep
+            + changed
+            + button(&format!("{}{caret}", filters_label(3)))
+            + gap
+            + sort_w(SORT)
+            + gap
+            + gap
+            + paging
+            + sep
+            + details
+            + 8.;
+        let sort_name = sort_choices(state.mode)
+            .into_iter()
+            .find(|(choice, _)| *choice == sort && sort != Sort::Wait)
+            .map_or(0., |(_, name)| sort_w(name) - sort_w(SORT));
+        let fit = fit_tools(
+            self.viewport_width - 32.,
+            &ToolsParts {
+                wide,
+                compact,
+                sort_name,
+                search: self
+                    .search_open
+                    .then(|| (box_wide, (search_box_width(0) - 60.).min(box_wide))),
+            },
+            self.tools_compact.get(),
+        );
+        self.tools_compact.set(fit.compact);
+        fit
+    }
+
+    /// Compact: Stale, Agents and Approved as checked choices under one
+    /// trigger that counts those on (Amp, hub 1562 3b). The search's chips
+    /// stay the one place they are removed from the row.
+    fn render_filters_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let choices = [
+            (
+                STALE_TOGGLE_LABEL,
+                self.counts.stale,
+                self.stale_filtering(),
+                QuickFilter::Stale,
+            ),
+            (
+                AGENT_TOGGLE_LABEL,
+                self.counts.agent,
+                self.agent_filtering(),
+                QuickFilter::Agent,
+            ),
+            (
+                APPROVED_TOGGLE_LABEL,
+                self.counts.approved,
+                self.approved_filtering(),
+                QuickFilter::Approved,
+            ),
+        ];
+        let on = crate::app::quick_filters_on(&self.filter_chips);
+        let label = filters_label(on);
+        let view = cx.entity().downgrade();
+        Button::new("filters-menu")
+            .small()
+            .toggled(on > 0)
+            .map(|button| crate::skin::on_control(button, on > 0, cx))
+            .label(format!("{label}\u{2009}\u{25be}"))
+            .accessibility_label(label)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (name, count, checked, filter) in choices {
+                    // As the pill's own accessible name: "Stale (3)".
+                    let text = if count > 0 {
+                        format!("{name} ({count})")
+                    } else {
+                        name.to_owned()
+                    };
+                    let view = view.clone();
+                    menu = menu.item(
+                        gpui_component::menu::PopupMenuItem::new(text)
+                            .checked(checked)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.toggle_quick_filter(filter, window, cx)
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    /// Compact: the orders as one choice under Sort (Amp, hub 1562 3c),
+    /// named on the trigger where it fits.
+    fn render_sort_menu(&self, named: bool, cx: &Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let sort = self.sort_here(state);
+        let choices = sort_choices(state.mode);
+        let name = choices
+            .iter()
+            .find(|(choice, _)| *choice == sort)
+            .map_or(DEFAULT_ORDER, |(_, name)| name);
+        let label = if named && sort != Sort::Wait {
+            name
+        } else {
+            SORT
+        };
+        let view = cx.entity().downgrade();
+        Button::new("sort-menu")
+            .small()
+            .toggled(sort != Sort::Wait)
+            .map(|button| crate::skin::on_control(button, sort != Sort::Wait, cx))
+            .label(format!("{label}\u{2009}\u{25be}"))
+            .accessibility_label(if label == SORT {
+                format!("{SORT}, {name}")
+            } else {
+                name.to_owned()
+            })
+            .dropdown_menu(move |mut menu, _, _| {
+                for (choice, name) in choices.clone() {
+                    let view = view.clone();
+                    menu = menu.item(
+                        gpui_component::menu::PopupMenuItem::new(name)
+                            .checked(choice == sort)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.set_sort(choice, cx);
+                                    this.table.focus_handle(cx).focus(window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    /// `width` is the box's width as the filter row fits it.
+    pub(super) fn render_search_box(
+        &self,
+        width: Option<f32>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, hover_bg, hover_text) =
             (theme.muted_foreground, theme.secondary, theme.foreground);
@@ -1059,9 +1819,17 @@ impl RootView {
                 .flex_shrink_0()
                 .text_color(muted)
         };
+        let width = width.unwrap_or_else(|| search_box_width(self.filter_chips.len()));
         let tokens = h_flex()
             .id("filter-chips")
-            .max_w(px(360.))
+            // The chips scroll; the words keep a usable typing area.
+            // On the wide row as before; narrower, the words keep a usable
+            // typing area.
+            .max_w(px(if width >= search_box_width(self.filter_chips.len()) {
+                360.
+            } else {
+                360f32.min(width - SEARCH_TYPING - 40.).max(0.)
+            }))
             .overflow_x_scroll()
             .gap_1()
             .children(self.filter_chips.iter().enumerate().map(|(ix, chip)| {
@@ -1112,9 +1880,12 @@ impl RootView {
             .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx)));
         // Nothing to clear in an empty box; leaving it closes it.
         let has_content = self.filtering() || !self.search.read(cx).value().is_empty();
-        // Wider with tokens, so the words keep room to type.
-        let width = 300. + 110. * self.filter_chips.len().min(3) as f32;
-        div().w(px(width)).flex_shrink_0().child(
+        let frame = div()
+            .w(px(width))
+            .flex_shrink_0()
+            .relative()
+            .children(crate::app::shots_probe("search-box"));
+        frame.child(
             Input::new(&self.search)
                 .small()
                 .aria_label(
@@ -1300,6 +2071,317 @@ fn hinted_label(label: &'static str, key: &'static str, cx: &App) -> Div {
         .child(keycap(key, cx))
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The view tabs' widths as last drawn (headless shots).
+    pub(crate) static SHOTS_TABS: std::cell::RefCell<Option<[f32; 3]>> =
+        const { std::cell::RefCell::new(None) };
+    /// The header's count line and its fit as last drawn (headless shots).
+    pub(crate) static SHOTS_HEADER: std::cell::RefCell<Option<(String, HeaderFit)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a segment of the header's count line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Segment {
+    /// "4 loaded", or All open's "60 of 759 open".
+    Count,
+    /// "partial results".
+    Partial,
+    /// The "N need you" capsule: never given up.
+    NeedYou,
+    /// "2 watched/snoozed".
+    Followed,
+}
+
+impl Segment {
+    pub(crate) fn of(text: &str) -> Self {
+        if is_need_you_segment(text) {
+            Self::NeedYou
+        } else if text == "partial results" {
+            Self::Partial
+        } else if text.ends_with("watched/snoozed") {
+            Self::Followed
+        } else {
+            Self::Count
+        }
+    }
+}
+
+/// What the header gives up, in order, when its line doesn't fit (Amp, hub
+/// 1549 E, hub 1406 and hub 1562 1a/1b): a count segment with its
+/// separator, room from the repository picker down to [`PICKER_FLOOR`], then
+/// Continue step by step. The attention capsule, the sync age and the API
+/// budget are never on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Give {
+    Segment(Segment),
+    Picker,
+    /// The view tabs leave their equal widths for their labels' (Amp, hub
+    /// 1580).
+    Tabs,
+    /// Continue's separate Recent reads chevron (View → Recent Reads has
+    /// them too).
+    Chevron,
+    /// "Continue #123" becomes "Continue", the PR in its tooltip and name.
+    ShortContinue,
+    /// Continue leaves the header for View → Continue Last Read.
+    DropContinue,
+    /// The sync age and API budget move together to a quiet line below
+    /// the header, when nothing else is left to give.
+    StatusBelow,
+}
+
+/// The order the header gives way in (Amp, hub 1562 1a/1b, hub 1580): the
+/// loaded count, and with it "partial results" (a short "Partial" stays by
+/// the capsule), then watched/snoozed, then the picker down to its floor,
+/// then the view tabs' equal widths, then Continue, which keeps "Continue
+/// #123" longest, and last the sync age and budget move below. Without a
+/// visible menu bar Recent reads and Continue have no other pointer route,
+/// so the chevron stays and Continue only shortens.
+pub(crate) fn header_gives(menu_bar: bool) -> Vec<Give> {
+    let mut gives = vec![
+        Give::Segment(Segment::Count),
+        Give::Segment(Segment::Partial),
+        Give::Segment(Segment::Followed),
+        Give::Picker,
+        Give::Tabs,
+    ];
+    if menu_bar {
+        gives.push(Give::Chevron);
+    }
+    gives.push(Give::ShortContinue);
+    if menu_bar {
+        gives.push(Give::DropContinue);
+    }
+    gives.push(Give::StatusBelow);
+    gives
+}
+
+/// A view tab's width while the tabs share their room equally.
+pub(crate) const TAB_WIDTH: f32 = 104.;
+/// A view tab's side padding at its label's width (the framework's own for
+/// a small tab).
+const TAB_PAD_X: f32 = 10.;
+
+/// A view tab's width at its label's: the label measured at the selected
+/// weight, so choosing a tab never moves its neighbours, the same padding
+/// on each side, and the border.
+pub(crate) fn tab_content_width(label: f32) -> f32 {
+    (label + 2. * TAB_PAD_X + 2.).ceil()
+}
+
+/// Whether this platform shows the app's menu bar (macOS does; elsewhere the
+/// View menu is not on screen).
+pub(crate) const MENU_BAR: bool = cfg!(target_os = "macos");
+
+/// [`MENU_BAR`], which a headless picture may turn off to draw the header of
+/// a host without one.
+fn menu_bar() -> bool {
+    #[cfg(all(test, feature = "shots"))]
+    if SHOTS_NO_MENU_BAR.with(|cell| cell.get()) {
+        return false;
+    }
+    MENU_BAR
+}
+
+/// The repository picker's width when there is room.
+pub(crate) const PICKER_WIDTH: f32 = 220.;
+/// The narrowest the picker gets.
+pub(crate) const PICKER_FLOOR: f32 = 140.;
+/// The header's gap between its children (`gap_3`).
+const HEADER_GAP: f32 = 12.;
+
+/// The header's status: the whole sentence (`full`, `full_w` wide) where it
+/// fits `room`, else the whole short state when there is one; the sentence
+/// then lives in the tooltip and the accessible name.
+pub(crate) fn header_status_text(
+    full: String,
+    short: Option<String>,
+    full_w: f32,
+    room: f32,
+) -> String {
+    match short {
+        Some(short) if full_w > room => short,
+        _ => full,
+    }
+}
+
+/// Continue's label: "Continue #123", or "Continue" when the header is tight.
+pub(crate) fn continue_label(number: u64, short: bool) -> String {
+    if short {
+        "Continue".to_owned()
+    } else {
+        format!("Continue #{number}")
+    }
+}
+
+/// The footer's way back after repository discovery failed.
+pub(crate) const RETRY_REPOS: &str = "Retry repositories";
+/// A failed repository discovery's state, which the footer keeps whole.
+pub(crate) const REPO_DISCOVERY_FAILED: &str = "Repo discovery failed";
+/// The footer's gap between its children (`gap_3`).
+const FOOTER_GAP: f32 = 12.;
+
+/// Continue's widths as drawn: its button with "Continue #123", with
+/// "Continue", and the Recent reads chevron beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContinueWidths {
+    pub full: f32,
+    pub short: f32,
+    pub chevron: f32,
+}
+
+/// How Continue is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContinueFit {
+    pub shown: bool,
+    pub short: bool,
+    pub chevron: bool,
+}
+
+impl ContinueFit {
+    pub(crate) const FULL: Self = Self {
+        shown: true,
+        short: false,
+        chevron: true,
+    };
+
+    /// The room Continue takes in the header, its gap included.
+    fn width(self, widths: Option<ContinueWidths>) -> f32 {
+        let Some(w) = widths.filter(|_| self.shown) else {
+            return 0.;
+        };
+        HEADER_GAP
+            + if self.short { w.short } else { w.full }
+            + if self.chevron { w.chevron } else { 0. }
+    }
+}
+
+/// What the count line holds and what sits beside it.
+pub(crate) struct HeaderParts<'a> {
+    /// The line's parts with their widths.
+    pub segments: &'a [(Segment, f32)],
+    /// The " · " between two drawn parts.
+    pub sep: f32,
+    /// The short "Partial" mark's width, on a partial board: it stays
+    /// beside the capsule when the line's sign of it goes ("partial
+    /// results", or All open's "60 of 119 open" when that is the only one).
+    pub partial_short: Option<f32>,
+    /// Continue, when there is a place to continue.
+    pub cont: Option<ContinueWidths>,
+    /// What the view tabs give at their labels' widths.
+    pub tabs: f32,
+    /// The sync age and budget's width in the row, its gap included.
+    pub status: f32,
+}
+
+/// The header as it is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HeaderFit {
+    /// The repository picker's width.
+    pub picker: f32,
+    /// Per segment of the line, whether it is drawn.
+    pub keep: Vec<bool>,
+    /// Whether the short "Partial" mark is drawn before the capsule.
+    pub partial_short: bool,
+    pub cont: ContinueFit,
+    /// Whether the view tabs are at their labels' widths.
+    pub tabs_fit: bool,
+    /// Whether the sync age and budget are on the line below.
+    pub status_below: bool,
+}
+
+impl HeaderFit {
+    /// What this fit has given the counts slot beyond the full header.
+    fn given(&self, cont: Option<ContinueWidths>, tabs: f32, status: f32) -> f32 {
+        PICKER_WIDTH - self.picker + ContinueFit::FULL.width(cont) - self.cont.width(cont)
+            + if self.tabs_fit { tabs } else { 0. }
+            + if self.status_below { status } else { 0. }
+    }
+
+    /// The counts slot's width with the header at full size, from `slot`,
+    /// its width as laid out with this fit.
+    pub(crate) fn room_from(
+        &self,
+        slot: f32,
+        cont: Option<ContinueWidths>,
+        tabs: f32,
+        status: f32,
+    ) -> f32 {
+        slot - self.given(cont, tabs, status)
+    }
+}
+
+/// Fits the header into `room`, the width the count line's slot would have
+/// with the picker at [`PICKER_WIDTH`] and Continue whole (`None` before the
+/// first layout: everything, as before). Whole segments are dropped, never
+/// cut; what still doesn't fit is clipped by the slot as before.
+pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give]) -> HeaderFit {
+    let segments = parts.segments;
+    let mut fit = HeaderFit {
+        picker: PICKER_WIDTH,
+        keep: vec![true; segments.len()],
+        partial_short: false,
+        cont: ContinueFit::FULL,
+        tabs_fit: false,
+        status_below: false,
+    };
+    let Some(room) = room else {
+        return fit;
+    };
+    let need = |fit: &HeaderFit| -> f32 {
+        let mut drawn: Vec<f32> = segments
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((_, w), _)| *w)
+            .collect();
+        if fit.partial_short {
+            drawn.extend(parts.partial_short);
+        }
+        drawn.iter().sum::<f32>() + parts.sep * drawn.len().saturating_sub(1) as f32
+    };
+    // The slot's width under `fit`, a point spared for rounding between
+    // measuring and layout.
+    let short =
+        |fit: &HeaderFit| need(fit) + 1. - (room + fit.given(parts.cont, parts.tabs, parts.status));
+    for give in gives {
+        // A hundredth of a point: what the picker gave exactly may leave a
+        // float's residue, which must not narrow the tabs.
+        if short(&fit) <= 0.01 {
+            break;
+        }
+        match give {
+            Give::Segment(kind) => {
+                for (keep, (segment, _)) in fit.keep.iter_mut().zip(segments) {
+                    if segment == kind && *segment != Segment::NeedYou {
+                        *keep = false;
+                    }
+                }
+                let said_partial = *kind == Segment::Partial
+                    || (*kind == Segment::Count
+                        && !segments
+                            .iter()
+                            .any(|(segment, _)| *segment == Segment::Partial));
+                if said_partial && parts.partial_short.is_some() {
+                    fit.partial_short = true;
+                }
+            }
+            Give::Picker => {
+                fit.picker = (fit.picker - short(&fit).max(0.)).max(PICKER_FLOOR);
+            }
+            Give::Tabs => fit.tabs_fit = parts.tabs > 0.,
+            Give::StatusBelow => fit.status_below = true,
+            Give::Chevron if parts.cont.is_some() => fit.cont.chevron = false,
+            Give::ShortContinue if parts.cont.is_some() => fit.cont.short = true,
+            Give::DropContinue if parts.cont.is_some() => fit.cont.shown = false,
+            Give::Chevron | Give::ShortContinue | Give::DropContinue => {}
+        }
+    }
+    fit
+}
+
 /// Whether a segment of the header's count line is its "need you" phrase
 /// (`nothing needs you`, `1 needs you`, `N need you`; core writes them).
 fn is_need_you_segment(segment: &str) -> bool {
@@ -1371,9 +2453,8 @@ pub(super) fn needs_you_control(
 /// control that filters to those rows, the other counts as text around it.
 /// The control keeps its width; the words around it shorten with an
 /// ellipsis.
-fn counts_line(counts: &str, control: impl IntoElement, cx: &App) -> Div {
+fn counts_line(segments: &[String], control: impl IntoElement, cx: &App) -> Div {
     let _ = cx;
-    let segments: Vec<&str> = counts.split(" · ").collect();
     let control_at = segments
         .iter()
         .position(|segment| is_need_you_segment(segment));
@@ -1519,14 +2600,250 @@ pub(crate) fn recent_reads_menu(
         )
 }
 
-/// The footer's keys with several rows selected.
+/// The footer's "3 selected" button with several rows selected, which opens
+/// the selection's menu (the right-click one; Amp, hub 1406): its label.
+pub(crate) fn selection_button_label(selected: usize) -> Option<String> {
+    (selected > 1).then(|| prmarmot_core::status::selected_count_text(selected))
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The footer's selection button as last drawn, for the headless shots.
+    pub(crate) static SHOTS_SELECTION_BUTTON: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// The footer's fit as last drawn.
+    pub(crate) static SHOTS_FOOTER: std::cell::RefCell<Option<FooterFit>> =
+        const { std::cell::RefCell::new(None) };
+    /// Draw the header as on a host without a visible menu bar.
+    pub(crate) static SHOTS_NO_MENU_BAR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The filter row's fit as last drawn.
+    pub(crate) static SHOTS_TOOLS: std::cell::RefCell<Option<ToolsFit>> =
+        const { std::cell::RefCell::new(None) };
+    /// The header's status text as last drawn.
+    pub(crate) static SHOTS_STATUS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The open search box's width on the wide row: wider with tokens, so the
+/// words keep room to type.
+pub(crate) fn search_box_width(chips: usize) -> f32 {
+    300. + 110. * chips.min(3) as f32
+}
+
+/// The least a search box leaves for typing.
+pub(crate) const SEARCH_TYPING: f32 = 120.;
+
+/// The filter row's trigger for Stale, Agents and Approved (Amp, hub 1562
+/// 3b): "Filters", or "Filters 2" with two of them on. Changed, Needs you
+/// and other search terms are not counted.
+pub(crate) fn filters_label(on: usize) -> String {
+    if on == 0 {
+        "Filters".to_owned()
+    } else {
+        format!("Filters {on}")
+    }
+}
+
+/// The Sort menu's choices for a view (Amp, hub 1562 3c): Smallest first
+/// in the Review queue only.
+pub(crate) fn sort_choices(mode: Mode) -> Vec<(Sort, &'static str)> {
+    let mut choices = vec![
+        (Sort::Wait, DEFAULT_ORDER),
+        (Sort::Updated, RECENT_FIRST_TOGGLE_LABEL),
+    ];
+    if mode == Mode::Review {
+        choices.push((Sort::Smallest, SMALLEST_FIRST));
+    }
+    choices
+}
+
+/// The Sort menu's first choice: each section's own order.
+pub(crate) const DEFAULT_ORDER: &str = "Default order";
+/// The Review queue's size order, as its toggle and menu choice say.
+pub(crate) const SMALLEST_FIRST: &str = "Smallest first";
+/// The filter row's Sort trigger at the default order, or when the
+/// choice's name has no room.
+pub(crate) const SORT: &str = "Sort";
+
+/// The filter row measured (Amp, hub 1562 3a): what the wide row needs
+/// with Search expanded, and what the compact one needs without its
+/// optional parts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ToolsParts {
+    /// The wide row: every pill, Search expanded with Open PR…, paging and
+    /// Details, counts reserved so a refresh changing one does not change
+    /// it. The pin shortcuts are not counted.
+    pub wide: f32,
+    /// The compact row with the Sort trigger reading "Sort" and, while
+    /// Search is open, without the search box.
+    pub compact: f32,
+    /// What naming a chosen order on the Sort trigger adds.
+    pub sort_name: f32,
+    /// The open search box: its wide width, and the least that leaves a
+    /// usable typing area.
+    pub search: Option<(f32, f32)>,
+}
+
+/// How the filter row is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ToolsFit {
+    pub compact: bool,
+    /// Whether the Sort trigger names a chosen order.
+    pub sort_named: bool,
+    /// The open search box's width.
+    pub search: Option<f32>,
+}
+
+/// How much more room the wide row needs to come back once compact, so a
+/// count that grows or shrinks by a digit never toggles the row.
+const TOOLS_HYSTERESIS: f32 = 24.;
+
+/// Fits the filter row into `room`: wide where it fits, else compact, its
+/// Sort trigger named and its search box widened where there is room.
+pub(crate) fn fit_tools(room: f32, parts: &ToolsParts, was_compact: bool) -> ToolsFit {
+    let margin = if was_compact { TOOLS_HYSTERESIS } else { 0. };
+    if parts.wide + margin <= room {
+        return ToolsFit {
+            compact: false,
+            sort_named: false,
+            search: parts.search.map(|(wide, _)| wide),
+        };
+    }
+    let mut left = room - parts.compact;
+    if let Some((_, least)) = parts.search {
+        left -= least;
+    }
+    let sort_named = parts.sort_name > 0. && parts.sort_name <= left;
+    if sort_named {
+        left -= parts.sort_name;
+    }
+    ToolsFit {
+        compact: true,
+        sort_named,
+        search: parts
+            .search
+            .map(|(wide, least)| (least + left.max(0.)).min(wide.max(least))),
+    }
+}
+
+/// What the footer gives up, in order, when its row doesn't fit (Amp, hub
+/// 1574). Settings, Shortcuts, Retry repositories, the Enter hint, Esc and
+/// the reader's control or the selection menu are never on it; every key
+/// still works and Shortcuts lists them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FooterGive {
+    /// With nothing selected, "Select one PR to read its changes." reads
+    /// "Select one PR".
+    ShortReason,
+    /// The selection menu's "Shift+↑↓ extend" beside it.
+    Legend,
+    /// A key with its label, whole: a bare key teaches nothing.
+    Hint(&'static str),
+}
+
+/// The footer's order of giving way: with several rows selected the
+/// legend, then copy list, watch, snooze and copy URLs; otherwise the
+/// disabled reader's sentence shortens before watch, snooze, refresh,
+/// details and select go.
+pub(crate) fn footer_gives(multi: bool) -> Vec<FooterGive> {
+    use FooterGive::*;
+    if multi {
+        vec![Legend, Hint("Shift+Y"), Hint("w"), Hint("s"), Hint("y")]
+    } else {
+        vec![
+            ShortReason,
+            Hint("w"),
+            Hint("s"),
+            Hint("r"),
+            Hint("Space"),
+            Hint("↑↓"),
+        ]
+    }
+}
+
+/// What the footer's row holds, measured as drawn.
+pub(crate) struct FooterParts<'a> {
+    /// Each hint's key and its width with the gap after it.
+    pub hints: &'a [(String, f32)],
+    /// The disabled reader's sentence and its short form, when drawn.
+    pub reason: Option<(f32, f32)>,
+    /// The selection menu's legend, its gap included.
+    pub legend: f32,
+    /// Everything else the row draws, whatever its width, gaps included.
+    pub fixed: f32,
+}
+
+/// The footer as it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FooterFit {
+    /// Per hint, whether it is drawn.
+    pub keep: Vec<bool>,
+    pub short_reason: bool,
+    pub legend: bool,
+}
+
+/// Fits the footer's row into `room`, giving up `gives` in order until it
+/// fits. A window that never fits keeps what is never given up.
+pub(crate) fn fit_footer(room: f32, parts: &FooterParts, gives: &[FooterGive]) -> FooterFit {
+    let mut fit = FooterFit {
+        keep: vec![true; parts.hints.len()],
+        short_reason: false,
+        legend: true,
+    };
+    let need = |fit: &FooterFit| -> f32 {
+        let hints: f32 = parts
+            .hints
+            .iter()
+            .zip(&fit.keep)
+            .filter(|(_, keep)| **keep)
+            .map(|((_, w), _)| *w)
+            .sum();
+        let reason = parts.reason.map_or(
+            0.,
+            |(full, short)| if fit.short_reason { short } else { full },
+        );
+        parts.fixed + hints + reason + if fit.legend { parts.legend } else { 0. } + 1.
+    };
+    for give in gives {
+        if need(&fit) <= room {
+            break;
+        }
+        match give {
+            FooterGive::ShortReason => fit.short_reason = parts.reason.is_some(),
+            FooterGive::Legend => fit.legend = false,
+            FooterGive::Hint(key) => {
+                for (keep, (held, _)) in fit.keep.iter_mut().zip(parts.hints) {
+                    if held == key {
+                        *keep = false;
+                    }
+                }
+            }
+        }
+    }
+    fit
+}
+
+/// The footer's keys with several rows selected; the first "key" is the
+/// count, drawn as the selection menu's button.
 pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
     vec![
         (
             prmarmot_core::status::selected_count_text(selected),
             "Shift+↑↓ extend".into(),
         ),
-        ("⏎".into(), "open all".into()),
+        // Enter opens at most ten (Amp, hub 1562 4a): never "all" of more.
+        (
+            "⏎".into(),
+            if selected > prmarmot_core::status::MAX_OPEN_TOGETHER {
+                format!(
+                    "open first {} in browser",
+                    prmarmot_core::status::MAX_OPEN_TOGETHER
+                )
+            } else {
+                "open all in browser".into()
+            },
+        ),
         ("y".into(), "copy URLs".into()),
         ("Shift+Y".into(), "copy list".into()),
         ("w".into(), "watch".into()),
@@ -1541,7 +2858,8 @@ pub(crate) fn multi_select_hints(selected: usize) -> Vec<(String, String)> {
 pub(crate) fn single_row_hints() -> Vec<(String, String)> {
     vec![
         ("↑↓".into(), "select".into()),
-        ("⏎".into(), "open".into()),
+        // Where it opens (Amp, hub 1406): Enter never opens the reader.
+        ("⏎".into(), "open in browser".into()),
         ("Space".into(), "details".into()),
         ("w".into(), "watch".into()),
         ("s".into(), "snooze".into()),
@@ -1675,7 +2993,8 @@ pub(crate) fn reader_entry_lines(
             ),
             if mac { "d / ⌘⏎" } else { "d / Ctrl+Enter" },
         ),
-        ("Continue reading", "Shift+D"),
+        // The command's name, as View → Continue Last Read (Amp, hub 1562 6a).
+        ("Continue last read", "Shift+D"),
         // Hub 1411 Task 4: one PR by link or number, from anywhere.
         (
             prmarmot_core::reader::copy::OPEN_PR,
