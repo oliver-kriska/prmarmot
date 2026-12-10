@@ -107,10 +107,20 @@ fn authored_by(pr: &PullRequest, me: &str) -> bool {
 }
 
 fn merged_at_or_after(pr: &PullRequest, since: DateTime<Utc>) -> bool {
-    pr.merged_at
-        .as_deref()
+    merged_time(pr)
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
         .is_some_and(|at| at >= since)
+}
+
+/// When it merged: `merged_at`, or for a row the service marks merged
+/// without one, when it closed and then when it last changed, so a merged
+/// row never drops out for a missing time. The list is already bounded to
+/// rows updated since the moment.
+fn merged_time(pr: &PullRequest) -> Option<&str> {
+    pr.merged_at.as_deref().or_else(|| {
+        (pr.merged || pr.state == "merged")
+            .then(|| pr.closed_at.as_deref().unwrap_or(&pr.updated_at))
+    })
 }
 
 fn report_pr(repo: &str, pr: PullRequest) -> ReportPr {
@@ -123,6 +133,7 @@ fn report_pr(repo: &str, pr: PullRequest) -> ReportPr {
     } else {
         PrState::Other(pr.state.clone())
     };
+    let merged_at = merged_time(&pr).map(str::to_owned);
     ReportPr {
         repo: repo.to_owned(),
         number: pr.number,
@@ -131,6 +142,6 @@ fn report_pr(repo: &str, pr: PullRequest) -> ReportPr {
         author: pr.user.map(|user| user.login),
         state,
         created_at: Some(pr.created_at),
-        merged_at: pr.merged_at,
+        merged_at,
     }
 }

@@ -166,6 +166,56 @@ fn merged_holds_yours_assigned_and_reviewed_and_opened_holds_what_you_opened() {
     }
 }
 
+/// A row the service marks merged with no merge time stays in the report:
+/// its time is when it closed, or with no close time either, when it last
+/// changed. A merged row closed before the moment still stays out.
+#[test]
+fn a_merged_row_without_a_merge_time_is_kept() {
+    let undated = |number: u64, merged: bool, state: &str, closed_at: Option<&str>| {
+        let mut row = pull(number, "me", None);
+        row["merged"] = json!(merged);
+        row["state"] = json!(state);
+        row["closed_at"] = json!(closed_at);
+        row["updated_at"] = json!("2026-11-21T07:00:00Z");
+        row
+    };
+    let (p, _) = provider(move |path, query| {
+        let body = match path {
+            PULLS if has(query, "state", "merged") => json!([
+                undated(1, true, "closed", Some("2026-11-21T06:00:00Z")),
+                undated(2, false, "merged", None),
+                // Closed before the moment: not merged since.
+                undated(3, true, "closed", Some("2026-11-19T06:00:00Z")),
+                // Not marked merged and no merge time: not a merge.
+                undated(4, false, "closed", Some("2026-11-21T06:00:00Z")),
+            ]),
+            PULLS => json!([]),
+            other => panic!("unexpected {other}"),
+        };
+        (body, false)
+    });
+    let report = p
+        .fetch_report(
+            &BoardScope::Repository("demo-labs/atlas".into()),
+            "me",
+            since(),
+        )
+        .unwrap();
+    let merged: Vec<_> = report
+        .merged
+        .iter()
+        .map(|pr| (pr.number, pr.merged_at.as_deref(), pr.state.clone()))
+        .collect();
+    assert_eq!(
+        merged,
+        [
+            (1, Some("2026-11-21T06:00:00Z"), PrState::Merged),
+            (2, Some("2026-11-21T07:00:00Z"), PrState::Merged),
+        ]
+    );
+    assert!(!report.truncated());
+}
+
 #[test]
 fn review_reads_are_bounded_and_a_longer_list_is_truncated() {
     let (p, fake) = provider(|path, query| {
