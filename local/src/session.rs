@@ -356,6 +356,11 @@ fn gitlab_session(
     })
 }
 
+/// Pushin's error when no token is set or saved. The CLI prints it as it
+/// is; the app tells it apart from a real network failure by this value.
+pub const PUSHIN_NEEDS_TOKEN: &str =
+    "Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login --with-token`";
+
 fn pushin_session(
     settings: &AuthSettings,
     store: &dyn TokenStore,
@@ -369,9 +374,10 @@ fn pushin_session(
     let (token, stored_login) = match &settings.inline_token {
         Some(token) => (token.clone(), None),
         None => {
-            let stored = store.load(&settings.token_namespace())?
+            let stored = store
+                .load(&settings.token_namespace())?
                 .filter(|stored| stored.kind == TokenKind::Token)
-                .ok_or_else(|| GhError::Network("Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login --with-token`".into()))?;
+                .ok_or_else(|| GhError::Network(PUSHIN_NEEDS_TOKEN.into()))?;
             (stored.token.access_token, stored.login)
         }
     };
@@ -609,13 +615,32 @@ mod tests {
         assert!(connect(&settings, &Empty).is_err());
         settings.mode = AuthMode::Auto;
         settings.inline_token = None;
-        assert!(connect(&settings, &Empty).is_err());
+        // No token: the error the CLI prints, word for word, which the app
+        // recognises as a sign-in problem.
+        let missing = |result: Result<Session, GhError>| match result {
+            Err(error) => error,
+            Ok(_) => panic!("no token must not connect"),
+        };
+        assert_eq!(
+            missing(connect(&settings, &Empty)),
+            GhError::Network(
+                "Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login --with-token`"
+                    .into()
+            )
+        );
+        assert_eq!(
+            missing(connect(&settings, &Empty)),
+            GhError::Network(PUSHIN_NEEDS_TOKEN.into())
+        );
         let device = Holds(StoredAuth::device(
             &settings.token_namespace(),
             "unused",
             TokenSet::from_pat("fixture-only"),
         ));
-        assert!(connect(&settings, &device).is_err());
+        assert_eq!(
+            missing(connect(&settings, &device)),
+            GhError::Network(PUSHIN_NEEDS_TOKEN.into())
+        );
         let pat = Holds(StoredAuth::pat(&settings.token_namespace(), "fixture-only"));
         assert!(connect(&settings, &pat).is_ok());
     }
