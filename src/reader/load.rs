@@ -82,6 +82,7 @@ pub fn open(
     provider: &dyn Provider,
     repo: &str,
     number: u64,
+    known: Option<prmarmot_core::reader::comparison::PullIdentity>,
     budget: &Budget,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Opened, ReaderError> {
@@ -89,7 +90,13 @@ pub fn open(
         provider.get_text(path, query, accept, max)
     };
     let mut used = Used::default();
-    match diff::fetch_comparison(&get, repo, number, cancelled)? {
+    let fetched = match known {
+        Some(pull) if pull.repo == repo && pull.number == number => {
+            diff::fetch_comparison_from(&get, pull, cancelled)?
+        }
+        _ => diff::fetch_comparison(&get, repo, number, cancelled)?,
+    };
+    match fetched {
         Fetched::Whole { pull, text } => {
             let mut scanned = patch::scan(&text);
             // One order for the list and the stream: full path (spec R10).

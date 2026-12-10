@@ -1143,6 +1143,15 @@ def reader_fixture(root, args):
     path = args[5]
     fields = dict(arg.split("=", 1) for arg in args[6:] if "=" in arg)
     parts = path.split("/")
+    # PRMARMOT_DEMO_GH_LOG FILE: one line per reader read, to count them.
+    log = os.environ.get("PRMARMOT_DEMO_GH_LOG")
+    if log:
+        with open(log, "a") as out:
+            out.write(path + "\n")
+    # PRMARMOT_DEMO_READER_MISSING: the PR is not there (or not yours to read).
+    if os.environ.get("PRMARMOT_DEMO_READER_MISSING") and len(parts) == 5 and parts[3] == "pulls":
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        raise SystemExit(1)
     if len(parts) >= 5 and parts[3] == "compare":
         diff = root / "compare.diff"
         if not diff.exists():

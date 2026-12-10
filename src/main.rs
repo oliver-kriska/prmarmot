@@ -84,6 +84,8 @@ fn app_key_bindings(macos: bool) -> Vec<KeyBinding> {
             app::RefreshBoard,
             None,
         ),
+        // View → Open PR… from the board and the reader (hub 1411, Task 4).
+        KeyBinding::new(if macos { "cmd-o" } else { "ctrl-o" }, app::OpenPr, None),
         // The board's second key for Read changes (`d` stays), only with a
         // row focused; plain Enter still opens the row in the browser.
         KeyBinding::new(
@@ -209,6 +211,8 @@ pub(crate) fn set_app_menus(
                 MenuItem::action("Hide All Comments", app::HideAllComments)
                     .checked(reading.is_some_and(|r| r.1 == reader::Comments::Hidden))
                     .disabled(reading.is_none()),
+                MenuItem::action(prmarmot_core::reader::copy::OPEN_PR, app::OpenPr)
+                    .disabled(!reads_changes),
                 MenuItem::action("Read Changes", app::ReadChanges)
                     .disabled(reading.is_some() || !reads_changes),
                 MenuItem::action("Continue reading", app::ContinueReading)
