@@ -243,7 +243,28 @@ pub fn parse(patch: &str) -> Result<Vec<Line>, Malformed> {
             ix += 1;
         }
     }
+    group_changes(&mut rows);
     Ok(rows)
+}
+
+/// Within each run of changed rows, the removed lines come before the added
+/// ones, as the desktop kit shows a change (and as Git writes one). Line
+/// numbers are untouched: each side counts its own rows.
+fn group_changes(rows: &mut [Line]) {
+    let changed = |row: &Line| matches!(row.kind, LineKind::Removed | LineKind::Added);
+    let mut at = 0;
+    while at < rows.len() {
+        if !changed(&rows[at]) {
+            at += 1;
+            continue;
+        }
+        let end = rows[at..]
+            .iter()
+            .position(|row| !changed(row))
+            .map_or(rows.len(), |n| at + n);
+        rows[at..end].sort_by_key(|row| row.kind == LineKind::Added);
+        at = end;
+    }
 }
 
 /// Whether `rows` carry source line `line` on `side`, as the desktop kit's
@@ -257,6 +278,45 @@ pub fn has_line(rows: &[Line], side: super::place::Side, line: u32) -> bool {
             (Side::New, LineKind::Context | LineKind::Added) => row.new == line,
             _ => false,
         })
+}
+
+/// The source lines of `rows`, as the desktop kit's `source_lines` gives
+/// them: an unchanged line once, on the new side; a removed line on the
+/// old side; an added one on the new side; in patch order. Each comes with
+/// its row's index. Find searches these, and a saved place's evidence is
+/// their runs.
+pub fn source_lines(rows: &[Line]) -> impl Iterator<Item = (super::place::Side, u32, usize)> + '_ {
+    use super::place::Side;
+    rows.iter()
+        .enumerate()
+        .filter_map(|(ix, row)| match row.kind {
+            LineKind::Context | LineKind::Added => Some((Side::New, row.new, ix)),
+            LineKind::Removed => Some((Side::Old, row.old, ix)),
+            LineKind::Hunk => None,
+        })
+}
+
+/// Consecutive source lines on one side, as `(side, first, last)`, in the
+/// order [`source_lines`] meets them: what resume takes as a file's
+/// supplied lines.
+pub fn runs(rows: &[Line]) -> Vec<(super::place::Side, u32, u32)> {
+    use super::place::Side;
+    let mut runs: Vec<(Side, u32, u32)> = Vec::new();
+    let mut open: [Option<usize>; 2] = [None, None];
+    for (side, line, _) in source_lines(rows) {
+        let slot = match side {
+            Side::Old => 0,
+            Side::New => 1,
+        };
+        match open[slot] {
+            Some(at) if runs[at].2.checked_add(1) == Some(line) => runs[at].2 = line,
+            _ => {
+                open[slot] = Some(runs.len());
+                runs.push((side, line, line));
+            }
+        }
+    }
+    runs
 }
 
 /// One Split row: the old line on the left, the new one on the right, as

@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod anchor;
 pub mod comment;
+pub mod comment_view;
 pub mod comparison;
 pub mod copy;
 pub mod entry;

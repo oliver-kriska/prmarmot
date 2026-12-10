@@ -2908,6 +2908,11 @@ mod review_parity {
             "\n\n   \nSecond line first.\nmore".to_owned(),
             "x".repeat(170),
             format!("{}é", "ü".repeat(159)),
+            "**Bold** first line".to_owned(),
+            "[a link](https://e.org) only".to_owned(),
+            "line one  \nline two".to_owned(),
+            "> quoted\n\n- item".to_owned(),
+            "```\ncode\n```".to_owned(),
         ];
         Comment {
             id,
@@ -2973,6 +2978,13 @@ mod review_parity {
             for c in t.root.iter().chain(t.replies.iter()) {
                 assert_eq!(super::author_text(c), core::author_text(c));
                 assert_eq!(super::first_line(&c.body), core::first_line(&c.body));
+                let parsed = super::ParsedBody::of(c);
+                let blocks = prmarmot_core::reader::comment::parse(&c.body, c.body_truncated);
+                assert_eq!(
+                    (parsed.first, parsed.whole),
+                    prmarmot_core::reader::comment_view::first_line_of(&blocks, c.body_truncated),
+                    "{c:?}"
+                );
             }
         }
     }

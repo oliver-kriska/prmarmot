@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::github::review_threads;
 use prmarmot_core::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
+use prmarmot_core::reader::comment_view;
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::lines;
 use prmarmot_core::reader::place::Side;
@@ -96,8 +97,12 @@ pub struct ReaderComment {
     pub body: String,
     /// "Only part of this comment is shown." applies.
     pub body_truncated: bool,
-    /// The first non-blank line, at most 160 characters, for a compact card.
+    /// The first non-blank line of the comment's text without markup, at
+    /// most 160 characters, for a compact card.
     pub first_line: String,
+    /// The first line says it all (one plain one-line paragraph, no link,
+    /// nothing cut): a closed card need not offer to open.
+    pub whole: bool,
     pub permalink: Option<String>,
 }
 
@@ -176,13 +181,16 @@ fn side(side: Side) -> ReadingSide {
 }
 
 fn comment(c: &Comment) -> ReaderComment {
+    let blocks = prmarmot_core::reader::comment::parse(&c.body, c.body_truncated);
+    let (first_line, whole) = comment_view::first_line_of(&blocks, c.body_truncated);
     ReaderComment {
         id: c.id.clone(),
         author: review_state::author_text(c),
         created_at_epoch: epoch(c.created_at),
         body: c.body.clone(),
         body_truncated: c.body_truncated,
-        first_line: review_state::first_line(&c.body),
+        first_line,
+        whole,
         permalink: c.permalink.clone(),
     }
 }
@@ -205,6 +213,29 @@ fn placement_of(state: &State, thread: &Thread) -> Placement {
         FileShown::of(entry),
         |side, line| shown.is_some_and(|s| lines::has_line(&s.rows, side, line)),
     )
+}
+
+fn placement_enum(placement: Placement) -> ReaderPlacement {
+    match placement {
+        Placement::Line { side: s, line } => ReaderPlacement::Line {
+            side: side(s),
+            line,
+        },
+        Placement::File => ReaderPlacement::File,
+        Placement::Earlier => ReaderPlacement::Earlier,
+        Placement::Unplaced(_) => ReaderPlacement::Unplaced,
+    }
+}
+
+/// Where `thread`'s card goes in the code this session holds.
+pub(super) fn placement_record(state: &State, thread: &Thread) -> ReaderPlacement {
+    placement_enum(placement_of(state, thread))
+}
+
+impl Review {
+    pub(super) fn state(&self) -> &ReviewState {
+        &self.state
+    }
 }
 
 fn snapshot(state: &State, me: Option<&str>, cutoff: Option<DateTime<Utc>>) -> ReaderThreads {
@@ -230,15 +261,7 @@ fn snapshot(state: &State, me: Option<&str>, cutoff: Option<DateTime<Utc>>) -> R
                 path: thread.path.clone(),
                 location: review_state::location(thread),
                 place: review_state::place_text(thread),
-                placement: match placement {
-                    Placement::Line { side: s, line } => ReaderPlacement::Line {
-                        side: side(s),
-                        line,
-                    },
-                    Placement::File => ReaderPlacement::File,
-                    Placement::Earlier => ReaderPlacement::Earlier,
-                    Placement::Unplaced(_) => ReaderPlacement::Unplaced,
-                },
+                placement: placement_enum(placement),
                 under_header: review::under_header(placement, listed(&thread.path)),
                 reason: review_state::reason(placement).map(str::to_owned),
                 resolved: thread.resolved,
@@ -444,7 +467,7 @@ impl ReaderSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::reader::tests::{answer, Script};
     use crate::reader_session::tests::{opened, pull, DIFF};
@@ -490,7 +513,7 @@ mod tests {
         .into_bytes()
     }
 
-    fn first_page() -> Vec<u8> {
+    pub(in crate::reader_session) fn first_page() -> Vec<u8> {
         page(
             "bbbbbbb2",
             &[
@@ -615,7 +638,9 @@ mod tests {
         assert_eq!(by("T1").status, "Unresolved");
         let root = by("T1").root.unwrap();
         assert_eq!(root.author, "mae");
-        assert_eq!(root.first_line, " Does this time out?");
+        // From the text without markup, as the desktop's card reads it.
+        assert_eq!(root.first_line, "Does this time out?");
+        assert!(!root.whole, "two lines");
         assert_eq!(root.created_at_epoch, Some(1_796_724_000));
         assert_eq!(
             by("T1").more_replies,
