@@ -43,6 +43,8 @@ chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Only to carry the reader keys, which the desktop reads as any value.
+toml = "1.1"
 
 [[bin]]
 name = "uniffi-bindgen-swift"
