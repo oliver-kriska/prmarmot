@@ -3033,11 +3033,12 @@ impl RootView {
     /// The menu bar follows the open view, the scope and whether the reader
     /// is open (View → Refresh reads "Reload changes" there, spec §4).
     fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let sign = self.noun(cx).prefix();
         let state = self.state.read(cx);
         let recent: Vec<String> = state
             .recent_places()
             .iter()
-            .map(crate::reader::places::menu_label)
+            .map(|place| crate::reader::places::menu_label(place, sign))
             .collect();
         let reading = self.reader.as_ref().map(|(reader, _)| {
             let reader = reader.read(cx);

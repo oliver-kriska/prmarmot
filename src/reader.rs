@@ -3250,10 +3250,15 @@ impl ReaderView {
     fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (reference, title, branches) = match &self.body {
-            Body::Ready(ready) => identity(&ready.pull),
-            Body::Empty(pull) => identity(pull),
+            Body::Ready(ready) => identity(&ready.pull, self.provider.noun()),
+            Body::Empty(pull) => identity(pull, self.provider.noun()),
             _ => (
-                format!("{}#{}", self.target.repo, self.target.number),
+                format!(
+                    "{}{}{}",
+                    self.target.repo,
+                    self.provider.noun().prefix(),
+                    self.target.number
+                ),
                 self.target.title.clone(),
                 None,
             ),
@@ -4184,9 +4189,12 @@ fn rail_follows(
 }
 
 /// `owner/name#12`, the title, and `head → target`.
-fn identity(pull: &PullIdentity) -> (String, String, Option<String>) {
+fn identity(
+    pull: &PullIdentity,
+    noun: prmarmot_core::provider::RequestNoun,
+) -> (String, String, Option<String>) {
     (
-        pull.reference(),
+        pull.reference_for(noun),
         pull.title.clone(),
         Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
     )

@@ -2566,6 +2566,7 @@ pub(crate) fn recent_reads_menu(
         return menu;
     };
     let places = root.read(cx).state.read(cx).recent_places();
+    let sign = root.read(cx).noun(cx).prefix();
     let now = chrono::Utc::now();
     let mut menu = menu.label(prmarmot_core::reader::copy::RECENT_READS);
     if root.read(cx).state.read(cx).reading_session_only {
@@ -2575,6 +2576,7 @@ pub(crate) fn recent_reads_menu(
     for place in &places {
         let label = crate::reader::places::recent_label(
             place,
+            sign,
             &crate::reader::places::age(place.visited_at, now),
         );
         let view = view.clone();
