@@ -17,6 +17,7 @@ pub mod place;
 pub mod resume;
 pub mod review;
 pub mod rows;
+pub mod syntax;
 pub mod tree;
 pub mod viewed;
 pub mod words;

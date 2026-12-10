@@ -17,6 +17,7 @@ mod load;
 mod markdown;
 pub mod more;
 pub mod places;
+mod syntax;
 mod threads;
 mod top_file;
 mod tree_rail;
@@ -164,6 +165,8 @@ struct Ready {
     words: word_marks::WordMarks,
     /// Changed line runs, drawn when a diff colour scheme fills rows.
     fills: line_fills::LineFills,
+    /// Files drawn plain past the colouring bound (`load::Batch::bound`).
+    bound: Rc<HashMap<String, SharedString>>,
     used: Used,
     stopped: Option<Stopped>,
     /// How the loaded files are known to be one revision (manifest only).
@@ -1445,6 +1448,7 @@ impl ReaderView {
             bulk_note: None,
             words: word_marks::WordMarks::of(batch.words),
             fills: line_fills::LineFills::of(batch.runs, batch.contexts),
+            bound: Rc::new(batch.bound),
             used,
             stopped: batch.stopped,
             evidence: batch.evidence,
@@ -2347,8 +2351,9 @@ impl ReaderView {
         let budget = budget();
         let mut entries = (*ready.entries).clone();
         match load::load_file(&text, &budget, &mut ready.used) {
-            Ok(file) => {
+            Ok((file, bound)) => {
                 entries[at].state = FileState::Shown;
+                Rc::make_mut(&mut ready.bound).extend(bound.map(|b| (entry.path.clone(), b)));
                 if let Some(slot) = ready
                     .files
                     .iter_mut()
@@ -2530,6 +2535,7 @@ impl ReaderView {
         }
         ready.words.extend(prepared.words);
         ready.fills.extend(prepared.runs, prepared.contexts);
+        Rc::make_mut(&mut ready.bound).extend(prepared.bound);
         ready.entries = Rc::new(entries);
         // Our own rebuild: where it leaves the top line is not a move.
         own_scroll(ready);
@@ -2699,6 +2705,7 @@ impl ReaderView {
                 ready.deferred.extend(batch.deferred);
                 ready.words.extend(batch.words);
                 ready.fills.extend(batch.runs, batch.contexts);
+                Rc::make_mut(&mut ready.bound).extend(batch.bound);
                 ready.used.bytes += charged.bytes;
                 ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
@@ -3856,6 +3863,7 @@ impl ReaderView {
                 .collect::<Vec<_>>()
         });
         let counts = Rc::new(self.review.counts());
+        let colouring = (self.syntax, ready.bound.clone());
         let viewed = self.viewed_for_headers();
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
@@ -3960,6 +3968,7 @@ impl ReaderView {
                     &view,
                     &url,
                     (current, stroke, &painted),
+                    (colouring.0, &colouring.1),
                     cx,
                 )
             })
@@ -4274,6 +4283,7 @@ fn header(
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
     (current, stroke, painted): (Option<usize>, u32, &Rc<RefCell<top_file::Painted>>),
+    (colour, bound): (bool, &HashMap<String, SharedString>),
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -4367,8 +4377,12 @@ fn header(
                 // sets the status apart, and narrow drops the kind, which the
                 // counts already say.
                 .child({
-                    let (name, parent, full) =
+                    let (name, parent, mut full) =
                         header_title(&entry.path, parents.get(at).map_or("", String::as_str));
+                    // Code shown: what it is drawn as, after the path.
+                    if note.is_none() {
+                        full = syntax::description(file, colour, bound);
+                    }
                     h_flex()
                         .id(("reader-header-path", at))
                         .min_w_0()

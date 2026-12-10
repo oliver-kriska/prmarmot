@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use gpui::SharedString;
 use gpui_component::diff::{DiffFile, DiffParseOptions};
 use prmarmot_core::github::diff::{self, Fetched, ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
@@ -38,6 +39,9 @@ pub struct Batch {
     /// Unchanged runs of each admitted file: which old and new lines
     /// Unified draws as one row (review b8ef629 #2).
     pub contexts: HashMap<String, Vec<ContextRun>>,
+    /// Files drawn plain past the colouring bound, by path, and the
+    /// language each would have had (its header says so).
+    pub bound: HashMap<String, SharedString>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
 }
@@ -237,6 +241,7 @@ fn admit<S: AsRef<str>>(
         words: HashMap::new(),
         runs: HashMap::new(),
         contexts: HashMap::new(),
+        bound: HashMap::new(),
         stopped,
         evidence,
     };
@@ -275,10 +280,12 @@ fn admit<S: AsRef<str>>(
                     if !context.is_empty() {
                         batch.contexts.insert(entry.path.clone(), context);
                     }
+                    let (parsed, bound) = plain_if_large(parsed.remove(0), &Measure::of(&file));
+                    if let Some(language) = bound {
+                        batch.bound.insert(entry.path.clone(), language);
+                    }
                     batch.entries.push(entry);
-                    batch
-                        .files
-                        .push(plain_if_large(parsed.remove(0), &Measure::of(&file)));
+                    batch.files.push(parsed);
                     continue;
                 }
                 _ => entry.state = FileState::Unsupported,
@@ -325,13 +332,11 @@ fn sort_together(batch: &mut Batch) {
 }
 
 /// Past the colouring bound a file is plain text: the kit skips "text"
-/// when it prepares syntax (see the module header).
-fn plain_if_large(file: DiffFile, measure: &Measure) -> DiffFile {
-    if admission::coloured(measure) {
-        file
-    } else {
-        file.with_language("text")
-    }
+/// when it prepares syntax (see the module header). Inside it, the
+/// reader's own name for the file where it has one. Past it, also the
+/// language the file would have had.
+fn plain_if_large(file: DiffFile, measure: &Measure) -> (DiffFile, Option<SharedString>) {
+    super::syntax::coloured_as(file, measure)
 }
 
 /// Changed words of one file's patch, or none past the colouring bound:
@@ -354,8 +359,13 @@ pub fn words_of_loaded(text: &str) -> Vec<Span> {
 }
 
 /// Load file: admit the kept text on request (hard ceilings still apply)
-/// and parse it. `Err` carries the refusal for the header.
-pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFile, FileState> {
+/// and parse it, with the language it would have had past the colouring
+/// bound. `Err` carries the refusal for the header.
+pub fn load_file(
+    text: &str,
+    budget: &Budget,
+    used: &mut Used,
+) -> Result<(DiffFile, Option<SharedString>), FileState> {
     let scanned = patch::scan(text);
     let Some(file) = scanned.first() else {
         return Err(FileState::Unsupported);
@@ -376,6 +386,8 @@ pub fn load_file(text: &str, budget: &Budget, used: &mut Used) -> Result<DiffFil
 /// changed words, line runs and unchanged runs a batch would carry.
 pub struct Prepared {
     pub files: Vec<(String, Result<DiffFile, FileState>)>,
+    /// As [`Batch::bound`].
+    pub bound: HashMap<String, SharedString>,
     pub words: HashMap<String, Vec<Span>>,
     pub runs: HashMap<String, Vec<ChangedRange>>,
     pub contexts: HashMap<String, Vec<ContextRun>>,
@@ -389,6 +401,7 @@ pub fn prepare_loaded(
 ) -> Result<Prepared, ReaderError> {
     let mut prepared = Prepared {
         files: Vec::with_capacity(items.len()),
+        bound: HashMap::new(),
         words: HashMap::new(),
         runs: HashMap::new(),
         contexts: HashMap::new(),
@@ -419,9 +432,11 @@ pub fn prepare_loaded(
         if !context.is_empty() {
             prepared.contexts.insert(path.clone(), context);
         }
-        prepared
-            .files
-            .push((path, Ok(plain_if_large(parsed, &measure))));
+        let (parsed, bound) = plain_if_large(parsed, &measure);
+        if let Some(language) = bound {
+            prepared.bound.insert(path.clone(), language);
+        }
+        prepared.files.push((path, Ok(parsed)));
     }
     Ok(prepared)
 }
@@ -496,10 +511,13 @@ mod tests {
             patch_present: true,
         };
         let parse = || DiffFile::parse_with(text, options()).unwrap().remove(0);
-        let small = plain_if_large(parse(), &measure(2));
+        let (small, bound) = plain_if_large(parse(), &measure(2));
         assert_ne!(small.language().as_ref(), "text");
-        let large = plain_if_large(parse(), &measure(admission::MAX_SYNTAX_FILE_LINES + 1));
+        assert_eq!(bound, None);
+        let (large, bound) =
+            plain_if_large(parse(), &measure(admission::MAX_SYNTAX_FILE_LINES + 1));
         assert_eq!(large.language().as_ref(), "text");
+        assert_eq!(bound.as_deref(), Some("rust"));
     }
 
     /// Hub 1203 A: changed words are worked out inside the colouring bound
@@ -862,8 +880,11 @@ Binary files a/pic.png and b/pic.png differ
         let kept = &batch.deferred["Cargo.lock"];
         let measured = patch::scan(&kept.text);
         assert_eq!(kept.measure("Cargo.lock"), Measure::of(&measured[0]));
-        let loaded = load_file(&kept.text, &Budget::DEFAULT, &mut used).unwrap();
+        let (loaded, bound) = load_file(&kept.text, &Budget::DEFAULT, &mut used).unwrap();
         assert_eq!(loaded.additions(), 1);
+        assert_eq!(bound, None);
+        // The reader's own name for it: the kit's detection leaves it plain.
+        assert_eq!(loaded.language().as_ref(), "toml");
     }
 
     #[test]
