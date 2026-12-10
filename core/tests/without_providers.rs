@@ -65,7 +65,10 @@ fn every_noun_reads_as_a_pull_request() {
             noun.choose("Watched PR merged", "Watched MR merged"),
             "Watched PR merged"
         );
+        // GitLab's "Stack from !12" needs the feature: no "from" here.
+        assert!(!noun.stack_name(12).contains("from"));
     }
+    assert_eq!(RequestNoun::Pull.stack_name(12), "Stack #12");
 }
 
 /// The Note's author phrase is the one place the noun was chosen outside

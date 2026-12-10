@@ -1,0 +1,162 @@
+//! The board in GitLab's words, from the offline demo data: the stacks demo
+//! board read through a GitLab provider, so its headers and Details say what
+//! a GitLab board says. Nothing runs `glab` or reaches a network. Light and
+//! dark at 1440×800, into the usual shots directory:
+//!
+//!     cargo test -p prmarmot --features shots shots::gitlab_board -- --test-threads=1
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use prmarmot_core::github::{GhError, GithubTransport, Headers, TextBody};
+use prmarmot_core::gitlab::GitlabProvider;
+
+use super::*;
+
+/// A GitLab transport that answers nothing: the scenes only draw rows that
+/// are already loaded.
+struct Offline;
+
+impl GithubTransport for Offline {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Network("offline demo".into()))
+    }
+
+    fn rest_text(
+        &self,
+        _: &str,
+        _: &[(&str, &str)],
+        _: &str,
+        _: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        Err(GhError::Network("offline demo".into()))
+    }
+}
+
+/// The stacks demo's Review queue on a GitLab board, the lower layer of a
+/// native stack selected with Details open: the stack header and Details
+/// name the stack from its first merge request ("Stack from !541"), not
+/// with an issue's `#`.
+fn stack_header(theme: &str) -> PathBuf {
+    let config = demo_config(theme)
+        .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
+        .replace("scope = \"all\"", "scope = \"repo\"")
+        .replace("view = \"authored\"", "view = \"review\"");
+    let home = isolate(&config);
+    std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
+    std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    let (file, warnings) = crate::config::ConfigWarnings::load();
+    let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+    let boot = crate::Boot::read(&file, warnings, auth, None, None);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(boot.look());
+    });
+    let mut state = None;
+    let window = cx
+        .open_window(size(px(1440.), px(800.)), |window, cx| {
+            let (root, board) = boot.open(window, cx);
+            state = Some(board);
+            root
+        })
+        .expect("headless window");
+    let state = state.expect("board state");
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        let board = state.read(cx);
+        !board.rows.is_empty() && board.last_synced.is_some()
+    });
+    let any: AnyWindowHandle = window.into();
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    let headers = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| table.read(cx).delegate().shots_header_labels())
+    };
+    let github = headers(&mut cx);
+    assert!(
+        github.iter().any(|label| label.starts_with("Stack #")),
+        "{github:?}"
+    );
+    // The same rows on a GitLab board.
+    let provider: Arc<dyn prmarmot_core::provider::Provider> =
+        Arc::new(GitlabProvider::new(Arc::new(Offline)));
+    cx.update(|cx| state.update(cx, |state, _| state.transport = provider));
+    cx.update_window(any, |_, window, cx| {
+        root.update(cx, |app, cx| {
+            app.shots_set_provider(prmarmot_local::config::ProviderKind::Gitlab, cx);
+            app.shots_search("", window, cx)
+        })
+    })
+    .expect("lay out again");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    let gitlab = headers(&mut cx);
+    let stacks: Vec<&String> = gitlab
+        .iter()
+        .filter(|label| label.starts_with("Stack"))
+        .collect();
+    assert!(!stacks.is_empty(), "{gitlab:?}");
+    assert!(
+        stacks.iter().all(|label| label.starts_with("Stack from !")),
+        "{gitlab:?}"
+    );
+    let expected: Vec<String> = github
+        .iter()
+        .map(|label| {
+            label.replacen("Stack #", "Stack from !", 1).replacen(
+                "Branch tree #",
+                "Branch tree !",
+                1,
+            )
+        })
+        .collect();
+    assert_eq!(gitlab, expected, "only the request signs change");
+    let lower = cx.update(|cx| {
+        state
+            .read(cx)
+            .rows
+            .iter()
+            .find(|row| row.number == 541)
+            .map(|row| row.id.clone())
+            .expect("#541 is loaded")
+    });
+    cx.update_window(any, |_, _, cx| {
+        table.update(cx, |table, cx| {
+            let ix = table
+                .delegate()
+                .display_index_of_id(&lower)
+                .expect("#541 is drawn");
+            table.set_selected_row(ix, cx);
+            cx.notify();
+        });
+        root.update(cx, |app, cx| app.shots_open_details(cx));
+    })
+    .expect("select");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    cx.update_window(any, |_, window, cx| {
+        window.refresh();
+        let arena = window.draw(cx);
+        arena.clear(cx);
+        root.update(cx, |app, cx| app.shots_details_to_bottom(cx));
+    })
+    .expect("scroll details");
+    settle(&mut cx, Duration::from_secs(5), |_| true);
+    let path = shoot(&mut cx, any, &format!("gitlab-stack-header-{theme}"));
+    std::env::remove_var("PRMARMOT_DEMO_STACKS");
+    std::env::remove_var("PRMARMOT_DEMO_NOW");
+    let _ = std::fs::remove_dir_all(home);
+    path
+}
+
+#[test]
+fn gitlab_stack_header() {
+    for theme in ["light", "dark"] {
+        assert!(stack_header(theme).exists());
+    }
+}

@@ -97,6 +97,11 @@ impl OnboardingView {
         self.settings.provider
     }
 
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_set_provider(&mut self, provider: prmarmot_local::config::ProviderKind) {
+        self.settings.provider = provider;
+    }
+
     fn user_agent(&self) -> String {
         session::user_agent("prmarmot", env!("CARGO_PKG_VERSION"))
     }

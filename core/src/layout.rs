@@ -310,18 +310,19 @@ impl RequestNoun {
                     } else {
                         "layers"
                     };
-                    // Inferred trees are named after the root request; native stacks have their own number.
-                    let prefix = if stack.branch.is_some() {
-                        self.prefix()
+                    // Inferred trees are named after the root request; native stacks by their
+                    // own number, or on GitLab by their first merge request ("Stack from !12").
+                    let title = if stack.branch.is_some() {
+                        format!("{name} {}{}", self.prefix(), stack.number)
                     } else {
-                        '#'
+                        self.stack_name(stack.number)
                     };
                     display.push(LayoutItem::Header {
                         kind: SectionKind::Stack,
                         label: if all_repos {
-                            format!("{} · {name} {prefix}{}", rows[j].repo, stack.number)
+                            format!("{} · {title}", rows[j].repo)
                         } else {
-                            format!("{name} {prefix}{}", stack.number)
+                            title
                         },
                         count: None,
                         detail: Some(if members.len() as u64 == stack.size {
@@ -796,6 +797,48 @@ mod tests {
     }
 
     /// Headers as "label (count)" / "  label · detail", rows as PR numbers.
+    /// A native stack's header: "Stack #9" on GitHub, "Stack from !9" on
+    /// GitLab, where the number is the stack's first merge request. A
+    /// branch tree keeps its root's sign on both.
+    #[test]
+    fn a_native_stack_header_names_its_number_in_the_forges_words() {
+        let rows = vec![
+            stacked(row(14, Category::Await), "acme/widgets", 9, 2, 1),
+            stacked(row(15, Category::Await), "acme/widgets", 9, 2, 2),
+        ];
+        let header = |noun: RequestNoun, all_repos: bool| -> Vec<String> {
+            noun.layout_ordered(
+                &rows,
+                Mode::Authored,
+                all_repos,
+                &HashSet::new(),
+                false,
+                Sort::Wait,
+                &SectionOrder::default(),
+            )
+            .into_iter()
+            .filter_map(|item| match item {
+                LayoutItem::Header {
+                    kind: SectionKind::Stack,
+                    label,
+                    ..
+                } => Some(label),
+                _ => None,
+            })
+            .collect()
+        };
+        assert_eq!(header(RequestNoun::Pull, false), ["Stack #9"]);
+        assert_eq!(header(RequestNoun::Pull, true), ["acme/widgets · Stack #9"]);
+        #[cfg(feature = "providers")]
+        {
+            assert_eq!(header(RequestNoun::Merge, false), ["Stack from !9"]);
+            assert_eq!(
+                header(RequestNoun::Merge, true),
+                ["acme/widgets · Stack from !9"]
+            );
+        }
+    }
+
     fn outline(rows: &[BoardRow], items: &[LayoutItem]) -> Vec<String> {
         items
             .iter()

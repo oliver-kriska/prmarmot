@@ -469,8 +469,9 @@ impl RequestNoun {
             .map(|p| p.to_string())
             .unwrap_or_else(|| "?".into());
         let noun = self.short();
+        let stack = self.stack_name(number);
         format!(
-            "Stack #{number} · layer {position}/{size} · base {base_ref}. \
+            "{stack} · layer {position}/{size} · base {base_ref}. \
          Only matching {noun}s are shown; layers may be in other sections."
         )
     }
@@ -824,6 +825,10 @@ mod tests {
         assert_eq!(stack_branch(None, 3, true), "└─ ?/3");
         assert!(stack_layer_hover(11776, Some(2), 3, "main")
             .starts_with("Stack #11776 · layer 2/3 · base main."));
+        #[cfg(feature = "providers")]
+        assert!(RequestNoun::Merge
+            .stack_layer_hover(12, Some(2), 3, "main")
+            .starts_with("Stack from !12 · layer 2/3 · base main."));
     }
 
     fn labelled(labels: &[&str]) -> BoardRow {

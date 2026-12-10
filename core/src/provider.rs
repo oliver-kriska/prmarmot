@@ -64,6 +64,18 @@ impl RequestNoun {
             Self::Merge => '!',
         }
     }
+
+    /// A native stack's number as people read it: `#12` on GitHub; on
+    /// GitLab `from !12`, since GitLab names a stack by its first merge
+    /// request, not a number of its own.
+    pub fn stack_number(self, number: u64) -> String {
+        format!("{}{}{number}", self.choose("", "from "), self.prefix())
+    }
+
+    /// "Stack #12", or "Stack from !12" on GitLab.
+    pub fn stack_name(self, number: u64) -> String {
+        format!("Stack {}", self.stack_number(number))
+    }
 }
 
 /// Documented API capabilities, not whether a particular response contained

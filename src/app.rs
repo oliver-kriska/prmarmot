@@ -516,6 +516,17 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// Point the board at another forge's configuration, as a config with
+    /// that provider does: its noun and words follow.
+    pub(crate) fn shots_set_provider(
+        &mut self,
+        provider: prmarmot_local::config::ProviderKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding
+            .update(cx, |onboarding, _| onboarding.shots_set_provider(provider));
+    }
+
     /// Open Details beside or below the board, as Space does.
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);

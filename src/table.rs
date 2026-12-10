@@ -930,6 +930,17 @@ impl BoardTableDelegate {
             .filter(|&i| self.row(i).is_some())
             .collect()
     }
+
+    /// Every header's label, in order.
+    pub(crate) fn shots_header_labels(&self) -> Vec<String> {
+        self.display
+            .iter()
+            .filter_map(|line| match line {
+                DisplayRow::Header { label, .. } => Some(label.clone()),
+                DisplayRow::Pr(_) => None,
+            })
+            .collect()
+    }
 }
 
 pub struct BoardTableDelegate {
