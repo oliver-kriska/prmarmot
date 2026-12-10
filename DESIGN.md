@@ -108,6 +108,8 @@ keycaps 3 px. Small radii are the native-Mac tell.
 - **Footer**: keycap legend — key in a bordered `muted` chip (11 px medium), label in 12 px muted.
   Keep select/open/refresh visible; the compact Shortcuts control opens the full reference
   with aligned command/key rows. No wider Pin/Unpin text or additional navigation tabs.
+- **Keys as typed** (sheets, footers, tooltips, docs): a bare letter in lowercase (`v`, `d`, `y`); Shift spelled
+  `Shift+` (`Shift+D`, `Shift+Enter`), never ⇧ or a capital alone. ⌘ on macOS; `Ctrl+` elsewhere (`Ctrl+F`).
 - **Recovery**: an initial fetch error offers a visible Retry button using the existing
   rate-gated refresh path. Settings errors focus and reveal the offending input, expanding
   Advanced when necessary. Character shortcuts work outside inputs; Enter/Space remain

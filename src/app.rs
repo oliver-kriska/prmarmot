@@ -3745,12 +3745,63 @@ mod tests {
             mac,
             [
                 ("Read the selected PR's changes", "d / ⌘⏎"),
-                ("Continue reading", "⇧D"),
+                ("Continue reading", "Shift+D"),
             ]
         );
         let other = chrome::reader_entry_lines(RequestNoun::Pull, false, true);
-        assert_eq!(other[0].1, "d / Ctrl Enter");
+        assert_eq!(other[0].1, "d / Ctrl+Enter");
         assert!(chrome::reader_entry_lines(RequestNoun::Pull, true, false).is_empty());
+    }
+
+    /// Amp's key-spelling ruling (hub 1364): every key a sheet or footer
+    /// prints is spelled as typed. A bare letter is lowercase, Shift is
+    /// written `Shift+`, never as ⇧ and never as a capital letter alone;
+    /// ⌘ stays on macOS and other systems write `Ctrl+`.
+    #[test]
+    fn every_printed_key_is_spelled_as_typed() {
+        use prmarmot_core::provider::RequestNoun;
+        fn check(what: &str, keys: &str, mac: bool) {
+            assert!(!keys.contains('⇧'), "{what}: {keys:?} writes Shift as ⇧");
+            assert!(
+                !keys.contains("Ctrl "),
+                "{what}: {keys:?} has Ctrl without +"
+            );
+            if !mac {
+                assert!(!keys.contains('⌘'), "{what}: {keys:?} shows ⌘ off macOS");
+            }
+            for token in keys.split([' ', ',', '/']) {
+                let lone_capital =
+                    token.len() == 1 && token.chars().all(|c| c.is_ascii_uppercase());
+                assert!(!lone_capital, "{what}: {keys:?} writes {token:?} alone");
+            }
+        }
+        for mac in [true, false] {
+            for noun in [RequestNoun::Pull, RequestNoun::Merge] {
+                for (what, keys) in chrome::board_sheet_lines(noun, mac, "views", true) {
+                    check(what, keys, mac);
+                }
+            }
+            for (what, keys) in crate::reader::more::shortcut_lines(mac) {
+                check(what, keys, mac);
+            }
+        }
+        for (keys, what) in chrome::multi_select_hints(3)
+            .into_iter()
+            .skip(1)
+            .chain(chrome::single_row_hints())
+        {
+            check(&what, &keys, true);
+        }
+        let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true);
+        assert!(board.contains(&("Continue reading", "Shift+D")));
+        assert!(board.contains(&("Copy selected PRs as a list (one PR: its group)", "Shift+Y")));
+        assert!(board.contains(&("Copy selected PR URLs", "y")));
+        let other = chrome::board_sheet_lines(RequestNoun::Pull, false, "views", true);
+        assert!(other.contains(&("Search loaded PRs", "/ or Ctrl+F")));
+        assert!(chrome::multi_select_hints(2).contains(&("Shift+Y".into(), "copy list".into())));
+        let reader = crate::reader::more::shortcut_lines(false);
+        assert!(reader.contains(&("Toggle Viewed (code focused)", "v")));
+        assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
     }
 
     #[test]
