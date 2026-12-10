@@ -27,4 +27,5 @@ pub mod report;
 pub mod search;
 pub mod share;
 pub mod size;
+pub mod stack_order;
 pub mod status;
