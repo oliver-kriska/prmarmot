@@ -31,6 +31,16 @@ pub(super) enum Scene {
     Continue,
     /// My PRs after a refresh failed with a long reason.
     Failed,
+    /// My PRs, every page loaded, with a place to continue.
+    ContinueComplete,
+    /// The Review queue, its shorter capsule, with a place to continue.
+    ContinueReview,
+    /// The partial My PRs on a host without a visible menu bar.
+    ContinueNoMenu,
+    /// Involving me across all repositories, the longest view name.
+    ContinueAll,
+    /// The partial My PRs with a place to continue, in Glacier.
+    ContinueGlacier,
 }
 
 impl Scene {
@@ -43,16 +53,48 @@ impl Scene {
             Self::Repos => "repos",
             Self::Continue => "continue",
             Self::Failed => "failed",
+            Self::ContinueComplete => "continue-complete",
+            Self::ContinueReview => "continue-review",
+            Self::ContinueNoMenu => "continue-no-menu",
+            Self::ContinueAll => "continue-all",
+            Self::ContinueGlacier => "continue-glacier",
         }
     }
 
     fn view(self) -> &'static str {
         match self {
-            Self::HeaderMine | Self::Heading | Self::Repos | Self::Continue | Self::Failed => {
-                "authored"
-            }
-            Self::HeaderReview | Self::Footer => "review",
+            Self::HeaderMine
+            | Self::Heading
+            | Self::Repos
+            | Self::Continue
+            | Self::Failed
+            | Self::ContinueComplete
+            | Self::ContinueNoMenu
+            | Self::ContinueAll
+            | Self::ContinueGlacier => "authored",
+            Self::HeaderReview | Self::Footer | Self::ContinueReview => "review",
         }
+    }
+
+    /// A scene of the header with a place saved to continue.
+    fn continues(self) -> bool {
+        matches!(
+            self,
+            Self::Continue
+                | Self::ContinueComplete
+                | Self::ContinueReview
+                | Self::ContinueNoMenu
+                | Self::ContinueAll
+                | Self::ContinueGlacier
+        )
+    }
+
+    /// A scene on a partial board.
+    fn partial(self) -> bool {
+        matches!(
+            self,
+            Self::Continue | Self::ContinueNoMenu | Self::ContinueGlacier
+        )
     }
 }
 
@@ -92,18 +134,39 @@ impl Board {
             .expect("draw");
     }
 
+    /// Frames over a second, so a sliding indicator (the view tabs' spring)
+    /// has come to rest before the picture.
+    pub fn rest(&mut self) {
+        // Headless, the bar's own next-frame request never comes, and the
+        // view keeps its last frame unless told: notify it each frame.
+        let root = self.root.clone();
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(40));
+            self.cx.update(|cx| root.update(cx, |_, cx| cx.notify()));
+            settle(&mut self.cx, Duration::from_secs(1), |_| true);
+            self.draw();
+        }
+    }
+
     pub fn finish(self) {
+        crate::app::chrome::SHOTS_NO_MENU_BAR.with(|cell| cell.set(false));
         std::env::remove_var("PRMARMOT_DEMO_STACKS");
         let _ = std::fs::remove_dir_all(self.home);
     }
 }
 
-/// The stacks board in `view`, `width` pt wide.
-pub(super) fn open(view: &str, theme: &str, width: f32) -> Board {
-    let config = demo_config(theme)
+/// The stacks board in `view`, `width` pt wide, in Glacier or across all
+/// repositories.
+pub(super) fn open_with(view: &str, theme: &str, width: f32, glacier: bool, all: bool) -> Board {
+    let mut config = demo_config(theme)
         .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
-        .replace("scope = \"all\"", "scope = \"repo\"")
         .replace("view = \"authored\"", &format!("view = \"{view}\""));
+    if !all {
+        config = config.replace("scope = \"all\"", "scope = \"repo\"");
+    }
+    if glacier {
+        config = config.replace("skin = \"classic\"", "skin = \"glacier\"");
+    }
     let home = isolate(&config);
     crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
     std::env::set_var("PRMARMOT_DEMO_STACKS", "1");
@@ -125,6 +188,9 @@ pub(super) fn open(view: &str, theme: &str, width: f32) -> Board {
         })
         .expect("headless window");
     let state = state.expect("board state");
+    // As the other pictures: an animated indicator (the view tabs') is
+    // drawn where it comes to rest; the headless clock does not run.
+    cx.update(|cx| cx.set_reduce_motion(true));
     settle(&mut cx, Duration::from_secs(30), |cx| {
         let board = state.read(cx);
         !board.rows.is_empty() && board.last_synced.is_some()
@@ -149,7 +215,16 @@ pub(super) fn open(view: &str, theme: &str, width: f32) -> Board {
 
 /// The scene set up and drawn; the board stays open for its assertions.
 pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
-    let mut board = open(scene.view(), theme, width);
+    let mut board = open_with(
+        scene.view(),
+        theme,
+        width,
+        scene == Scene::ContinueGlacier,
+        scene == Scene::ContinueAll,
+    );
+    if scene == Scene::ContinueNoMenu {
+        crate::app::chrome::SHOTS_NO_MENU_BAR.with(|cell| cell.set(true));
+    }
     let (table, root) = (board.table.clone(), board.root.clone());
     match scene {
         Scene::HeaderMine | Scene::HeaderReview => {}
@@ -198,19 +273,25 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                 })
                 .expect("select #562");
         }
-        Scene::Continue => {
-            // GitHub had more than the first page (partial results), and
-            // #562 was being read.
-            let id = board.id_of(562);
+        Scene::Continue
+        | Scene::ContinueComplete
+        | Scene::ContinueReview
+        | Scene::ContinueNoMenu
+        | Scene::ContinueAll
+        | Scene::ContinueGlacier => {
+            // GitHub had more than the first page (partial results), or
+            // not; and a PR was being read: #562 where it is loaded.
+            let partial = scene.partial();
             let state = board.state.clone();
             board.cx.update(|cx| {
                 state.update(cx, |board, cx| {
-                    board.truncated = true;
+                    board.truncated = partial;
                     let row = board
                         .rows
                         .iter()
-                        .find(|row| row.id == id)
-                        .expect("#562 is loaded")
+                        .find(|row| row.number == 562)
+                        .or(board.rows.first())
+                        .expect("a row is loaded")
                         .clone();
                     let account = board.reading_account().expect("a places store");
                     let place = prmarmot_core::reader::place::Place {
@@ -266,6 +347,7 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
     }
     settle(&mut board.cx, Duration::from_secs(5), |_| true);
     board.draw();
+    board.rest();
     let tag = std::env::var("PRMARMOT_SHOTS_TAG").unwrap_or_else(|_| "now".into());
     let path = shoot(
         &mut board.cx,
@@ -305,50 +387,57 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             );
         }
     }
-    if which == Scene::Continue {
-        // Item 1a/1b: the board still says it is partial; the picker keeps
-        // its floor; Continue gives way after it, in its order.
+    if which.continues() {
+        // Item 1a/1b and hub 1580: the board still says when it is partial,
+        // and the capsule is never cut; the picker keeps its floor; then the
+        // tabs take their labels' widths, then Continue gives way in its
+        // order (on macOS), then the sync age and budget move below.
+        use crate::app::chrome::{ContinueFit, PICKER_FLOOR};
         let (counts, fit) = crate::app::chrome::SHOTS_HEADER
             .with(|slot| slot.borrow().clone())
             .expect("the header was drawn");
-        let (slot, capsule, sync) = (
-            probed("header-counts"),
-            probed("need-you"),
-            probed("sync-status"),
+        let (slot, capsule) = (probed("header-counts"), probed("need-you"));
+        let status = if fit.status_below {
+            probed("status-line")
+        } else {
+            probed("sync-status")
+        };
+        println!("shots: {width} {} {counts:?} {fit:?} slot {slot:?} capsule {capsule:?} status {status:?}", which.name());
+        assert!(
+            capsule.right() <= slot.right() + px(0.5),
+            "the capsule is cut at {width} pt: {capsule:?} in {slot:?}"
         );
-        println!("shots: {width} continue {counts:?} {fit:?} slot {slot:?} capsule {capsule:?}");
-        assert!(counts.contains("partial results"), "{counts}");
-        assert!(sync.right() <= px(width), "{sync:?}");
-        assert!(fit.picker >= crate::app::chrome::PICKER_FLOOR);
-        // In full or as "Partial".
-        let partial = counts
-            .split(" · ")
-            .zip(&fit.keep)
-            .any(|(text, keep)| *keep && text == "partial results");
-        assert!(partial || fit.partial_short, "{fit:?}");
-        if !fit.cont.chevron {
-            assert_eq!(fit.picker, crate::app::chrome::PICKER_FLOOR, "{fit:?}");
+        assert!(status.right() <= px(width), "{status:?}");
+        assert!(fit.picker >= PICKER_FLOOR);
+        if which.partial() {
+            // In full or as "Partial".
+            assert!(counts.contains("partial results"), "{counts}");
+            let partial = counts
+                .split(" · ")
+                .zip(&fit.keep)
+                .any(|(text, keep)| *keep && text == "partial results");
+            assert!(partial || fit.partial_short, "{fit:?}");
+        }
+        if fit.tabs_fit {
+            assert_eq!(fit.picker, PICKER_FLOOR, "{fit:?}");
+        }
+        if fit.cont != ContinueFit::FULL {
+            assert!(fit.tabs_fit, "{fit:?}");
         }
         if !fit.cont.shown {
             assert!(fit.cont.short && !fit.cont.chevron, "{fit:?}");
         }
+        if fit.status_below {
+            assert!(!fit.cont.shown || which == Scene::ContinueNoMenu, "{fit:?}");
+        }
+        if which == Scene::ContinueNoMenu {
+            // No other pointer route: Continue and its chevron stay.
+            assert!(fit.cont.shown && fit.cont.chevron, "{fit:?}");
+        }
         if width >= 1440. {
-            assert!(
-                capsule.right() <= slot.right() + px(0.5),
-                "{capsule:?} in {slot:?}"
-            );
             assert!(fit.keep.iter().all(|keep| *keep), "{fit:?}");
-            assert!(
-                fit.cont.shown && fit.cont.chevron && !fit.cont.short,
-                "{fit:?}"
-            );
-        } else {
-            // A question for Amp: at 900 pt a partial My PRs is short of
-            // room even with everything ruled given up.
-            println!(
-                "shots: {width} continue short by {}",
-                f32::from(capsule.right() - slot.right()).max(0.)
-            );
+            assert_eq!(fit.cont, ContinueFit::FULL, "{fit:?}");
+            assert!(!fit.tabs_fit && !fit.status_below, "{fit:?}");
         }
     }
     if which == Scene::Failed {
@@ -447,6 +536,11 @@ fn board_polish() {
                 Scene::Repos,
                 Scene::Continue,
                 Scene::Failed,
+                Scene::ContinueComplete,
+                Scene::ContinueReview,
+                Scene::ContinueNoMenu,
+                Scene::ContinueAll,
+                Scene::ContinueGlacier,
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);

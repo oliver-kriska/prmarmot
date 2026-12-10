@@ -3900,11 +3900,15 @@ impl Render for RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_key_down(cx.listener(Self::handle_key_down))
             .when(glacier, |root| root.child(crate::skin::Chrome::grain(cx)))
-            .child(
-                TitleBar::new()
-                    .when(glacier, |bar| bar.bg(gpui::transparent_black()))
-                    .child(self.render_header(window, cx)),
-            )
+            .map(|root| {
+                let (header, status_line) = self.render_header(window, cx);
+                root.child(
+                    TitleBar::new()
+                        .when(glacier, |bar| bar.bg(gpui::transparent_black()))
+                        .child(header),
+                )
+                .children(status_line)
+            })
             .child(self.render_update_banners(cx))
             .child(self.render_tools(cx))
             .children(self.render_freshness_notice(cx))
@@ -4223,8 +4227,8 @@ mod tests {
     #[test]
     fn the_header_gives_way_loaded_count_first_and_never_the_capsule() {
         use chrome::{
-            fit_header, header_gives, ContinueWidths, Give, HeaderParts, Segment, PICKER_FLOOR,
-            PICKER_WIDTH,
+            fit_header, header_gives, ContinueFit, ContinueWidths, Give, HeaderParts, Segment,
+            PICKER_FLOOR, PICKER_WIDTH,
         };
         let sep = 10.;
         let gives = header_gives(true);
@@ -4233,6 +4237,8 @@ mod tests {
             sep,
             partial_short: None,
             cont: None,
+            tabs: 0.,
+            status: 0.,
         };
         let line = [(Segment::Count, 50.), (Segment::NeedYou, 75.)];
         // Before the first layout, and with room: everything, as before.
@@ -4333,9 +4339,53 @@ mod tests {
         assert!(fit.cont.shown && fit.cont.chevron && fit.cont.short);
         // The room the next frame starts from undoes this fit's giving.
         assert_eq!(
-            fit.room_from(10., cont),
+            fit.room_from(10., cont, 0., 0.),
             10. + PICKER_FLOOR - PICKER_WIDTH - 30.
         );
+        // Hub 1580: past the picker's floor the view tabs go to their
+        // labels' widths before Continue gives anything; past Continue the
+        // sync age and budget move to the line below, and only then.
+        let (tabs, status) = (40., 150.);
+        let full = |room| {
+            fit_header(
+                Some(room),
+                &HeaderParts {
+                    cont,
+                    tabs,
+                    status,
+                    ..parts(&line)
+                },
+                &gives,
+            )
+        };
+        let fit = full(75. + 1. + floor);
+        assert!(!fit.tabs_fit && fit.cont == ContinueFit::FULL && !fit.status_below);
+        let fit = full(75. + 1. + floor - 1.);
+        assert!(fit.tabs_fit && fit.cont == ContinueFit::FULL);
+        let fit = full(75. + 1. + floor - tabs - 1.);
+        assert!(fit.tabs_fit && fit.cont.shown && !fit.cont.chevron);
+        // Continue whole is its gap, its button and the chevron: 136.
+        let fit = full(75. + 1. + floor - tabs - 136.);
+        assert!(!fit.cont.shown && !fit.status_below);
+        let fit = full(75. + 1. + floor - tabs - 137.);
+        assert!(!fit.cont.shown && fit.status_below);
+        assert_eq!(fit.picker, PICKER_FLOOR);
+        assert_eq!(
+            fit.room_from(500., cont, tabs, status),
+            500. - (PICKER_WIDTH - PICKER_FLOOR) - 136. - tabs - status
+        );
+        // Without a menu bar, the status moves before Continue goes.
+        let fit = fit_header(
+            Some(75. + 1. + floor - tabs - 31.),
+            &HeaderParts {
+                cont,
+                tabs,
+                status,
+                ..parts(&line)
+            },
+            &bare,
+        );
+        assert!(fit.cont.shown && fit.cont.chevron && fit.cont.short && fit.status_below);
         assert_eq!(Segment::of("4 loaded"), Segment::Count);
         assert_eq!(Segment::of("60 of 759 open"), Segment::Count);
         assert_eq!(Segment::of("partial results"), Segment::Partial);

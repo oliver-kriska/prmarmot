@@ -143,10 +143,12 @@ values in the code. New features get the next free number in their area.
   the loaded count first, then "partial results" (a short "Partial" stays beside the capsule, so an incomplete
   board still says so, All open's "60 of 759" included), then the watched count, each whole with its separator;
   then it narrows the repository picker to 140 points (the whole name on hover and in its accessible name); then
-  **Continue #N** gives way: on macOS the Recent reads chevron goes first (View → **Recent reads** has them), then
-  it reads **Continue**, then it leaves the header for View → **Continue Last Read**; without a menu bar it only
-  shortens. The "need you" capsule, the sync time and the API budget stay whole, and the explanation on hover keeps
-  every number. _unreleased_
+  the three view tabs take their names' widths instead of equal ones; then **Continue #N** gives way: on macOS the
+  Recent reads chevron goes first (View → **Recent reads** has them), then it reads **Continue**, then it leaves
+  the header for View → **Continue Last Read**; without a menu bar it keeps its chevron and only shortens. If the
+  row still has no room, the sync time and API budget move together to a quiet line below the header. The "need
+  you" capsule (with "Partial" beside it on a partial board), the sync time and the API budget stay whole, and the
+  explanation on hover keeps every number. _unreleased_
 - **F-board-13** Draft rows are dimmed. Statuses show as coloured dots with text, never emoji; the one exception is
   🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.

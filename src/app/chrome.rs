@@ -419,11 +419,13 @@ impl RootView {
         )
     }
 
+    /// The header's row, and the quiet line below it that holds the sync
+    /// age and budget when the row has no room left for them.
     pub(super) fn render_header(
         &self,
         window: &mut Window,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> (impl IntoElement, Option<gpui::AnyElement>) {
         let state = self.state.read(cx);
         let noun = self.noun(cx);
         let theme = cx.theme();
@@ -588,6 +590,34 @@ impl RootView {
         };
         #[cfg(all(test, feature = "shots"))]
         SHOTS_STATUS.with(|slot| *slot.borrow_mut() = Some(status_text.clone()));
+        // The sync age and budget as a group, in the row: its width as drawn
+        // (an error or pause no wider than its box) and the gap before it.
+        let status_w = {
+            let budget_w = state.rate.as_ref().map_or(0., |r| {
+                measure(&r.label(), type_size::SMALL, style.font_weight) + HEADER_GAP
+            });
+            let text_w = measure(&status_text, type_size::SMALL, style.font_weight);
+            let group = text_w + budget_w;
+            HEADER_GAP
+                + if sync_age {
+                    group
+                } else {
+                    group.min(self.viewport_width * 0.28)
+                }
+        };
+        // The view tabs at their labels' widths, each measured at the
+        // selected weight (Amp, hub 1580).
+        let all_repos = state.scope.is_all();
+        let tab_widths = {
+            let text = gpui::rems(0.875).to_pixels(window.rem_size());
+            [
+                self.first_view_title(all_repos, cx),
+                "Review queue",
+                "All open",
+            ]
+            .map(|label| tab_content_width(measure(label, text, FontWeight::SEMIBOLD)))
+        };
+        let tabs_given = (3. * TAB_WIDTH - tab_widths.iter().sum::<f32>()).max(0.);
         // A partial board keeps a short "Partial" beside the capsule when
         // the words that said so go (Amp, hub 1562 1a).
         let partial_short = header_counts.is_partial().then(|| {
@@ -618,8 +648,10 @@ impl RootView {
                 sep: sep_w,
                 partial_short,
                 cont,
+                tabs: tabs_given,
+                status: status_w,
             },
-            &header_gives(MENU_BAR),
+            &header_gives(menu_bar()),
         );
         #[cfg(all(test, feature = "shots"))]
         SHOTS_HEADER.with(|slot| *slot.borrow_mut() = Some((counts.clone(), fit.clone())));
@@ -651,7 +683,8 @@ impl RootView {
             let laid = fit.clone();
             gpui::canvas(
                 move |bounds, _, cx| {
-                    let now = laid.room_from(f32::from(bounds.size.width), cont);
+                    let now =
+                        laid.room_from(f32::from(bounds.size.width), cont, tabs_given, status_w);
                     if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
                         room.set(Some(now));
                         cx.defer(move |cx| {
@@ -666,19 +699,56 @@ impl RootView {
             .left_0()
             .size_full()
         };
-        let all_repos = state.scope.is_all();
+        let widths = if fit.tabs_fit {
+            tab_widths
+        } else {
+            [TAB_WIDTH; 3]
+        };
         let view_switcher = if crate::skin::glacier(cx) {
-            self.render_view_segments(state.mode, all_repos, cx)
+            self.render_view_segments(state.mode, all_repos, widths, cx)
                 .into_any_element()
         } else {
-            self.render_view_tabs(state.mode, all_repos, cx)
+            self.render_view_tabs(state.mode, all_repos, widths, cx)
                 .into_any_element()
         };
 
+        let mut status_group = Some(
+            h_flex()
+                .flex_shrink_0()
+                .when(!sync_age, |status| {
+                    status.max_w(px(self.viewport_width * 0.28))
+                })
+                .gap_3()
+                .text_size(type_size::SMALL)
+                .text_color(theme.muted_foreground)
+                .font_features(crate::design::tabular_numbers())
+                .child(
+                    div()
+                        .id("sync-status")
+                        .relative()
+                        .children(crate::app::shots_probe("sync-status"))
+                        .map(|sync| {
+                            if sync_age {
+                                sync.flex_shrink_0().whitespace_nowrap()
+                            } else {
+                                sync.min_w_0().truncate()
+                            }
+                        })
+                        .text_color(status_color)
+                        // The whole reason, however short the state.
+                        .aria_label(status_full.clone())
+                        .child(status_text)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(format!("{status_full}\n{SYNC_STATUS_NOTE}"))
+                                .build(window, cx)
+                        }),
+                )
+                .when_some(budget, |this, b| this.child(b)),
+        );
         // One-line toolbar living INSIDE the transparent titlebar: repository
         // identity, primary queue scope, flexible counts, then sync status.
         // An error replaces the sync text — it IS the sync status then.
-        h_flex()
+        let row = h_flex()
             .flex_1()
             .min_w_0()
             // TitleBar's inner container does not shrink to its viewport in 0.6.
@@ -747,39 +817,24 @@ impl RootView {
                     ))
                     .tooltip(move |window, cx| Tooltip::new(counts_tip.clone()).build(window, cx)),
             )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .when(!sync_age, |status| {
-                        status.max_w(px(self.viewport_width * 0.28))
-                    })
-                    .gap_3()
-                    .text_size(type_size::SMALL)
-                    .text_color(theme.muted_foreground)
-                    .font_features(crate::design::tabular_numbers())
-                    .child(
-                        div()
-                            .id("sync-status")
-                            .relative()
-                            .children(crate::app::shots_probe("sync-status"))
-                            .map(|sync| {
-                                if sync_age {
-                                    sync.flex_shrink_0().whitespace_nowrap()
-                                } else {
-                                    sync.min_w_0().truncate()
-                                }
-                            })
-                            .text_color(status_color)
-                            // The whole reason, however short the state.
-                            .aria_label(status_full.clone())
-                            .child(status_text)
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!("{status_full}\n{SYNC_STATUS_NOTE}"))
-                                    .build(window, cx)
-                            }),
-                    )
-                    .when_some(budget, |this, b| this.child(b)),
-            )
+            .when(!fit.status_below, |row| {
+                row.child(status_group.take().expect("the status"))
+            });
+        let below = status_group.map(|group| {
+            // A quiet line directly below the header, at the header's right
+            // edge (Amp, hub 1580).
+            h_flex()
+                .id("status-line")
+                .relative()
+                .flex_shrink_0()
+                .justify_end()
+                .px(px(crate::design::HEADER_PAD_X))
+                .pb(px(4.))
+                .children(crate::app::shots_probe("status-line"))
+                .child(group)
+                .into_any_element()
+        });
+        (row, below)
     }
 
     /// Continue and Recent reads (spec §2 slot D, R35-R36, R45): the last
@@ -887,7 +942,13 @@ impl RootView {
     }
 
     /// Classic's view switcher: gpui-component's segmented tab bar.
-    fn render_view_tabs(&self, mode: Mode, all_repos: bool, cx: &Context<Self>) -> TabBar {
+    fn render_view_tabs(
+        &self,
+        mode: Mode,
+        all_repos: bool,
+        widths: [f32; 3],
+        cx: &Context<Self>,
+    ) -> TabBar {
         let noun = self.noun(cx);
         let selected_mode = match mode {
             Mode::Authored => 0,
@@ -901,24 +962,27 @@ impl RootView {
             .child(
                 Tab::new()
                     .label(self.first_view_title(all_repos, cx))
-                    .w(px(104.))
+                    .w(px(widths[0]))
                     .font_weight(if mode == Mode::Authored {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     }),
             )
-            .child(Tab::new().label("Review queue").w(px(104.)).font_weight(
-                if mode == Mode::Review {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                },
-            ))
+            .child(
+                Tab::new()
+                    .label("Review queue")
+                    .w(px(widths[1]))
+                    .font_weight(if mode == Mode::Review {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    }),
+            )
             .child(
                 Tab::new()
                     .label("All open")
-                    .w(px(104.))
+                    .w(px(widths[2]))
                     .disabled(all_repos)
                     .when(all_repos, |tab| {
                         tab.tooltip(move |window, cx| {
@@ -950,40 +1014,42 @@ impl RootView {
         &self,
         mode: Mode,
         all_repos: bool,
+        widths: [f32; 3],
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
         let noun = self.noun(cx);
-        let segment = |id: &'static str, label: SharedString, target: Mode, disabled: bool| {
-            let selected = mode == target;
-            Button::new(id)
-                .small()
-                .ghost()
-                .toggled(selected)
-                .w(px(104.))
-                .label(label)
-                .disabled(disabled)
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    theme.tab_active_foreground
-                } else {
-                    theme.tab_foreground
-                })
-                .when(selected, |button| {
-                    button
-                        .bg(crate::skin::raised_tab_bg(cx))
-                        .rounded(px(crate::skin::CONTROL_RADIUS - 2.))
-                        .shadow_sm()
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_mode(target, cx);
-                    this.table.focus_handle(cx).focus(window, cx);
-                }))
-        };
+        let segment =
+            |id: &'static str, label: SharedString, target: Mode, disabled: bool, width: f32| {
+                let selected = mode == target;
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .toggled(selected)
+                    .w(px(width))
+                    .label(label)
+                    .disabled(disabled)
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        theme.tab_active_foreground
+                    } else {
+                        theme.tab_foreground
+                    })
+                    .when(selected, |button| {
+                        button
+                            .bg(crate::skin::raised_tab_bg(cx))
+                            .rounded(px(crate::skin::CONTROL_RADIUS - 2.))
+                            .shadow_sm()
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_mode(target, cx);
+                        this.table.focus_handle(cx).focus(window, cx);
+                    }))
+            };
         h_flex()
             .id("view-switcher")
             .p(px(2.))
@@ -996,18 +1062,26 @@ impl RootView {
                 self.first_view_title(all_repos, cx).into(),
                 Mode::Authored,
                 false,
+                widths[0],
             ))
             .child(segment(
                 "view-review",
                 "Review queue".into(),
                 Mode::Review,
                 false,
+                widths[1],
             ))
             .child(
-                segment("view-all-open", "All open".into(), Mode::AllOpen, all_repos)
-                    .when(all_repos, |button| {
-                        button.tooltip(noun.all_open_needs_repository())
-                    }),
+                segment(
+                    "view-all-open",
+                    "All open".into(),
+                    Mode::AllOpen,
+                    all_repos,
+                    widths[2],
+                )
+                .when(all_repos, |button| {
+                    button.tooltip(noun.all_open_needs_repository())
+                }),
             )
     }
 
@@ -1559,6 +1633,9 @@ impl Segment {
 pub(crate) enum Give {
     Segment(Segment),
     Picker,
+    /// The view tabs leave their equal widths for their labels' (Amp, hub
+    /// 1580).
+    Tabs,
     /// Continue's separate Recent reads chevron (View → Recent Reads has
     /// them too).
     Chevron,
@@ -1566,20 +1643,25 @@ pub(crate) enum Give {
     ShortContinue,
     /// Continue leaves the header for View → Continue Last Read.
     DropContinue,
+    /// The sync age and API budget move together to a quiet line below
+    /// the header, when nothing else is left to give.
+    StatusBelow,
 }
 
-/// The order the header gives way in (Amp, hub 1562 1a/1b): the loaded
-/// count, and with it "partial results" (a short "Partial" stays by the
-/// capsule), then watched/snoozed, then the picker down to its floor, then
-/// Continue, which keeps "Continue #123" longest. Without a visible menu bar
-/// Recent reads and Continue have no other pointer route, so the chevron
-/// stays and Continue only shortens.
+/// The order the header gives way in (Amp, hub 1562 1a/1b, hub 1580): the
+/// loaded count, and with it "partial results" (a short "Partial" stays by
+/// the capsule), then watched/snoozed, then the picker down to its floor,
+/// then the view tabs' equal widths, then Continue, which keeps "Continue
+/// #123" longest, and last the sync age and budget move below. Without a
+/// visible menu bar Recent reads and Continue have no other pointer route,
+/// so the chevron stays and Continue only shortens.
 pub(crate) fn header_gives(menu_bar: bool) -> Vec<Give> {
     let mut gives = vec![
         Give::Segment(Segment::Count),
         Give::Segment(Segment::Partial),
         Give::Segment(Segment::Followed),
         Give::Picker,
+        Give::Tabs,
     ];
     if menu_bar {
         gives.push(Give::Chevron);
@@ -1588,12 +1670,36 @@ pub(crate) fn header_gives(menu_bar: bool) -> Vec<Give> {
     if menu_bar {
         gives.push(Give::DropContinue);
     }
+    gives.push(Give::StatusBelow);
     gives
+}
+
+/// A view tab's width while the tabs share their room equally.
+pub(crate) const TAB_WIDTH: f32 = 104.;
+/// A view tab's side padding at its label's width (the framework's own for
+/// a small tab).
+const TAB_PAD_X: f32 = 10.;
+
+/// A view tab's width at its label's: the label measured at the selected
+/// weight, so choosing a tab never moves its neighbours, the same padding
+/// on each side, and the border.
+pub(crate) fn tab_content_width(label: f32) -> f32 {
+    (label + 2. * TAB_PAD_X + 2.).ceil()
 }
 
 /// Whether this platform shows the app's menu bar (macOS does; elsewhere the
 /// View menu is not on screen).
 pub(crate) const MENU_BAR: bool = cfg!(target_os = "macos");
+
+/// [`MENU_BAR`], which a headless picture may turn off to draw the header of
+/// a host without one.
+fn menu_bar() -> bool {
+    #[cfg(all(test, feature = "shots"))]
+    if SHOTS_NO_MENU_BAR.with(|cell| cell.get()) {
+        return false;
+    }
+    MENU_BAR
+}
 
 /// The repository picker's width when there is room.
 pub(crate) const PICKER_WIDTH: f32 = 220.;
@@ -1647,7 +1753,7 @@ pub(crate) struct ContinueFit {
 }
 
 impl ContinueFit {
-    const FULL: Self = Self {
+    pub(crate) const FULL: Self = Self {
         shown: true,
         short: false,
         chevron: true,
@@ -1676,6 +1782,10 @@ pub(crate) struct HeaderParts<'a> {
     pub partial_short: Option<f32>,
     /// Continue, when there is a place to continue.
     pub cont: Option<ContinueWidths>,
+    /// What the view tabs give at their labels' widths.
+    pub tabs: f32,
+    /// The sync age and budget's width in the row, its gap included.
+    pub status: f32,
 }
 
 /// The header as it is drawn.
@@ -1688,13 +1798,30 @@ pub(crate) struct HeaderFit {
     /// Whether the short "Partial" mark is drawn before the capsule.
     pub partial_short: bool,
     pub cont: ContinueFit,
+    /// Whether the view tabs are at their labels' widths.
+    pub tabs_fit: bool,
+    /// Whether the sync age and budget are on the line below.
+    pub status_below: bool,
 }
 
 impl HeaderFit {
-    /// The counts slot's width with the picker and Continue at full size,
-    /// from `slot`, its width as laid out with this fit.
-    pub(crate) fn room_from(&self, slot: f32, cont: Option<ContinueWidths>) -> f32 {
-        slot + self.picker - PICKER_WIDTH + self.cont.width(cont) - ContinueFit::FULL.width(cont)
+    /// What this fit has given the counts slot beyond the full header.
+    fn given(&self, cont: Option<ContinueWidths>, tabs: f32, status: f32) -> f32 {
+        PICKER_WIDTH - self.picker + ContinueFit::FULL.width(cont) - self.cont.width(cont)
+            + if self.tabs_fit { tabs } else { 0. }
+            + if self.status_below { status } else { 0. }
+    }
+
+    /// The counts slot's width with the header at full size, from `slot`,
+    /// its width as laid out with this fit.
+    pub(crate) fn room_from(
+        &self,
+        slot: f32,
+        cont: Option<ContinueWidths>,
+        tabs: f32,
+        status: f32,
+    ) -> f32 {
+        slot - self.given(cont, tabs, status)
     }
 }
 
@@ -1709,6 +1836,8 @@ pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give])
         keep: vec![true; segments.len()],
         partial_short: false,
         cont: ContinueFit::FULL,
+        tabs_fit: false,
+        status_below: false,
     };
     let Some(room) = room else {
         return fit;
@@ -1727,11 +1856,8 @@ pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give])
     };
     // The slot's width under `fit`, a point spared for rounding between
     // measuring and layout.
-    let short = |fit: &HeaderFit| {
-        need(fit) + 1.
-            - (room + PICKER_WIDTH - fit.picker + ContinueFit::FULL.width(parts.cont)
-                - fit.cont.width(parts.cont))
-    };
+    let short =
+        |fit: &HeaderFit| need(fit) + 1. - (room + fit.given(parts.cont, parts.tabs, parts.status));
     for give in gives {
         if short(&fit) <= 0. {
             break;
@@ -1755,6 +1881,8 @@ pub(crate) fn fit_header(room: Option<f32>, parts: &HeaderParts, gives: &[Give])
             Give::Picker => {
                 fit.picker = (fit.picker - short(&fit).max(0.)).max(PICKER_FLOOR);
             }
+            Give::Tabs => fit.tabs_fit = parts.tabs > 0.,
+            Give::StatusBelow => fit.status_below = true,
             Give::Chevron if parts.cont.is_some() => fit.cont.chevron = false,
             Give::ShortContinue if parts.cont.is_some() => fit.cont.short = true,
             Give::DropContinue if parts.cont.is_some() => fit.cont.shown = false,
@@ -1993,6 +2121,9 @@ thread_local! {
     /// The footer's selection button as last drawn, for the headless shots.
     pub(crate) static SHOTS_SELECTION_BUTTON: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Draw the header as on a host without a visible menu bar.
+    pub(crate) static SHOTS_NO_MENU_BAR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// The header's status text as last drawn.
     pub(crate) static SHOTS_STATUS: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
