@@ -40,7 +40,7 @@ impl RootView {
                                 div()
                                     .text_size(type_size::SMALL)
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Pin your frequent repositories"),
+                                    .child(self.picker_words(cx).frequent),
                             )
                         })
                         .children(self.pinned_repos.iter().enumerate().map(|(ix, repo)| {
@@ -90,11 +90,11 @@ impl RootView {
                                     )
                             })
                             .tooltip(if pinned {
-                                "Unpin this repository".to_owned()
+                                self.picker_words(cx).unpin_this.to_owned()
                             } else if self.pinned_repos.len() >= crate::config::MAX_PINNED_REPOS {
-                                pin_limit_text()
+                                self.picker_words(cx).pin_limit()
                             } else {
-                                "Pin this repository".to_owned()
+                                self.picker_words(cx).pin_this.to_owned()
                             })
                             .disabled(
                                 !pinned
@@ -446,6 +446,7 @@ impl RootView {
     ) -> (impl IntoElement, Option<gpui::AnyElement>) {
         let state = self.state.read(cx);
         let noun = self.noun(cx);
+        let words = self.picker_words(cx);
         let theme = cx.theme();
         // Just the total: the section headers already carry the per-category
         // breakdown, so repeating "N need action · N awaiting…" here is
@@ -787,23 +788,25 @@ impl RootView {
             .child(
                 div()
                     .id("repo-picker")
+                    .relative()
                     .w(px(fit.picker))
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .children(crate::app::shots_probe("repo-picker"))
                     .child(
                         Select::new(&self.repo_select)
                             .small()
                             .menu_width(px(420.))
-                            .search_placeholder("Search accessible repositories…")
+                            .search_placeholder(words.search)
                             .accessibility_label(if fit.picker < PICKER_WIDTH {
-                                format!("Repository, {}", scope_label(&state.scope))
+                                format!("{}, {}", words.label, scope_label(&state.scope, words))
                             } else {
-                                "Repository".to_owned()
+                                words.label.to_owned()
                             }),
                     )
                     // A narrowed picker may cut the name: whole on hover.
                     .when(fit.picker < PICKER_WIDTH, |picker| {
-                        let name = scope_label(&state.scope);
+                        let name = scope_label(&state.scope, words);
                         picker
                             .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                     }),
@@ -1225,12 +1228,12 @@ impl RootView {
             if self.repo_status != self.repo_count {
                 // A failure keeps its state whole; its reason may elide.
                 if self.repo_error.is_some() {
-                    fixed += measure(REPO_DISCOVERY_FAILED, type_size::CAPTION, normal);
+                    fixed += measure(self.picker_words(cx).failed, type_size::CAPTION, normal);
                 }
                 fixed += gap;
             }
             if self.repo_error.is_some() {
-                fixed += button(RETRY_REPOS) + gap;
+                fixed += button(self.picker_words(cx).retry) + gap;
             }
             fixed += button("Settings");
             if glacier {
@@ -1495,7 +1498,7 @@ impl RootView {
             let reason = self
                 .repo_error
                 .is_some()
-                .then(|| status.strip_prefix(REPO_DISCOVERY_FAILED))
+                .then(|| status.strip_prefix(self.picker_words(cx).failed))
                 .flatten()
                 .map(str::to_owned);
             bar.child(
@@ -1506,7 +1509,7 @@ impl RootView {
                     .text_color(theme.muted_foreground)
                     .map(|line| match reason {
                         Some(reason) => line
-                            .child(div().flex_shrink_0().child(REPO_DISCOVERY_FAILED))
+                            .child(div().flex_shrink_0().child(self.picker_words(cx).failed))
                             .child(div().min_w_0().truncate().child(reason)),
                         None => line.child(div().min_w_0().truncate().child(status.clone())),
                     })
@@ -1527,7 +1530,7 @@ impl RootView {
                         Button::new("retry-repos")
                             .small()
                             .map(|button| crate::skin::quiet(button, cx))
-                            .label(RETRY_REPOS)
+                            .label(self.picker_words(cx).retry)
                             .tooltip(error)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.discover_repos(window, cx)),

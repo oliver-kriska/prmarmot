@@ -19,15 +19,6 @@ pub(crate) const REFRESH_REPOS: &str = "Refresh repositories";
 /// The heading over the pinned repositories.
 pub(crate) const PINNED: &str = "Pinned";
 
-/// The pin action's label for the open repository.
-pub(crate) fn pin_label(pinned: bool) -> &'static str {
-    if pinned {
-        "Unpin current repository"
-    } else {
-        "Pin current repository"
-    }
-}
-
 /// Whether the picker may look the account's repositories up now:
 /// `signed_in` is how this run connected, `None` until a board is ready.
 /// A GitLab session nobody is signed in to (the sign-in screen, or a public
@@ -41,6 +32,118 @@ pub(crate) fn discovery_can_run(
     use prmarmot_local::session::Connection;
     provider != prmarmot_local::config::ProviderKind::Gitlab
         || signed_in.is_some_and(|via| via != Connection::Anonymous)
+}
+
+/// The picker's words for what a provider calls the place its requests
+/// live: "project" on GitLab, "repository" on GitHub and Pushin (design
+/// ruling, hub 1690). Only the picker's own text changes; config keys, CLI
+/// flags and JSON keys keep "repo".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PickerWords {
+    pub one: &'static str,
+    pub many: &'static str,
+    /// The first row, and the picker's value for every repository.
+    pub all: &'static str,
+    pub finding: &'static str,
+    pub search: &'static str,
+    pub refresh: &'static str,
+    pub retry: &'static str,
+    /// The footer's failure line leads with it.
+    pub failed: &'static str,
+    /// The picker's accessible name.
+    pub label: &'static str,
+    pub pin_current: &'static str,
+    pub unpin_current: &'static str,
+    pub pin_this: &'static str,
+    pub unpin_this: &'static str,
+    pub unpin_first: &'static str,
+    /// The pin bar's hint while nothing is pinned.
+    pub frequent: &'static str,
+}
+
+impl PickerWords {
+    pub(crate) const REPOSITORY: Self = Self {
+        one: "repository",
+        many: "repositories",
+        all: "All repositories",
+        finding: "Finding accessible repositories…",
+        search: "Search accessible repositories…",
+        refresh: REFRESH_REPOS,
+        retry: crate::app::chrome::RETRY_REPOS,
+        failed: crate::app::chrome::REPO_DISCOVERY_FAILED,
+        label: "Repository",
+        pin_current: "Pin current repository",
+        unpin_current: "Unpin current repository",
+        pin_this: "Pin this repository",
+        unpin_this: "Unpin this repository",
+        unpin_first: "Unpin a repository first",
+        frequent: "Pin your frequent repositories",
+    };
+
+    pub(crate) const PROJECT: Self = Self {
+        one: "project",
+        many: "projects",
+        all: "All projects",
+        finding: "Finding accessible projects…",
+        search: "Search accessible projects…",
+        refresh: "Refresh projects",
+        retry: "Retry projects",
+        failed: "Project discovery failed",
+        label: "Project",
+        pin_current: "Pin current project",
+        unpin_current: "Unpin current project",
+        pin_this: "Pin this project",
+        unpin_this: "Unpin this project",
+        unpin_first: "Unpin a project first",
+        frequent: "Pin your frequent projects",
+    };
+
+    pub(crate) fn for_provider(provider: prmarmot_local::config::ProviderKind) -> Self {
+        if provider == prmarmot_local::config::ProviderKind::Gitlab {
+            Self::PROJECT
+        } else {
+            Self::REPOSITORY
+        }
+    }
+
+    /// "1 project", "3 repositories", "1000 projects · discovery limit
+    /// reached": what the picker counts, not counting its All row.
+    pub(crate) fn count(self, count: usize, truncated: bool) -> String {
+        format!(
+            "{count} {}{}",
+            if count == 1 { self.one } else { self.many },
+            if truncated {
+                " · discovery limit reached"
+            } else {
+                ""
+            }
+        )
+    }
+
+    /// The pin action's label for the open repository or project.
+    pub(crate) fn pin_label(self, pinned: bool) -> &'static str {
+        if pinned {
+            self.unpin_current
+        } else {
+            self.pin_current
+        }
+    }
+
+    /// The Pin button's tooltip when every pin is taken.
+    pub(crate) fn pin_limit(self) -> String {
+        format!(
+            "{} ({} pins maximum)",
+            self.unpin_first,
+            crate::config::MAX_PINNED_REPOS
+        )
+    }
+
+    /// Whether `label` is the All row of either wording: a value the picker
+    /// held before the words changed still means every repository, and no
+    /// repository or project path is without a slash.
+    pub(crate) fn is_all(label: &str) -> bool {
+        label == Self::REPOSITORY.all || label == Self::PROJECT.all
+    }
 }
 
 /// What a picker row does when chosen, if it is not a repository.
@@ -93,7 +196,7 @@ impl SearchableListItem for RepoChoice {
 
 /// What the picker holds.
 pub(crate) struct RepoListInput<'a> {
-    pub all_label: &'a str,
+    pub words: PickerWords,
     /// The pinned repositories, in pin order.
     pub pinned: &'a [String],
     /// Every repository the picker knows: configured, discovered, current.
@@ -120,8 +223,8 @@ pub(crate) struct RepoList {
 
 impl RepoList {
     pub(crate) fn new<'a>(input: &RepoListInput<'a>, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
-        let mut sections = vec![(None, vec![RepoChoice::repo(input.all_label)])];
-        let mut seen: Vec<&str> = vec![input.all_label];
+        let mut sections = vec![(None, vec![RepoChoice::repo(input.words.all)])];
+        let mut seen: Vec<&str> = vec![input.words.all];
         // Each repository once, in the first group that has it.
         let mut group = |names: &'a [String]| -> Vec<RepoChoice> {
             let mut rows = Vec::new();
@@ -144,10 +247,13 @@ impl RepoList {
         }
         let mut actions = Vec::new();
         if input.discovery {
-            actions.push(RepoChoice::action(REFRESH_REPOS, RepoAction::Refresh));
+            actions.push(RepoChoice::action(input.words.refresh, RepoAction::Refresh));
         }
         if let Some((_, pinned)) = input.current {
-            actions.push(RepoChoice::action(pin_label(pinned), RepoAction::TogglePin));
+            actions.push(RepoChoice::action(
+                input.words.pin_label(pinned),
+                RepoAction::TogglePin,
+            ));
         }
         if !actions.is_empty() {
             let title = (!input.count.is_empty()).then(|| input.count.to_owned().into());
@@ -293,6 +399,110 @@ impl SearchableListDelegate for RepoList {
 mod tests {
     use super::*;
 
+    /// Design ruling (hub 1690): on GitLab every word the picker owns says
+    /// project, agreeing with its count; GitHub's and Pushin's stay as they
+    /// were, word for word.
+    #[test]
+    fn gitlab_picker_words_say_project_and_the_others_keep_repository() {
+        use prmarmot_local::config::ProviderKind;
+        let gitlab = PickerWords::for_provider(ProviderKind::Gitlab);
+        assert_eq!(gitlab, PickerWords::PROJECT);
+        let all = |w: PickerWords| {
+            [
+                w.all,
+                w.finding,
+                w.search,
+                w.refresh,
+                w.retry,
+                w.failed,
+                w.label,
+                w.pin_current,
+                w.unpin_current,
+                w.pin_this,
+                w.unpin_this,
+                w.unpin_first,
+                w.frequent,
+            ]
+        };
+        for word in all(gitlab) {
+            assert!(word.to_lowercase().contains("project"), "{word}");
+            assert!(!word.to_lowercase().contains("repo"), "{word}");
+        }
+        assert_eq!(
+            (gitlab.all, gitlab.finding, gitlab.search, gitlab.label),
+            (
+                "All projects",
+                "Finding accessible projects…",
+                "Search accessible projects…",
+                "Project"
+            )
+        );
+        let max = crate::config::MAX_PINNED_REPOS;
+        assert_eq!(
+            gitlab.pin_limit(),
+            format!("Unpin a project first ({max} pins maximum)")
+        );
+        for provider in [ProviderKind::Github, ProviderKind::Pushin] {
+            let words = PickerWords::for_provider(provider);
+            assert_eq!(
+                all(words),
+                [
+                    "All repositories",
+                    "Finding accessible repositories…",
+                    "Search accessible repositories…",
+                    "Refresh repositories",
+                    "Retry repositories",
+                    "Repo discovery failed",
+                    "Repository",
+                    "Pin current repository",
+                    "Unpin current repository",
+                    "Pin this repository",
+                    "Unpin this repository",
+                    "Unpin a repository first",
+                    "Pin your frequent repositories",
+                ]
+            );
+            assert_eq!(
+                words.pin_limit(),
+                format!("Unpin a repository first ({max} pins maximum)")
+            );
+        }
+        assert!(PickerWords::is_all("All projects") && PickerWords::is_all("All repositories"));
+        assert!(!PickerWords::is_all("group/All projects"));
+    }
+
+    /// The GitLab list: All projects first, then Refresh projects and the
+    /// pin action under the project count.
+    #[test]
+    fn the_gitlab_list_says_project() {
+        let repos = names(&["acme/api", "acme/web"]);
+        let list = |pinned| {
+            RepoList::new(
+                &RepoListInput {
+                    words: PickerWords::PROJECT,
+                    pinned: &[],
+                    repos: &repos,
+                    count: "2 projects",
+                    discovery: true,
+                    current: Some(("acme/api", pinned)),
+                },
+                Rc::default(),
+            )
+            .outline()
+        };
+        for (pinned, pin) in [
+            (false, "Pin current project"),
+            (true, "Unpin current project"),
+        ] {
+            let outline = list(pinned);
+            assert_eq!(outline[0], (None, names(&["All projects"])));
+            assert_eq!(
+                outline.last(),
+                Some(&(Some("2 projects".into()), names(&["Refresh projects", pin])))
+            );
+        }
+    }
+
     /// A GitLab session with nobody signed in sends no discovery and so
     /// shows no failure; signed in through glab or a token it lists the
     /// projects; GitHub and Pushin are not gated.
@@ -325,7 +535,7 @@ mod tests {
     fn list(repos: &[String], count: &str, discovery: bool) -> RepoList {
         RepoList::new(
             &RepoListInput {
-                all_label: "All repositories",
+                words: PickerWords::REPOSITORY,
                 pinned: &[],
                 repos,
                 count,
@@ -346,7 +556,7 @@ mod tests {
         let with = |current| {
             RepoList::new(
                 &RepoListInput {
-                    all_label: "All repositories",
+                    words: PickerWords::REPOSITORY,
                     pinned: &pinned,
                     repos: &repos,
                     count: "3 repositories",
@@ -377,7 +587,7 @@ mod tests {
         // The action is chosen, not selected.
         let mut list = RepoList::new(
             &RepoListInput {
-                all_label: "All repositories",
+                words: PickerWords::REPOSITORY,
                 pinned: &pinned,
                 repos: &repos,
                 count: "",

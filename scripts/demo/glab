@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+"""Offline, fail-closed glab stand-in for PR Marmot's GitLab screenshot fixtures.
+
+It answers only what a GitLab board in the demo asks: the sign-in check, the
+viewer, the board's searches for the fictional demo-labs/platform/atlas, the
+size follow-up and project discovery. Everything is hand-written and invented;
+any other request fails, so a scene never shows a guess.
+"""
+
+import json
+import sys
+
+VIEWER = "demo-user"
+PROJECT = "demo-labs/platform/atlas"
+#: The projects discovery lists, newest activity first.
+PROJECTS = [
+    PROJECT,
+    "demo-labs/platform/api",
+    "demo-labs/mobile",
+    "demo-labs/design/tokens",
+    "demo-labs/docs",
+]
+
+
+def merge_request(iid, title, ci, reviewers=()):
+    return {
+        "id": f"gid://gitlab/MergeRequest/{900 + iid}", "iid": str(iid), "state": "opened",
+        "title": title, "webUrl": f"https://gitlab.example/{PROJECT}/-/merge_requests/{iid}",
+        "draft": False, "createdAt": "2026-12-01T09:00:00Z", "updatedAt": "2026-12-09T15:00:00Z",
+        "project": {"fullPath": PROJECT}, "sourceProject": {"fullPath": PROJECT},
+        "sourceBranch": f"part/{iid}", "targetBranch": "main",
+        "diffHeadSha": f"{iid:040x}", "author": {"username": VIEWER, "bot": False},
+        "detailedMergeStatus": "NOT_APPROVED", "conflicts": False, "approved": False,
+        "approvedBy": {"nodes": []}, "labels": {"nodes": []},
+        "headPipeline": {"status": ci, "jobs": {"nodes": []}},
+        "reviewers": {"nodes": [
+            {"username": r, "bot": False,
+             "mergeRequestInteraction": {"reviewState": "UNREVIEWED", "updatedAt": "2026-12-08T10:00:00Z"}}
+            for r in reviewers
+        ]},
+        "resolvableDiscussionsCount": 0, "resolvedDiscussionsCount": 0,
+        "approvalsRequired": 1, "approvalsLeft": 1, "changeRequesters": {"nodes": []},
+    }
+
+
+AUTHORED = [
+    merge_request(7, "Group the board by whose turn it is", "SUCCESS", ["sam"]),
+    merge_request(9, "Name a merge request by its project", "FAILED"),
+    merge_request(12, "Keep the picker's words with the count", "SUCCESS", ["alex"]),
+]
+
+
+def page(rows):
+    return {"data": {"scope": {"prs": {
+        "count": len(rows), "nodes": rows,
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+    }}}}
+
+
+def answer(query):
+    if "query GitlabViewer" in query:
+        return {"data": {"currentUser": {"username": VIEWER},
+                         "metadata": {"version": "19.7.0", "enterprise": True}}}
+    if "query GitlabVersion" in query:
+        return {"data": {"metadata": {"version": "19.7.0", "enterprise": True}}}
+    if "query GitlabAuthored" in query:
+        return page(AUTHORED)
+    if any(f"query Gitlab{name}" in query for name in ("Requested", "Available", "AllOpen")):
+        return page([])
+    if "query GitlabSize" in query:
+        return {"data": {"project": {"mergeRequests": {"nodes": [
+            {"id": mr["id"], "diffStatsSummary": {"additions": 12, "deletions": 3, "fileCount": 2}}
+            for mr in AUTHORED
+        ]}}}}
+    if "query GitlabProjects" in query:
+        return {"data": {"currentUser": {"username": VIEWER}, "projects": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"fullPath": path} for path in PROJECTS],
+        }}}
+    return None
+
+
+def main(argv):
+    if argv[:2] == ["auth", "status"]:
+        print(f"demo: signed in as {VIEWER}", file=sys.stderr)
+        return 0
+    if argv[:2] == ["api", "graphql"]:
+        query = next((a[len("query="):] for a in argv if a.startswith("query=")), "")
+        body = answer(query)
+        if body is None:
+            print(f"demo glab: no fixture for {query[:120]!r}", file=sys.stderr)
+            sys.stdout.write("HTTP/2.0 400 Bad Request\r\n\r\n" +
+                             json.dumps({"errors": [{"message": "not in the demo"}]}))
+            return 1
+        sys.stdout.write("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + json.dumps(body))
+        return 0
+    print(f"demo glab: unsupported {' '.join(argv[:3])}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

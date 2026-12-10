@@ -703,7 +703,9 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             Some(
                 [
                     crate::app::repo_list::REFRESH_REPOS.to_owned(),
-                    crate::app::repo_list::pin_label(false).to_owned()
+                    crate::app::repo_list::PickerWords::REPOSITORY
+                        .pin_label(false)
+                        .to_owned()
                 ]
                 .as_slice()
             )
