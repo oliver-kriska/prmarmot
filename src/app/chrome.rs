@@ -967,6 +967,8 @@ impl RootView {
         widths: [f32; 3],
         cx: &Context<Self>,
     ) -> TabBar {
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TABS.with(|slot| *slot.borrow_mut() = Some(widths));
         let noun = self.noun(cx);
         let selected_mode = match mode {
             Mode::Authored => 0,
@@ -1035,6 +1037,8 @@ impl RootView {
         widths: [f32; 3],
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TABS.with(|slot| *slot.borrow_mut() = Some(widths));
         let theme = cx.theme();
         let noun = self.noun(cx);
         let segment =
@@ -2069,6 +2073,9 @@ fn hinted_label(label: &'static str, key: &'static str, cx: &App) -> Div {
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
+    /// The view tabs' widths as last drawn (headless shots).
+    pub(crate) static SHOTS_TABS: std::cell::RefCell<Option<[f32; 3]>> =
+        const { std::cell::RefCell::new(None) };
     /// The header's count line and its fit as last drawn (headless shots).
     pub(crate) static SHOTS_HEADER: std::cell::RefCell<Option<(String, HeaderFit)>> =
         const { std::cell::RefCell::new(None) };

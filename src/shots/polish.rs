@@ -754,6 +754,9 @@ fn probed(key: &'static str) -> gpui::Bounds<gpui::Pixels> {
 fn board_polish() {
     for theme in ["light", "dark"] {
         for width in [900., 1440.] {
+            // Hub 1580: the tabs' widths by selected view, where they took
+            // their labels' widths.
+            let mut tabs: Vec<(Scene, [f32; 3])> = Vec::new();
             for which in [
                 Scene::HeaderMine,
                 Scene::HeaderReview,
@@ -773,7 +776,34 @@ fn board_polish() {
             ] {
                 let (mut board, _) = scene(which, theme, width);
                 check(which, &mut board, width);
+                let drawn = crate::app::chrome::SHOTS_TABS
+                    .with(|slot| *slot.borrow())
+                    .expect("the tabs were drawn");
+                let fit = crate::app::chrome::SHOTS_HEADER
+                    .with(|slot| slot.borrow().clone())
+                    .map(|(_, fit)| fit)
+                    .expect("the header was drawn");
+                if width >= 1440. {
+                    // Today's widths where the header fits.
+                    assert_eq!(
+                        drawn,
+                        [crate::app::chrome::TAB_WIDTH; 3],
+                        "{}",
+                        which.name()
+                    );
+                }
+                if fit.tabs_fit && matches!(which, Scene::ContinueComplete | Scene::ContinueReview)
+                {
+                    tabs.push((which, drawn));
+                }
                 board.finish();
+            }
+            // My PRs and then the Review queue selected, the same repository:
+            // each tab keeps its width, so choosing one moves no neighbour.
+            println!("shots: {width} {theme} tabs {tabs:?}");
+            if width < 1440. {
+                assert_eq!(tabs.len(), 2, "{tabs:?}");
+                assert_eq!(tabs[0].1, tabs[1].1, "{tabs:?}");
             }
         }
     }
