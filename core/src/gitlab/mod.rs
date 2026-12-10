@@ -2,6 +2,7 @@
 //! personal: "available" has meaning inside a project or group, not across
 //! every public project a GitLab user can see.
 
+mod discover;
 #[cfg(feature = "http")]
 pub mod http;
 mod model;
@@ -485,9 +486,7 @@ impl Provider for GitlabProvider {
     }
 
     fn discover_repos(&self) -> Result<RepoDiscovery, GhError> {
-        Err(invalid(
-            "project discovery is not supported; choose a project by full path",
-        ))
+        discover::projects(self.transport.as_ref(), &self.signed_out)
     }
 
     fn fetch_view(

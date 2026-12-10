@@ -1636,10 +1636,6 @@ impl RootView {
         }
     }
 
-    fn supports_repo_discovery(&self, cx: &App) -> bool {
-        self.onboarding.read(cx).provider() != prmarmot_local::config::ProviderKind::Gitlab
-    }
-
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
         let capabilities = self.state.read(cx).transport.capabilities();
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
@@ -1653,9 +1649,6 @@ impl RootView {
             return;
         }
         self.repos_discovered = true;
-        if !self.supports_repo_discovery(cx) {
-            return;
-        }
         self.discovering_repos = true;
         self.repo_error = None;
         self.repo_status = "Finding accessible repositories…".into();
@@ -1719,7 +1712,8 @@ impl RootView {
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
                 count: &self.repo_count,
-                discovery: self.supports_repo_discovery(cx),
+                // Every provider lists the account's repositories.
+                discovery: true,
                 current: self.state.read(cx).scope.repository().map(|repo| {
                     let pinned = self
                         .pinned_repos
