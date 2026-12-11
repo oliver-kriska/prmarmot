@@ -583,7 +583,28 @@ fn done_reading_on_the_board(
         None,
         "the reader did not open"
     );
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
     let_time_pass(cx, any, Duration::from_millis(300));
+    // Undo directly after the sentence, not across the band (design).
+    let (text, undo) = crate::app::SHOTS_BOUNDS.with(|map| {
+        let map = map.borrow();
+        (
+            map.get("board-done-text").copied().expect("the sentence"),
+            map.get("board-done-undo").copied().expect("its Undo"),
+        )
+    });
+    println!("done notice: text {text:?}, undo {undo:?}");
+    let gap = f32::from(undo.left() - text.right());
+    assert!(
+        (0. ..=12.).contains(&gap),
+        "Undo right after the sentence: {gap}"
+    );
+    // The sentence takes its own width, not the band's: at this width
+    // Undo sits in the band's first half, far from Dismiss.
+    assert!(
+        f32::from(undo.right()) < scene.width / 2.,
+        "Undo beside the words, not at the far edge: {undo:?}"
+    );
     shoot(cx, any, &format!("{}-notice", scene.name));
     cx.update_window(any, |_, _, cx| {
         root.update(cx, |root, cx| root.shots_undo_done(cx))
