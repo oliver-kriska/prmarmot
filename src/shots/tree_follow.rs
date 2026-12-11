@@ -62,6 +62,9 @@ pub(crate) enum Follow {
     ClickDone,
     /// Whether the footer draws Done reading now.
     DoneShown(bool),
+    /// Rest the pointer on the footer's Done reading until its tooltip
+    /// is up.
+    HoverDone,
     /// Choose Done reading in More.
     MoreDone,
     /// Whether this visit was finished.
@@ -640,6 +643,23 @@ pub(super) fn run(
                     .expect("Done reading drawn")
                     .center();
                 click(cx, any, at);
+            }
+            Follow::HoverDone => {
+                draw(cx, any);
+                let at = crate::reader::ReaderView::shots_done_at()
+                    .expect("Done reading drawn")
+                    .center();
+                cx.update_window(any, |_, window, cx| {
+                    let event = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                })
+                .expect("hover");
+                let_time_pass(cx, any, Duration::from_millis(1200));
+                draw(cx, any);
             }
             Follow::DoneShown(want) => {
                 draw(cx, any);
@@ -1480,6 +1500,8 @@ fn done_reading_from_the_footer_and_from_more() {
         Follow::Do(TreeOp::View("src/lib.rs")),
         Follow::DoneShown(true),
         Follow::Finished(false),
+        Follow::HoverDone,
+        Follow::Shoot("hint"),
         Follow::ClickDone,
         Follow::Finished(true),
     ];
