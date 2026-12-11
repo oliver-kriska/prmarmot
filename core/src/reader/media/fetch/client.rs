@@ -9,11 +9,14 @@
 //! still apply to every hop, the private-address check does not. The proxy
 //! itself may sit on the reader's own network and is never refused.
 //!
-//! Time: core reads no clock, so the limits are ureq's own per request:
-//! [`CONNECT_TIMEOUT`] to resolve and to connect, [`REQUEST_TIMEOUT`] for
-//! the whole of one request. A fetch makes at most `MAX_REDIRECTS + 1`
-//! requests, and waits at most [`REQUEST_TIMEOUT`] for its turn among
-//! [`MAX_CONCURRENT_FETCHES`]; that bounds it however its hosts behave.
+//! Time: core reads no clock, so the caller passes the time a picture has
+//! left (`remaining`, from its own clock): it is asked before the wait for
+//! a turn and before every request, each request gets at most that long
+//! (and never more than [`REQUEST_TIMEOUT`]), and at zero the fetch ends as
+//! a failure worth retrying with no further request. [`CONNECT_TIMEOUT`]
+//! bounds resolving and connecting. A fetch makes at most
+//! `MAX_REDIRECTS + 1` requests and waits for its turn among
+//! [`MAX_CONCURRENT_FETCHES`] only within its time.
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -48,7 +51,11 @@ const CHUNK: usize = 64 * 1024;
 
 /// Fetches a picture for a [`LoadTicket`].
 pub trait MediaFetch: Send + Sync {
-    fn fetch(&self, ticket: &LoadTicket) -> Fetched;
+    /// `remaining`: the time this picture has left, from the caller's clock
+    /// (core reads none). Asked before the wait for a turn and before every
+    /// request; each request gets at most that long, and at zero the fetch
+    /// ends as a failure worth retrying, with no further request.
+    fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched;
 }
 
 /// The `ureq` fetcher. It holds no credential and is given none.
@@ -56,6 +63,7 @@ pub struct UreqFetch {
     agent: ureq::Agent,
     github_agent: String,
     gate: Gate,
+    /// The longest one request may take, and the longest wait for a turn.
     wait: Duration,
     #[cfg(test)]
     plain_http: bool,
@@ -75,7 +83,12 @@ impl UreqFetch {
         }
     }
 
-    fn send(&self, url: &str, github: bool) -> Result<Response<Body>, ureq::Error> {
+    fn send(
+        &self,
+        url: &str,
+        github: bool,
+        limit: Duration,
+    ) -> Result<Response<Body>, ureq::Error> {
         #[cfg(test)]
         let wire = if self.plain_http {
             url.replacen("https://", "http://", 1)
@@ -93,28 +106,40 @@ impl UreqFetch {
             .get(wire)
             .header("User-Agent", agent)
             .header("Accept", ACCEPT)
+            .config()
+            .timeout_global(Some(limit))
+            .build()
             .call()
     }
 }
 
 impl MediaFetch for UreqFetch {
-    fn fetch(&self, ticket: &LoadTicket) -> Fetched {
+    fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
+        let out_of_time = Fetched::Failed {
+            status: None,
+            retry: true,
+        };
         let mut hop = first_hop(ticket);
         if let Hop::Stop(result) = hop {
             return result;
         }
-        let Some(_turn) = self.gate.enter(self.wait) else {
-            return Fetched::Failed {
-                status: None,
-                retry: true,
-            };
+        let left = remaining();
+        if left.is_zero() {
+            return out_of_time;
+        }
+        let Some(_turn) = self.gate.enter(self.wait.min(left)) else {
+            return out_of_time;
         };
         for redirects in 0..=MAX_REDIRECTS {
             let (url, github) = match hop {
                 Hop::Go { url, github } => (url, github),
                 Hop::Stop(result) => return result,
             };
-            let response = match self.send(&url, github) {
+            let left = remaining();
+            if left.is_zero() {
+                return out_of_time;
+            }
+            let response = match self.send(&url, github, left.min(self.wait)) {
                 Ok(response) => response,
                 Err(e) => return transport_error(e),
             };
@@ -707,6 +732,11 @@ mod tests {
         format!("https://github.com/user-attachments/assets/{UUID}")
     }
 
+    /// A fetch with time to spare.
+    fn get(fetch: &UreqFetch, ticket: &LoadTicket) -> Fetched {
+        fetch.fetch(ticket, &|| Duration::from_secs(5))
+    }
+
     fn ticket(url: &str) -> LoadTicket {
         policy(url, None).ticket().expect("a Load")
     }
@@ -748,13 +778,16 @@ mod tests {
             ImageKind::Png,
             1600,
             556,
-            &fetch.fetch(&ticket(&attachment())),
+            &get(&fetch, &ticket(&attachment())),
         );
         loaded(
             ImageKind::Jpeg,
             1320,
             459,
-            &fetch.fetch(&ticket("https://raw.githubusercontent.com/o/r/main/a.jpg")),
+            &get(
+                &fetch,
+                &ticket("https://raw.githubusercontent.com/o/r/main/a.jpg"),
+            ),
         );
         assert_eq!(server.seen().len(), 3);
         server.assert_clean();
@@ -774,7 +807,7 @@ mod tests {
         ]);
         let fetch = server.fetcher(&[]);
         assert_eq!(
-            fetch.fetch(&ticket("https://github.com/r/1")),
+            get(&fetch, &ticket("https://github.com/r/1")),
             Fetched::AskHost {
                 host: "tracker.example".into(),
                 url: "https://tracker.example/p.gif".into()
@@ -783,13 +816,16 @@ mod tests {
         // An external image starts as an ask; accepted, it loads.
         let ask = policy("https://a.example/x.png", None);
         assert_eq!(
-            fetch.fetch(&LoadTicket::for_test("https://a.example/x.png", None, None)),
+            get(
+                &fetch,
+                &LoadTicket::for_test("https://a.example/x.png", None, None)
+            ),
             Fetched::AskHost {
                 host: "a.example".into(),
                 url: "https://a.example/x.png".into()
             }
         );
-        let asked = fetch.fetch(&ask.accept().unwrap());
+        let asked = get(&fetch, &ask.accept().unwrap());
         assert_eq!(
             asked,
             Fetched::AskHost {
@@ -804,12 +840,12 @@ mod tests {
             ImageKind::Png,
             10,
             10,
-            &fetch.fetch(&asked.accept().unwrap()),
+            &get(&fetch, &asked.accept().unwrap()),
         );
         assert_eq!(server.requests_to("b.example"), 1);
         // Within the accepted host, a redirect is followed.
         let moved = policy("https://a.example/move.png", None).accept().unwrap();
-        loaded(ImageKind::Png, 10, 10, &fetch.fetch(&moved));
+        loaded(ImageKind::Png, 10, 10, &get(&fetch, &moved));
         server.assert_clean();
     }
 
@@ -843,7 +879,7 @@ mod tests {
             ImageKind::Png,
             20,
             30,
-            &fetch.fetch(&ticket("https://github.com/r/0")),
+            &get(&fetch, &ticket("https://github.com/r/0")),
         );
         for (path, why) in [
             ("s/0", Refused::TooManyRedirects),
@@ -852,7 +888,7 @@ mod tests {
             ("who", Refused::NotALink),
         ] {
             assert_eq!(
-                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                get(&fetch, &ticket(&format!("https://github.com/{path}"))),
                 Fetched::Refused(why),
                 "{path}"
             );
@@ -860,7 +896,7 @@ mod tests {
         // r: 4, s: 4 (the fifth is never asked), loop: 4, plain and who: 1 each.
         assert_eq!(server.requests_to("github.com"), 14);
         assert_eq!(
-            fetch.fetch(&ticket("https://github.com/none")),
+            get(&fetch, &ticket("https://github.com/none")),
             Fetched::Failed {
                 status: Some(302),
                 retry: false
@@ -895,12 +931,12 @@ mod tests {
             "https://meta.githubusercontent.com/a.png",
             "https://mapped.githubusercontent.com/a.png",
         ] {
-            assert_eq!(fetch.fetch(&ticket(url)), private, "{url}");
+            assert_eq!(get(&fetch, &ticket(url)), private, "{url}");
         }
         // An address typed as numbers, once accepted, is checked the same.
         for url in ["https://127.0.0.1/a.png", "https://10.1.2.3/a.png"] {
             let accepted = policy(url, None).accept().unwrap();
-            assert_eq!(fetch.fetch(&accepted), private, "{url}");
+            assert_eq!(get(&fetch, &accepted), private, "{url}");
         }
         assert_eq!(server.requests_to("intranet.githubusercontent.com"), 0);
         assert_eq!(server.requests_to("loop.githubusercontent.com"), 0);
@@ -953,7 +989,7 @@ mod tests {
             ImageKind::Png,
             100,
             100,
-            &fetch.fetch(&ticket("https://github.com/exact")),
+            &get(&fetch, &ticket("https://github.com/exact")),
         );
         for (path, why) in [
             ("over", TooLarge::Bytes),
@@ -962,7 +998,7 @@ mod tests {
             ("wide", TooLarge::Pixels),
         ] {
             assert_eq!(
-                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                get(&fetch, &ticket(&format!("https://github.com/{path}"))),
                 Fetched::TooLarge(why),
                 "{path}"
             );
@@ -1038,7 +1074,7 @@ mod tests {
         )]);
         let fetch = server.fetcher(&[]);
         assert_eq!(
-            fetch.fetch(&ticket("https://github.com/gz")),
+            get(&fetch, &ticket("https://github.com/gz")),
             Fetched::TooLarge(TooLarge::Bytes)
         );
         server.assert_clean();
@@ -1088,7 +1124,7 @@ mod tests {
             ("short", Unsupported::Other),
         ] {
             assert_eq!(
-                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                get(&fetch, &ticket(&format!("https://github.com/{path}"))),
                 Fetched::Unsupported(why),
                 "{path}"
             );
@@ -1125,7 +1161,7 @@ mod tests {
             ("no", 403, false),
         ] {
             assert_eq!(
-                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                get(&fetch, &ticket(&format!("https://github.com/{path}"))),
                 Fetched::Failed {
                     status: Some(code),
                     retry
@@ -1135,11 +1171,14 @@ mod tests {
         }
         let at = Some(1_900_000_000);
         assert_eq!(
-            fetch.fetch(&LoadTicket::for_test(&signed, at, None)),
+            get(&fetch, &LoadTicket::for_test(&signed, at, None)),
             Fetched::Expired
         );
         assert_eq!(
-            fetch.fetch(&LoadTicket::for_test("https://github.com/signed", at, None)),
+            get(
+                &fetch,
+                &LoadTicket::for_test("https://github.com/signed", at, None)
+            ),
             Fetched::Expired
         );
         server.assert_clean();
@@ -1150,7 +1189,7 @@ mod tests {
         let server = Server::start(vec![("github.com/drip", Reply::Trickle)]);
         let fetch = server.fetcher(&[]);
         assert_eq!(
-            fetch.fetch(&ticket("https://github.com/drip")),
+            get(&fetch, &ticket("https://github.com/drip")),
             Fetched::Failed {
                 status: None,
                 retry: true
@@ -1159,7 +1198,7 @@ mod tests {
         // A host nobody answers for fails the same way, with no request.
         let none = LoadTicket::for_test("https://nowhere.githubusercontent.com/a.png", None, None);
         assert_eq!(
-            fetch.fetch(&none),
+            get(&fetch, &none),
             Fetched::Failed {
                 status: None,
                 retry: true
@@ -1178,7 +1217,7 @@ mod tests {
         let threads: Vec<_> = (0..9)
             .map(|_| {
                 let fetch = fetch.clone();
-                std::thread::spawn(move || fetch.fetch(&ticket("https://github.com/wait")))
+                std::thread::spawn(move || get(&fetch, &ticket("https://github.com/wait")))
             })
             .collect();
         for thread in threads {
@@ -1194,6 +1233,45 @@ mod tests {
         assert!(gate.enter(Duration::from_millis(20)).is_none());
         drop(turns);
         assert!(gate.enter(Duration::ZERO).is_some());
+        server.assert_clean();
+    }
+
+    /// The caller's time runs out: before the first request nothing is
+    /// sent, and between hops the fetch stops with no further request.
+    #[test]
+    fn a_fetch_ends_when_its_time_runs_out() {
+        let server = Server::start(vec![
+            ("github.com/r/0", redirect("https://github.com/r/1")),
+            ("github.com/r/1", ok(picture(4, 4))),
+        ]);
+        let fetch = server.fetcher(&[]);
+        let failed = Fetched::Failed {
+            status: None,
+            retry: true,
+        };
+        let none = fetch.fetch(&ticket("https://github.com/r/0"), &|| Duration::ZERO);
+        assert_eq!(none, failed);
+        assert_eq!(server.seen().len(), 0);
+        let seen = server.seen.clone();
+        let after_one = move || {
+            if seen.lock().unwrap().is_empty() {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            }
+        };
+        assert_eq!(
+            fetch.fetch(&ticket("https://github.com/r/0"), &after_one),
+            failed
+        );
+        assert_eq!(server.seen().len(), 1);
+        // With time left the same address loads.
+        loaded(
+            ImageKind::Png,
+            4,
+            4,
+            &get(&fetch, &ticket("https://github.com/r/0")),
+        );
         server.assert_clean();
     }
 }

@@ -18,7 +18,7 @@ fn main() {
         }
         return;
     };
-    match UreqFetch::new("probe").fetch(&ticket) {
+    match UreqFetch::new("probe").fetch(&ticket, &|| std::time::Duration::from_secs(30)) {
         Fetched::Loaded {
             bytes,
             kind,

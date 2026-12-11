@@ -279,6 +279,12 @@ pub const IMAGE_FAILED: &str = "Couldn’t load image";
 /// on … beside it, never a retry.
 pub const IMAGE_TOO_LARGE: &str = "Image too large to preview";
 
+/// Said with "Load image from HOST": what loading it tells that host.
+/// Wording awaits design.
+pub fn load_image_disclosure(host: &str) -> String {
+    format!("{host} will receive your IP address.")
+}
+
 /// Why an `http://` image with no proxy is not loaded.
 pub const MEDIA_INSECURE: &str = "Not loaded: insecure address";
 
