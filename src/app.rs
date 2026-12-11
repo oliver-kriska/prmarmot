@@ -752,6 +752,11 @@ impl RootView {
         self.close_overview(window, cx);
     }
 
+    /// The board row the open reader came from.
+    pub(crate) fn shots_reader_row(&self) -> Option<String> {
+        self.reader.as_ref().and(self.reader_row.clone())
+    }
+
     pub(crate) fn shots_overview_open(&self) -> Option<String> {
         self.overview.as_ref().map(|page| page.row_id.clone())
     }
@@ -1653,10 +1658,12 @@ impl RootView {
             }
         };
         let reads_changes = self.state.read(cx).transport.reads_changes();
+        let reads_descriptions = self.state.read(cx).transport.reads_descriptions();
         self.table.update(cx, |table, cx| {
             table.delegate_mut().provider = provider;
             table.delegate_mut().noun = noun;
             table.delegate_mut().reads_changes = reads_changes;
+            table.delegate_mut().reads_descriptions = reads_descriptions;
             table.delegate_mut().set_stale_after_days(stale.after_days);
             table.delegate_mut().set_sort(sort);
             table
@@ -3734,6 +3741,13 @@ impl RootView {
                 self.show_feedback("Copied to clipboard", cx);
             }
             RowAction::Read => self.open_reader_for(Some(row), false, window, cx),
+            // The right-clicked row's, whichever is selected; the selection
+            // and Details stay as they are for Back.
+            RowAction::Overview => {
+                if self.reader.is_none() && self.overview.is_none() && self.reads_descriptions(cx) {
+                    self.open_overview_for(row, window, cx);
+                }
+            }
             RowAction::DoneReading => {
                 let account = self.state.read(cx).reading_account();
                 self.finish_reading(account.as_ref(), &row.id, None, cx);
