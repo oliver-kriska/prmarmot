@@ -28,6 +28,7 @@ automatic_update_checks = false
 
 [auth]
 provider = "gitlab"
+store = "file"
 "#
     )
 }

@@ -38,6 +38,7 @@ automatic_update_checks = false
 
 [auth]
 provider = "gitlab"
+store = "file"
 {auth}
 "#
     )
@@ -152,7 +153,7 @@ impl Board {
 
 /// No token, a file store with nothing in it, token mode: no `glab`, no
 /// keychain, and the connection ends signed out.
-const NO_SIGN_IN: &str = "mode = \"token\"\nstore = \"file\"";
+const NO_SIGN_IN: &str = "mode = \"token\"";
 
 #[test]
 fn gitlab_open_mr_waits_for_the_connection() {

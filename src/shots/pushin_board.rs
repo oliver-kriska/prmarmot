@@ -481,6 +481,7 @@ review = "smallest"
 [auth]
 provider = "pushin"
 host = "{host}"
+store = "file"
 "#
     )
 }
