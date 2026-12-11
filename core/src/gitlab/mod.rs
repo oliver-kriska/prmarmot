@@ -657,7 +657,9 @@ impl GitlabProvider {
                 let status = match mr["state"].as_str() {
                     _ if mr.is_null() => TrackedPrStatus::Inaccessible,
                     _ if mr["id"].as_str() != Some(*id) => return Err(invalid(TRACKED_ID)),
-                    Some("opened") => TrackedPrStatus::Open,
+                    // `locked` is a merge in progress: still open until
+                    // GitLab says merged (it never means closed or merged).
+                    Some("opened" | "locked") => TrackedPrStatus::Open,
                     Some("closed") => TrackedPrStatus::Closed,
                     Some("merged") => TrackedPrStatus::Merged,
                     _ => return Err(invalid(TRACKED_STATE)),

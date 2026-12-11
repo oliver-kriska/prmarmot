@@ -648,6 +648,72 @@ fn an_individual_approval_or_completed_review_is_not_aggregate_approval() {
     assert!(assigned.note.contains("you reviewed") && !assigned.note.contains("commented"));
 }
 
+/// Watched merge requests for a GitLab mock: alias `mr{i}` for each `id{i}`
+/// asked, built by `make` from its iid (the id is 100 + iid, as
+/// [`project_mr`]'s).
+fn tracked_aliases(vars: &[(&str, &str)], make: impl Fn(u64) -> Value) -> Value {
+    let mut data = json!({});
+    for (key, id) in vars {
+        let Some(index) = key.strip_prefix("id") else {
+            continue;
+        };
+        let iid = id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+        data[format!("mr{index}")] = make(iid);
+    }
+    json!({ "data": data })
+}
+
+fn watched_ids(iids: &[u64]) -> Vec<String> {
+    iids.iter()
+        .map(|iid| format!("gid://gitlab/MergeRequest/{}", 100 + iid))
+        .collect()
+}
+
+/// A refresh of `forge/tools/widget`'s My MRs with watched rows (`rows`,
+/// read in full) and watched states (`status`).
+fn watching(p: &GitlabProvider, rows: &[String], status: &[String]) -> Result<BoardFetch, GhError> {
+    p.fetch_view(
+        Mode::Authored,
+        &project(),
+        "robin",
+        &BoardConfig::default(),
+        &Default::default(),
+        Tracked { rows, status },
+        PageSize::Full,
+    )
+}
+
+/// GitLab's `locked` is a merge in progress. It read as no state at all,
+/// so one watched merge request caught mid-merge failed the refresh, a
+/// `pr` and every `watch --pr` poll; it is open until GitLab says merged.
+#[test]
+fn a_watched_merge_request_being_merged_reads_as_open() {
+    let p = provider(|q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            tracked_aliases(vars, |iid| {
+                let mut mr = project_mr(iid);
+                mr["state"] = json!("locked");
+                mr
+            })
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let ids = watched_ids(&[7]);
+    let alone = p.fetch_tracked(&ids, "robin", &Default::default()).unwrap();
+    assert_eq!(alone.tracked[0].status, TrackedPrStatus::Open);
+    assert_eq!(alone.tracked[0].row.as_ref().unwrap().number, 7);
+    let state = p.fetch_tracked_status(&ids).unwrap();
+    assert_eq!(state.tracked[0].status, TrackedPrStatus::Open);
+    let b = watching(&p, &ids, &watched_ids(&[8])).unwrap();
+    let statuses: Vec<_> = b.tracked.iter().map(|t| t.status).collect();
+    assert_eq!(statuses, [TrackedPrStatus::Open, TrackedPrStatus::Open]);
+}
+
 #[test]
 fn only_an_explicit_null_identifies_an_inaccessible_scope() {
     for (data, inaccessible) in [(json!({"scope": null}), true), (json!({}), false)] {
