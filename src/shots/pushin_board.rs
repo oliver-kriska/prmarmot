@@ -464,10 +464,12 @@ struct Board {
     home: PathBuf,
 }
 
-fn config(theme: &str, host: &str, scope: &str) -> String {
+/// `top`: more top-level lines, ahead of the tables.
+fn config(theme: &str, host: &str, scope: &str, top: &str) -> String {
     format!(
         r#"repo = "{REPO}"
 scope = "{scope}"
+{top}
 refresh_secs = 300
 theme = "{theme}"
 colors = "classic"
@@ -487,7 +489,11 @@ store = "file"
 }
 
 fn boot(theme: &str, fixture: &Fixture, scope: &str) -> Board {
-    let home = isolate(&config(theme, &fixture.host(), scope));
+    boot_with(theme, fixture, scope, "")
+}
+
+fn boot_with(theme: &str, fixture: &Fixture, scope: &str, top: &str) -> Board {
+    let home = isolate(&config(theme, &fixture.host(), scope, top));
     // The board is the fixture's alone: no demo watches or snoozes.
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     for key in [
@@ -1135,11 +1141,122 @@ fn pushin_choose(theme: &str) {
     std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
 }
 
+/// `agent_authors` names alex: the Agents pill, its tooltip, the sheet's
+/// line and `is:agent` are offered by the setting alone, where Pushin cannot
+/// tell a bot; `is:human` still is not.
+fn pushin_agents(theme: &str) {
+    let fixture = Fixture::start();
+    let mut board = boot_with(theme, &fixture, "repo", "agent_authors = [\"alex\"]\n");
+    board.loaded(Mode::Authored);
+    assert!(!board.act(Box::new(crate::app::ShowAllOpen)));
+    board.loaded(Mode::AllOpen);
+    let root = board.root.clone();
+    let drawn = board.drawn();
+    assert!(drawn.contains("agent-filter"), "{drawn:?}");
+    assert!(!drawn.contains("stale-filter"), "{drawn:?}");
+    let (offers, tooltip) = board.cx.update(|cx| {
+        let app = root.read(cx);
+        (app.offers(cx), app.shots_agent_tooltip(cx))
+    });
+    assert!(offers.agents && !offers.humans, "{offers:?}");
+    assert_eq!(
+        tooltip,
+        "Show PRs whose author matches your agent_authors setting. The count includes all \
+         loaded PRs, including those hidden by your search."
+    );
+    shoot(&mut board.cx, board.any, &format!("pushin-agents-{theme}"));
+
+    // The sheet teaches is:agent by the setting, and no is:human.
+    assert!(board.act(Box::new(crate::app::ShowShortcuts)), "the sheet");
+    board.draw();
+    let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
+    assert!(
+        sheet.iter().any(|(_, what, keys)| what
+            == "Search PRs whose author matches your agent_authors setting"
+            && keys == "is:agent"),
+        "{sheet:?}"
+    );
+    assert!(
+        !sheet.iter().any(|(_, _, keys)| keys.contains("is:human")),
+        "{sheet:?}"
+    );
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-agents-shortcuts-{theme}"),
+    );
+    board.close_dialog();
+
+    // The pill keeps alex's pull requests alone and is not called
+    // unavailable.
+    let agent = |board: &mut Board| {
+        let root = board.root.clone();
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.shots_quick_filters(&[crate::app::QuickFilter::Agent], window, cx)
+                })
+            })
+            .expect("Agents");
+        board.draw();
+    };
+    agent(&mut board);
+    let mut numbers: Vec<u64> = board.rows().iter().map(|(n, _)| *n).collect();
+    numbers.sort_unstable();
+    let alex: Vec<u64> = PULLS
+        .iter()
+        .filter(|pull| pull.author == "alex")
+        .map(|pull| pull.number)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(!alex.is_empty());
+    assert_eq!(numbers, alex);
+    let unavailable = board
+        .cx
+        .update(|cx| root.read(cx).shots_unavailable_terms(cx));
+    assert!(unavailable.is_empty(), "{unavailable:?}");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-agents-filtered-{theme}"),
+    );
+    agent(&mut board);
+
+    // is:human matches nobody, and the board says why.
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_search("is:human", window, cx))
+        })
+        .expect("search");
+    board.draw();
+    assert!(board.rows().is_empty(), "{:?}", board.rows());
+    let (unavailable, empty) = board.cx.update(|cx| {
+        let app = root.read(cx);
+        (app.shots_unavailable_terms(cx), app.shots_no_match_text(cx))
+    });
+    assert_eq!(unavailable, ["is:human"]);
+    assert!(empty.contains("is:human"), "{empty}");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-agents-human-{theme}"),
+    );
+    let seen = fixture.seen();
+    assert!(seen.iter().all(|s| s.method == "GET"));
+    board.finish();
+    fixture.stop();
+    std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
+}
+
 #[test]
 fn pushin_whole_path() {
     for theme in ["light", "dark"] {
         pushin_board(theme);
         pushin_choose(theme);
+        pushin_agents(theme);
     }
 }
 
