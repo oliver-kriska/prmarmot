@@ -958,7 +958,9 @@ values in the code. New features get the next free number in their area.
   unmarking unfolds it. Marks are kept on this computer with the reading place, for up to 100 files per PR, and are
   never sent to GitHub. A file whose content changes loses its mark and says "Changed since viewed.". Files you
   marked Viewed on GitHub are read when the PR opens and ticked here; a file you unticked here stays unticked. When
-  that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_
+  that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_ Marks are kept for up to
+  1,000 files per PR; with that many kept, unticking a file holds for this visit only, and the footer says so.
+  _unreleased_
 - **F-reader-10** Lockfiles, minified and generated files, and any file over 2,000 lines or 256 KB or with a line
   over 1,000 bytes stay closed until you click **Load file**, and so does every file once those shown reach 20,000
   lines or 2 MB. Binary files, files over 4 MB or 50,000 lines or with a line over 64 KB, and files that would take
@@ -1077,6 +1079,29 @@ values in the code. New features get the next free number in their area.
   - On a page too short to scroll it to the top, **Jump to conversation** leaves the conversation in view lower
     down.
   - **View inline thread** finds the thread only among the threads Read changes has read.
+- **F-reader-23** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
+  `Shift+F10`, and choose "Mark 2 files as viewed" or "Mark 1 file as unviewed"; `v` on a folder marks the rest
+  viewed, or all unviewed when every file is. Under a filter only the files it shows are marked, and the command
+  says so ("Mark 3 matching files as viewed"). What changed is said once in the footer, beside the progress, with
+  **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
+  "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
+  computer, for up to 1,000 files per PR. _unreleased_
+- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
+  viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
+  no longer counts; filters and loading files don't change the numbers. While the file list is still loading
+  there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
+  goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _unreleased_
+- **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
+  and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
+  closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
+  key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
+  file being read, Files says "Current file hidden by filter" with **Clear filters**. _unreleased_
+- **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
+  the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
+  and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
+  reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
+  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
+  sent to GitHub. _unreleased_
 
 ## Platform notes
 

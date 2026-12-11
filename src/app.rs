@@ -430,6 +430,9 @@ pub struct RootView {
     refresh_task: Option<gpui::Task<()>>,
     feedback: Option<SharedString>,
     feedback_task: Option<gpui::Task<()>>,
+    /// After Done reading: what left Continue and Recent reads, with its
+    /// Undo, until it is used, dismissed or replaced, or a reader opens.
+    done_notice: Option<DoneNotice>,
     /// Selected PR per queue, keyed by stable identity (URL), restored on
     /// switch-back so a queue keeps its place (critique #1). Stored by URL —
     /// NOT display index — so a background refresh that inserts/removes/reorders
@@ -628,6 +631,38 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// A row's menu entry, chosen as its row does.
+    pub(crate) fn shots_row_action(
+        &mut self,
+        pr_id: &str,
+        action: crate::table::RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.row_action(pr_id, action, window, cx);
+    }
+
+    /// Switch the board to `scope`, as the repository picker does.
+    pub(crate) fn shots_select_scope(
+        &mut self,
+        scope: prmarmot_core::board::BoardScope,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_scope(scope, cx);
+    }
+
+    /// The board's Done reading notice, if one is up.
+    pub(crate) fn shots_done_notice(&self) -> Option<String> {
+        self.done_notice
+            .as_ref()
+            .map(|notice| notice.text.to_string())
+    }
+
+    /// The notice's Undo, as its button does.
+    pub(crate) fn shots_undo_done(&mut self, cx: &mut Context<Self>) {
+        self.undo_done_reading(cx);
+    }
+
     /// The open Settings dialog's view.
     pub(crate) fn shots_settings_view(&self) -> Option<Entity<crate::settings::SettingsView>> {
         self.settings.as_ref().map(|session| session.view.clone())
@@ -1179,6 +1214,7 @@ impl RootView {
             refresh_task: None,
             feedback: None,
             feedback_task: None,
+            done_notice: None,
             selections: HashMap::new(),
             pending_restore: None,
             last_selected: 0,
@@ -3027,7 +3063,7 @@ impl RootView {
         // lands on its threads instead but keeps the saved place and its
         // cutoff (R39, R31, P4).
         let mut target = target;
-        target.resume = self.state.read(cx).place(&row.id).cloned();
+        target.resume = self.state.read(cx).kept_place(&row.id).cloned();
         self.reader_row = Some(row.id.clone());
         self.show_reader(target, window, cx);
     }
@@ -3209,7 +3245,7 @@ impl RootView {
             },
         };
         target.resume = match row.as_ref() {
-            Some(row) => state.place(&row.id).cloned(),
+            Some(row) => state.kept_place(&row.id).cloned(),
             None => state
                 .recent_places()
                 .into_iter()
@@ -3292,7 +3328,7 @@ impl RootView {
             },
         };
         target.resume = match row.as_ref() {
-            Some(row) => state.place(&row.id).cloned(),
+            Some(row) => state.kept_place(&row.id).cloned(),
             None => state
                 .recent_places()
                 .into_iter()
@@ -3320,6 +3356,54 @@ impl RootView {
         if let Some(place) = place {
             self.open_place(place, window, cx);
         }
+    }
+
+    /// Done reading, from the reader or a row's menu: the place (saved
+    /// first, if the reader had one) leaves Continue and Recent reads. The
+    /// board says so with an Undo only when a place was finished; with
+    /// none, nothing was recorded and nothing is said.
+    fn finish_reading(
+        &mut self,
+        account: Option<&prmarmot_core::attention::SnapshotNamespace>,
+        pr_id: &str,
+        place: Option<prmarmot_core::reader::place::Place>,
+        cx: &mut Context<Self>,
+    ) {
+        let finished = self.state.update(cx, |state, cx| {
+            state.finish_place(account, pr_id, place, cx)
+        });
+        let (place, across) = {
+            let state = self.state.read(cx);
+            (
+                state
+                    .kept_place(pr_id)
+                    .map(|place| (place.repo.clone(), place.number)),
+                state.scope.is_all(),
+            )
+        };
+        // A board across repositories says which one (design).
+        self.done_notice = match (finished, place) {
+            (true, Some((repo, number))) => Some(DoneNotice {
+                pr_id: pr_id.to_owned(),
+                text: prmarmot_core::reader::copy::done_reading_removed(
+                    across.then_some(repo.as_str()),
+                    self.noun(cx).prefix(),
+                    number,
+                )
+                .into(),
+            }),
+            _ => None,
+        };
+        cx.notify();
+    }
+
+    /// The notice's Undo: the place returns where it stood, unopened.
+    fn undo_done_reading(&mut self, cx: &mut Context<Self>) {
+        if let Some(notice) = self.done_notice.take() {
+            self.state
+                .update(cx, |state, cx| state.unfinish_place(&notice.pr_id, cx));
+        }
+        cx.notify();
     }
 
     /// View → Recent reads → Forget this place, by position.
@@ -3351,6 +3435,7 @@ impl RootView {
         };
         let mut target = target;
         target.layers = self.layers_for(&target.repo, target.number, cx);
+        self.done_notice = None;
         self.reader_account = self.state.read(cx).reading_account();
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
@@ -3389,6 +3474,14 @@ impl RootView {
                     let pr_id = pr_id.clone();
                     this.state
                         .update(cx, |state, cx| state.forget_place(&pr_id, cx));
+                }
+                crate::reader::ReaderEvent::Finished(pr_id, place) => {
+                    let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
+                    let account = this.reader_account.clone();
+                    this.finish_reading(account.as_ref(), &pr_id, place, cx);
+                    // Done reading returns to the board; the place is
+                    // finished, so Back's save finds nothing to keep.
+                    this.close_reader(window, cx);
                 }
                 crate::reader::ReaderEvent::OpenLayer(number) => {
                     this.open_layer(*number, window, cx)
@@ -3641,6 +3734,10 @@ impl RootView {
                 self.show_feedback("Copied to clipboard", cx);
             }
             RowAction::Read => self.open_reader_for(Some(row), false, window, cx),
+            RowAction::DoneReading => {
+                let account = self.state.read(cx).reading_account();
+                self.finish_reading(account.as_ref(), &row.id, None, cx);
+            }
             RowAction::Watch => self.watch_row(&row, cx),
             RowAction::Snooze => self.snooze_row(row, window, cx),
             RowAction::CancelSnooze => self
@@ -4580,6 +4677,7 @@ impl Render for RootView {
             .child(self.render_update_banners(cx))
             .child(self.render_tools(window, cx))
             .children(self.render_freshness_notice(cx))
+            .children(self.render_done_notice(cx))
             // Full-bleed table (spec §5): the window IS the table; 13 px
             // cells at Size::Small density. A right-hand Details panel sits
             // beside it and takes its width from the table's. Glacier sets
@@ -4749,6 +4847,12 @@ pub(crate) fn threads_target(
     let mut target = reader_target(Some(row), reads_changes, me)?;
     target.threads = true;
     Some(target)
+}
+
+/// The board's notice after Done reading (see [`RootView::finish_reading`]).
+struct DoneNotice {
+    pr_id: String,
+    text: SharedString,
 }
 
 #[cfg(test)]

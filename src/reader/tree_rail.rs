@@ -6,11 +6,12 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
 };
-use gpui::{StatefulInteractiveElement, Styled, WeakEntity};
+use gpui::{MouseButton, StatefulInteractiveElement, Styled, WeakEntity};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use prmarmot_core::reader::files::{FileEntry, FileState};
 use prmarmot_core::reader::patch::ChangeKind;
-use prmarmot_core::reader::tree::{self, Folder, Leaf, Mark};
+use prmarmot_core::reader::tree::{self, Folder, FolderMark, Leaf, Mark, Tally};
 
 use super::ReaderView;
 use crate::code_colors::KindInks;
@@ -32,9 +33,13 @@ const MARK: f32 = 16.;
 const LETTER: f32 = 14.;
 
 /// The Viewed slot's shapes: a circled check for viewed, a return arrow
-/// for changed since viewed; empty for unviewed.
+/// for changed since viewed; empty for unviewed (Lucide `circle-check` and
+/// `undo-2`, ISC).
 pub(crate) const VIEWED_ICON: &str = "icons/circle-check.svg";
 pub(crate) const CHANGED_ICON: &str = "icons/undo-2.svg";
+/// A folder with some of its files viewed: the same family, a dash
+/// (Lucide `circle-minus`, ISC).
+pub(crate) const SOME_VIEWED_ICON: &str = "icons/circle-minus.svg";
 
 /// What one row needs besides its model.
 pub(super) struct Context<'a> {
@@ -49,6 +54,11 @@ pub(super) struct Context<'a> {
     pub filtered: bool,
     /// Pages remain: counts say "loaded".
     pub partial: bool,
+    /// The real folder whose Viewed menu is open: its row stays raised
+    /// and keeps its More button.
+    pub menu_folder: Option<&'a str>,
+    /// The real folder row under the pointer: it shows its More button.
+    pub hover_folder: Option<&'a str>,
 }
 
 fn letter_ink(inks: &KindInks, kind: ChangeKind) -> u32 {
@@ -276,21 +286,102 @@ fn name_cell(name: &str, quiet: bool, cx: &App) -> impl IntoElement {
         )
 }
 
-/// A folder: empty slot, guides, chevron, quiet name; its count when
-/// closed, and "Reading" when the file being read is inside.
-pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -> AnyElement {
+/// A folder: its Viewed slot (none, some or all of its listed files),
+/// guides, chevron, quiet name; when closed its count, "3 files · 1
+/// viewed", shortened to "1/3" before the name gives way; and "Reading"
+/// when the file being read is inside.
+pub(super) fn folder_row(
+    ix: usize,
+    folder: &Folder,
+    tally: Option<Tally>,
+    look: &Context,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let view = look.view.clone();
     let key = folder.key.clone();
     let path = folder.path.clone();
     let open = folder.open;
-    let tip: SharedString = folder.path.clone().into();
+    let tally = tally.unwrap_or_default();
+    let cursor = look.cursor == Some(ix);
+    let raised = look.menu_folder == Some(folder.path.as_str());
+    let hovered = look.hover_folder == Some(folder.path.as_str());
+    let count = (!open).then(|| {
+        (
+            tree::folder_closed_count(folder.files, tally, look.filtered, look.partial),
+            tree::folder_closed_count_files(folder.files, tally, look.filtered, look.partial),
+        )
+    });
+    let tip: SharedString = match &count {
+        Some((long, _)) => format!("{}\n{long}", folder.path).into(),
+        None => folder.path.clone().into(),
+    };
+    let slot = div()
+        .w(px(SLOT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(
+            match tally.mark() {
+                FolderMark::None => None,
+                FolderMark::Some => Some(SOME_VIEWED_ICON),
+                FolderMark::All => Some(VIEWED_ICON),
+            }
+            .map(|icon| {
+                Icon::empty()
+                    .path(icon)
+                    .with_size(px(MARK))
+                    .text_color(theme.muted_foreground)
+            }),
+        );
+    let menu_view = look.view.clone();
+    let menu_path = folder.path.clone();
+    let more_view = look.view.clone();
+    let more_path = folder.path.clone();
+    let hover_view = look.view.clone();
+    let hover_path = folder.path.clone();
+    // The menu's way for the pointer: a trailing More button at the row's
+    // end, on the row under the pointer, the keyboard cursor's row and the
+    // row whose menu is open; the count gives way to it before the name
+    // does. Never a tab stop of its own (the tree is one; Shift+F10 opens
+    // the cursor folder's menu).
+    let more = (cursor || raised || hovered).then(|| {
+        Button::new(("reader-tree-more", ix))
+            .xsmall()
+            .ghost()
+            .tab_stop(false)
+            .icon(Icon::empty().path(MORE_ICON))
+            .accessibility_label(prmarmot_core::reader::copy::folder_more(&folder.path))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                let x = event.position().x;
+                let _ = more_view.update(cx, |this, cx| {
+                    this.tree_cursor = Some(more_path.clone());
+                    // Below the row, its right edge at the button.
+                    let at = gpui::point(x + px(8.), this.tree_row_bottom(ix));
+                    this.open_tree_menu(&more_path, at, gpui::Anchor::TopRight, window, cx);
+                });
+            })
+    });
     // Closed with the file being read inside: the current row's quiet tint
-    // (only the nearest shown ancestor can be closed around it).
-    shell(ix, folder.reading, look.cursor == Some(ix), look.stroke, cx)
+    // (only the nearest shown ancestor can be closed around it). The row
+    // whose menu is open stays raised; the reading's mark stays put.
+    shell(ix, folder.reading, cursor, look.stroke, cx)
+        .when(raised, |row| row.bg(theme.list_hover))
+        .on_hover(move |over, _, cx| {
+            let _ = hover_view.update(cx, |this, cx| {
+                this.hover_tree_folder(&hover_path, *over, cx)
+            });
+        })
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
-        .aria_label(tree::folder_name(folder, look.filtered, look.partial))
+        .aria_label(tree::folder_name(
+            folder,
+            Some(tally),
+            look.filtered,
+            look.partial,
+        ))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
@@ -300,7 +391,22 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
                 this.fold_folder(&key, !open, cx);
             });
         })
-        .child(div().w(px(SLOT)).flex_none())
+        // A right-click opens the folder's Viewed menu where it was pressed;
+        // the reading's mark stays where it is.
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = menu_view.update(cx, |this, cx| {
+                this.tree_cursor = Some(menu_path.clone());
+                this.open_tree_menu(
+                    &menu_path,
+                    event.position,
+                    gpui::Anchor::TopLeft,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .child(slot)
         .child(indent(folder.depth, cx))
         .child(
             div()
@@ -318,27 +424,7 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
                     .text_color(theme.muted_foreground),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.muted_foreground)
-                .child(folder.label.clone()),
-        )
-        .when(!open, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(tree::folder_count(
-                        folder.files,
-                        look.filtered,
-                        look.partial,
-                    )),
-            )
-        })
+        .child(folder_cell(&folder.label, count, cx))
         .when(folder.reading, |row| {
             row.child(
                 div()
@@ -348,7 +434,96 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
                     .child(format!("\u{b7} {}", tree::READING)),
             )
         })
+        .children(more)
         .into_any_element()
+}
+
+/// The More button's shape.
+const MORE_ICON: &str = "icons/ellipsis.svg";
+
+/// The gap between a closed folder's name and its count.
+const COUNT_GAP: f32 = 6.;
+
+/// A folder's name and, when closed, its count after it, measured with the
+/// row's own fonts at the width the cell gets: "3 files · 1 viewed" while
+/// both fit, else "3 files", else no count (`tree::fit_folder_count`), and
+/// only then is the name cut, at its end (`files::fit_name`).
+fn folder_cell(label: &str, count: Option<(String, String)>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let label = SharedString::from(label.to_owned());
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .text_color(theme.muted_foreground)
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let rem = window.rem_size();
+                    let size = style.font_size.to_pixels(rem);
+                    let height = style.line_height_in_pixels(rem);
+                    let small = gpui::rems(0.75).to_pixels(rem);
+                    let shape = |text: &str, size: gpui::Pixels| {
+                        window.text_system().shape_line(
+                            SharedString::from(text.to_owned()),
+                            size,
+                            &[style.to_run(text.len())],
+                            None,
+                        )
+                    };
+                    let available = f32::from(bounds.size.width);
+                    let count = count.as_ref().and_then(|(long, files)| {
+                        let name = f32::from(shape(&label, size).width);
+                        let long_line = shape(long, small);
+                        let files_line = shape(files, small);
+                        match tree::fit_folder_count(
+                            available,
+                            name,
+                            f32::from(long_line.width),
+                            f32::from(files_line.width),
+                            COUNT_GAP,
+                        ) {
+                            tree::CountFit::Long => Some(long_line),
+                            tree::CountFit::Files => Some(files_line),
+                            tree::CountFit::None => None,
+                        }
+                    });
+                    let room = available
+                        - count
+                            .as_ref()
+                            .map_or(0., |line| f32::from(line.width) + COUNT_GAP);
+                    let text = prmarmot_core::reader::files::fit_name(&label, room, |text| {
+                        f32::from(shape(text, size).width)
+                    });
+                    (shape(&text, size), count, height)
+                },
+                |bounds, (name, count, height), window, cx| {
+                    let top = bounds.origin.y + (bounds.size.height - height) / 2.;
+                    let _ = name.paint(
+                        gpui::point(bounds.origin.x, top),
+                        height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    if let Some(count) = count {
+                        let left = bounds.origin.x + bounds.size.width - count.width;
+                        let _ = count.paint(
+                            gpui::point(left, top),
+                            height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// What one projection of the tree depends on (hub 1245 #4). Scrolling the
@@ -434,8 +609,11 @@ impl TreeInputs<'_> {
         let open = tree::Folds::new(tree::Shape::Open, None);
         let folds = self.folds.unwrap_or(&open);
         let searching = !self.query.trim().is_empty();
+        let rows = tree::rows(&items, folds, searching, self.current);
+        let paths: Vec<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
         Projection {
-            rows: std::rc::Rc::new(tree::rows(&items, folds, searching, self.current)),
+            tallies: std::rc::Rc::new(tree::tallies(&rows, &paths, self.viewed, self.changed)),
+            rows: std::rc::Rc::new(rows),
             marks: std::rc::Rc::new(
                 self.entries
                     .iter()
@@ -443,6 +621,7 @@ impl TreeInputs<'_> {
                     .collect(),
             ),
             matching: shown.iter().filter(|&&s| s).count(),
+            shown: std::rc::Rc::new(shown),
         }
     }
 }
@@ -469,6 +648,10 @@ pub(super) struct Projection {
     pub rows: std::rc::Rc<Vec<tree::Row>>,
     pub marks: std::rc::Rc<Vec<Mark>>,
     pub matching: usize,
+    /// Which entries the filters keep, by index.
+    pub shown: std::rc::Rc<Vec<bool>>,
+    /// Each folder row's Viewed tally, beside `rows`.
+    pub tallies: std::rc::Rc<Vec<Option<Tally>>>,
 }
 
 /// The single cached projection, and the listing it was built from (held,

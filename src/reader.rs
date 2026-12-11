@@ -26,7 +26,7 @@ mod word_marks;
 pub(crate) use threads::time_text;
 pub use threads::Comments;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -58,7 +58,7 @@ use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy, tree};
+use prmarmot_core::reader::{anchor, copy, marks, tree};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -130,6 +130,11 @@ pub enum ReaderEvent {
     /// Deliberate navigation settled: the window saves [`ReaderView::place`]
     /// (R38).
     Checkpoint,
+    /// The reader is done with this pull request (its node ID): the window
+    /// saves the place given, if any, then finishes it, so it leaves
+    /// Continue and Recent reads and keeps its Viewed marks.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    Finished(String, Option<Box<prmarmot_core::reader::place::Place>>),
 }
 
 /// Below this window width the file rail becomes a picker over the code
@@ -144,6 +149,21 @@ fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
 const RAIL_WIDTH: f32 = 280.;
+/// The footer's review progress track, width × height (design).
+const PROGRESS_TRACK: (f32, f32) = (84., 4.);
+/// The footer's side padding, its gap between parts, an xsmall ghost
+/// button's own padding and border, and the progress group's lead and
+/// inner gap (`ml_2`, `gap_2`), for measuring what fits.
+const FOOTER_PAD_X: f32 = 12.;
+const FOOTER_GAP: f32 = 4.;
+const FOOTER_BUTTON_PAD: f32 = 10.;
+const FOOTER_PROGRESS_LEAD: f32 = 8.;
+const FOOTER_PROGRESS_GAP: f32 = 8.;
+/// The extra room before Done reading, so it does not read as part of
+/// the count (design: about 8 pt).
+const FOOTER_DONE_GAP: f32 = 8.;
+/// Rounding between measured text and laid-out text.
+const FOOTER_SAFETY: f32 = 8.;
 
 enum Body {
     Loading,
@@ -221,6 +241,28 @@ enum NoticeAction {
     TryAgainPage,
     LoadLatest,
     OpenInBrowser,
+    /// Undo the last folder mark.
+    UndoMarks,
+    /// Said in the footer's slot, nothing to press.
+    Note,
+}
+
+impl Notice {
+    /// Said in the footer's slot beside the progress, not in the band
+    /// above the code: a folder mark and its Undo, an untick's note.
+    fn in_footer(&self) -> bool {
+        matches!(
+            self.action,
+            Some(NoticeAction::UndoMarks | NoticeAction::Note)
+        )
+    }
+}
+
+/// How the files of a folder mark were before it: their marks (core's
+/// point) and whether each was folded.
+struct MarkUndo {
+    point: marks::Undo,
+    folded: Vec<(SharedString, bool)>,
 }
 
 /// What each visit starts with, from Settings → Reading changes (hub 1160).
@@ -236,6 +278,13 @@ pub struct Defaults {
 /// top and height, and its visible top and bottom.
 #[cfg(all(test, feature = "shots"))]
 pub(crate) type ShotHeader = (String, f32, f32, f32, f32);
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Where the footer's Done reading was drawn last, if it was.
+    static SHOTS_DONE_AT: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 pub struct ReaderView {
     /// What the code pane painted last: its file headers, from which the
@@ -269,8 +318,25 @@ pub struct ReaderView {
     tree_cursor: Option<String>,
     /// The tree's one tab stop.
     tree_focus: FocusHandle,
-    /// A pointer over the list: passive follow leaves its scroll alone.
+    /// A pointer over the list: passive follow leaves the tree alone.
     rail_hovered: bool,
+    /// The last deliberate input went to the tree, a click or a key: the
+    /// same, until a wheel or a scroll key in the code (or focus leaving
+    /// the tree) releases it. Not the focus bit a click leaves behind.
+    tree_owns_input: bool,
+    /// The reading moved while the tree was in use: it follows once when
+    /// released.
+    follow_pending: bool,
+    /// A folder's Viewed menu, open: from a right-click, its More button
+    /// or Shift+F10 on the tree's cursor.
+    tree_menu: Option<TreeMenu>,
+    /// The folder row under the pointer: it shows its More button.
+    tree_hover: Option<String>,
+    _tree_focus_in: Subscription,
+    _tree_focus_out: Subscription,
+    /// The last folder mark, for its notice's Undo; dropped by the next
+    /// tick or mark and when the marks are settled again.
+    mark_undo: Option<MarkUndo>,
     /// The tree's one cached projection (hub 1245 #4): rebuilt when what it
     /// shows changes, never for a scroll.
     tree_cache: RefCell<tree_rail::TreeCache>,
@@ -310,6 +376,10 @@ pub struct ReaderView {
     /// GitHub said this pull request is closed or merged: its place is
     /// forgotten and none is saved on exit; the code stays (R44).
     closed: bool,
+    /// The reader finished this pull request in this visit: no place is
+    /// saved, on exit or at a checkpoint, until it moves or ticks a file
+    /// again, which reads it again.
+    finished: bool,
     /// The file a resumed place points into, held on reopen: its Load file
     /// returns to the saved line (R41).
     held_return: Option<String>,
@@ -406,7 +476,19 @@ impl ReaderView {
                 }
             }
             TreeOp::Fold(key, open) => self.fold_folder(key, open, cx),
-            TreeOp::Focus => self.tree_focus.focus(window, cx),
+            // A headless window is never active, so GPUI delivers no focus
+            // events to it: these do what the tree's focus listeners do.
+            TreeOp::Focus => {
+                self.tree_focus.focus(window, cx);
+                self.tree_owns_input = true;
+            }
+            TreeOp::FocusCode => {
+                if let Body::Ready(ready) = &self.body {
+                    ready.state.focus_handle(cx).focus(window, cx);
+                }
+                self.tree_owns_input = false;
+                self.tree_released(cx);
+            }
             TreeOp::Picker => self.picker_open = true,
             TreeOp::Key(key) => self.tree_key(key, window, cx),
             TreeOp::ScrollRail(y) => {
@@ -427,7 +509,27 @@ impl ReaderView {
                     }
                 }
             }
-            TreeOp::Rerender | TreeOp::Hover(..) => {}
+            TreeOp::CodeTo(path, line) => {
+                if let Body::Ready(ready) = &self.body {
+                    let position = gpui_component::diff::DiffLinePosition::new(
+                        path.to_owned(),
+                        gpui_component::diff::DiffSide::Modified,
+                        line,
+                    );
+                    ready
+                        .state
+                        .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                }
+            }
+            TreeOp::Rerender
+            | TreeOp::Hover(..)
+            | TreeOp::Wheel(..)
+            | TreeOp::RightClick(..)
+            | TreeOp::HoverRow(..)
+            | TreeOp::ClickMore(..)
+            | TreeOp::ClickRow(..)
+            | TreeOp::Press(..) => {}
+            TreeOp::CursorTo(path) => self.tree_cursor = Some(path.to_owned()),
             TreeOp::Changed(path) => {
                 Rc::make_mut(&mut self.viewed).remove(path);
                 Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
@@ -456,6 +558,70 @@ impl ReaderView {
             self.tree_cache.borrow().builds,
             rows.get(top).map(|row| row.path().to_owned()),
         )
+    }
+
+    /// Where the tree's current mark is: the current file, the row that
+    /// carries the mark (the file's own row, or the closed folder said to
+    /// hold it) and whether that row is at least half inside the list's
+    /// view, and whether a pointer is over the list.
+    pub(crate) fn shots_tree_mark(&self) -> crate::shots::TreeMark {
+        let Body::Ready(ready) = &self.body else {
+            return crate::shots::TreeMark::default();
+        };
+        let rows = self.tree_rows();
+        let at = rows.iter().position(|row| match row {
+            tree::Row::Leaf(leaf) => leaf.current,
+            tree::Row::Folder(folder) => folder.reading,
+        });
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let height = tree_rail::TREE_ROW_HEIGHT;
+        let top = f32::from(-handle.offset().y);
+        let bottom = top + f32::from(handle.bounds().size.height);
+        crate::shots::TreeMark {
+            current: ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|e| e.path.clone()),
+            marked: at.map(|at| {
+                let row = &rows[at];
+                (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
+            }),
+            shown: at.map(|at| {
+                let middle = (at as f32 + 0.5) * height;
+                middle >= top && middle <= bottom
+            }),
+            located: ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .and_then(|e| tree::locate(&rows, &e.path))
+                .map(|at| {
+                    let row = &rows[at];
+                    (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
+                }),
+            hovered: self.rail_hovered,
+            focused: self.tree_owns_input,
+            opened: {
+                let mut v: Vec<String> = self
+                    .tree_folds
+                    .as_ref()
+                    .map(|f| f.opened_by_reading().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                v.sort();
+                v
+            },
+            folds_gen: self.tree_folds.as_ref().map_or(0, |f| f.generation()),
+            hidden: (self.searching() || self.unviewed_only)
+                && !rows.is_empty()
+                && ready.current.is_some_and(|at| {
+                    !self
+                        .tree_projection()
+                        .shown
+                        .get(at)
+                        .copied()
+                        .unwrap_or(true)
+                }),
+            list_top: top,
+        }
     }
 
     /// Put focus on this thread's chevron, as Show on its marker does.
@@ -621,6 +787,132 @@ impl ReaderView {
             Body::Empty(pull) => pull.state.label(),
             _ => None,
         }
+    }
+
+    /// The middle of this real path's tree row, in window points, when the
+    /// row is shown.
+    pub(crate) fn shots_row_center(&self, path: &str) -> Option<gpui::Point<gpui::Pixels>> {
+        let rows = self.tree_rows();
+        let ix = rows.iter().position(|row| row.path() == path)?;
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let bounds = handle.bounds();
+        Some(point(
+            bounds.left() + bounds.size.width / 2.,
+            bounds.top() + handle.offset().y + px((ix as f32 + 0.5) * tree_rail::TREE_ROW_HEIGHT),
+        ))
+    }
+
+    /// The real path drawn with the keyboard ring.
+    pub(crate) fn shots_tree_ring(&self, window: &Window, cx: &App) -> Option<String> {
+        let rows = self.tree_rows();
+        self.tree_ring(&rows, window, cx)
+            .map(|ix| rows[ix].path().to_owned())
+    }
+
+    /// The real path under the tree's keyboard cursor, as shown (a row that
+    /// left gives way to the next one that stayed).
+    pub(crate) fn shots_tree_cursor(&self) -> Option<String> {
+        let rows = self.tree_rows();
+        self.tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+            .map(|ix| rows[ix].path().to_owned())
+    }
+
+    /// Whether keyboard focus is on the tree itself.
+    pub(crate) fn shots_tree_focused(&self, window: &Window) -> bool {
+        self.tree_focus.is_focused(window)
+    }
+
+    /// The tree list's width, in window points.
+    pub(crate) fn shots_rail_width(&self) -> gpui::Pixels {
+        self.rail_scroll.0.borrow().base_handle.bounds().size.width
+    }
+
+    /// The open folder menu: its folder and its rows' words.
+    pub(crate) fn shots_menu(&self) -> Option<(String, Vec<String>)> {
+        self.tree_menu.as_ref().map(|menu| {
+            (
+                menu.folder.clone(),
+                menu.items.iter().map(|(label, _)| label.clone()).collect(),
+            )
+        })
+    }
+
+    /// Choose the open menu's row `at`, as a click on it does, and close it.
+    pub(crate) fn shots_menu_pick(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(menu) = &self.tree_menu else {
+            return;
+        };
+        let (folder, on) = (menu.folder.clone(), menu.items[at].1);
+        let view = menu.view.clone();
+        self.mark_folder(&folder, on, cx);
+        view.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+    }
+
+    /// A folder row's Viewed tally, by its real path.
+    pub(crate) fn shots_folder_tally(&self, path: &str) -> Option<tree::Tally> {
+        let projection = self.tree_projection();
+        let ix = projection.rows.iter().position(|row| row.path() == path)?;
+        projection.tallies.get(ix).copied().flatten()
+    }
+
+    /// Whether the tree's folder kept by `key` is open.
+    pub(crate) fn shots_folder_open(&self, key: &str) -> bool {
+        self.tree_folds
+            .as_ref()
+            .is_some_and(|folds| folds.is_open(key, self.searching()))
+    }
+
+    /// The files folded in the code now, sorted.
+    pub(crate) fn shots_folded(&self, cx: &App) -> Vec<String> {
+        let Body::Ready(ready) = &self.body else {
+            return Vec::new();
+        };
+        let state = ready.state.read(cx);
+        let mut folded: Vec<String> = ready
+            .entries
+            .iter()
+            .filter(|e| state.is_file_collapsed(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        folded.sort();
+        folded
+    }
+
+    /// The notice's words and whether it offers Undo.
+    pub(crate) fn shots_notice(&self) -> Option<(String, bool)> {
+        self.notice.as_ref().map(|n| {
+            (
+                n.text.to_string(),
+                n.action == Some(NoticeAction::UndoMarks),
+            )
+        })
+    }
+
+    /// Where the footer's Done reading was drawn in the last frame.
+    pub(crate) fn shots_done_at() -> Option<gpui::Bounds<gpui::Pixels>> {
+        SHOTS_DONE_AT.with(|at| at.get())
+    }
+
+    /// Whether this visit was finished (Done reading).
+    pub(crate) fn shots_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Choose an entry of More, as its row does.
+    pub(crate) fn shots_more(
+        &mut self,
+        item: more::MoreItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_more(item, window, cx);
+    }
+
+    /// The Undo of the notice, as its button does.
+    pub(crate) fn shots_undo_marks(&mut self, cx: &mut Context<Self>) {
+        self.undo_marks(cx);
     }
 
     pub(crate) fn shots_viewed(&self) -> Vec<String> {
@@ -847,13 +1139,23 @@ impl ReaderView {
                 }
             }
         });
-        let keys = cx.observe_keystrokes(|this, event, _, _| {
+        // The tree in use by the keyboard: a passive follow waits for it.
+        let tree_focus = cx.focus_handle().tab_stop(true);
+        let tree_focus_in = cx.on_focus_in(&tree_focus, window, |this, _, _| {
+            this.tree_owns_input = true;
+        });
+        let tree_focus_out = cx.on_focus_out(&tree_focus, window, |this, _, _, cx| {
+            this.tree_owns_input = false;
+            this.tree_released(cx);
+        });
+        let keys = cx.observe_keystrokes(|this, event, _, cx| {
             if event
                 .action
                 .as_ref()
                 .is_some_and(|action| code_key_action(action.name()))
             {
                 this.reader_input();
+                this.code_took_input(cx);
             }
         });
         let mut this = Self {
@@ -871,8 +1173,15 @@ impl ReaderView {
             tree_folds: None,
             unviewed_only: false,
             tree_cursor: None,
-            tree_focus: cx.focus_handle().tab_stop(true),
+            tree_focus,
             rail_hovered: false,
+            tree_owns_input: false,
+            follow_pending: false,
+            tree_menu: None,
+            tree_hover: None,
+            _tree_focus_in: tree_focus_in,
+            _tree_focus_out: tree_focus_out,
+            mark_undo: None,
             tree_cache: RefCell::default(),
             viewed_gen: 0,
             rail_seen: None,
@@ -902,6 +1211,7 @@ impl ReaderView {
             _load: None,
             reloading: false,
             closed: false,
+            finished: false,
             held_return: None,
             viewed: Rc::default(),
             seeded: HashSet::new(),
@@ -942,6 +1252,18 @@ impl ReaderView {
             .as_ref()
             .map(|place| place.unviewed.clone())
             .unwrap_or_default();
+        // A finished read (Done reading) brings its Viewed marks and
+        // nothing else: it opens as Read changes, and opening or leaving
+        // it saves nothing until a deliberate move or tick.
+        if this
+            .target
+            .resume
+            .as_ref()
+            .is_some_and(|place| place.finished_at.is_some())
+        {
+            this.target.resume = None;
+            this.finished = true;
+        }
         if this.target.threads {
             // A named thread entry overrides the landing, not the record
             // (R39): the saved place is kept, never landed on (P4).
@@ -1098,6 +1420,24 @@ impl ReaderView {
         }
     }
 
+    /// Which entries the Files filter keeps, by index; `None` with no
+    /// filter in force.
+    fn tree_kept(&self, _ready: &Ready) -> Option<Rc<Vec<bool>>> {
+        (self.searching() || self.unviewed_only).then(|| self.tree_projection().shown)
+    }
+
+    /// Clear Find file by path and Unviewed only.
+    fn clear_tree_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unviewed_only = false;
+        self.filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filter_text.clear();
+        if let Some(folds) = &mut self.tree_folds {
+            folds.end_search();
+        }
+        cx.notify();
+    }
+
     /// The tree as it is drawn now: built once per change of what it shows.
     fn tree_projection(&self) -> tree_rail::Projection {
         let Body::Ready(ready) = &self.body else {
@@ -1107,6 +1447,19 @@ impl ReaderView {
         self.tree_cache
             .borrow_mut()
             .get(inputs.key(), &ready.entries, || inputs.project())
+    }
+
+    /// The row drawn with the keyboard ring, if any: the shown cursor
+    /// while the tree has focus. While a folder's menu is open the focus
+    /// shows on the menu's row, not as a ring on the folder too (design);
+    /// Escape brings it back.
+    fn tree_ring(&self, rows: &[tree::Row], window: &Window, cx: &App) -> Option<usize> {
+        if self.tree_menu.is_some() || !self.tree_focus.contains_focused(window, cx) {
+            return None;
+        }
+        self.tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(rows, path))
     }
 
     /// The tree's displayed rows.
@@ -1190,8 +1543,15 @@ impl ReaderView {
             tree::Row::Folder(folder) if folder.key == key => Some(folder.clone()),
             _ => None,
         });
+        let current = match &self.body {
+            Body::Ready(ready) => ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|e| e.path.clone()),
+            _ => None,
+        };
         if let (Some(folds), Some(folder)) = (&mut self.tree_folds, &folder) {
-            folds.open_row(folder, open, searching);
+            folds.by_hand(folder, open, searching, current.as_deref());
         }
         // A deliberate fold: the folded row, if it straddles the list's
         // edge, comes fully into view, as little as needed (Amp 1244 #1). A
@@ -1272,6 +1632,9 @@ impl ReaderView {
     /// and its header says so. `fresh`: the diff was just built, every file
     /// open (open, Reload changes, Load latest).
     fn apply_viewed(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        // The ticks are settled again: an older folder mark's Undo would
+        // put back what no longer holds.
+        self.mark_undo = None;
         let Body::Ready(ready) = &self.body else {
             return;
         };
@@ -1407,7 +1770,17 @@ impl ReaderView {
                 });
                 own_scroll(ready);
             }
-            places::Toggle::Unmarked => {
+            places::Toggle::Unmarked | places::Toggle::UnmarkedThisVisit => {
+                if toggle == places::Toggle::UnmarkedThisVisit {
+                    self.notice = Some(Notice {
+                        text: copy::viewed_untick_not_kept(
+                            prmarmot_core::reader::viewed::MAX_VIEWED_FILES,
+                            self.provider.noun(),
+                        )
+                        .into(),
+                        action: Some(NoticeAction::Note),
+                    });
+                }
                 if entry.note().is_none() {
                     ready
                         .state
@@ -1419,8 +1792,162 @@ impl ReaderView {
         }
         // An actual toggle makes this a visit, saved at that file (1169 #1).
         if toggled {
+            self.finished = false;
+            self.mark_undo = None;
             self.visit.toggled_viewed(&entry.path);
         }
+        self.schedule_checkpoint(cx);
+        cx.notify();
+    }
+
+    /// Mark (`on`) or unmark every listed file below the real folder
+    /// `folder` (only those the Files filter keeps, under one), as a tick
+    /// on each would, in list order, with one save of the place. Newly
+    /// viewed files fold in one batch; unmarking unfolds nothing. Files
+    /// over the bound are refused and counted; the notice says what was
+    /// done and offers Undo. `None` before the code is in.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    pub(crate) fn mark_folder(
+        &mut self,
+        folder: &str,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(marks::Batch, marks::Cover)> {
+        self.mark_undo = None;
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let complete = every_file_listed(ready);
+        let kept = self.tree_kept(ready);
+        // The set is taken before anything changes (Unviewed only would
+        // otherwise shrink it as it goes).
+        let cover = marks::cover(
+            &ready.entries,
+            folder,
+            complete,
+            kept.as_deref().map(Vec::as_slice),
+        );
+        let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
+        let point = marks::undo_point(
+            &self.viewed,
+            &self.viewed_changed,
+            &self.marks,
+            &self.unviewed,
+            &ready.entries,
+            &files,
+        );
+        let folded: Vec<(SharedString, bool)> = {
+            let state = ready.state.read(cx);
+            files
+                .iter()
+                .map(|&at| {
+                    let path = &ready.entries[at].path;
+                    (
+                        SharedString::from(path.clone()),
+                        state.is_file_collapsed(path),
+                    )
+                })
+                .collect()
+        };
+        let before: HashSet<String> = files
+            .iter()
+            .map(|&at| ready.entries[at].path.clone())
+            .filter(|path| self.viewed.contains(path))
+            .collect();
+        let Body::Ready(ready) = &mut self.body else {
+            return None;
+        };
+        let batch = marks::mark_many(
+            Rc::make_mut(&mut self.viewed),
+            &mut self.marks,
+            &mut self.unviewed,
+            &self.seeded,
+            &ready.entries,
+            &files,
+            on,
+        );
+        if batch.changed == 0 {
+            if batch.refused > 0 {
+                self.notice = Some(Notice {
+                    text: copy::folder_marked(0, on, batch.refused, 0).into(),
+                    action: None,
+                });
+                cx.notify();
+            }
+            return Some((batch, cover));
+        }
+        self.viewed_gen += 1;
+        let current = ready.current;
+        let mut first = None;
+        let mut fold = Vec::new();
+        for &at in &files {
+            let entry = &ready.entries[at];
+            let now = self.viewed.contains(&entry.path);
+            if now == before.contains(&entry.path) {
+                continue;
+            }
+            first.get_or_insert(at);
+            if now {
+                Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
+                fold.push(SharedString::from(entry.path.clone()));
+            }
+        }
+        // Folding the file being read holds its header; folding others
+        // holds the line at the top.
+        let reading: Option<SharedString> = current
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.clone().into())
+            .filter(|path| fold.contains(path));
+        refold(ready, &fold, true, reading, cx);
+        self.mark_undo = Some(MarkUndo { point, folded });
+        self.notice = Some(Notice {
+            text: copy::folder_marked(batch.changed, on, batch.refused, batch.not_kept).into(),
+            action: Some(NoticeAction::UndoMarks),
+        });
+        // A visit, saved at the current file or the folder's first changed.
+        if let Some(at) = current.or(first) {
+            if let Some(entry) = ready.entries.get(at) {
+                self.visit.toggled_viewed(&entry.path);
+            }
+        }
+        self.finished = false;
+        self.schedule_checkpoint(cx);
+        cx.notify();
+        Some((batch, cover))
+    }
+
+    /// Undo the last folder mark: its files' ticks, saved marks, notes and
+    /// folds as they were; every other file as it is. One save.
+    fn undo_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.mark_undo.take() else {
+            return;
+        };
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        marks::undo(
+            Rc::make_mut(&mut self.viewed),
+            Rc::make_mut(&mut self.viewed_changed),
+            &mut self.marks,
+            &mut self.unviewed,
+            &undo.point,
+        );
+        self.viewed_gen += 1;
+        let (close, open): (Vec<_>, Vec<_>) = undo.folded.into_iter().partition(|(_, f)| *f);
+        let close: Vec<SharedString> = close.into_iter().map(|(p, _)| p).collect();
+        let open: Vec<SharedString> = open.into_iter().map(|(p, _)| p).collect();
+        let reading: Option<SharedString> = ready
+            .current
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.clone().into())
+            .filter(|path| close.contains(path) || open.contains(path));
+        refold(ready, &close, true, reading.clone(), cx);
+        refold(ready, &open, false, reading, cx);
+        self.notice = None;
+        if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
+            self.visit.toggled_viewed(&entry.path);
+        }
+        self.finished = false;
         self.schedule_checkpoint(cx);
         cx.notify();
     }
@@ -1476,6 +2003,7 @@ impl ReaderView {
                 // top line is (Q3).
                 DiffEvent::Scrolled => {
                     this.reader_input();
+                    this.code_took_input(cx);
                     this.held_input(cx);
                     this.follow_viewport(cx);
                 }
@@ -1583,8 +2111,34 @@ impl ReaderView {
     /// A deliberate move in the code: it replaces a thread target, and the
     /// place is saved once it settles (R38, R39).
     fn moved_to_code(&mut self, cx: &mut Context<Self>) {
+        self.finished = false;
         self.visit.moved_in_code();
         self.schedule_checkpoint(cx);
+    }
+
+    /// The reader is done with this pull request: its place, as it stands
+    /// now (marks included), is saved and finished by the window, and no
+    /// later save in this visit undoes that unless the reader moves or
+    /// ticks a file again. Nothing is sent to GitHub.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    pub fn finish_review(&mut self, cx: &mut Context<Self>) {
+        let pr_id = match &self.body {
+            Body::Ready(ready) => Some(ready.pull.node_id.clone()),
+            Body::Empty(pull) => Some(pull.node_id.clone()),
+            _ => None,
+        }
+        .filter(|id| !id.is_empty())
+        .or_else(|| self.target.resume.as_ref().map(|p| p.pr_id.clone()));
+        // Nothing to finish: back to the board all the same, nothing
+        // recorded.
+        let Some(pr_id) = pr_id else {
+            cx.emit(ReaderEvent::Back);
+            return;
+        };
+        let place = self.place(cx);
+        self.finished = true;
+        self._checkpoint = None;
+        cx.emit(ReaderEvent::Finished(pr_id, place.map(Box::new)));
     }
 
     /// Save the place shortly after deliberate navigation stops, not on
@@ -1806,7 +2360,7 @@ impl ReaderView {
     /// changes) and a fresh open saves the first file; moved, the line at
     /// the top, or the thread opened last with that line as its fallback.
     pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
-        if self.closed {
+        if self.closed || self.finished {
             return None;
         }
         let Body::Ready(ready) = &self.body else {
@@ -2202,8 +2756,218 @@ impl ReaderView {
         #[cfg(feature = "perf")]
         crate::perf::set_context(format!("file {at} (new file) {top:?}"));
         ready.current = Some(at);
+        self.follow_tree(cx);
+        cx.notify();
+    }
+
+    /// The pointer, the last deliberate input or a menu is on the tree: a
+    /// passive follow leaves its folds and scroll alone until released.
+    fn tree_in_use(&self) -> bool {
+        self.rail_hovered || self.tree_owns_input || self.tree_menu.is_some()
+    }
+
+    /// Open the Viewed menu of the real folder `folder` at `at` (window
+    /// points): its counted commands over what a mark on it covers, the
+    /// ones with nothing to do left out (no menu when none is left). Focus
+    /// goes back where it was when the menu closes.
+    pub(crate) fn open_tree_menu(
+        &mut self,
+        folder: &str,
+        at: gpui::Point<gpui::Pixels>,
+        anchor: gpui::Anchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let kept = self.tree_kept(ready);
+        let cover = marks::cover(
+            &ready.entries,
+            folder,
+            every_file_listed(ready),
+            kept.as_deref().map(Vec::as_slice),
+        );
+        let items = marks::FolderCommands::new(&ready.entries, &cover, &self.viewed).items();
+        if items.is_empty() {
+            return;
+        }
+        let rows = items.clone();
+        // Back to the tree when focus was in it (a row's More button is
+        // gone once the pointer leaves), else where it was.
+        let back = if self.tree_focus.contains_focused(window, cx) {
+            self.tree_focus.clone()
+        } else {
+            window
+                .focused(cx)
+                .unwrap_or_else(|| self.tree_focus.clone())
+        };
+        let view = cx.entity().downgrade();
+        let folder_path = folder.to_owned();
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.action_context(back);
+            for (label, on) in items {
+                let view = view.clone();
+                let folder = folder_path.clone();
+                menu = menu.item(gpui_component::menu::PopupMenuItem::new(label).on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.mark_folder(&folder, on, cx);
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &gpui::DismissEvent, _, cx| {
+            this.tree_menu = None;
+            this.tree_released(cx);
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tree_menu = Some(TreeMenu {
+            folder: folder.to_owned(),
+            items: rows,
+            at,
+            anchor,
+            view: menu,
+            select_first: Rc::new(Cell::new(false)),
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    /// `v` in the tree: the cursor's file ticked or unticked; on a folder,
+    /// the rest of what a mark on it covers marked viewed, or all of it
+    /// unmarked once every covered file is viewed. The cursor stays; if
+    /// its row leaves (Unviewed only), it moves to the next row that stays.
+    pub(crate) fn tree_cursor_viewed(&mut self, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(ix) = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+        else {
+            return;
+        };
+        match &rows[ix] {
+            tree::Row::Leaf(leaf) => self.toggle_viewed(leaf.entry, cx),
+            tree::Row::Folder(folder) => {
+                let Body::Ready(ready) = &self.body else {
+                    return;
+                };
+                let kept = self.tree_kept(ready);
+                let cover = marks::cover(
+                    &ready.entries,
+                    &folder.path,
+                    every_file_listed(ready),
+                    kept.as_deref().map(Vec::as_slice),
+                );
+                let on = marks::FolderCommands::new(&ready.entries, &cover, &self.viewed).key();
+                if let Some(on) = on {
+                    let path = folder.path.clone();
+                    self.mark_folder(&path, on, cx);
+                }
+            }
+        }
+    }
+
+    /// The pointer entered or left a folder row: its More button comes and
+    /// goes with it.
+    pub(crate) fn hover_tree_folder(&mut self, path: &str, over: bool, cx: &mut Context<Self>) {
+        let now = if over {
+            Some(path.to_owned())
+        } else if self.tree_hover.as_deref() == Some(path) {
+            None
+        } else {
+            return;
+        };
+        if self.tree_hover != now {
+            self.tree_hover = now;
+            cx.notify();
+        }
+    }
+
+    /// Shift+F10 on the tree: the menu of the folder under the keyboard
+    /// cursor, below its row.
+    fn open_tree_menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(ix) = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+        else {
+            return;
+        };
+        let tree::Row::Folder(folder) = &rows[ix] else {
+            return;
+        };
+        let left = self.rail_scroll.0.borrow().base_handle.bounds().left();
+        let at = point(left + px(24.), self.tree_row_bottom(ix));
+        let path = folder.path.clone();
+        self.open_tree_menu(&path, at, gpui::Anchor::TopLeft, window, cx);
+        if let Some(menu) = &self.tree_menu {
+            menu.select_first.set(true);
+        }
+    }
+
+    /// The bottom edge of the tree's row `ix`, in window points.
+    pub(crate) fn tree_row_bottom(&self, ix: usize) -> gpui::Pixels {
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        handle.bounds().top() + handle.offset().y + px((ix + 1) as f32 * tree_rail::TREE_ROW_HEIGHT)
+    }
+
+    /// The tree follows the reading after a passive move: the folders on
+    /// the way to the current file open, those the reading opened and left
+    /// close (core's rules), and the file's row (or the closed folder the
+    /// reader keeps shut around it) comes into view at the nearest edge.
+    /// While the tree is in use it waits and follows once on release,
+    /// without replaying the files passed meanwhile. A file the Files
+    /// filter hides stays hidden: nothing opens or scrolls.
+    fn follow_tree(&mut self, cx: &mut Context<Self>) {
+        if self.tree_in_use() {
+            self.follow_pending = true;
+            return;
+        }
+        self.follow_pending = false;
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(at) = ready.current else {
+            return;
+        };
+        let Some(path) = ready.entries.get(at).map(|e| e.path.clone()) else {
+            return;
+        };
+        if self
+            .tree_kept(ready)
+            .is_some_and(|kept| !kept.get(at).copied().unwrap_or(false))
+        {
+            return;
+        }
+        if !self.searching() {
+            if let Some(folds) = &mut self.tree_folds {
+                folds.follow(&path);
+            }
+        }
         self.reveal_in_rail(at);
         cx.notify();
+    }
+
+    /// A wheel, a scroll key or a press in the code: the last deliberate
+    /// input is the code's, so the tree no longer holds the follow back,
+    /// wherever keyboard focus was left.
+    fn code_took_input(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tree_owns_input) {
+            self.tree_released(cx);
+        }
+    }
+
+    /// The tree is no longer in use: catch up with the reading once.
+    fn tree_released(&mut self, cx: &mut Context<Self>) {
+        if self.follow_pending && !self.tree_in_use() {
+            self.follow_tree(cx);
+        }
     }
 
     /// Remember the line at the top, and its anchor when it changed.
@@ -2233,7 +2997,8 @@ impl ReaderView {
     }
 
     /// Bring the file's row (or the closed folder holding it) into the
-    /// list's view; never under a pointer browsing the list (ruling 1234).
+    /// list's view at the nearest edge, never moving a row already in
+    /// view; never under a pointer browsing the list (ruling 1234).
     fn reveal_in_rail(&self, at: usize) {
         if self.rail_hovered {
             return;
@@ -2245,7 +3010,8 @@ impl ReaderView {
             return;
         };
         if let Some(row) = tree::locate(&self.tree_rows(), &entry.path) {
-            self.rail_scroll.scroll_to_item(row, ScrollStrategy::Center);
+            self.rail_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
@@ -3172,6 +3938,8 @@ impl ReaderView {
         }
         // The Files tree's own keys while it has focus (hub 1238).
         if self.tree_focus.is_focused(window) {
+            // A key in the tree is deliberate input to it.
+            self.tree_owns_input = true;
             let key = match keystroke.key.as_str() {
                 "up" => Some(tree::Key::Up),
                 "down" => Some(tree::Key::Down),
@@ -3184,6 +3952,13 @@ impl ReaderView {
             };
             if let Some(key) = key {
                 self.tree_key(key, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // `v` on the cursor: a file's tick, or a folder's remainder
+            // (all of it unmarked once all is viewed).
+            if keystroke.key == "v" {
+                self.tree_cursor_viewed(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -3437,26 +4212,31 @@ impl ReaderView {
     }
 
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let notice = self.notice.clone()?;
+        let notice = self.notice.clone().filter(|notice| !notice.in_footer())?;
         let theme = cx.theme();
-        let action = notice.action.map(|action| {
+        let action = notice.action.and_then(|action| {
             let label = match action {
                 NoticeAction::TryAgainPage => copy::TRY_AGAIN,
                 NoticeAction::LoadLatest => "Load latest changes",
                 NoticeAction::OpenInBrowser => copy::OPEN_IN_BROWSER,
+                // Said in the footer's slot, never here.
+                NoticeAction::UndoMarks | NoticeAction::Note => return None,
             };
-            Button::new("reader-notice-action")
-                .small()
-                .ghost()
-                .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| match action {
-                    NoticeAction::TryAgainPage => this.try_again_page(window, cx),
-                    NoticeAction::LoadLatest => this.reload(window, cx),
-                    NoticeAction::OpenInBrowser => {
-                        let url = format!("{}/files", this.target.url);
-                        crate::open::open_web_url(cx, &url);
-                    }
-                }))
+            Some(
+                Button::new("reader-notice-action")
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| match action {
+                        NoticeAction::TryAgainPage => this.try_again_page(window, cx),
+                        NoticeAction::LoadLatest => this.reload(window, cx),
+                        NoticeAction::OpenInBrowser => {
+                            let url = format!("{}/files", this.target.url);
+                            crate::open::open_web_url(cx, &url);
+                        }
+                        NoticeAction::UndoMarks | NoticeAction::Note => {}
+                    })),
+            )
         });
         Some(
             h_flex()
@@ -3472,39 +4252,189 @@ impl ReaderView {
         )
     }
 
-    fn render_status(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_status(
+        &self,
+        narrow: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
         let theme = cx.theme().clone();
-        let shown = ready
-            .entries
-            .iter()
-            .filter(|e| e.state == FileState::Shown)
-            .count();
         // Against GitHub's own count, not what the pages delivered.
-        let of = ready.pull.changed_files.max(ready.entries.len());
+        let progress = prmarmot_core::reader::progress::Progress::of(
+            &ready.entries,
+            ready.pull.changed_files,
+            ready.paged,
+            &self.viewed,
+            &self.viewed_changed,
+        );
         let footer = more::Footer {
-            shown,
-            of,
+            shown: progress.shown,
+            of: progress.total,
             lines: ready.used.lines,
-            listed: if ready.paged { ready.entries.len() } else { of },
-            viewed: self.viewed.len(),
         };
         let shown_text = more::footer_shown(footer);
-        let mut rest = more::footer_rest(footer, narrow);
+        let lines = more::footer_rest(footer, narrow);
+        let mut notes = Vec::new();
         // What the last Load remaining files did, where it was asked for.
         if let Some(note) = &ready.bulk_note {
-            rest.insert(0, note.to_string());
+            notes.push(note.to_string());
         }
         // The provider's marks could not be read: local marks only (1166).
         if self.seed_refused {
-            rest.push(copy::viewed_seed_refused(self.provider.display_name()));
+            notes.push(copy::viewed_seed_refused(self.provider.display_name()));
         }
-        let text = format!("\u{b7} {}", rest.join(" \u{b7} "));
+        // The footer's own notice: a folder mark with its Undo, or what an
+        // untick at the Viewed bound means. One fixed-height slot beside
+        // the progress, so nothing above it moves.
+        let notice = self.notice.clone().filter(|notice| notice.in_footer());
+        let remaining = self.remaining_button("reader-footer-load-remaining", cx);
+        let remaining_label = self.remaining_label().filter(|_| !narrow);
+        let bounds = self.more_bounds(cx);
+        let threads = self.nav == threads::Nav::Threads;
+        let step_items = more::footer_items(threads, narrow);
+        let hidden = self.review.folds.mode == Comments::Hidden;
+        // Measured with the footer's own font: what gives way is decided by
+        // the room there is, not by a fixed window width (design).
+        let fit = {
+            let style = window.text_style();
+            let size = gpui::rems(0.75).to_pixels(window.rem_size());
+            let measure = |text: &str| {
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(text, size, &[style.to_run(text.len())], None)
+                        .width,
+                )
+            };
+            let button = |label: &str| measure(label) + FOOTER_BUTTON_PAD + FOOTER_GAP;
+            let mut fixed = button(&shown_text) + FOOTER_SAFETY;
+            if let Some((label, _)) = &remaining_label {
+                fixed += button(label);
+            }
+            if hidden {
+                fixed += measure(copy::COMMENTS_HIDDEN_STATE) + FOOTER_GAP + button(copy::SHOW);
+            }
+            fixed += step_items
+                .iter()
+                .map(|item| button(item.label()))
+                .sum::<f32>();
+            if !notes.is_empty() {
+                fixed += FOOTER_GAP;
+            }
+            let dotted = |text: &str| measure(&format!("\u{b7} {text}")) + FOOTER_GAP;
+            more::footer_fit(more::FooterWidths {
+                available: f32::from(window.viewport_size().width) - FOOTER_PAD_X * 2.,
+                fixed,
+                lines: lines.first().map_or(0., |text| dotted(text)),
+                bar: progress
+                    .fraction()
+                    .map_or(0., |_| PROGRESS_TRACK.0 + FOOTER_PROGRESS_GAP),
+                count: measure(&progress.viewed_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
+                count_short: measure(&progress.short_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
+                done: button(copy::DONE_READING) + FOOTER_DONE_GAP,
+                notice: notice.as_ref().map(|notice| {
+                    measure(&notice.text)
+                        + FOOTER_PROGRESS_LEAD
+                        + FOOTER_GAP
+                        + notice
+                            .action
+                            .filter(|action| *action == NoticeAction::UndoMarks)
+                            .map_or(0., |_| measure(" \u{b7} ") + button(copy::UNDO))
+                }),
+            })
+        };
+        let (progress_text, fill) = more::footer_progress(&progress, fit);
+        let mut rest: Vec<String> = notes;
+        if fit.lines {
+            rest.splice(0..0, lines);
+        }
+        let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
+        // Review progress: one quiet determinate bar, 84 × 4, its fill and
+        // its count changed together once per action, never animated; no
+        // bar while pages remain. Done reading beside it where it fits.
+        let bar = fill.map(|fill| {
+            div()
+                .id("reader-progress-bar")
+                .role(gpui::Role::ProgressIndicator)
+                .aria_label(copy::REVIEW_PROGRESS)
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(progress.total as f64)
+                .aria_numeric_value(progress.viewed.min(progress.total) as f64)
+                .aria_value(progress_text.clone().unwrap_or_default())
+                .flex_none()
+                .w(px(PROGRESS_TRACK.0))
+                .h(px(PROGRESS_TRACK.1))
+                .rounded(px(PROGRESS_TRACK.1 / 2.))
+                .bg(theme.border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(PROGRESS_TRACK.0 * fill))
+                        .rounded(px(PROGRESS_TRACK.1 / 2.))
+                        .bg(theme.muted_foreground),
+                )
+        });
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_DONE_AT.with(|at| at.set(None));
+        let done = fit.done.then(|| {
+            let done = div().flex_none().relative().ml_2().child(
+                Button::new("reader-footer-done")
+                    .xsmall()
+                    .ghost()
+                    .label(copy::DONE_READING)
+                    .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
+            );
+            #[cfg(all(test, feature = "shots"))]
+            let done = done.child(
+                gpui::canvas(
+                    |bounds, _, _| SHOTS_DONE_AT.with(|at| at.set(Some(bounds))),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+            done
+        });
+        // The notice's words and its Undo together, "100 files marked
+        // viewed · Undo"; it holds no focus and takes none.
+        // Announce the notice here once GPUI Fast has an announcement (live region) API; 0.1.22 has none.
+        let slot = notice.map(|notice| {
+            let undo = notice.action == Some(NoticeAction::UndoMarks);
+            h_flex()
+                .id("reader-footer-notice")
+                .role(gpui::Role::Status)
+                .aria_label(notice.text.clone())
+                .relative()
+                .flex_shrink(1.)
+                .min_w_0()
+                .ml_2()
+                .gap_1()
+                .text_color(theme.foreground)
+                .child(div().min_w_0().truncate().child(notice.text.clone()))
+                .when(undo, |slot| {
+                    slot.child(div().flex_none().child("\u{b7}")).child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .child(
+                                Button::new("reader-footer-undo")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(copy::UNDO)
+                                    .on_click(cx.listener(|this, _, _, cx| this.undo_marks(cx))),
+                            )
+                            .children(crate::app::shots_probe("reader-footer-undo")),
+                    )
+                })
+                .children(crate::app::shots_probe("reader-footer-notice"))
+        });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).
-        let remaining = self.remaining_button("reader-footer-load-remaining", cx);
         let shown: AnyElement = if narrow && remaining.is_some() {
             Button::new("reader-footer-shown")
                 .xsmall()
@@ -3524,9 +4454,7 @@ impl ReaderView {
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.
-        let bounds = self.more_bounds(cx);
-        let threads = self.nav == threads::Nav::Threads;
-        let steps = more::footer_items(threads, narrow).iter().map(|&item| {
+        let steps = step_items.iter().map(|&item| {
             Button::new(SharedString::from(format!(
                 "reader-footer-{}",
                 item.label()
@@ -3541,7 +4469,7 @@ impl ReaderView {
             h_flex()
                 .w_full()
                 .gap_1()
-                .px_3()
+                .px(px(FOOTER_PAD_X))
                 .py_1()
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -3549,10 +4477,25 @@ impl ReaderView {
                 .border_color(theme.border)
                 .child(shown)
                 .children(remaining)
-                .child(div().flex_1().min_w_0().truncate().child(text))
+                .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
+                .when(progress_text.is_some(), |row| {
+                    row.child(
+                        h_flex()
+                            .relative()
+                            .flex_none()
+                            .gap_2()
+                            .ml_2()
+                            .children(bar)
+                            .children(progress_text)
+                            .children(crate::app::shots_probe("reader-footer-count")),
+                    )
+                })
+                .children(done)
+                .children(slot)
+                .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
                 // (hub 1219 A): it returns to the mode before.
-                .when(self.review.folds.mode == Comments::Hidden, |row| {
+                .when(hidden, |row| {
                     row.child(div().flex_none().child(copy::COMMENTS_HIDDEN_STATE))
                         .child(
                             Button::new("reader-show-comments")
@@ -3565,7 +4508,14 @@ impl ReaderView {
                                 })),
                         )
                 })
-                .children(steps),
+                .child(
+                    h_flex()
+                        .relative()
+                        .flex_none()
+                        .gap_1()
+                        .children(steps)
+                        .children(crate::app::shots_probe("reader-footer-steps")),
+                ),
         )
     }
 
@@ -3623,19 +4573,50 @@ impl ReaderView {
         let count = rows.len();
         let counts = Rc::new(self.review.counts());
         let marks = projection.marks.clone();
+        let tallies = projection.tallies.clone();
+        let menu_folder = self.tree_menu.as_ref().map(|menu| menu.folder.clone());
+        let hover_folder = self.tree_hover.clone();
         let filtered = self.searching() || self.unviewed_only;
-        let tree_focused = self.tree_focus.contains_focused(window, cx);
-        let cursor = self
-            .tree_cursor
-            .as_deref()
-            .filter(|_| tree_focused)
-            .and_then(|path| tree::locate(&rows, path));
+        let cursor = self.tree_ring(&rows, window, cx);
         let inks = self.kind_inks(cx);
         let stroke = crate::code_colors::current_stroke(&cx.theme().colors);
         // While pages remain the counts are of what is loaded (review
         // 0c5ed7a M3), as the batches notice says.
         let partial = entries.len() < ready.pull.changed_files;
         let count_text = tree::header_count(projection.matching, entries.len(), partial);
+        // The file being read is one the filters leave out: say so, with
+        // the way out, and keep the results still (the empty list says it
+        // already when nothing is left).
+        let hidden = count > 0
+            && filtered
+            && ready
+                .current
+                .is_some_and(|at| !projection.shown.get(at).copied().unwrap_or(true));
+        let hidden_line = hidden.then(|| {
+            h_flex()
+                .id("reader-tree-hidden")
+                .px_3()
+                .py_1()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(copy::CURRENT_HIDDEN_BY_FILTER),
+                )
+                .child(
+                    Button::new("reader-tree-hidden-clear")
+                        .xsmall()
+                        .ghost()
+                        .label(copy::CLEAR_FILTERS)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.clear_tree_filters(window, cx)),
+                        ),
+                )
+        });
         let list = if count == 0 {
             let empty = tree::empty(&self.filter_text, self.unviewed_only);
             v_flex()
@@ -3680,13 +4661,19 @@ impl ReaderView {
                         cursor,
                         filtered,
                         partial,
+                        menu_folder: menu_folder.as_deref(),
+                        hover_folder: hover_folder.as_deref(),
                     };
                     range
                         .filter_map(|ix| {
                             Some(match rows.get(ix)? {
-                                tree::Row::Folder(folder) => {
-                                    tree_rail::folder_row(ix, folder, &look, cx)
-                                }
+                                tree::Row::Folder(folder) => tree_rail::folder_row(
+                                    ix,
+                                    folder,
+                                    tallies.get(ix).copied().flatten(),
+                                    &look,
+                                    cx,
+                                ),
                                 tree::Row::Leaf(leaf) => {
                                     let entry = entries.get(leaf.entry)?;
                                     let unresolved = counts.get(&entry.path).map(|c| c.0);
@@ -3721,9 +4708,53 @@ impl ReaderView {
             .min_h_0()
             .flex()
             .flex_col()
-            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                this.rail_hovered = *hovered;
+            // A click in the tree is deliberate input to it, like a key; a
+            // right-click opens a menu, which holds the follow on its own.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    this.tree_owns_input = true;
+                }
             }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.rail_hovered = *hovered;
+                if !*hovered {
+                    this.tree_released(cx);
+                }
+            }))
+            .on_action(cx.listener(
+                |this, _: &gpui_component::menu::ShowContextMenu, window, cx| {
+                    this.open_tree_menu_at_cursor(window, cx)
+                },
+            ))
+            .children(self.tree_menu.as_ref().map(|menu| {
+                // Opened from the keyboard: once this frame is drawn the menu
+                // can take its first row as active (a down arrow's work).
+                let first = menu.select_first.clone();
+                let handle = menu.view.focus_handle(cx);
+                let select = canvas(
+                    move |_, window, cx| {
+                        if first.replace(false) {
+                            let handle = handle.clone();
+                            window.defer(cx, move |window, cx| {
+                                handle.dispatch_action(&gpui_base::actions::SelectDown, window, cx);
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0();
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(menu.at)
+                        .anchor(menu.anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone())
+                        .child(select),
+                )
+                .with_priority(1)
+            }))
+            .children(hidden_line)
             .child(list);
         let unviewed_only = self.unviewed_only;
         let filters = h_flex()
@@ -3784,9 +4815,15 @@ impl ReaderView {
                     }))
             };
         let tabs = h_flex()
+            .relative()
             .px_2()
             .pt_1()
             .gap_1()
+            .children(
+                (!picker)
+                    .then(|| crate::app::shots_probe("reader-tabs"))
+                    .flatten(),
+            )
             .child(tab(
                 "reader-nav-files",
                 copy::FILES,
@@ -4202,6 +5239,31 @@ fn loaded_paths(
                 .is_some_and(|entry| entry.note().is_some())
         })
         .collect()
+}
+
+/// Fold (`collapsed`) or unfold `paths` in one update of the code, the
+/// reader's own scroll: when `reading` (the file being read) is among
+/// them its header holds; otherwise the line at the top does, as every
+/// fold keeps the row at the top where it was.
+fn refold(
+    ready: &mut Ready,
+    paths: &[SharedString],
+    collapsed: bool,
+    reading: Option<SharedString>,
+    cx: &mut Context<ReaderView>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    ready.state.update(cx, |state, cx| {
+        for path in paths {
+            state.set_file_collapsed(path, collapsed, cx);
+        }
+        if let Some(path) = reading.filter(|path| paths.contains(path)) {
+            state.scroll_to_file(&path, cx);
+        }
+    });
+    own_scroll(ready);
 }
 
 /// The file the rail marks once the view settles on `top`'s file (R13):
@@ -4638,7 +5700,7 @@ impl Render for ReaderView {
                 .children(threads_button)
         });
         let notice = self.render_notice(cx);
-        let status = self.render_status(narrow, cx);
+        let status = self.render_status(narrow, window, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")
@@ -4673,6 +5735,7 @@ impl Render for ReaderView {
                                 |this, event: &MouseDownEvent, _, cx| {
                                     if event.button == MouseButton::Left {
                                         this.reader_input();
+                                        this.code_took_input(cx);
                                         this.press_began(cx);
                                     }
                                 },
@@ -4695,7 +5758,9 @@ impl Render for ReaderView {
                                     this.follow_viewport(cx);
                                 }),
                             )
-                            .child(body),
+                            .relative()
+                            .child(body)
+                            .children(crate::app::shots_probe("reader-code")),
                     )
                     .children(
                         picker.map(|picker| {
@@ -4788,6 +5853,25 @@ fn code_key_action(name: &str) -> bool {
 /// (Q6). The rail, the Threads list and the find field leave it alone.
 fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
     current.filter(|_| in_code)
+}
+
+/// A folder's open Viewed menu.
+struct TreeMenu {
+    /// The real folder it acts on.
+    folder: String,
+    /// Its rows: words, and whether each marks viewed (read by the
+    /// scenes).
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    items: Vec<(String, bool)>,
+    /// Where it opened, in window points, and which of its corners is there.
+    at: gpui::Point<gpui::Pixels>,
+    anchor: gpui::Anchor,
+    view: Entity<gpui_component::menu::PopupMenu>,
+    /// Opened from the keyboard: its first row becomes the active one once
+    /// it is drawn, so focus shows on a row of the menu (design), not on
+    /// the folder that opened it. Cleared when done.
+    select_first: Rc<Cell<bool>>,
+    _dismiss: Subscription,
 }
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.
