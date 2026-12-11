@@ -2,13 +2,14 @@
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
 //! breaks, emphasis, lists (task boxes read-only, in the bullet's place),
-//! quotes (an alert's kind in words), headings,
+//! sub- and superscripts as `_x` and `^x`, quotes (an alert's kind in
+//! words), headings,
 //! inline and fenced code,
 //! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
 //! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
-//! `<a href>`), and otherwise its tags are not shown and its text is; a
-//! tag's attributes never become anything but an `<a>`'s link and an
+//! `<a href>`, `<sup>`, `<sub>`), and otherwise its tags are not shown and
+//! its text is; a tag's attributes never become anything but an `<a>`'s link and an
 //! `<img>`'s alt. Everything else stays the literal text it was typed as.
 //! Images become their alt text: nothing here, and nothing drawn from it,
 //! ever fetches a URL.
@@ -1176,7 +1177,8 @@ impl Parser<'_> {
 
     /// An opened element whose meaning this subset has, read up to its
     /// closing tag later in `text` (from `from`): bold, emphasis, code (a
-    /// `<kbd>` too) or a link through [`safe_link`]. `None` for any other
+    /// `<kbd>` too), a link through [`safe_link`], or a super- or subscript
+    /// ([`marked`]). `None` for any other
     /// element, or when it is never closed: then only its tags go.
     fn html_element(
         &mut self,
@@ -1187,7 +1189,7 @@ impl Parser<'_> {
     ) -> Option<(Vec<Inline>, usize)> {
         if !matches!(
             tag.name,
-            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a"
+            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a" | "sup" | "sub"
         ) {
             return None;
         }
@@ -1199,6 +1201,8 @@ impl Parser<'_> {
         let read = match tag.name {
             "b" | "strong" => vec![Inline::Strong(inner)],
             "i" | "em" => vec![Inline::Emphasis(inner)],
+            "sup" => marked('^', inner),
+            "sub" => marked('_', inner),
             "a" => match tag.href.as_deref().and_then(safe_link) {
                 // A link never holds a link: the inner one wins.
                 Some(url) if !holds_link(&inner) && !inner.is_empty() => {
@@ -1381,6 +1385,31 @@ fn alert_label(line: &str) -> Option<&'static str> {
         "CAUTION" => copy::ALERT_CAUTION,
         _ => return None,
     })
+}
+
+/// A superscript as `^x` and a subscript as `_x`, so an exponent never
+/// reads as another digit of its base (`2^10`, `H_2O`, a footnote's
+/// `^*`); anything more than one run of letters or digits or one character
+/// is grouped (`2^(n+1)`). Nothing for an empty one.
+fn marked(mark: char, mut inner: Vec<Inline>) -> Vec<Inline> {
+    if let Some(Inline::Text(first)) = inner.first_mut() {
+        *first = first.trim_start().to_owned();
+    }
+    if let Some(Inline::Text(last)) = inner.last_mut() {
+        *last = last.trim_end().to_owned();
+    }
+    inner.retain(|inline| !matches!(inline, Inline::Text(words) if words.is_empty()));
+    let words = plain_inlines(&inner);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if words.chars().count() == 1 || words.chars().all(char::is_alphanumeric) {
+        inner.insert(0, Inline::Text(mark.to_string()));
+    } else {
+        inner.insert(0, Inline::Text(format!("{mark}(")));
+        inner.push(Inline::Text(")".to_owned()));
+    }
+    inner
 }
 
 /// A task box as text: its glyph and a space.
@@ -2640,7 +2669,7 @@ mod tests {
                 "H<sub>2</sub>O and x<sup>2</sup> <span title=\"t\">plain</span>",
                 false
             ),
-            para(vec![text("H2O and x2 plain")])
+            para(vec![text("H_2O and x^2 plain")])
         );
         // Block-like tags on lines of their own are no lines at all.
         assert_eq!(
@@ -2757,6 +2786,68 @@ mod tests {
             without_task(&items[0]).as_ref(),
             &[Block::Paragraph(vec![text("more")])][..]
         );
+    }
+
+    /// Superscripts read as `^x` and subscripts as `_x`, grouped when they
+    /// hold more than one run of letters or digits, so an exponent never
+    /// reads as another digit of its base; plain text and previews keep it.
+    #[test]
+    fn superscripts_and_subscripts_keep_their_place_in_words() {
+        let reads = |body: &str| plain_text(&parse(body, false));
+        assert_eq!(reads("2<sup>10</sup> rows"), "2^10 rows");
+        assert_eq!(reads("H<sub>2</sub>O"), "H_2O");
+        assert_eq!(reads("2<sup>n+1</sup>"), "2^(n+1)");
+        assert_eq!(reads("x<SUB>i, j</SUB>"), "x_(i, j)");
+        assert_eq!(reads("e<sup> 2 </sup>"), "e^2");
+        // One character alone needs no grouping: a footnote mark.
+        assert_eq!(reads("rows<sup>*</sup>"), "rows^*");
+        assert_eq!(reads("10<sup>-3</sup>"), "10^(-3)");
+        // Empty adds nothing.
+        assert_eq!(reads("a<sup></sup>b<sub> </sub>c"), "abc");
+        // Marks inside are kept, inside the grouping.
+        assert_eq!(
+            parse("2<sup>**n**</sup> and x<sup>*a* b</sup>", false),
+            vec![Block::Paragraph(vec![
+                text("2^"),
+                Inline::Strong(vec![text("n")]),
+                text(" and x^("),
+                Inline::Emphasis(vec![text("a")]),
+                text(" b)"),
+            ])]
+        );
+        // Inside code nothing changes.
+        assert_eq!(
+            parse("`2<sup>10</sup>`\n\n```\nH<sub>2</sub>O\n```", false),
+            vec![
+                Block::Paragraph(vec![Inline::Code("2<sup>10</sup>".into())]),
+                Block::Code("H<sub>2</sub>O".into()),
+            ]
+        );
+        // Nested ones end at the first closing tag, and never loop.
+        assert_eq!(reads("2<sup>a<sup>b</sup></sup>"), "2^ab");
+        // Unclosed, only the tag goes.
+        assert_eq!(reads("2<sup>10 rows"), "210 rows");
+    }
+
+    #[test]
+    fn many_superscripts_cost_bounded_work() {
+        for hostile in [
+            format!("{}tail", "<sup>x ".repeat(100_000)),
+            format!("{}tail", "<sub><sup>".repeat(50_000)),
+            format!("{}x{}tail", "<sup>".repeat(5_000), "</sup>".repeat(5_000)),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            DEEPEST.with(|d| d.set(0));
+            let plain = plain_text(&parse(&hostile, false));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(
+                scanned <= MAX_INLINE_SCAN,
+                "{} scanned {scanned}",
+                &hostile[..10]
+            );
+            assert!(DEEPEST.with(std::cell::Cell::get) <= MAX_DEPTH);
+            assert!(plain.ends_with("tail"), "{}", &hostile[..10]);
+        }
     }
 
     /// P8: image alt text nests no deeper than links and emphasis do.

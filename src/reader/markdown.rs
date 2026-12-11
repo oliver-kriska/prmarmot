@@ -691,6 +691,7 @@ mod tests {
         "**bold  \nbroken** and _em\\\nbreak_",
         "[link  \nover two lines](https://e.org/l)",
         "- [ ] open **task**\n- [x] done\n\n3. [ ] Docs",
+        "2<sup>n+1</sup> and H<sub>2</sub>O",
     ];
 
     fn core_marks(m: prmarmot_core::reader::comment_view::Marks) -> Marks {

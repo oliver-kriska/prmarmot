@@ -208,8 +208,9 @@ threads = [{
          "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
     ]}]
 # The same thread, its comments written in what comment bodies use beyond
-# plain words: a template's HTML comment, raw HTML, bare addresses, task
-# lists, an alert, a table and a details block.
+# plain words: a template's HTML comment, raw HTML (a super- and a
+# subscript too), bare addresses, task lists, an alert, a table and a
+# details block.
 markdown_threads = copy.deepcopy(threads)
 markdown_threads[0]["comments"] = [
     {"id": "PRRC_md_1", "author": "alex", "createdAt": "2026-12-09T10:12:00Z",
@@ -217,7 +218,7 @@ markdown_threads[0]["comments"] = [
              "Could the board read checks once? Press <kbd>Cmd</kbd>+<kbd>R</kbd> to "
              "refresh, and see <b>Turns</b> in https://docs.example/atlas/turns.<br>"
              "A running check is <i>still</i> the reviewer's wait.\n\n"
-             "<p align=\"center\">\n<sub>Measured on 1,024 rows<sup>*</sup>, "
+             "<p align=\"center\">\n<sub>Measured on 2<sup>10</sup> rows<sup>*</sup>, "
              "<a href=\"https://bench.example/run/7\">run 7</a>.</sub>\n</p>",
      "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r1"},
     {"id": "PRRC_md_2", "author": "sam", "createdAt": "2026-12-09T10:40:00Z",

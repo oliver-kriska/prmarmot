@@ -272,9 +272,9 @@ mod tests {
 
     /// An unordered task reaches the iPad with its box as the marker and
     /// its words after it; an ordered one keeps its number, the box before
-    /// its words.
+    /// its words. Sub- and superscripts read as `_x` and `^x`.
     #[test]
-    fn task_boxes_arrive_as_markers() {
+    fn task_boxes_arrive_as_markers_and_exponents_keep_their_place() {
         let got = reader_comment_blocks("- [ ] tests\n- [x] docs\n\n3. [ ] Docs".into(), false);
         let items: Vec<(String, String)> = got
             .windows(2)
@@ -292,6 +292,11 @@ mod tests {
                 ("\u{2611}".into(), "docs".into()),
                 ("3.".into(), "\u{2610} Docs".into()),
             ]
+        );
+        let got = reader_comment_blocks("2<sup>n+1</sup> and H<sub>2</sub>O".into(), false);
+        assert!(
+            matches!(&got[..], [ReaderBlock::Paragraph { text }] if text.text == "2^(n+1) and H_2O"),
+            "{got:?}"
         );
     }
 
