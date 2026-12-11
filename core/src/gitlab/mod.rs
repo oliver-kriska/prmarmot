@@ -205,13 +205,20 @@ impl GitlabProvider {
         }
     }
 
+    /// The fields remembered for this server, copied out so the lock is
+    /// released before the caller reads them: one statement that locked it
+    /// twice would wait on itself.
+    fn known(&self) -> Option<Fields> {
+        *self.fields.lock().unwrap()
+    }
+
     fn remember(&self, fields: Fields) -> Fields {
         *self.fields.lock().unwrap() = Some(fields);
         fields
     }
 
     fn fields(&self) -> Result<Fields, GhError> {
-        if let Some(fields) = *self.fields.lock().unwrap() {
+        if let Some(fields) = self.known() {
             return Ok(fields);
         }
         let body = checked(self.transport.graphql(query::VERSION, &[])?)?;
@@ -299,7 +306,7 @@ impl GitlabProvider {
     /// Whether [`Fields::lighter`] would leave anything out of this
     /// server's selection: not once it has, nor where `stack` is unknown.
     fn lighter_differs(&self, lighter: bool) -> bool {
-        !lighter && self.fields.lock().unwrap().is_some_and(|f| f.stack)
+        !lighter && self.known().is_some_and(|f| f.stack)
     }
 
     fn advance(
@@ -493,8 +500,10 @@ impl Provider for GitlabProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let known = self.known();
         Capabilities {
-            native_stacks: self.fields.lock().unwrap().is_some_and(|f| f.stack),
+            native_stacks: known.is_some_and(|f| f.stack),
+            merge_queue: known.is_some_and(|f| f.merge_train),
             ..Capabilities::GITLAB
         }
     }
