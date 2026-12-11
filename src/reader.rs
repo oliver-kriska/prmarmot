@@ -3464,19 +3464,20 @@ impl ReaderView {
             return None;
         };
         let theme = cx.theme().clone();
-        let shown = ready
-            .entries
-            .iter()
-            .filter(|e| e.state == FileState::Shown)
-            .count();
         // Against GitHub's own count, not what the pages delivered.
-        let of = ready.pull.changed_files.max(ready.entries.len());
+        let progress = prmarmot_core::reader::progress::Progress::of(
+            &ready.entries,
+            ready.pull.changed_files,
+            ready.paged,
+            &self.viewed,
+            &self.viewed_changed,
+        );
         let footer = more::Footer {
-            shown,
-            of,
+            shown: progress.shown,
+            of: progress.total,
             lines: ready.used.lines,
-            listed: if ready.paged { ready.entries.len() } else { of },
-            viewed: self.viewed.len(),
+            listed: progress.listed,
+            viewed: progress.viewed,
         };
         let shown_text = more::footer_shown(footer);
         let mut rest = more::footer_rest(footer, narrow);

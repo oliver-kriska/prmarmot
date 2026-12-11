@@ -195,12 +195,14 @@ pub fn footer_rest(footer: Footer, narrow: bool) -> Vec<String> {
     if !narrow {
         parts.push(format!("{} lines", grouped(footer.lines)));
     }
-    if footer.listed < footer.of {
-        // One phrase, one word for the number (N5).
-        parts.push(copy::viewed_among(footer.viewed, footer.listed));
-    } else {
-        parts.push(copy::viewed_count(footer.viewed, footer.of));
-    }
+    // One phrase, one word for the number (N5), worded by core.
+    let progress = prmarmot_core::reader::progress::Progress {
+        viewed: footer.viewed,
+        total: footer.of,
+        listed: footer.listed,
+        ..Default::default()
+    };
+    parts.push(progress.viewed_text());
     parts
 }
 

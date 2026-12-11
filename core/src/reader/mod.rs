@@ -20,6 +20,7 @@ pub mod marks;
 pub mod open;
 pub mod patch;
 pub mod place;
+pub mod progress;
 pub mod resume;
 pub mod review;
 pub mod review_state;
