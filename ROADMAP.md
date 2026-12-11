@@ -297,6 +297,9 @@ is paid for convenience. Requires the Phase 4 transport. Not a priority.
 
 ## Maybe / small
 
+- [ ] Much later: more of a changed file in the diff view — open the unchanged lines above, below and between a
+      file's changes, as GitHub's diff does. Asked 2026-12-11; after the description, conversation and images work
+      and the next iPad version.
 - [ ] GitHub Enterprise hosts on desktop (`GH_HOST` passthrough) — only with a tester.
 - [ ] Launch at login. A hidden start must not wait for a first frame to draw.
 - [ ] Menu-bar / tray item — verify first that it fits GPUI's run loop. The 2026-10-02 source read found a
