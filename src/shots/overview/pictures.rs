@@ -639,3 +639,41 @@ fn a_picture_ending_in_words_above_the_reader_keeps_the_place() {
     assert!(moved.abs() < 1., "the first visible line stays: {moved}");
     board.finish();
 }
+
+/// The demo as `scripts/demo.sh` runs it: #284's map is drawn by the demo
+/// itself, and Load on its second picture (another site) ends as a picture
+/// that cannot load, with Open on GitHub: nothing is ever sent.
+#[test]
+fn the_demo_draws_its_map_and_sends_nothing() {
+    let library = "https://example.invalid/library.png";
+    let mut board = open(Setup {
+        theme: "light",
+        width: 1120.,
+        height: 1400.,
+        ..Setup::default()
+    });
+    board.select(284);
+    board.open_details();
+    board.wait_for(284);
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+        })
+        .expect("overview");
+    board.settle_pictures();
+    assert!(board.ready(crate::reader::media::demo::DEMO_MAP));
+    let media = board.media();
+    board
+        .cx
+        .update(|cx| media.update(cx, |m, cx| m.accept(library, cx)));
+    board.settle_pictures();
+    let ended = board.cx.update(|cx| media.read(cx).shots_ended(library));
+    assert_eq!(
+        ended.map(|slot| slot.action),
+        Some(prmarmot_core::reader::media::fetch::SlotAction::OpenOnProvider)
+    );
+    board.shoot("overview-pictures-demo");
+    board.finish();
+}

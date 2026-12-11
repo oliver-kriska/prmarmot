@@ -1,10 +1,11 @@
-//! The demo's pictures (`scripts/demo.sh`, and the scenes): drawn in code
-//! the first time they are asked for and answered from memory. Nothing is
-//! ever sent; an address the demo does not know fails as GitHub's would.
+//! The demo's pictures (`scripts/demo.sh`, and the scenes): one picture,
+//! a plain drawing with no words, drawn in code the first time it is asked
+//! for and kept with the fetcher. Nothing is ever sent; every other
+//! address, a host the reader accepted included, fails as an unreachable
+//! picture does (Open on GitHub, never Try again).
 
-use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use image::{Rgba, RgbaImage};
@@ -15,31 +16,21 @@ use prmarmot_core::reader::media::header::ImageKind;
 /// The demo's upload of an offline trail map (`scripts/demo/gh`, #284).
 pub const DEMO_MAP: &str =
     "https://github.com/user-attachments/assets/5f3c9a2e-8b1d-4c7a-9e6f-2d4b8a1c3e70";
-/// The demo's one picture from another site: it asks first, and once
-/// Load is pressed the demo answers it too.
-pub const DEMO_LIBRARY: &str = "https://example.invalid/library.png";
-
-/// Answers the demo's own addresses with pictures drawn in code.
+/// Answers the demo's own picture, drawn in code once.
 #[derive(Default)]
 pub struct DemoFetch {
-    drawn: Mutex<HashMap<&'static str, Fetched>>,
+    map: OnceLock<Fetched>,
 }
 
 impl MediaFetch for DemoFetch {
     fn fetch(&self, ticket: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
-        let Some((url, draw)) = [
-            (DEMO_MAP, map as fn() -> RgbaImage),
-            (DEMO_LIBRARY, library),
-        ]
-        .into_iter()
-        .find(|(url, _)| *url == ticket.url()) else {
+        if ticket.url() != DEMO_MAP {
             return Fetched::Failed {
-                status: Some(404),
+                status: None,
                 retry: false,
             };
-        };
-        let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
-        drawn.entry(url).or_insert_with(|| png(draw())).clone()
+        }
+        self.map.get_or_init(|| png(map())).clone()
     }
 }
 
@@ -125,79 +116,39 @@ fn map() -> RgbaImage {
     picture
 }
 
-/// The map library: a sidebar and a list of saved maps with thumbnails.
-fn library() -> RgbaImage {
-    let (width, height) = (1200, 900);
-    let mut picture = window(width, height, [255, 255, 255]);
-    fill(&mut picture, 0, 58, 260, height - 58, [245, 246, 248]);
-    for n in 0..6 {
-        let y = 90 + n * 44;
-        let ink = if n == 1 {
-            [40, 120, 220]
-        } else {
-            [120, 128, 138]
-        };
-        fill(&mut picture, 28, y, 18, 18, ink);
-        fill(&mut picture, 58, y + 3, 140 - n * 9, 12, ink);
-    }
-    fill(&mut picture, 300, 90, 280, 22, [48, 54, 61]);
-    let tints = [
-        [200, 224, 190],
-        [176, 210, 232],
-        [226, 214, 184],
-        [206, 220, 200],
-        [190, 206, 226],
-    ];
-    for (n, tint) in tints.into_iter().enumerate() {
-        let y = 140 + n as u32 * 140;
-        fill(&mut picture, 300, y, 860, 1, [228, 231, 235]);
-        fill(&mut picture, 300, y + 20, 160, 100, tint);
-        fill(
-            &mut picture,
-            488,
-            y + 34,
-            300 - n as u32 * 20,
-            16,
-            [48, 54, 61],
-        );
-        fill(&mut picture, 488, y + 66, 220, 12, [140, 148, 158]);
-        fill(&mut picture, 1040, y + 56, 100, 28, [232, 240, 252]);
-    }
-    picture
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_demo_answers_its_own_pictures_and_nothing_else() {
+    fn the_demo_answers_its_own_picture_and_nothing_else() {
         let fetch = DemoFetch::default();
-        let ticket = |url: &str| {
-            prmarmot_core::reader::media::policy(url, None)
-                .ticket()
-                .expect("a load")
-        };
         let time = || Duration::from_secs(1);
-        let accepted = prmarmot_core::reader::media::policy(DEMO_LIBRARY, None)
-            .accept()
-            .expect("an ask");
-        for ticket in [ticket(DEMO_MAP), accepted] {
-            let url = ticket.url().to_owned();
-            match fetch.fetch(&ticket, &time) {
-                Fetched::Loaded { kind, .. } => assert_eq!(kind, ImageKind::Png),
-                other => panic!("{url}: {other:?}"),
-            }
-        }
-        assert_eq!(
-            fetch.fetch(
-                &ticket("https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000000"),
-                &time
-            ),
-            Fetched::Failed {
-                status: Some(404),
-                retry: false
-            }
-        );
+        let map = prmarmot_core::reader::media::policy(DEMO_MAP, None)
+            .ticket()
+            .expect("a load");
+        let Fetched::Loaded { bytes, kind, .. } = fetch.fetch(&map, &time) else {
+            panic!("the map");
+        };
+        assert_eq!(kind, ImageKind::Png);
+        // Small: the one picture the demo holds.
+        assert!(bytes.len() < 64 * 1024, "{}", bytes.len());
+        let failed = Fetched::Failed {
+            status: None,
+            retry: false,
+        };
+        let other = prmarmot_core::reader::media::policy(
+            "https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000000",
+            None,
+        )
+        .ticket()
+        .expect("a load");
+        assert_eq!(fetch.fetch(&other, &time), failed);
+        // A host the reader accepted fails too: the demo sends nothing.
+        let accepted =
+            prmarmot_core::reader::media::policy("https://example.invalid/library.png", None)
+                .accept()
+                .expect("an ask");
+        assert_eq!(fetch.fetch(&accepted, &time), failed);
     }
 }

@@ -74,7 +74,7 @@ use prmarmot_core::reader::media::fetch::{
 use prmarmot_core::reader::media::header::ImageKind;
 use prmarmot_core::reader::media::{decide, Decision, MediaRef};
 
-mod demo;
+pub(crate) mod demo;
 mod draw;
 
 pub use demo::DemoFetch;
@@ -123,14 +123,34 @@ impl MediaFetcher {
         if let Some(fetcher) = cx.try_global::<MediaFetcher>() {
             return fetcher.0.clone();
         }
-        // The demo (scripts/demo.sh, and every scene that installs no
-        // fetcher of its own) never reaches the network.
-        if cfg!(all(test, feature = "shots")) || std::env::var_os(DEMO_PICTURES).is_some() {
-            return Arc::new(DemoFetch::default());
+        match Source::of(std::env::var_os(DEMO_PICTURES).is_some()) {
+            Source::Demo => Arc::new(DemoFetch::default()),
+            Source::Network => {
+                Arc::new(prmarmot_core::reader::media::fetch::client::UreqFetch::new(
+                    env!("CARGO_PKG_VERSION"),
+                ))
+            }
         }
-        Arc::new(prmarmot_core::reader::media::fetch::client::UreqFetch::new(
-            env!("CARGO_PKG_VERSION"),
-        ))
+    }
+}
+
+/// Where a window's pictures come from when no fetcher is installed.
+#[derive(Debug, PartialEq)]
+enum Source {
+    /// [`DemoFetch`]: no network fetcher is made at all.
+    Demo,
+    Network,
+}
+
+impl Source {
+    /// The demo (`demo` set: [`DEMO_PICTURES`]), and every scene that
+    /// installs no fetcher of its own, never reach the network.
+    fn of(demo: bool) -> Source {
+        if demo || cfg!(all(test, feature = "shots")) {
+            Source::Demo
+        } else {
+            Source::Network
+        }
     }
 }
 
@@ -679,6 +699,14 @@ impl MediaCache {
         self.slots.get(url).map(|slotted| slotted.bounds)
     }
 
+    /// The words a picture's ended fetch shows.
+    pub fn shots_ended(&self, url: &str) -> Option<Slot> {
+        match self.states.get(url) {
+            Some(State::Ended(result)) => fetched_slot(result, ""),
+            _ => None,
+        }
+    }
+
     pub fn shots_ready(&self, url: &str) -> bool {
         matches!(self.states.get(url), Some(State::Ready { .. }))
     }
@@ -793,6 +821,19 @@ pub fn decode(bytes: &[u8], kind: ImageKind, target: (u32, u32)) -> Decoded {
 
 #[cfg(test)]
 mod tests {
+    /// With the demo's variable set no network fetcher is made, so not
+    /// even a Load pressed in the demo can reach a host.
+    #[test]
+    fn the_demo_never_makes_a_network_fetcher() {
+        assert_eq!(super::Source::of(true), super::Source::Demo);
+        let without = if cfg!(feature = "shots") {
+            super::Source::Demo
+        } else {
+            super::Source::Network
+        };
+        assert_eq!(super::Source::of(false), without);
+    }
+
     use super::*;
     use prmarmot_core::reader::media::fetch::fetched_slot;
 
