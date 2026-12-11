@@ -255,14 +255,15 @@ impl Places {
         self.places.pop_front()
     }
 
-    /// The pull requests with a place, sorted: what the board marks
-    /// (R37). It changes on a first save, an eviction, an expiry, Forget
-    /// and Clear, never on a revisit.
+    /// The pull requests with a place to resume, sorted: what the board
+    /// marks (R37). It changes on a first save, a finish and the visit
+    /// after it, an eviction, an expiry, Forget and Clear, never on a
+    /// revisit. A finished place keeps its marks but has nothing to resume.
     pub fn marked(&self, now: DateTime<Utc>) -> Vec<&str> {
         let mut ids: Vec<&str> = self
             .places
             .iter()
-            .filter(|p| !p.expired(now))
+            .filter(|p| !p.expired(now) && p.finished_at.is_none())
             .map(|p| p.pr_id.as_str())
             .collect();
         ids.sort_unstable();
@@ -687,7 +688,10 @@ mod tests {
         assert_eq!(kept.viewed.len(), 1, "its Viewed marks stay");
         assert_eq!((kept.visited_at, kept.inserted), (at(0), 0));
         assert_eq!(kept.finished_at, Some(at(2)));
-        assert_eq!(places.marked(at(2)), ["PR_1", "PR_2"]);
+        assert!(
+            places.marked(at(2)).is_empty(),
+            "no Resume on the board rows"
+        );
         // Expiry still counts from the last visit.
         assert!(places.get("PR_1", at(0) + ttl()).is_none());
     }
