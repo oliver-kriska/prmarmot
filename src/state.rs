@@ -75,6 +75,11 @@ pub(crate) fn signed_out(error: &GhError, gitlab: &GitlabSignIn) -> Option<Strin
             (Some(TokenOrigin::Environment), _) => {
                 prmarmot_core::gitlab::sign_in_environment_token_rejected(host)
             }
+            // Only the command-line tool's `auth login --with-token` checks a
+            // token it was just given; the app never connects with one.
+            (Some(TokenOrigin::Supplied), _) => {
+                prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned()
+            }
             (None, _) if gitlab.mode == AuthMode::Token => {
                 prmarmot_core::gitlab::sign_in_no_token(host)
             }

@@ -215,6 +215,13 @@ pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignIn
                      standard input.",
                     save(host)
                 ),
+                // Refused before anything was saved: a token saved earlier
+                // for the host is still there.
+                (Some(TokenOrigin::Supplied), _, _) => format!(
+                    "{host} rejected the token you supplied. Nothing was saved. Pass a \
+                     different read_api token for {host} to {} on standard input.",
+                    save(host)
+                ),
                 (Some(TokenOrigin::Environment), _, _) => format!(
                     "{host} rejected the token in PRMARMOT_GITLAB_TOKEN. Set \
                      PRMARMOT_GITLAB_TOKEN to a new read_api token for {host} and run the \

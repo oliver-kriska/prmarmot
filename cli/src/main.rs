@@ -686,6 +686,15 @@ mod tests {
                 "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab auth login \
                  --hostname gitlab.example:8443`.",
             ),
+            (
+                "i. supplied token rejected",
+                &refused,
+                Some(facts(auto, None, Some(TokenOrigin::Supplied))),
+                "prmarmot-cli: gitlab.example:8443 rejected the token you supplied. Nothing was \
+                 saved. Pass a different read_api token for gitlab.example:8443 to \
+                 `prmarmot-cli auth login --with-token --host gitlab.example:8443` on standard \
+                 input.",
+            ),
             // glab's 401 while a run is under way in automatic mode: c.
             (
                 "glab 401, auto",
@@ -694,8 +703,8 @@ mod tests {
                 signed_out,
             ),
             // What the facts cannot place keeps the error's own text: no
-            // facts (a token read from standard input), a glab that signed
-            // in, a mode this provider does not offer.
+            // facts, a glab that signed in, a mode this provider does not
+            // offer.
             ("no facts", &refused, None, general),
             ("glab 401, no facts", &glab_401, None, glab_line),
             (
@@ -724,12 +733,21 @@ mod tests {
             prmarmot_core::gitlab::GLAB_CHECK_TIMEOUT,
             std::time::Duration::from_secs(10)
         );
-        // Facts never reword another provider's error.
-        let gitlab_facts = facts(SignInMode::Token, None, None);
-        assert_eq!(
-            failure(&GhError::NotAuthenticated, "GitHub", Some(&gitlab_facts)),
-            failure(&GhError::NotAuthenticated, "GitHub", None)
-        );
+        // Facts never reword another provider's error, a supplied token's
+        // included.
+        for origin in [None, Some(TokenOrigin::Supplied)] {
+            let gitlab_facts = facts(SignInMode::Token, None, origin);
+            for (error, provider) in [
+                (GhError::NotAuthenticated, "GitHub"),
+                (GhError::PushinTokenRejected, "Pushin"),
+            ] {
+                assert_eq!(
+                    failure(&error, provider, Some(&gitlab_facts)),
+                    failure(&error, provider, None),
+                    "{provider} {origin:?}"
+                );
+            }
+        }
         // The default host and Pushin: no facts, their own text and code.
         let others = [
             (

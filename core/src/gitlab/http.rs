@@ -245,6 +245,9 @@ pub enum TokenOrigin {
     Environment,
     /// The token PR Marmot saved for the host, read again on every connect.
     Saved,
+    /// A token just passed to `prmarmot-cli auth login --with-token`, checked
+    /// before anything is saved. No connect ever sends one.
+    Supplied,
 }
 
 /// What a GitLab sign-in learnt on the way, so a refusal can be worded by
