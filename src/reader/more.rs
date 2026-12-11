@@ -97,6 +97,8 @@ pub enum MoreItem {
     /// Open PR… beside Recent reads (hub 1411, Task 4).
     OpenPr,
     Shortcuts,
+    /// Back to the board, out of Continue and Recent reads.
+    DoneReading,
 }
 
 /// One line of More.
@@ -298,6 +300,9 @@ const MORE: &[MoreEntry] = &[
     // Hub 1411 Task 4: Open PR… beside Recent reads (and, narrow, Reload).
     MoreEntry::Item(MoreItem::OpenPr),
     MoreEntry::Separator,
+    // At any width, beside the footer's progress where it fits too.
+    MoreEntry::Item(MoreItem::DoneReading),
+    MoreEntry::Separator,
     MoreEntry::Item(MoreItem::ReadingSettings),
     MoreEntry::Item(MoreItem::Shortcuts),
 ];
@@ -324,6 +329,7 @@ impl MoreItem {
             Self::ReadingSettings => copy::READING_SETTINGS,
             Self::OpenPr => copy::OPEN_PR,
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::DoneReading => copy::DONE_READING,
         }
     }
 
@@ -407,7 +413,8 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         MoreItem::ReadingSettings
         | MoreItem::Reload
         | MoreItem::OpenInBrowser
-        | MoreItem::Shortcuts => true,
+        | MoreItem::Shortcuts
+        | MoreItem::DoneReading => true,
         MoreItem::OpenPr => bounds.links,
         MoreItem::FindFile
         | MoreItem::FindInChanges
@@ -476,6 +483,7 @@ impl ReaderView {
             }
             MoreItem::OpenPr => cx.emit(ReaderEvent::OpenPr),
             MoreItem::Shortcuts => cx.emit(ReaderEvent::ShowShortcuts),
+            MoreItem::DoneReading => self.finish_review(cx),
         }
     }
 }
@@ -555,6 +563,7 @@ mod tests {
                 "Reload changes",
                 "Open in browser",
                 "Open PR\u{2026}",
+                "Done reading",
                 "Reading settings\u{2026}",
                 "Keyboard shortcuts"
             ]
@@ -603,6 +612,8 @@ mod tests {
         ];
         let tail = [
             "Open PR\u{2026}",
+            "--",
+            "Done reading",
             "--",
             "Reading settings\u{2026}",
             "Keyboard shortcuts",

@@ -248,6 +248,13 @@ pub struct Defaults {
 #[cfg(all(test, feature = "shots"))]
 pub(crate) type ShotHeader = (String, f32, f32, f32, f32);
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Where the footer's Done reading was drawn last, if it was.
+    static SHOTS_DONE_AT: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub struct ReaderView {
     /// What the code pane painted last: its file headers, from which the
     /// current file is read (hub 1318).
@@ -832,6 +839,26 @@ impl ReaderView {
                 n.action == Some(NoticeAction::UndoMarks),
             )
         })
+    }
+
+    /// Where the footer's Done reading was drawn in the last frame.
+    pub(crate) fn shots_done_at() -> Option<gpui::Bounds<gpui::Pixels>> {
+        SHOTS_DONE_AT.with(|at| at.get())
+    }
+
+    /// Whether this visit was finished (Done reading).
+    pub(crate) fn shots_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Choose an entry of More, as its row does.
+    pub(crate) fn shots_more(
+        &mut self,
+        item: more::MoreItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_more(item, window, cx);
     }
 
     /// The Undo of the notice, as its button does.
@@ -4203,12 +4230,28 @@ impl ReaderView {
                         .bg(theme.muted_foreground),
                 )
         });
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_DONE_AT.with(|at| at.set(None));
         let done = fit.done.then(|| {
-            Button::new("reader-footer-done")
-                .xsmall()
-                .ghost()
-                .label(copy::DONE_READING)
-                .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx)))
+            let done = div().flex_none().relative().child(
+                Button::new("reader-footer-done")
+                    .xsmall()
+                    .ghost()
+                    .label(copy::DONE_READING)
+                    .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
+            );
+            #[cfg(all(test, feature = "shots"))]
+            let done = done.child(
+                gpui::canvas(
+                    |bounds, _, _| SHOTS_DONE_AT.with(|at| at.set(Some(bounds))),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+            done
         });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).

@@ -51,6 +51,14 @@ pub(crate) enum Follow {
     },
     /// The reader finishes the pull request.
     Finish,
+    /// Press the footer's Done reading where it was drawn; it must be.
+    ClickDone,
+    /// Whether the footer draws Done reading now.
+    DoneShown(bool),
+    /// Choose Done reading in More.
+    MoreDone,
+    /// Whether this visit was finished.
+    Finished(bool),
     /// Whether the reader has a place to save now.
     Saves(bool),
     /// How many files are viewed now.
@@ -153,6 +161,40 @@ fn fixture() -> PathBuf {
     std::fs::write(dir.join("threads.json"), "[]").expect("threads.json");
     std::fs::write(dir.join("viewed.json"), "[]").expect("viewed.json");
     dir
+}
+
+/// A left click at `at`, the pointer moved there first.
+fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui::Pixels>) {
+    cx.update_window(any, |_, window, cx| {
+        let moved = gpui::MouseMoveEvent {
+            position: at,
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+    })
+    .expect("hover");
+    // Hit tests read the frame drawn under the pointer.
+    draw(cx, any);
+    cx.update_window(any, |_, window, cx| {
+        let down = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        let up = gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    })
+    .expect("click");
+    cx.run_until_parked();
 }
 
 fn draw(cx: &mut HeadlessAppContext, any: AnyWindowHandle) {
@@ -515,6 +557,33 @@ pub(super) fn run(
                 })
                 .expect("finish");
                 cx.run_until_parked();
+            }
+            Follow::ClickDone => {
+                draw(cx, any);
+                let at = crate::reader::ReaderView::shots_done_at()
+                    .expect("Done reading drawn")
+                    .center();
+                click(cx, any, at);
+            }
+            Follow::DoneShown(want) => {
+                draw(cx, any);
+                let drawn = crate::reader::ReaderView::shots_done_at().is_some();
+                assert_eq!(drawn, want, "Done reading in the footer");
+            }
+            Follow::MoreDone => {
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| {
+                        reader.shots_more(crate::reader::more::MoreItem::DoneReading, window, cx)
+                    })
+                })
+                .expect("more");
+                cx.run_until_parked();
+            }
+            Follow::Finished(want) => {
+                let finished = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_finished())
+                    .expect("finished");
+                assert_eq!(finished, want, "the visit finished");
             }
             Follow::Saves(saves) => {
                 let place = cx
@@ -1207,6 +1276,7 @@ const FOOTER: &[Follow] = &[
     Follow::Do(TreeOp::View("src/lib.rs")),
     Follow::Viewed(2),
     Follow::Shoot("two"),
+    Follow::Finished(false),
     Follow::Do(TreeOp::View("lib/atlas/board.ex")),
     Follow::Do(TreeOp::View("src/board/group.rs")),
     Follow::Do(TreeOp::View("src/turns.rs")),
@@ -1224,4 +1294,26 @@ fn footer_review_progress() {
     }
     folder_scene("light", "classic", 900., FOOTER, "footer-900");
     folder_scene("light", "classic", 740., FOOTER, "footer-740");
+}
+
+/// Done reading beside the count finishes the visit at partial progress,
+/// with no confirmation; below 760 pt it is not drawn there, and More
+/// offers it at every width.
+#[test]
+fn done_reading_from_the_footer_and_from_more() {
+    const FOOTER_DONE: &[Follow] = &[
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::DoneShown(true),
+        Follow::Finished(false),
+        Follow::ClickDone,
+        Follow::Finished(true),
+    ];
+    folder_scene("light", "classic", 1200., FOOTER_DONE, "done-footer");
+    const MORE_DONE: &[Follow] = &[
+        Follow::DoneShown(false),
+        Follow::Finished(false),
+        Follow::MoreDone,
+        Follow::Finished(true),
+    ];
+    folder_scene("light", "classic", 740., MORE_DONE, "done-more");
 }
