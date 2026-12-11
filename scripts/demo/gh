@@ -692,7 +692,8 @@ DESCRIPTIONS = {
          "- Restore the last download on launch.\n"
          "  - [x] Also after the app was closed offline\n"
          "- [ ] Keep the saved map when a refresh fails.\n\n"
-         "![Offline trail map after restart](https://example.invalid/map.png) "
+         "![Offline trail map after restart](https://github.com/user-attachments/"
+         "assets/5f3c9a2e-8b1d-4c7a-9e6f-2d4b8a1c3e70) "
          "![Library after restart](https://example.invalid/library.png)\n",
     418: "<!-- Describe the change and link the ticket. -->\n## Summary\n\n"
          "The cache now reconciles after a dropped connection instead of keeping "

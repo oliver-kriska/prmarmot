@@ -74,8 +74,10 @@ use prmarmot_core::reader::media::fetch::{
 use prmarmot_core::reader::media::header::ImageKind;
 use prmarmot_core::reader::media::{decide, Decision, MediaRef};
 
+mod demo;
 mod draw;
 
+pub use demo::DemoFetch;
 use draw::Look;
 #[cfg(all(test, feature = "shots"))]
 pub use draw::SHOTS_FOCUS;
@@ -121,29 +123,20 @@ impl MediaFetcher {
         if let Some(fetcher) = cx.try_global::<MediaFetcher>() {
             return fetcher.0.clone();
         }
-        // A scene that did not install its own fetcher never reaches the
-        // network.
-        #[cfg(all(test, feature = "shots"))]
-        return Arc::new(NoNetwork);
-        #[cfg(not(all(test, feature = "shots")))]
+        // The demo (scripts/demo.sh, and every scene that installs no
+        // fetcher of its own) never reaches the network.
+        if cfg!(all(test, feature = "shots")) || std::env::var_os(DEMO_PICTURES).is_some() {
+            return Arc::new(DemoFetch::default());
+        }
         Arc::new(prmarmot_core::reader::media::fetch::client::UreqFetch::new(
             env!("CARGO_PKG_VERSION"),
         ))
     }
 }
 
-#[cfg(all(test, feature = "shots"))]
-struct NoNetwork;
-
-#[cfg(all(test, feature = "shots"))]
-impl MediaFetch for NoNetwork {
-    fn fetch(&self, _: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
-        Fetched::Failed {
-            status: None,
-            retry: false,
-        }
-    }
-}
+/// Set by `scripts/demo.sh`: pictures come from [`DemoFetch`], drawn in
+/// code, and no request is ever sent.
+pub const DEMO_PICTURES: &str = "PRMARMOT_DEMO_PICTURES";
 
 /// What the cache has counted, for the memory measurement.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -959,6 +952,7 @@ mod tests {
         let sources = [
             ("src/reader/media.rs", include_str!("media.rs")),
             ("src/reader/media/draw.rs", include_str!("media/draw.rs")),
+            ("src/reader/media/demo.rs", include_str!("media/demo.rs")),
             ("src/reader/markdown.rs", include_str!("markdown.rs")),
         ];
         let banned = [
