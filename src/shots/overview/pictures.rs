@@ -933,6 +933,22 @@ fn a_private_upload_loads_through_its_signed_address() {
     assert_eq!(notes.action, SlotAction::OpenOnProvider);
     board.shoot("overview-pictures-private");
 
+    // An hour with every picture drawn: frames keep coming, nothing is
+    // asked, however long past the addresses' five minutes.
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T13:00:00Z");
+    for _ in 0..3 {
+        board.scroll_page(200.);
+        board.scroll_page(-200.);
+    }
+    board.settle_pictures();
+    assert_eq!(
+        bodies.asked(),
+        1,
+        "nothing asked while every picture is drawn"
+    );
+    assert!(board.ready(&upload(21)));
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
+
     // Another visit: its own request, once.
     board.reopen_overview();
     board.settle_pictures();
@@ -1007,6 +1023,17 @@ fn a_failed_rendered_body_offers_try_again() {
     assert_eq!(failed.action, SlotAction::TryAgain);
     assert!(!mock.seen().iter().any(|(u, _)| *u == fresh));
     board.shoot("overview-pictures-private-failed");
+    // A board refresh asks nothing: the picture still offers Try again.
+    let media = board.media();
+    board
+        .cx
+        .update(|cx| media.update(cx, |m, cx| m.clear_failures(cx)));
+    board.settle_pictures();
+    assert_eq!(bodies.asked(), 1, "a refresh never asks");
+    assert_eq!(
+        board.ended_slot(&upload(21), "Map").action,
+        SlotAction::TryAgain
+    );
     let media = board.media();
     board
         .cx

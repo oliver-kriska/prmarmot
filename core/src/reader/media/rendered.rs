@@ -13,11 +13,16 @@
 //! the request. The first upload answering 404 sends it once for the
 //! Overview; the uploads wait for it rather than each being refused, and an
 //! upload never refused by its own address (a public one beside a deleted
-//! one) still loads by it, whatever the answer says. It is
-//! sent again only while a picture is still wanted and its signed address
-//! is within [`super::RENEW_MARGIN`] of expiring (so an expired address is
-//! never fetched), or a signed address was refused (once per answer); and
-//! at most [`MAX_ASKS`] times per Overview visit.
+//! one) still loads by it, whatever the answer says.
+//!
+//! It is sent again only when a picture has to be fetched right then (its
+//! first draw, a folded section opened, a picture evicted and scrolled back
+//! into view) and its signed address is within [`super::RENEW_MARGIN`] of
+//! expiring, so an expired address is never fetched; when a signed address
+//! was refused (once per answer); and after a failed request, only by the
+//! reader's Try again. Nothing here runs on a timer: an Overview whose
+//! pictures are all drawn sends nothing however long it stays open, and a
+//! board refresh never asks. [`MAX_ASKS`] per visit is a backstop.
 //!
 //! The signed addresses are a secret while they live: [`Rendered`] holds
 //! them in memory only, the front end drops it with the Overview, and no
@@ -285,10 +290,10 @@ impl Rendered {
         matches!(self.phase, Phase::Failed)
     }
 
-    /// Try again, or the board refreshed: the next upload drawn asks again
-    /// (within [`MAX_ASKS`]). A request under way is left alone.
-    pub fn again(&mut self) {
-        if matches!(self.phase, Phase::Failed | Phase::Known { .. }) {
+    /// The reader's Try again after a failed request: the next upload
+    /// drawn asks once more (within [`MAX_ASKS`]). Nothing else changes.
+    pub fn try_again(&mut self) {
+        if matches!(self.phase, Phase::Failed) {
             self.phase = Phase::Unasked {
                 needed: true,
                 after_refusal: false,
@@ -571,7 +576,7 @@ mod tests {
         assert_eq!(rendered.decide(&upload(IMAGE), NOW), failed);
         // One not refused yet tries its own address.
         assert_eq!(loads(&rendered.decide(&upload(FILE), NOW)), upload(FILE));
-        rendered.again();
+        rendered.try_again();
         assert_eq!(rendered.decide(&upload(IMAGE), NOW), Rendering::Ask);
         assert!(rendered.asking());
         rendered.answered(parse_answer(&answer(NOW + 300)));
@@ -605,5 +610,100 @@ mod tests {
                 retry: false
             })
         );
+    }
+
+    /// Deciding costs nothing: only [`Rendered::asking`] sends, and the
+    /// front end calls it only for a picture it has to fetch right then.
+    /// With every wanted picture drawn, an hour passes and nothing is
+    /// asked; the next picture that has to be fetched asks once.
+    #[test]
+    fn drawn_pictures_send_nothing_however_long() {
+        let mut rendered = known(NOW + 300);
+        let mut sent = rendered.asks();
+        // The picture loads and is drawn; the reader stays an hour. Its
+        // place is decided again on every frame, which sends nothing.
+        for minute in 0..=60 {
+            let _ = rendered.decide(&upload(IMAGE), NOW + minute * 60);
+        }
+        assert_eq!(rendered.asks(), sent, "an hour with every picture drawn");
+        // Evicted and scrolled back: now it has to be fetched, once.
+        assert_eq!(rendered.decide(&upload(IMAGE), NOW + 3600), Rendering::Ask);
+        assert!(rendered.asking());
+        sent += 1;
+        assert_eq!(rendered.asks(), sent);
+    }
+
+    /// A board refresh asks nothing: a failed request stays failed until the
+    /// reader's Try again (or the Overview opens again: a new `Rendered`).
+    #[test]
+    fn only_the_reader_asks_again_after_a_failure() {
+        let mut rendered = Rendered::default();
+        rendered.ended(&upload(IMAGE), false, &NOT_FOUND);
+        assert!(rendered.asking());
+        rendered.answered(Err(Unread));
+        // Nothing but Try again leaves the failure; Known is never reset.
+        assert!(rendered.failed());
+        let mut known = known(NOW + 300);
+        known.try_again();
+        assert_eq!(
+            loads(&known.decide(&upload(IMAGE), NOW)),
+            signed(IMAGE, "png", NOW + 300)
+        );
+        assert_eq!(known.asks(), 1);
+        rendered.try_again();
+        assert_eq!(rendered.decide(&upload(IMAGE), NOW), Rendering::Ask);
+        assert_eq!(Rendered::default().asks(), 0);
+    }
+
+    /// What a public repository pays for a deleted upload, once per visit:
+    /// its own address answers 404, one request for the rendered body, and
+    /// "Couldn't load image" with Open on GitHub. Its other uploads load
+    /// by their own addresses at no further cost.
+    #[test]
+    fn a_deleted_upload_in_a_public_repository_costs_one_request() {
+        let deleted = upload("0a1b2c3d-5555-4a2b-8c3d-4e5f6a7b8c9d");
+        let public = upload(IMAGE);
+        let mut rendered = Rendered::default();
+        let (mut direct, mut signed_fetches) = (0, 0);
+        // The public picture loads by its own address before the deleted
+        // one is refused; the rendered body draws it, not the deleted one.
+        assert_eq!(loads(&rendered.decide(&public, NOW)), public);
+        direct += 1;
+        assert_eq!(loads(&rendered.decide(&deleted, NOW)), deleted);
+        direct += 1;
+        assert_eq!(rendered.ended(&deleted, false, &NOT_FOUND), After::Again);
+        assert_eq!(rendered.decide(&deleted, NOW), Rendering::Ask);
+        assert!(rendered.asking());
+        rendered.answered(parse_answer(&answer(NOW + 300)));
+        assert_eq!(rendered.decide(&deleted, NOW), Rendering::Ended(NOT_DRAWN));
+        // Another public upload drawn later: its own address, no request.
+        let later = upload("0a1b2c3d-6666-4a2b-8c3d-4e5f6a7b8c9d");
+        assert_eq!(loads(&rendered.decide(&later, NOW)), later);
+        direct += 1;
+        assert_eq!((direct, signed_fetches, rendered.asks()), (3, 0, 1));
+
+        // Should GitHub still draw the deleted upload by a signed address,
+        // that address is refused, asked for once more, and then it ends:
+        // two requests, two refused signed fetches, at most.
+        let mut drawn = Rendered::default();
+        drawn.ended(&upload(IMAGE), false, &NOT_FOUND);
+        assert!(drawn.asking());
+        drawn.answered(parse_answer(&answer(NOW + 300)));
+        for round in 0..2 {
+            let Rendering::Decided(Decision::Load { .. }) = drawn.decide(&upload(IMAGE), NOW)
+            else {
+                panic!("round {round}: a signed load");
+            };
+            signed_fetches += 1;
+            match drawn.ended(&upload(IMAGE), true, &Fetched::Expired) {
+                After::Again => {
+                    assert_eq!(drawn.decide(&upload(IMAGE), NOW), Rendering::Ask);
+                    assert!(drawn.asking());
+                    drawn.answered(parse_answer(&answer(NOW + 300)));
+                }
+                After::End => break,
+            }
+        }
+        assert_eq!((signed_fetches, drawn.asks()), (2, 2));
     }
 }

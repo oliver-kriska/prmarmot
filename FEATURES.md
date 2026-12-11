@@ -1125,14 +1125,18 @@ values in the code. New features get the next free number in their area.
 - **F-reader-28** A private repository's uploads show in the overview's description too. GitHub gives them only to a
   signed-in browser, so when an upload's own address is refused, the overview asks GitHub once for the description as
   GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
-  public repository never sends that request. The addresses are kept in memory only, are dropped when the overview
-  closes, and carry no sign-in: nothing is sent to the picture's host but the address. An address is used only while
-  it lasts (five minutes); a picture still wanted after that, or one whose address is refused, asks GitHub once more,
-  at most 12 times per visit. While GitHub is asked the picture says "Loading image…"; if the request fails it says
-  "Couldn't load image" with **Try again**. An upload GitHub draws as a video says "video preview unavailable", and
-  one it does not draw as a picture (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as
-  a link stays a link. A private repository's own files (not uploads) still say "Couldn't load image". GitHub only.
-  _unreleased_
+  public repository's pictures load by their own addresses and send no such request, unless one of its uploads was
+  deleted (that costs one such request per visit, two if GitHub still names an address for it that it then refuses,
+  and the upload says "Couldn't load image" with **Open on GitHub**). The addresses are kept in memory only, are
+  dropped when the overview closes, and carry no sign-in: nothing is sent to the picture's host but the address. An
+  address is used only while it lasts (five minutes): a picture that has to be fetched after that (shown for the first
+  time, in a folded section just opened, or scrolled back to after it was let go), or one whose address is refused,
+  asks GitHub once more. Nothing is asked on a timer or when the board refreshes: an overview whose pictures are all
+  shown sends nothing however long it stays open. While GitHub is asked the picture says "Loading image…"; if the
+  request fails it says "Couldn't load image" with **Try again**, and only that or opening the overview again asks
+  once more. An upload GitHub draws as a video says "video preview unavailable", and one it does not draw as a picture
+  (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as a link stays a link. A private
+  repository's own files (not uploads) still say "Couldn't load image". GitHub only. _unreleased_
 
 ## Platform notes
 

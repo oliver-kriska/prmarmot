@@ -517,6 +517,14 @@ impl MediaCache {
             let Some(State::Queued(ticket)) = self.states.get(&url) else {
                 continue;
             };
+            // A signed address that ran out while it waited is never sent:
+            // the picture is decided again when it is drawn.
+            if ticket.expires_at().is_some_and(|at| {
+                now().saturating_add(prmarmot_core::reader::media::RENEW_MARGIN) >= at
+            }) {
+                self.states.remove(&url);
+                continue;
+            }
             let ticket = ticket.clone();
             self.start_fetch(url, ticket, window, cx);
         }
@@ -777,7 +785,7 @@ impl MediaCache {
     pub fn try_again(&mut self, url: &str, cx: &mut Context<Self>) {
         let rendered = self.rendered.failed();
         if rendered {
-            self.rendered.again();
+            self.rendered.try_again();
             self.forget_rendered_failures();
         }
         let ended = matches!(self.states.get(url), Some(State::Ended(_)));
@@ -813,7 +821,8 @@ impl MediaCache {
     /// The board refreshed: failed pictures may load now.
     pub fn clear_failures(&mut self, cx: &mut Context<Self>) {
         let before = self.states.len();
-        self.rendered.again();
+        // The rendered body is not asked again here: a refresh is the
+        // board's request, and an open Overview adds none by itself.
         self.states
             .retain(|_, state| !matches!(state, State::Ended(_)));
         self.ended.clear();
