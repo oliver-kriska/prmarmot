@@ -1040,6 +1040,27 @@ values in the code. New features get the next free number in their area.
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
   cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images are still
   never loaded. _unreleased_
+- **F-reader-22** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
+  `Shift+F10`, and choose "Mark 2 files as viewed" or "Mark 1 file as unviewed"; `v` on a folder marks the rest
+  viewed, or all unviewed when every file is. Under a filter only the files it shows are marked, and the command
+  says so ("Mark 3 matching files as viewed"). What changed is said once, with **Undo**. A closed folder shows a
+  mark for none, some or all of its files viewed and "3 files · 1 viewed" ("1/3" where room is short). Marks stay
+  on this computer, for up to 1,000 files per PR. _unreleased_
+- **F-reader-23** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
+  viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
+  no longer counts; filters and loading files don't change the numbers. While the file list is still loading
+  there is no bar and the footer says "2 viewed among 40 loaded". Below 760 points the bar gives way and the count
+  reads "2/6 viewed". _unreleased_
+- **F-reader-24** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
+  and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
+  closed while reading inside it shows "Reading". While the pointer, keyboard focus or a menu is on the tree it
+  waits, then catches up once. When a filter hides the file being read, Files says "Current file hidden by filter"
+  with **Clear filters**. _unreleased_
+- **F-reader-25** **Done reading**, beside the footer's progress, in **More** at any width, and on the menu of a
+  board row with a saved place, returns to the board and takes the pull request out of **Continue** and **Recent
+  reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent reads." with
+  **Undo**, which puts it back where it was without opening it. Its Viewed marks are kept, and opening it again
+  starts at the first file. Nothing is sent to GitHub. _unreleased_
 
 ## Platform notes
 
