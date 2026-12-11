@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use prmarmot_core::github::diff::ReaderError;
 use prmarmot_core::github::viewed_files::{fetch_all_viewed, MAX_VIEWED_RESPONSE_BYTES};
+use prmarmot_core::reader::progress::Progress;
 use prmarmot_core::reader::viewed::{self as core_viewed, MAX_VIEWED_FILES};
 use prmarmot_core::reader::{copy, marks};
 
@@ -112,6 +113,40 @@ pub enum ReaderViewedLoad {
     /// Cancelled, or the head moved during the read (the reader offers the
     /// newer comparison): nothing changed.
     Skipped,
+}
+
+/// The footer's review progress, as the desktop draws it: one bar beside
+/// the count, never for a list still arriving.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ReaderProgress {
+    /// Files viewed now; a file changed since it was viewed is not.
+    pub viewed: u32,
+    /// Every changed file, by the provider's count.
+    pub total: u32,
+    /// Files listed so far.
+    pub listed: u32,
+    /// Files viewed once and changed since.
+    pub changed: u32,
+    /// Every file is listed: the bar may be drawn.
+    pub complete: bool,
+    pub all_viewed: bool,
+    /// The bar's fill, 0 to 1; none while pages remain or with no files.
+    pub fraction: Option<f32>,
+    /// "2 of 6 viewed", "All 6 files viewed", "2 viewed among 40 loaded".
+    pub text: String,
+    /// "2/6 viewed" where room is short; the partial sentence stays whole.
+    pub short_text: String,
+    /// The bar's spoken name; its value is `text`.
+    pub name: String,
+}
+
+/// A Viewed toggle and what to say about it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderToggleNoted {
+    pub toggle: ReaderToggle,
+    /// Said once beside the code: an untick at the Viewed bound holds for
+    /// this visit only.
+    pub note: Option<String>,
 }
 
 /// What a Viewed toggle did.
@@ -224,6 +259,36 @@ impl ReaderSession {
 
     /// The header's Viewed checkbox: tick or untick `path`.
     pub fn toggle_viewed(&self, path: String) -> Result<ReaderToggle, FfiError> {
+        self.toggle_viewed_noted(path).map(|noted| noted.toggle)
+    }
+
+    /// The footer's review progress over the files as now listed.
+    pub fn progress(&self) -> ReaderProgress {
+        let state = self.lock();
+        let progress = Progress::of(
+            &state.entries,
+            state.pull.changed_files,
+            state.paged,
+            &state.marks.ticked,
+            &state.marks.changed,
+        );
+        ReaderProgress {
+            viewed: progress.viewed as u32,
+            total: progress.total as u32,
+            listed: progress.listed as u32,
+            changed: progress.changed as u32,
+            complete: progress.complete(),
+            all_viewed: progress.all_viewed(),
+            fraction: progress.fraction(),
+            text: progress.viewed_text(),
+            short_text: progress.short_text(),
+            name: copy::REVIEW_PROGRESS.into(),
+        }
+    }
+
+    /// [`Self::toggle_viewed`], with what the desktop says beside it: an
+    /// untick at the Viewed bound unticks for this visit only.
+    pub fn toggle_viewed_noted(&self, path: String) -> Result<ReaderToggleNoted, FfiError> {
         let mut guard = self.lock();
         let state = &mut *guard;
         let entry = state
@@ -240,18 +305,21 @@ impl ReaderSession {
             &m.seeded,
             &entry,
         );
-        Ok(match toggle {
+        let note = matches!(toggle, marks::Toggle::UnmarkedThisVisit)
+            .then(|| copy::viewed_untick_not_kept(MAX_VIEWED_FILES));
+        let toggle = match toggle {
             marks::Toggle::Marked => {
                 m.changed.remove(&path);
                 ReaderToggle::Marked
             }
-            // The iPad's enum has no case for an untick kept for this
-            // visit only; it unticks all the same.
+            // The enum has no case for an untick kept for this visit only:
+            // it unticks all the same, and `note` says so.
             marks::Toggle::Unmarked | marks::Toggle::UnmarkedThisVisit => ReaderToggle::Unmarked,
             marks::Toggle::Refused => ReaderToggle::Refused {
                 sentence: copy::viewed_limit(MAX_VIEWED_FILES),
             },
-        })
+        };
+        Ok(ReaderToggleNoted { toggle, note })
     }
 
     /// The marks and unchecks to save with the reading place: the reader's
@@ -314,6 +382,50 @@ mod tests {
             s.toggle_viewed("nope".into()),
             Err(FfiError::Invalid { .. })
         ));
+    }
+
+    /// The footer's numbers and words, as the desktop's: a file changed
+    /// since it was viewed does not count; the bar fills by the count.
+    #[test]
+    fn progress_counts_valid_ticks_of_every_changed_file() {
+        let script = Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]);
+        let s = session(&script);
+        s.set_viewed(
+            vec![mark("Cargo.lock", "4444444"), mark("docs/a.md", "5555555")],
+            Vec::new(),
+            None,
+        );
+        let p = s.progress();
+        assert_eq!((p.viewed, p.total, p.listed, p.changed), (1, 3, 3, 1));
+        assert!(p.complete && !p.all_viewed);
+        assert_eq!(p.text, "1 of 3 viewed");
+        assert_eq!(p.short_text, "1/3 viewed");
+        assert!((p.fraction.unwrap() - 1. / 3.).abs() < 1e-6);
+        assert_eq!(p.name, "Review progress");
+        s.toggle_viewed("docs/a.md".into()).unwrap();
+        s.toggle_viewed("src/turns.rs".into()).unwrap();
+        let p = s.progress();
+        assert_eq!(p.text, "All 3 files viewed");
+        assert_eq!(p.fraction, Some(1.));
+    }
+
+    /// A toggle within the bound says nothing more. (An untick at the
+    /// bound is core's `Toggle::UnmarkedThisVisit`, pinned in core; it
+    /// takes 1,001 listed files, more than this session's fixture lists.)
+    #[test]
+    fn a_toggle_within_the_bound_has_no_note() {
+        let script = Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]);
+        let s = session(&script);
+        let noted = s.toggle_viewed_noted("Cargo.lock".into()).unwrap();
+        assert_eq!((noted.toggle, noted.note), (ReaderToggle::Marked, None));
+        let noted = s.toggle_viewed_noted("Cargo.lock".into()).unwrap();
+        assert_eq!((noted.toggle, noted.note), (ReaderToggle::Unmarked, None));
     }
 
     fn github(paths: &[&str]) -> Vec<u8> {
