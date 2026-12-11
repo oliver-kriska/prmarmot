@@ -2,9 +2,10 @@
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
 //! breaks, emphasis, lists, quotes, headings, inline and fenced code,
-//! explicit HTTP(S) links and suggested changes. Everything else stays the
-//! literal text it was typed as, HTML included. Images become their alt
-//! text: nothing here, and nothing drawn from it, ever fetches a URL.
+//! explicit HTTP(S) links and suggested changes. HTML comments are not
+//! shown, as GitHub shows none. Everything else stays the literal text it
+//! was typed as. Images become their alt text: nothing here, and nothing
+//! drawn from it, ever fetches a URL.
 //!
 //! Bounded: blocks and inline spans are capped, nesting is capped, and the
 //! search for a closing delimiter draws on one scan budget per comment, so
@@ -287,6 +288,9 @@ fn dedent(line: &str, columns: usize) -> &str {
 
 impl Parser<'_> {
     fn blocks(&mut self, lines: &[&str], depth: usize) -> Vec<Block> {
+        // Owned, so the text after an HTML comment's `-->` can take its
+        // line's place and be read as the start of a line.
+        let mut lines = lines.to_vec();
         let mut out = Vec::new();
         let mut i = 0;
         while i < lines.len() {
@@ -329,7 +333,36 @@ impl Parser<'_> {
                 i = if closed { j + 1 } else { j };
                 continue;
             }
+            if let Some(after) = comment_opener(line) {
+                // An HTML comment opening a line: none of it is shown, up
+                // to the first `-->` however many lines on, or to the end
+                // of the body (CommonMark's HTML block, kind 2). What
+                // follows the `-->` on its line is read as a line.
+                let mut j = i;
+                let mut hay = after;
+                let rest = loop {
+                    if let Some(at) = hay.find("-->") {
+                        break Some(&hay[at + 3..]);
+                    }
+                    j += 1;
+                    match lines.get(j) {
+                        Some(next) => hay = *next,
+                        None => break None,
+                    }
+                };
+                match rest {
+                    Some(rest) if !rest.trim().is_empty() => {
+                        lines[j] = rest;
+                        i = j;
+                    }
+                    Some(_) => i = j + 1,
+                    None => break,
+                }
+                continue;
+            }
             if let Some(text) = heading(line) {
+                let text = self.uncommented(&[text]);
+                let text = text.first().map_or("", |text| text.trim_end());
                 out.push(Block::Heading(self.inlines(text, 0)));
                 i += 1;
                 continue;
@@ -412,25 +445,105 @@ impl Parser<'_> {
                 text.push(next.trim_start());
                 i += 1;
             }
-            out.push(Block::Paragraph(self.paragraph(&text)));
+            let owned;
+            let text: Vec<&str> = if text.iter().any(|line| line.contains("<!--")) {
+                owned = self.uncommented(&text);
+                owned.iter().map(String::as_str).collect()
+            } else {
+                text
+            };
+            let inlines = self.paragraph(&text);
+            if !inlines.is_empty() {
+                out.push(Block::Paragraph(inlines));
+            }
+        }
+        out
+    }
+
+    /// A paragraph's lines without the HTML comments inside them, which
+    /// may run on across its lines: the text before and after one then
+    /// joins on one line. A `<!--` with no `-->` later in the paragraph is
+    /// text, as is one inside a code span on its line. Linear: once no
+    /// `-->` is left, no `<!--` after it looks again.
+    fn uncommented(&mut self, lines: &[&str]) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut open = false;
+        let mut unclosed = false;
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0 && !open {
+                out.push(String::new());
+            }
+            let bytes = line.as_bytes();
+            let mut k = 0;
+            while k < line.len() {
+                if open {
+                    match line[k..].find("-->") {
+                        Some(at) => {
+                            k += at + 3;
+                            open = false;
+                            // Spaces on both sides read as one, as GitHub
+                            // shows them.
+                            let spaced = out.last().is_some_and(|l| l.ends_with(' '));
+                            if spaced && line[k..].starts_with(' ') {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                let current = out.last_mut().expect("a line");
+                if bytes[k] == b'`' {
+                    let run = bytes[k..].iter().take_while(|&&b| b == b'`').count();
+                    let end = self
+                        .find_run(line, k + run, b'`', run)
+                        .map_or(k + run, |e| e + run);
+                    current.push_str(&line[k..end]);
+                    k = end;
+                    continue;
+                }
+                if !unclosed && line[k..].starts_with("<!--") {
+                    if line[k + 4..].contains("-->")
+                        || lines[n + 1..].iter().any(|l| l.contains("-->"))
+                    {
+                        open = true;
+                        k += 4;
+                        continue;
+                    }
+                    unclosed = true;
+                }
+                let ch = line[k..].chars().next().unwrap_or(' ');
+                current.push(ch);
+                k += ch.len_utf8();
+            }
         }
         out
     }
 
     fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
         let mut out = Vec::new();
+        // Whether a line before this one is shown: a line holding only
+        // what GitHub does not show (an HTML comment) is no line at all.
+        let mut shown = false;
         for (n, line) in lines.iter().enumerate() {
-            if n > 0 {
-                // A comment's line breaks are kept, as GitHub shows them.
-                out.push(Inline::Break);
-            }
             if out.len() >= MAX_INLINES {
                 // Past the cap the rest reads as typed, never cut off.
+                out.push(Inline::Break);
                 out.push(Inline::Text(lines[n..].join("\n")));
                 break;
             }
+            if line.trim().is_empty() {
+                // Only possible where an HTML comment was the whole line.
+                continue;
+            }
             let line = hard_break_trimmed(line, n + 1 == lines.len());
-            out.extend(self.inlines(line, 0));
+            let inlines = self.inlines(line, 0);
+            if n > 0 && shown {
+                // A comment's line breaks are kept, as GitHub shows them.
+                out.push(Inline::Break);
+            }
+            shown = true;
+            out.extend(inlines);
         }
         out
     }
@@ -711,9 +824,20 @@ fn holds_link(inlines: &[Inline]) -> bool {
     })
 }
 
+/// An HTML comment opening a line (up to three spaces in): what follows
+/// its `<!--`.
+fn comment_opener(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    trimmed.strip_prefix("<!--")
+}
+
 /// A line that starts a block of its own, ending a paragraph.
 fn starts_block(line: &str) -> bool {
     fence(line).is_some()
+        || comment_opener(line).is_some()
         || heading(line).is_some()
         || quote(line).is_some()
         || rule(line)
@@ -1313,6 +1437,109 @@ mod tests {
         // Block count is capped; the rest is one literal paragraph.
         let many = "x\n\n".repeat(MAX_BLOCKS + 50);
         assert_eq!(parse(&many, false).len(), MAX_BLOCKS + 1);
+    }
+
+    /// HTML comments are not shown, as GitHub shows none: a template's
+    /// comment on its own lines, one running across lines, one inside a
+    /// paragraph, a quote, a list item or a heading. Code keeps them. A
+    /// `<!--` with no `-->` later in its paragraph is text; one opening a
+    /// line with no `-->` anywhere hides the rest, as on GitHub.
+    #[test]
+    fn html_comments_are_not_shown() {
+        let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        assert_eq!(
+            parse("<!-- Describe your change -->\nReal text", false),
+            para("Real text")
+        );
+        assert_eq!(
+            parse(
+                "<!--\nTemplate line one\n\nTemplate line two\n-->\n\nReal text",
+                false
+            ),
+            para("Real text")
+        );
+        assert_eq!(
+            parse("<!-- note --> shown after", false),
+            para("shown after")
+        );
+        assert_eq!(
+            parse("before <!-- hidden --> after", false),
+            para("before after")
+        );
+        assert_eq!(
+            parse("one <!-- runs\nacross --> two\nthree", false),
+            vec![Block::Paragraph(vec![
+                text("one two"),
+                Inline::Break,
+                text("three")
+            ])]
+        );
+        assert_eq!(
+            parse(
+                "first line\n    <!-- indented, inside the paragraph -->\nlast",
+                false
+            ),
+            vec![Block::Paragraph(vec![
+                text("first line"),
+                Inline::Break,
+                text("last")
+            ])]
+        );
+        assert_eq!(
+            parse("> <!-- quoted template -->\n> quoted", false),
+            vec![Block::Quote(para("quoted"))]
+        );
+        assert_eq!(
+            parse("- item <!-- why -->\n- next", false),
+            vec![Block::List {
+                start: None,
+                items: vec![para("item"), para("next")]
+            }]
+        );
+        assert_eq!(
+            parse("## Title <!-- keep short -->", false),
+            vec![Block::Heading(vec![text("Title")])]
+        );
+        // Code shows what was typed.
+        assert_eq!(
+            parse("```\n<!-- kept -->\n```", false),
+            vec![Block::Code("<!-- kept -->".into())]
+        );
+        assert_eq!(
+            parse("`<!-- kept -->` and <!-- gone -->text", false),
+            vec![Block::Paragraph(vec![
+                Inline::Code("<!-- kept -->".into()),
+                text(" and text")
+            ])]
+        );
+        // Never closed inside its paragraph: text.
+        assert_eq!(
+            parse("a <!-- never closed\nstill text", false),
+            vec![Block::Paragraph(vec![
+                text("a <!-- never closed"),
+                Inline::Break,
+                text("still text")
+            ])]
+        );
+        // Never closed at the start of a line: the rest is the comment.
+        assert_eq!(parse("shown\n\n<!-- open\n\nhidden", false), para("shown"));
+        // A body that is only a comment shows nothing.
+        assert!(parse("<!-- only a template -->", false).is_empty());
+    }
+
+    /// P7: comment openers by the hundred thousand, closed or not, keep
+    /// the text around them (each `-->` is looked for once per paragraph).
+    #[test]
+    fn many_html_comment_openers_cost_bounded_work() {
+        for hostile in [
+            format!("x {}tail", "<!-- ".repeat(200_000)),
+            format!("x {}tail", "<!-- a --> ".repeat(100_000)),
+            format!("x {}tail", "`` <!-- ".repeat(100_000)),
+            format!("x\n{}tail", "a <!--\n".repeat(50_000)),
+        ] {
+            let plain = plain_text(&parse(&hostile, false));
+            assert!(plain.ends_with("tail"), "{}", &hostile[..12]);
+        }
     }
 
     #[test]
