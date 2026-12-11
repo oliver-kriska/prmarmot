@@ -150,6 +150,35 @@ fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
                 note: (!complete).then(|| copy::PART_OF_COMMENT.to_owned()),
             }),
             Block::Rule => out.push(ReaderBlock::Rule),
+            // No record of its own: the summary, then what it holds, always
+            // open.
+            Block::Details { summary, blocks } => {
+                out.push(ReaderBlock::Paragraph {
+                    text: text(comment_view::flatten(summary, HEADING)),
+                });
+                self::blocks(blocks, out);
+            }
+            // No record of its own: monospace lines, cells as plain text,
+            // then how much more it has.
+            Block::Table {
+                align,
+                header,
+                rows,
+                more_rows,
+                more_columns,
+            } => {
+                out.push(ReaderBlock::Code {
+                    lines: comment_view::table_lines(align, header, rows),
+                });
+                if let Some(more) = copy::table_more(*more_rows, *more_columns) {
+                    out.push(ReaderBlock::Paragraph {
+                        text: text(comment_view::flatten(
+                            &[comment::Inline::Text(more)],
+                            Marks::default(),
+                        )),
+                    });
+                }
+            }
         }
     }
 }
@@ -218,6 +247,57 @@ mod tests {
         );
         assert_eq!(got[13], ReaderBlock::Rule);
         assert_eq!(got.len(), 14);
+    }
+
+    /// A details block reaches the iPad through the records it has: its
+    /// summary in bold as a paragraph, then what it holds, always open.
+    #[test]
+    fn details_arrive_as_their_summary_then_their_blocks() {
+        let got = reader_comment_blocks(
+            "<details><summary>Build log</summary>\n\n- one\n</details>\nafter".into(),
+            false,
+        );
+        let ReaderBlock::Paragraph { text } = &got[0] else {
+            panic!("{got:?}");
+        };
+        assert_eq!(text.text, "Build log");
+        assert!(text.spans.iter().all(|s| s.strong));
+        assert_eq!(got[1], ReaderBlock::ListStart);
+        assert!(matches!(&got[3], ReaderBlock::Paragraph { text } if text.text == "one"));
+        assert_eq!(got[5], ReaderBlock::ListEnd);
+        assert!(matches!(&got[6], ReaderBlock::Paragraph { text } if text.text == "after"));
+        assert_eq!(got.len(), 7);
+    }
+
+    /// A table reaches the iPad as code lines, padded and aligned, cells
+    /// as plain text, then how much more it has.
+    #[test]
+    fn tables_arrive_as_padded_code_lines() {
+        let got = reader_comment_blocks(
+            "| Name | Count | Mid |\n|:--|--:|:-:|\n| **alpha** | 3 | x |\n| b | 12345 | yy |"
+                .into(),
+            false,
+        );
+        assert_eq!(
+            got,
+            vec![ReaderBlock::Code {
+                lines: vec![
+                    "Name  | Count | Mid".into(),
+                    "------|-------|----".into(),
+                    "alpha |     3 |  x".into(),
+                    "b     | 12345 | yy".into(),
+                ]
+            }]
+        );
+        let mut many = "| a |\n| - |".to_owned();
+        for n in 0..=comment::MAX_TABLE_ROWS {
+            many.push_str(&format!("\n| {n} |"));
+        }
+        let got = reader_comment_blocks(many, false);
+        assert!(
+            matches!(&got[1], ReaderBlock::Paragraph { text } if text.text == "1 more row not shown"),
+            "{got:?}"
+        );
     }
 
     #[test]

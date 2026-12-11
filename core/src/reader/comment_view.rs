@@ -160,6 +160,65 @@ pub fn code_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A table as monospace lines, for a front end that draws it as code (the
+/// iPad): cells as plain text on one line each, columns padded to their
+/// widest cell and aligned as the delimiter row says, a dashed line under
+/// the header. Widths count characters.
+pub fn table_lines(
+    align: &[comment::Align],
+    header: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+) -> Vec<String> {
+    let plain = |cell: &Vec<Inline>| -> String {
+        flatten(cell, Marks::default())
+            .text
+            .replace(['\n', '\t'], " ")
+    };
+    let table: Vec<Vec<String>> = std::iter::once(header)
+        .chain(rows.iter().map(Vec::as_slice))
+        .map(|row| row.iter().map(plain).collect())
+        .collect();
+    let widths: Vec<usize> = (0..header.len())
+        .map(|c| {
+            table
+                .iter()
+                .map(|row| row.get(c).map_or(0, |cell| cell.chars().count()))
+                .max()
+                .unwrap_or(0)
+                .max(3)
+        })
+        .collect();
+    let line = |row: &[String]| -> String {
+        let cells: Vec<String> = widths
+            .iter()
+            .enumerate()
+            .map(|(c, &width)| {
+                let cell = row.get(c).map_or("", String::as_str);
+                let pad = width - cell.chars().count();
+                match align.get(c).copied().unwrap_or_default() {
+                    comment::Align::Right => format!("{}{cell}", " ".repeat(pad)),
+                    comment::Align::Center => {
+                        let left = pad / 2;
+                        format!("{}{cell}{}", " ".repeat(left), " ".repeat(pad - left))
+                    }
+                    _ => format!("{cell}{}", " ".repeat(pad)),
+                }
+            })
+            .collect();
+        cells.join(" | ").trim_end().to_owned()
+    };
+    let mut out = vec![line(&table[0])];
+    out.push(
+        widths
+            .iter()
+            .map(|&width| "-".repeat(width))
+            .collect::<Vec<_>>()
+            .join("-|-"),
+    );
+    out.extend(table[1..].iter().map(|row| line(row)));
+    out
+}
+
 /// A compact card's first line, and whether it says it all: one plain
 /// paragraph of one line, no link to follow, nothing cut (N3). Otherwise a
 /// closed card offers to open.
