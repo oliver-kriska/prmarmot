@@ -1,6 +1,7 @@
 //! Blocking, read-only GitLab GraphQL. Preserve partial GraphQL errors for the
 //! provider: only it knows whether an unavailable field was optional.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -235,39 +236,133 @@ impl GithubTransport for HttpTransport {
     }
 }
 
-/// `glab` keeps and refreshes its own host-specific credential. Never ask for
-/// it, inherit a different CLI's token, or consult the current repository.
 /// What `glab auth status` says about the configured host at sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlabLogin {
-    /// glab could not be started: not on the PATH, or not runnable.
+    /// glab could not be started: not on the PATH or in a standard install
+    /// location, or not runnable.
     Missing,
-    /// glab ran and reported no login for the host, or gave no answer in
-    /// time.
+    /// glab ran and reported no login for the host.
     SignedOut,
+    /// glab gave no answer within [`CHECK_TIMEOUT`] and was stopped, so
+    /// whether it has a login is not known.
+    NoAnswer,
     SignedIn,
 }
 
+/// How long the sign-in check waits for `glab auth status`.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Where `glab` is looked for when PATH has none. An app opened from the
+/// Dock, Spotlight or Finder inherits a minimal PATH (`/usr/bin:/bin`) that
+/// misses Homebrew, so a bare "glab" only works from a terminal.
+pub const GLAB_FALLBACKS: [&str; 3] = [
+    "/opt/homebrew/bin/glab",              // macOS arm64 Homebrew
+    "/usr/local/bin/glab",                 // macOS x86_64 Homebrew / manual installs
+    "/home/linuxbrew/.linuxbrew/bin/glab", // Linux Homebrew
+];
+
+/// What headless scenes put in place of [`GLAB_FALLBACKS`] and
+/// [`CHECK_TIMEOUT`]; `None` keeps each.
+struct SceneLookup {
+    fallbacks: Option<Vec<PathBuf>>,
+    check_timeout: Option<Duration>,
+}
+
+static SCENE_LOOKUP: Mutex<SceneLookup> = Mutex::new(SceneLookup {
+    fallbacks: None,
+    check_timeout: None,
+});
+
+fn scene_lookup() -> std::sync::MutexGuard<'static, SceneLookup> {
+    SCENE_LOOKUP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For headless scenes only: the places looked in when PATH has no `glab`
+/// (an empty list, so a scene can never reach a real one), and how long
+/// the sign-in check waits. `None` restores the standard value. Applies to
+/// transports made afterwards.
+#[doc(hidden)]
+pub fn set_glab_lookup_for_scenes(
+    fallbacks: Option<Vec<PathBuf>>,
+    check_timeout: Option<Duration>,
+) {
+    let mut lookup = scene_lookup();
+    lookup.fallbacks = fallbacks;
+    lookup.check_timeout = check_timeout;
+}
+
+/// `glab` on `path` (the first runnable one, by its full path, as a shell
+/// would pick it), else the first runnable `fallbacks` entry, else `None`.
+fn find_glab(path: Option<&std::ffi::OsStr>, fallbacks: &[PathBuf]) -> Option<PathBuf> {
+    let on_path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("glab"));
+    on_path
+        .chain(fallbacks.iter().cloned())
+        .find(|candidate| runnable(candidate))
+}
+
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn not_runnable() -> GhError {
+    GhError::Network("Could not run glab; check it is installed on PATH".into())
+}
+
+/// `glab` keeps and refreshes its own host-specific credential. Never ask for
+/// it, inherit a different CLI's token, or consult the current repository.
 pub struct GlabTransport {
     host: String,
     rate: Mutex<Option<RateLimitInfo>>,
-    /// `glab`, found on PATH; a test points it at a stand-in.
-    program: std::path::PathBuf,
+    /// `glab`, found on PATH or at a standard install location; `None` when
+    /// neither has one. A test points it at a stand-in.
+    program: Option<PathBuf>,
+    check_timeout: Duration,
 }
 
 impl GlabTransport {
     pub fn new(host: &str) -> Result<Self, GhError> {
+        let lookup = scene_lookup();
+        let standard: Vec<PathBuf> = GLAB_FALLBACKS.iter().map(PathBuf::from).collect();
+        let fallbacks = lookup.fallbacks.as_deref().unwrap_or(&standard);
+        let program = find_glab(std::env::var_os("PATH").as_deref(), fallbacks);
+        let check_timeout = lookup.check_timeout.unwrap_or(CHECK_TIMEOUT);
+        drop(lookup);
+        Self::with_lookup(host, program, check_timeout)
+    }
+
+    fn with_lookup(
+        host: &str,
+        program: Option<PathBuf>,
+        check_timeout: Duration,
+    ) -> Result<Self, GhError> {
         check_host(host)?;
         Ok(Self {
             host: host.into(),
             rate: Mutex::default(),
-            program: "glab".into(),
+            program,
+            check_timeout,
         })
     }
 
     #[cfg(test)]
-    fn with_program(mut self, program: impl Into<std::path::PathBuf>) -> Self {
-        self.program = program.into();
+    fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = Some(program.into());
         self
     }
 
@@ -281,20 +376,25 @@ impl GlabTransport {
     }
 
     /// Check the configured host once at sign-in. Only
-    /// [`GlabLogin::SignedIn`] qualifies for automatic selection; the other
-    /// two tell the sign-in screen which step is missing.
+    /// [`GlabLogin::SignedIn`] qualifies for automatic selection; the others
+    /// tell the sign-in screen which step is missing, or that glab did not
+    /// say.
     pub fn login(&self) -> GlabLogin {
-        let mut cmd = self.command();
+        let Some(mut cmd) = self.command() else {
+            return GlabLogin::Missing;
+        };
         cmd.args(["auth", "status", "--hostname", &self.host]);
-        match crate::process::run_bounded(&mut cmd, Duration::from_secs(10), 0, false) {
+        match crate::process::run_bounded(&mut cmd, self.check_timeout, 0, false) {
             Err(_) => GlabLogin::Missing,
+            Ok(None) => GlabLogin::NoAnswer,
             Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
-            Ok(_) => GlabLogin::SignedOut,
+            Ok(Some(_)) => GlabLogin::SignedOut,
         }
     }
 
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
+    /// `glab` with its environment cleaned, or `None` when none was found.
+    fn command(&self) -> Option<Command> {
+        let mut cmd = Command::new(self.program.as_ref()?);
         cmd.current_dir("/");
         for key in [
             "GITLAB_TOKEN",
@@ -321,7 +421,7 @@ impl GlabTransport {
             .env("GLAB_ENABLE_CI_AUTOLOGIN", "false")
             .env("GLAB_CHECK_UPDATE", "false")
             .env("GLAB_SEND_TELEMETRY", "false");
-        cmd
+        Some(cmd)
     }
     /// `glab api graphql` for `query`, with glab's status and headers on
     /// stdout (`--include`).
@@ -332,7 +432,7 @@ impl GlabTransport {
         ids: &[String],
     ) -> Result<Command, GhError> {
         check_query(query)?;
-        let mut cmd = self.command();
+        let mut cmd = self.command().ok_or_else(not_runnable)?;
         cmd.args([
             "api",
             "graphql",
@@ -404,9 +504,7 @@ impl GithubTransport for GlabTransport {
     ) -> Result<Value, GhError> {
         let mut cmd = self.graphql_command(query, vars, ids)?;
         let output = crate::process::run_bounded(&mut cmd, TIMEOUT, MAX_BYTES, true)
-            .map_err(|_| {
-                GhError::Network("Could not run glab; check it is installed on PATH".into())
-            })?
+            .map_err(|_| not_runnable())?
             .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
         if output.stdout.len() >= MAX_BYTES {
             return Err(GhError::Parse("glab response exceeds size limit".into()));
@@ -427,9 +525,7 @@ impl GithubTransport for GlabTransport {
         let limit = cap + REST_HEADER_BYTES + 1;
         let mut cmd = self.graphql_command(query, vars, &[])?;
         let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
-            .map_err(|_| {
-                GhError::Network("Could not run glab; check it is installed on PATH".into())
-            })?
+            .map_err(|_| not_runnable())?
             .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
         // The allowance is for glab's status and headers: the answer itself
         // is held to the ceiling, as over HTTPS.
@@ -450,7 +546,7 @@ impl GithubTransport for GlabTransport {
     ) -> Result<(TextBody, Headers), GhError> {
         check_rest_path(path)?;
         let cap = max_bytes.min(MAX_BYTES);
-        let mut cmd = self.command();
+        let mut cmd = self.command().ok_or_else(not_runnable)?;
         cmd.args([
             "api",
             "--hostname",
@@ -465,9 +561,7 @@ impl GithubTransport for GlabTransport {
         // Room for the status line and headers above the body's ceiling.
         let limit = cap + REST_HEADER_BYTES + 1;
         let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
-            .map_err(|_| {
-                GhError::Network("Could not run glab; check it is installed on PATH".into())
-            })?
+            .map_err(|_| not_runnable())?
             .ok_or_else(|| GhError::Timeout("glab request exceeded 60s".into()))?;
         // glab --include writes the status line and headers before the body,
         // also when it exits 1 for an HTTP error.
@@ -839,6 +933,116 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A stand-in `glab` in its own new directory under `root`: `body` is
+    /// the script after the shebang; `mode` its permissions.
+    #[cfg(unix)]
+    fn stand_in(root: &Path, dir: &str, body: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("glab");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        script
+    }
+
+    /// glab is looked for as gh is: a runnable one on PATH wins; else the
+    /// first runnable one at a standard install location (an app opened
+    /// from the Dock has no Homebrew on its PATH); else none, and the
+    /// sign-in check reads Missing without starting anything. The board's
+    /// own requests run the same glab the check found, and a test's
+    /// stand-in still wins.
+    #[cfg(unix)]
+    #[test]
+    fn glab_is_found_on_path_then_at_a_standard_install_location() {
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-lookup", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let on_path = stand_in(&root, "on-path", "exit 0", 0o755);
+        let locked = stand_in(&root, "not-runnable", "exit 0", 0o644);
+        let response = "HTTP/2.0 200 OK\r\nContent-Type: text/plain\r\n\r\ndiff";
+        let installed = stand_in(
+            &root,
+            "homebrew",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}/args'\n[ \"$1\" = auth ] && exit 1\nprintf '{response}'",
+                root.display()
+            ),
+            0o755,
+        );
+        let absent = root.join("absent/glab");
+        let dirs = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        let parent = |path: &Path| path.parent().unwrap().to_path_buf();
+
+        // On PATH wins over a standard location; one that is not runnable
+        // is passed over, as a shell would.
+        let path = dirs(&[&parent(&locked), &parent(&on_path)]);
+        assert_eq!(
+            find_glab(Some(&path), std::slice::from_ref(&installed)),
+            Some(on_path.clone())
+        );
+        // A relative PATH entry is never used: the command runs from "/".
+        assert_eq!(find_glab(Some(&dirs(&[Path::new("on-path")])), &[]), None);
+        // Not on PATH: the first standard location that has a runnable one.
+        let fallbacks = [absent.clone(), locked.clone(), installed.clone()];
+        assert_eq!(
+            find_glab(Some(&dirs(&[&empty])), &fallbacks),
+            Some(installed.clone())
+        );
+        assert_eq!(find_glab(None, &fallbacks), Some(installed.clone()));
+        // In neither: none, so the check is Missing and a request is the
+        // usual "could not run" error, with nothing started.
+        assert_eq!(
+            find_glab(Some(&dirs(&[&empty])), std::slice::from_ref(&absent)),
+            None
+        );
+        let neither = GlabTransport::with_lookup("gitlab.example", None, CHECK_TIMEOUT).unwrap();
+        assert_eq!(neither.login(), GlabLogin::Missing);
+        assert_eq!(
+            neither.rest_text("projects/a%2Fb", &[], "text/plain", 64),
+            Err(not_runnable())
+        );
+
+        // Found at a standard location, the check and the board's own
+        // requests both run it.
+        let found = find_glab(Some(&dirs(&[&empty])), &fallbacks);
+        let glab = GlabTransport::with_lookup("gitlab.example", found, CHECK_TIMEOUT).unwrap();
+        assert_eq!(glab.login(), GlabLogin::SignedOut);
+        let (body, _) = glab
+            .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+            .unwrap();
+        assert_eq!(body, TextBody::Complete("diff".into()));
+        assert!(std::fs::read_to_string(root.join("args"))
+            .unwrap()
+            .starts_with("api\n"));
+        // A test's stand-in still wins over what was found.
+        let pointed = glab.with_program(on_path.clone());
+        assert_eq!(pointed.program, Some(on_path));
+        assert_eq!(pointed.login(), GlabLogin::SignedIn);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A glab that does not answer in time is neither signed in nor signed
+    /// out: the check says it did not answer, and stops it.
+    #[cfg(unix)]
+    #[test]
+    fn a_glab_that_does_not_answer_in_time_is_not_called_signed_out() {
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-silent", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let silent = stand_in(&root, "silent", "sleep 5\nexit 1", 0o755);
+        let glab =
+            GlabTransport::with_lookup("gitlab.example", Some(silent), Duration::from_millis(300))
+                .unwrap();
+        // Stopped at the wait, not after its five seconds: the check
+        // returns no answer rather than the exit status it would give.
+        assert_eq!(glab.login(), GlabLogin::NoAnswer);
+        assert_eq!(CHECK_TIMEOUT, Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// gitlab.com's answer when a GraphQL query ran past its limit, written

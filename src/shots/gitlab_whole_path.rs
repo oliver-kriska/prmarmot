@@ -858,6 +858,12 @@ enum Glab {
     StandIn,
     /// No `glab` anywhere on PATH.
     Missing,
+    /// Not on PATH, but the stand-in at a standard install location, as
+    /// Homebrew's is for an app opened from the Dock.
+    Installed,
+    /// A `glab` first on PATH that never answers, with the sign-in check's
+    /// wait cut to half a second.
+    Silent,
 }
 
 pub(super) fn boot(theme: &str, fixture: &Fixture) -> Board {
@@ -871,12 +877,28 @@ fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab)
     let home = isolate(&config(theme, &fixture.host(), repo, auth));
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    if glab == Glab::StandIn && fixture.via == Via::Glab {
+    let write = |script: &Path, text: &str| {
         use std::os::unix::fs::PermissionsExt as _;
-        let script = bin.join("glab");
-        std::fs::write(&script, stand_in(fixture)).expect("stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        std::fs::create_dir_all(script.parent().expect("dir")).expect("dir");
+        std::fs::write(script, text).expect("stand-in");
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
+    };
+    use prmarmot_core::gitlab::http::set_glab_lookup_for_scenes;
+    match glab {
+        Glab::StandIn if fixture.via == Via::Glab => {
+            write(&bin.join("glab"), &stand_in(fixture));
+        }
+        Glab::StandIn | Glab::Missing => {}
+        Glab::Installed => {
+            let installed = home.join("homebrew/bin/glab");
+            write(&installed, &stand_in(fixture));
+            set_glab_lookup_for_scenes(Some(vec![installed]), None);
+        }
+        Glab::Silent => {
+            write(&bin.join("glab"), "#!/bin/sh\nexec sleep 30\n");
+            set_glab_lookup_for_scenes(Some(Vec::new()), Some(Duration::from_millis(500)));
+        }
     }
     let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     for dir in system {
@@ -1634,6 +1656,52 @@ fn glab_refusals(theme: &str) {
         board.any,
         &format!("gitlab-glab-missing-auto-{theme}"),
     );
+    board.finish();
+    fixture.stop();
+
+    // glab not on PATH but at a standard install location (Homebrew's,
+    // for an app opened from the Dock): auto mode finds it there, the check
+    // and every board request run it, and the board loads.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Installed);
+    board.loaded(Mode::Authored);
+    let (setup, via) = board.cx.update(|cx| {
+        (
+            board.state.read(cx).setup.clone(),
+            board.state.read(cx).signed_in_via,
+        )
+    });
+    println!("shots: gitlab glab at a standard location {setup:?} {via:?}");
+    assert_eq!(setup, SetupStatus::Ready);
+    assert_eq!(via, Some(prmarmot_local::session::Connection::Glab));
+    assert!(!fixture.api().is_empty());
+    assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
+    board.finish();
+    fixture.stop();
+
+    // A glab on PATH that does not answer in time, auto mode: it may well
+    // be signed in, so the screen keeps the general sentence, never "isn't
+    // signed in", and nothing is sent.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Silent);
+    let setup = board.connected();
+    println!("shots: gitlab glab no answer (auto) {setup:?}");
+    let general = gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED);
+    assert_eq!(setup, SetupStatus::NotAuthenticated(general));
+    let glab = board
+        .cx
+        .update(|cx| board.state.read(cx).glab_sign_in.clone());
+    assert_eq!(
+        glab.check,
+        Some(prmarmot_core::gitlab::http::GlabLogin::NoAnswer)
+    );
+    assert_sent(&fixture, 0, 0);
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-no-answer-{theme}"),
+    );
+    prmarmot_core::gitlab::http::set_glab_lookup_for_scenes(Some(Vec::new()), None);
     board.finish();
     fixture.stop();
 

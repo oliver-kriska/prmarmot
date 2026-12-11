@@ -77,6 +77,9 @@ fn isolate(config_toml: &str) -> PathBuf {
     std::env::set_var("PRMARMOT_DEMO_ATTENTION", "1");
     std::env::set_var("PRMARMOT_DEMO_NOTIFICATION_DENIED", "1");
     std::env::remove_var("PRMARMOT_TOKEN");
+    // Never a real `glab` from a standard install location, and the sign-in
+    // check's usual wait: a scene that wants either sets it after this.
+    prmarmot_core::gitlab::http::set_glab_lookup_for_scenes(Some(Vec::new()), None);
     for key in [
         "PRMARMOT_REPO",
         "PRMARMOT_REFRESH_SECS",
