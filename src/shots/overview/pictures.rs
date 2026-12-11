@@ -443,7 +443,7 @@ fn resident_mib() -> f64 {
 }
 
 /// The memory measurement (run by hand, `--ignored --nocapture`): 36
-/// pictures of 1200 × 900, the page read from top to bottom, the Overview
+/// pictures of 1200 × 900, the page read from top to bottom and back, the Overview
 /// closed, then opened and closed 100 times more. Prints resident memory
 /// at each point and the cache's counts.
 #[test]
@@ -479,6 +479,11 @@ fn picture_memory() {
         peak = peak.max(resident_mib());
         peak_drawn = peak_drawn.max(board.cx.update(|cx| media.read(cx).stats().drawn_bytes));
     }
+    // And back to the top: what was evicted on the way down is fetched
+    // again.
+    board.scroll_page(0.);
+    board.settle_pictures();
+    peak = peak.max(resident_mib());
     let read = board.cx.update(|cx| media.read(cx).stats());
     let root = board.root.clone();
     let close = |board: &mut Board| {

@@ -133,7 +133,8 @@ impl MediaFetch for NoNetwork {
 pub struct Stats {
     /// Requests for a picture (each a whole fetch, redirects included).
     pub fetches: u64,
-    /// Fetches of a picture that had been decoded before and was evicted.
+    /// Fetches of a picture decoded earlier in the same Overview visit and
+    /// evicted since.
     pub refetches: u64,
     /// Pictures decoded.
     pub decoded: u64,
@@ -640,6 +641,7 @@ impl MediaCache {
         self.near.clear();
         self.ended.clear();
         self.accepted.clear();
+        self.decoded_once.clear();
         self.slots.clear();
         self.anchor = 0.;
         self.scrolled = false;
