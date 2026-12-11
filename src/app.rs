@@ -329,6 +329,21 @@ fn board_reads_descriptions(
     connected.unwrap_or(configured == prmarmot_local::config::ProviderKind::Github)
 }
 
+/// Whether the board reads changes, for the shortcut sheet: the
+/// connection's answer once connected; before that the configured
+/// provider's (GitHub and GitLab have a reader, Pushin none; an unsupported
+/// provider never connects), not the GitHub placeholder's.
+fn board_reads_changes(
+    connected: Option<bool>,
+    configured: prmarmot_local::config::ProviderKind,
+) -> bool {
+    use prmarmot_local::config::ProviderKind;
+    connected.unwrap_or(matches!(
+        configured,
+        ProviderKind::Github | ProviderKind::Gitlab
+    ))
+}
+
 /// A Settings draft survives moving between its dialog and the board preview.
 /// Cancel restores the live look and appearance captured when Settings opened.
 struct SettingsSession {
@@ -1984,6 +1999,16 @@ impl RootView {
                 .me
                 .is_some()
                 .then(|| state.transport.reads_descriptions()),
+            self.onboarding.read(cx).provider(),
+        )
+    }
+
+    /// Whether this board's provider reads changes, before a connection
+    /// too (the shortcut sheet).
+    pub(crate) fn sheet_reads_changes(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        board_reads_changes(
+            state.me.is_some().then(|| state.transport.reads_changes()),
             self.onboarding.read(cx).provider(),
         )
     }
@@ -5046,6 +5071,16 @@ mod tests {
             Some(true),
             ProviderKind::Gitlab
         ));
+        // Changes (the sheet's reader lines): GitHub's and GitLab's before a
+        // connection, the connection's own after.
+        let changes = |provider| super::board_reads_changes(None, provider);
+        assert!(changes(ProviderKind::Github) && changes(ProviderKind::Gitlab));
+        assert!(!changes(ProviderKind::Pushin) && !changes(ProviderKind::Unsupported));
+        assert!(!super::board_reads_changes(
+            Some(false),
+            ProviderKind::Github
+        ));
+        assert!(super::board_reads_changes(Some(true), ProviderKind::Pushin));
     }
 
     /// Design ruling (2026-12-11): where the provider cannot serve them,

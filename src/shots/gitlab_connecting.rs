@@ -193,12 +193,45 @@ fn gitlab_open_mr_waits_for_the_connection() {
         // not, so the sheet teaches no `i`.
         let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
         assert!(!sheet.iter().any(|(_, _, keys)| keys == "i"), "{sheet:?}");
+        // This provider has a reader: its changes line is taught.
+        assert!(
+            sheet
+                .iter()
+                .any(|(_, what, _)| what == "Read the selected MR's changes"),
+            "{sheet:?}"
+        );
         shoot(
             &mut board.cx,
             board.any,
             &format!("gitlab-before-connection-shortcuts-{theme}"),
         );
         board.close_dialog();
+        // A configured provider without a reader, still before any
+        // connection: the placeholder reads changes, the sheet must not say so.
+        let root = board.root.clone();
+        let reconfigure = |board: &mut Board, provider| {
+            board
+                .cx
+                .update_window(board.any, |_, _, cx| {
+                    root.update(cx, |app, cx| app.shots_set_provider(provider, cx))
+                })
+                .expect("provider");
+        };
+        reconfigure(&mut board, prmarmot_local::config::ProviderKind::Pushin);
+        assert!(
+            board.press(Box::new(crate::app::ShowShortcuts)),
+            "the sheet"
+        );
+        board.draw();
+        let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
+        assert!(
+            !sheet
+                .iter()
+                .any(|(heading, what, _)| what.contains("changes") || *heading == Some("Reader")),
+            "{sheet:?}"
+        );
+        board.close_dialog();
+        reconfigure(&mut board, prmarmot_local::config::ProviderKind::Gitlab);
         // The connection ends signed out: still not offered.
         let state = board.state.clone();
         settle(&mut board.cx, Duration::from_secs(10), |cx| {

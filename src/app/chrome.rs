@@ -1961,7 +1961,7 @@ impl RootView {
         let first_view = self.first_view_title(self.state.read(cx).scope.is_all(), cx);
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
-        let reads_changes = self.state.read(cx).transport.reads_changes();
+        let reads_changes = self.sheet_reads_changes(cx);
         let reads_descriptions = self.reads_descriptions(cx);
         let opens_links = self.opens_links(cx);
         let offers = self.offers(cx);
