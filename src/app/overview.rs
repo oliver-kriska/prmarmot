@@ -369,10 +369,14 @@ impl RootView {
         let failed = matches!(shown, Shown::Failed { .. } | Shown::Paused { .. });
         // Link-styled buttons: tab stops with visible focus that Enter and
         // Space activate, named by their words.
+        let link_color = theme.link;
         let link = |id: &'static str, label: SharedString| {
             Button::new(SharedString::from(format!("{id}-{}", row.id)))
-                .link()
+                // A link in looks, plain at rest as the design's links are
+                // (the kit's link variant always underlines).
+                .text()
                 .small()
+                .text_color(link_color)
                 .label(label)
         };
         let url = row.url.clone();
@@ -745,8 +749,9 @@ impl RootView {
             .child(section_heading(description::CONVERSATION))
             .child(
                 Button::new("overview-conversation")
-                    .link()
+                    .text()
                     .small()
+                    .text_color(theme.link)
                     .role(gpui::Role::Link)
                     .label(description::open_conversation_on(provider))
                     .track_focus(&self.overview_keys.conversation)
