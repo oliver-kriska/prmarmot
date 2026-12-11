@@ -13,7 +13,7 @@ use prmarmot_core::github::provider::GithubProvider;
 use prmarmot_core::github::{
     normalize_host, AuthTransport, GhError, GithubTransport, StaticToken, TokenSource,
 };
-use prmarmot_core::gitlab::http::GlabTransport;
+use prmarmot_core::gitlab::http::{GlabLogin, GlabTransport};
 use prmarmot_core::provider::Provider;
 
 use crate::auth::{token_store, StoredTokenSource, TokenKind, TokenStore};
@@ -201,10 +201,25 @@ pub fn sign_in_used(
 /// [`sign_in_used`] gives, or failing with the error the front ends show as
 /// the sign-in screen.
 pub fn connect(settings: &AuthSettings, user_agent: &str) -> Result<Session, GhError> {
+    connect_noting_glab(settings, user_agent, &mut None)
+}
+
+/// [`connect`], also setting `glab` to what automatic mode's GitLab CLI
+/// check found when it asked, so a refusal can say whether glab is missing
+/// or not signed in. Left as it is when nothing asked glab.
+pub fn connect_noting_glab(
+    settings: &AuthSettings,
+    user_agent: &str,
+    glab: &mut Option<GlabLogin>,
+) -> Result<Session, GhError> {
     let store = token_store(settings.store);
-    connect_with(settings, user_agent, store.as_ref(), || {
-        gh_login(&settings.host)
-    })
+    connect_with(
+        settings,
+        user_agent,
+        store.as_ref(),
+        || gh_login(&settings.host),
+        glab,
+    )
 }
 
 /// [`connect`] with the token store and the `gh` probe passed in, so the
@@ -215,10 +230,18 @@ fn connect_with(
     user_agent: &str,
     store: &dyn TokenStore,
     gh: impl FnOnce() -> GhLogin,
+    glab: &mut Option<GlabLogin>,
 ) -> Result<Session, GhError> {
     match settings.provider {
         ProviderKind::Gitlab => {
-            return gitlab_session(settings, store, user_agent, false, GlabTransport::has_login)
+            return gitlab_session(
+                settings,
+                store,
+                user_agent,
+                false,
+                GlabTransport::login,
+                glab,
+            )
         }
         ProviderKind::Pushin => return pushin_session(settings, store, user_agent),
         ProviderKind::Unsupported => {
@@ -275,7 +298,8 @@ pub fn connect_project_board(
             token_store(settings.store).as_ref(),
             user_agent,
             true,
-            GlabTransport::has_login,
+            GlabTransport::login,
+            &mut None,
         )
     } else {
         connect(settings, user_agent)
@@ -287,7 +311,8 @@ fn gitlab_session(
     store: &dyn TokenStore,
     user_agent: &str,
     public: bool,
-    glab_has_login: impl FnOnce(&GlabTransport) -> bool,
+    glab_login: impl FnOnce(&GlabTransport) -> GlabLogin,
+    seen: &mut Option<GlabLogin>,
 ) -> Result<Session, GhError> {
     use prmarmot_core::gitlab::{http, GitlabProvider};
     let (provider, connection) = match settings.mode {
@@ -324,7 +349,9 @@ fn gitlab_session(
                 ),
                 None if settings.mode == AuthMode::Auto => {
                     let glab = GlabTransport::new(&settings.host)?;
-                    if glab_has_login(&glab) {
+                    let check = glab_login(&glab);
+                    *seen = Some(check);
+                    if check == GlabLogin::SignedIn {
                         (glab.into_provider(), Connection::Glab)
                     } else if public {
                         let transport = http::HttpTransport::new(&settings.host, None, user_agent)?;
@@ -599,9 +626,13 @@ mod tests {
         settings.provider = ProviderKind::Pushin;
         settings.host = "127.0.0.1:12345".into();
         let connect = |settings: &AuthSettings, store: &dyn TokenStore| {
-            connect_with(settings, "test", store, || {
-                panic!("Pushin must never probe gh")
-            })
+            connect_with(
+                settings,
+                "test",
+                store,
+                || panic!("Pushin must never probe gh"),
+                &mut None,
+            )
         };
         let session = connect(&settings, &Empty).unwrap();
         assert_eq!(session.connection, Connection::Token);
@@ -650,9 +681,14 @@ mod tests {
         let mut settings = settings(AuthMode::Auto, None);
         settings.provider = ProviderKind::Gitlab;
         settings.host = "git.example.test".into();
-        let must_not_probe = |_: &GlabTransport| panic!("must not probe glab");
+        let must_not_probe = |_: &GlabTransport| -> GlabLogin { panic!("must not probe glab") };
         let without_probe = |settings: &AuthSettings, store: &dyn TokenStore| {
-            gitlab_session(settings, store, "test", true, must_not_probe).map(|s| s.connection)
+            let mut seen = None;
+            let connection =
+                gitlab_session(settings, store, "test", true, must_not_probe, &mut seen)
+                    .map(|s| s.connection);
+            assert_eq!(seen, None, "a token or glab mode never asks glab");
+            connection
         };
         let foreign = Holds(StoredAuth::pat(&settings.host, "same-host-github-token"));
         settings.inline_token = Some("gitlab-inline".into());
@@ -665,13 +701,29 @@ mod tests {
         let stored = Holds(StoredAuth::pat(&settings.token_namespace(), "gitlab-pat"));
         assert_eq!(without_probe(&settings, &stored), Ok(Connection::Token));
 
-        let auto = |public, signed_in| {
-            gitlab_session(&settings, &Empty, "test", public, |_| signed_in).map(|s| s.connection)
+        // Auto mode keeps its order and its outcome for each answer glab
+        // gives, and tells the caller which one it was, so the sign-in
+        // screen can tell a missing glab from a signed-out one.
+        let auto = |public, check: GlabLogin| {
+            let mut seen = None;
+            let connection =
+                gitlab_session(&settings, &Empty, "test", public, |_| check, &mut seen)
+                    .map(|s| s.connection);
+            (connection, seen)
         };
-        assert_eq!(auto(false, true), Ok(Connection::Glab));
-        assert_eq!(auto(true, true), Ok(Connection::Glab));
-        assert_eq!(auto(true, false), Ok(Connection::Anonymous));
-        assert_eq!(auto(false, false), Err(GhError::GitlabNotAuthenticated));
+        use GlabLogin::{Missing, SignedIn, SignedOut};
+        assert_eq!(
+            auto(false, SignedIn),
+            (Ok(Connection::Glab), Some(SignedIn))
+        );
+        assert_eq!(auto(true, SignedIn), (Ok(Connection::Glab), Some(SignedIn)));
+        for check in [Missing, SignedOut] {
+            assert_eq!(auto(true, check), (Ok(Connection::Anonymous), Some(check)));
+            assert_eq!(
+                auto(false, check),
+                (Err(GhError::GitlabNotAuthenticated), Some(check))
+            );
+        }
 
         settings.mode = AuthMode::Token;
         assert_eq!(
@@ -798,6 +850,7 @@ mod tests {
             "prmarmot-test/0",
             store,
             || gh,
+            &mut None,
         )
     }
 
@@ -812,6 +865,7 @@ mod tests {
                 asked.set(true);
                 GhLogin::SignedIn
             },
+            &mut None,
         )
         .unwrap();
         (session, asked.get())
@@ -953,6 +1007,7 @@ mod tests {
             "prmarmot-test/0",
             &stored_pat(),
             probe,
+            &mut None,
         )
         .unwrap();
         assert_eq!(token.connection, Connection::Token);
@@ -964,6 +1019,7 @@ mod tests {
                 asked.set(true);
                 GhLogin::Missing
             },
+            &mut None,
         )
         .unwrap();
         assert_eq!(gh.connection, Connection::GhCli);

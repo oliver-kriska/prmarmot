@@ -19,7 +19,7 @@ fn signed_out(
     error: GhError,
     name: &str,
 ) -> PathBuf {
-    let detail = crate::state::signed_out(&error).expect("a sign-in problem");
+    let detail = crate::state::signed_out(&error, &Default::default()).expect("a sign-in problem");
     assert!(!detail.contains('`'), "{detail}");
     let setup = crate::state::SetupStatus::NotAuthenticated(detail);
     drawn(theme, provider, setup, name, 1100.).0
@@ -124,7 +124,8 @@ fn gitlab_signed_out() {
 #[test]
 fn the_sign_in_command_is_not_split_inside_its_flag() {
     use prmarmot_local::config::ProviderKind::{Github, Pushin};
-    let rejected = crate::state::signed_out(&GhError::PushinTokenRejected).expect("a step");
+    let rejected = crate::state::signed_out(&GhError::PushinTokenRejected, &Default::default())
+        .expect("a step");
     assert!(rejected.contains(" --with-token "), "{rejected}");
     assert!(rejected.is_ascii(), "plain ASCII: {rejected}");
 
