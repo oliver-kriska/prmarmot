@@ -704,8 +704,33 @@ DESCRIPTIONS = {
 }
 
 
+# The overview scenes' templates (PRMARMOT_DEMO_OVERVIEW only, so no other
+# scene's Details changes): a description that is only a template's hint,
+# and one whose code shows a literal HTML comment as an example.
+TEMPLATE_DESCRIPTIONS = {
+    409: "<!--\nDescribe the change.\n\nLink the ticket.\n-->\n",
+    410: "Templates now open with a hint for the author:\n\n"
+         "```html\n<!-- Describe the change -->\n```\n",
+    411: "<details>\n<summary>Why a steady connection</summary>\n\n"
+         "A dropped link mid-sync left half a map on the device.\n\n</details>\n\n"
+         "Sync now waits for a steady connection before it starts.\n\n"
+         "| Network | Before | After |\n|---|---:|---:|\n"
+         "| Wi-Fi | 2 s | 2 s |\n| Cellular | 9 s | 4 s |\n",
+}
+
+
+def description_of(number):
+    if os.environ.get("PRMARMOT_DEMO_OVERVIEW") and number in TEMPLATE_DESCRIPTIONS:
+        return TEMPLATE_DESCRIPTIONS[number]
+    body = DESCRIPTIONS.get(number, "")
+    if os.environ.get("PRMARMOT_DEMO_EDITED") == str(number):
+        body += "\n\nEdited since: the restore also runs after an update.\n"
+    return body
+
+
 def description(query):
-    """PRMARMOT_DEMO_DESCRIPTION=fail answers with GitHub's time-limit error;
+    """PRMARMOT_DEMO_DESCRIPTION=fail answers with GitHub's time-limit error,
+    =ratelimit with its RATE_LIMITED error;
     PRMARMOT_DEMO_DESCRIPTION_DELAY=<seconds> answers that much later."""
     number = int(query.split("pullRequest(number:", 1)[1].split(")", 1)[0])
     # PRMARMOT_DEMO_GH_LOG FILE: one line per read, to count them.
@@ -716,12 +741,16 @@ def description(query):
     delay = float(os.environ.get("PRMARMOT_DEMO_DESCRIPTION_DELAY") or 0)
     if delay > 0:
         time.sleep(min(delay, 60))
+    if os.environ.get("PRMARMOT_DEMO_DESCRIPTION") == "ratelimit":
+        return {"data": None, "errors": [{
+            "type": "RATE_LIMITED",
+            "message": "API rate limit exceeded for user ID 1."}]}
     if os.environ.get("PRMARMOT_DEMO_DESCRIPTION") == "fail":
         return {"data": None, "errors": [{
             "message": "Something went wrong while executing your query. This may be "
                        "the result of a timeout, or it could be a GitHub bug."}]}
     return {"data": {"rateLimit": rate(1), "repository": {"pullRequest": {
-        "body": DESCRIPTIONS.get(number, ""),
+        "body": description_of(number),
         "updatedAt": "2026-09-12T09:40:00Z"}}}}
 
 
@@ -747,6 +776,15 @@ def graphql(args):
         authored = authored + STACKS_AUTHORED
         requested = requested + STACKS_REQUESTED
         available = available + STACKS_AVAILABLE
+    # PRMARMOT_DEMO_EDITED=<number>: that pull request changed since the
+    # board was first read (a comment, a push): a later updatedAt, and its
+    # description says so (description_of).
+    edited = os.environ.get("PRMARMOT_DEMO_EDITED")
+    if edited:
+        authored, requested, available = (
+            [dict(node, updatedAt="2026-12-10T11:59:00Z")
+             if node["number"] == int(edited) else node for node in nodes]
+            for nodes in (authored, requested, available))
     all_nodes = authored + requested + available
     if os.environ.get("PRMARMOT_DEMO_WAITING"):
         all_nodes = all_nodes + WAITING
