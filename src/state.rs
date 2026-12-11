@@ -63,14 +63,18 @@ pub(crate) fn signed_out(error: &GhError, glab: &GlabSignIn) -> Option<String> {
         GhError::NotAuthenticated => Some(error.to_string()),
         // Automatic mode refused because glab could not start or is not
         // signed in, and no token was found: say which step is missing.
-        // Otherwise (a token refused, token mode with none) the CLI's
-        // sentence, less the literal backticks plain text does not show.
+        // Otherwise (a token refused, token mode with none, or a glab that
+        // did not answer in time, so nobody knows whether it is signed in)
+        // the CLI's sentence, less the literal backticks plain text does not
+        // show.
         GhError::GitlabNotAuthenticated => Some(match glab.check {
             Some(GlabLogin::Missing) => prmarmot_core::gitlab::sign_in_glab_missing(&glab.host),
             Some(GlabLogin::SignedOut) => {
                 prmarmot_core::gitlab::sign_in_glab_signed_out(&glab.host)
             }
-            _ => prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned(),
+            Some(GlabLogin::NoAnswer | GlabLogin::SignedIn) | None => {
+                prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned()
+            }
         }),
         GhError::GlabNotAuthenticated(host) if glab.explicit => {
             Some(prmarmot_core::gitlab::sign_in_glab(host))
@@ -2397,6 +2401,11 @@ mod tests {
             shown(&refused, &glab(false, Some(GlabLogin::SignedOut))),
             signed_out
         );
+        // A glab that did not answer in time may well be signed in: the
+        // general sentence, never "isn't signed in".
+        let silent = shown(&refused, &glab(false, Some(GlabLogin::NoAnswer)));
+        assert_eq!(silent, refused.to_string().replace('`', ""));
+        assert!(!silent.contains("isn't signed in"), "{silent}");
         // A 401 from glab while the board is up: automatic mode offers the
         // token as well; `mode = "glab"` never uses one.
         let cli = GhError::GlabNotAuthenticated("gitlab.example".into());

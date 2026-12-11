@@ -711,13 +711,15 @@ mod tests {
                     .map(|s| s.connection);
             (connection, seen)
         };
-        use GlabLogin::{Missing, SignedIn, SignedOut};
+        use GlabLogin::{Missing, NoAnswer, SignedIn, SignedOut};
         assert_eq!(
             auto(false, SignedIn),
             (Ok(Connection::Glab), Some(SignedIn))
         );
         assert_eq!(auto(true, SignedIn), (Ok(Connection::Glab), Some(SignedIn)));
-        for check in [Missing, SignedOut] {
+        // A glab that did not answer in time is not signed in: the same
+        // order and outcome as a missing or signed-out one.
+        for check in [Missing, SignedOut, NoAnswer] {
             assert_eq!(auto(true, check), (Ok(Connection::Anonymous), Some(check)));
             assert_eq!(
                 auto(false, check),
