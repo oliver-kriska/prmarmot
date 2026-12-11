@@ -4063,6 +4063,7 @@ impl ReaderView {
         let count = rows.len();
         let counts = Rc::new(self.review.counts());
         let marks = projection.marks.clone();
+        let tallies = projection.tallies.clone();
         let filtered = self.searching() || self.unviewed_only;
         let tree_focused = self.tree_focus.contains_focused(window, cx);
         let cursor = self
@@ -4157,9 +4158,13 @@ impl ReaderView {
                     range
                         .filter_map(|ix| {
                             Some(match rows.get(ix)? {
-                                tree::Row::Folder(folder) => {
-                                    tree_rail::folder_row(ix, folder, &look, cx)
-                                }
+                                tree::Row::Folder(folder) => tree_rail::folder_row(
+                                    ix,
+                                    folder,
+                                    tallies.get(ix).copied().flatten(),
+                                    &look,
+                                    cx,
+                                ),
                                 tree::Row::Leaf(leaf) => {
                                     let entry = entries.get(leaf.entry)?;
                                     let unresolved = counts.get(&entry.path).map(|c| c.0);
