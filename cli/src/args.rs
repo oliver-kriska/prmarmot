@@ -189,7 +189,7 @@ Views: -f, --format table|markdown|json; --json; --no-color.
   --filter QUERY                        Words, label:, author:, repo:, is:, state: or ci:
 {filters}
 {sort}
-  --pages N                             Load 1–5 pages per queue (default 1)
+  --pages N                             Load 1–{pages} pages per queue (default 1)
 
 Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
   --interval SECONDS                    Poll interval, at least 30 seconds
@@ -205,6 +205,7 @@ Exit codes: 0 ok, 1 provider/network/file error, 2 usage error, 3 sign-in error,
         filters = served.filters,
         until = served.until,
         sort = served.sort,
+        pages = page_bound(name),
     )
 }
 
@@ -301,6 +302,18 @@ fn unserved_sort(sort: Sort, provider: ProviderKind) -> Option<String> {
             provider.noun().short()
         )
     })
+}
+
+/// The most pages a queue loads for the provider named `provider_name`:
+/// Pushin's board stops at its own bound, every other provider at
+/// [`MAX_PAGES_PER_ALIAS`]. The footer and the help name this number, so
+/// neither offers pages the provider won't load.
+pub(crate) fn page_bound(provider_name: &str) -> u8 {
+    if provider_name == prmarmot_core::provider::PUSHIN_NAME {
+        prmarmot_core::pushin::MAX_BOARD_PAGES
+    } else {
+        MAX_PAGES_PER_ALIAS
+    }
 }
 
 /// "a, b or c".
@@ -1433,6 +1446,23 @@ mod tests {
             "\n  --sort wait|updated|smallest           \
              Smallest first applies to the review queue\n"
         ));
+    }
+
+    /// The help's `--pages` range is the pages the provider loads: Pushin's
+    /// board stops at three; GitLab's line is the one it had (GitHub's help
+    /// is pinned whole above).
+    #[test]
+    fn the_help_offers_the_pages_the_provider_loads() {
+        assert!(usage(ProviderKind::Pushin).contains(
+            "\n  --pages N                             Load 1–3 pages per queue (default 1)\n"
+        ));
+        assert!(usage(ProviderKind::Gitlab).contains(
+            "\n  --pages N                             Load 1–5 pages per queue (default 1)\n"
+        ));
+        assert_eq!(
+            page_bound(prmarmot_core::provider::PUSHIN_NAME),
+            prmarmot_core::pushin::MAX_BOARD_PAGES
+        );
     }
 
     /// Before the refusal, Pushin's Smallest first was the default order:
