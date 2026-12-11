@@ -32,6 +32,12 @@ pub(super) struct Conversations {
     wait: Option<gpui::Task<()>>,
     /// Entries unfolded by hand, by id.
     unfolded: VecDeque<String>,
+    /// The first shown entry of the earlier page that came in last: where
+    /// the keyboard goes when the control that asked for it is gone.
+    arrived: Option<String>,
+    /// An earlier page was answered and the keyboard is not placed yet:
+    /// where it goes when the control that asked is gone.
+    place_focus: Option<Landing>,
     /// Scenes: hold the next request instead of sending it (`Some(None)`),
     /// then the request held.
     #[cfg(all(test, feature = "shots"))]
@@ -44,6 +50,19 @@ thread_local! {
     /// was drawn, not the answer it came from.
     pub(crate) static SHOTS_DRAWN_CONVERSATION: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How often Load earlier's action ran (a disabled button runs none).
+    pub(crate) static SHOTS_EARLIER_PRESSES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Where the keyboard goes after an earlier page, when the control that
+/// asked for it is no longer drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// The first entry that came in.
+    Entry,
+    /// The failed page's Try again.
+    Retry,
 }
 
 impl RootView {
@@ -101,8 +120,31 @@ impl RootView {
         self.run_conversation_step(step, cx);
     }
 
+    /// After an earlier page: the keyboard stays on Load earlier while it is
+    /// still offered; when it (or Try again) went with the page, the first
+    /// entry that came in takes it. Focus elsewhere is left alone.
+    pub(super) fn focus_arrived_entry(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(landing) = self.conversations.place_focus.take() else {
+            return;
+        };
+        let keys = &self.overview_keys;
+        let on_load = keys.load_earlier.is_focused(window);
+        let on_retry = keys.earlier_retry.is_focused(window);
+        let still_offered = on_load && self.conversations.loads.earlier_offered();
+        match landing {
+            Landing::Entry if (on_load || on_retry) && !still_offered => {
+                keys.arrived_entry.focus(window, cx);
+            }
+            // A failed page hides Load earlier for its Try again.
+            Landing::Retry if on_load => keys.earlier_retry.focus(window, cx),
+            _ => {}
+        }
+    }
+
     /// Load earlier.
     fn load_earlier(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_EARLIER_PRESSES.with(|n| n.set(n.get() + 1));
         let now = self.descriptions.now(cx);
         let pause = self.descriptions.loads.pause;
         let step = self.conversations.loads.earlier(&pause, now);
@@ -195,7 +237,21 @@ impl RootView {
             }
             why
         });
+        let landing = match (&before, &answer) {
+            (Some(_), Ok(page)) => {
+                let first = page.entries.iter().find(|entry| entry.shown());
+                first.map(|entry| (Landing::Entry, Some(entry.id.clone())))
+            }
+            (Some(_), Err(_)) => Some((Landing::Retry, None)),
+            _ => None,
+        };
         self.conversations.loads.arrived(key, before, answer);
+        if let Some((landing, first)) = landing {
+            if first.is_some() {
+                self.conversations.arrived = first;
+            }
+            self.conversations.place_focus = Some(landing);
+        }
         // A refresh's newest page that does not join what was shown: the
         // reader is put at its first card, and nothing is said.
         if before_answer.is_some_and(|was| restarted(self).is_some_and(|is| is > was)) {
@@ -243,13 +299,22 @@ impl RootView {
         self.view_inline_thread(comment.to_owned(), window, cx);
     }
 
-    /// Scenes: the open reader's Read threads flag and named comment.
+    /// Scenes: the open reader, once it shows its code: its notice and
+    /// the thread it opened at.
     #[cfg(all(test, feature = "shots"))]
-    pub(crate) fn shots_reader_thread_target(&self, cx: &App) -> Option<(bool, Option<String>)> {
-        self.reader.as_ref().map(|(reader, _)| {
-            let target = reader.read(cx).target();
-            (target.threads, target.thread_comment.clone())
-        })
+    pub(crate) fn shots_reader_landing(
+        &self,
+        cx: &App,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let (reader, _) = self.reader.as_ref()?;
+        let reader = reader.read(cx);
+        (reader.shown() && !reader.target().threads).then(|| reader.shots_notice_and_thread())
+    }
+
+    /// Scenes: Back to board from the reader.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_reader(window, cx);
     }
 
     fn unfold(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -393,8 +458,13 @@ impl RootView {
         );
         let heading = heading.when(offered, |heading| {
             let loading = !matches!(earlier, Earlier::Offered);
+            let words = if loading {
+                copy::LOADING_EARLIER
+            } else {
+                copy::LOAD_EARLIER
+            };
             drawn.push(format!(
-                "load earlier{}",
+                "{words}{}",
                 if loading { " (disabled)" } else { "" }
             ));
             heading.child(
@@ -407,7 +477,7 @@ impl RootView {
                             .small()
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
-                            .label(copy::LOAD_EARLIER)
+                            .label(words)
                             .track_focus(&self.overview_keys.load_earlier)
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx))),
@@ -481,6 +551,8 @@ impl RootView {
                 let folded = entry
                     .fold(agent)
                     .filter(|_| !self.conversations.unfolded.iter().any(|id| *id == entry.id));
+                let arrived = (self.conversations.arrived.as_deref() == Some(entry.id.as_str()))
+                    .then_some(&self.overview_keys.arrived_entry);
                 let section = match folded {
                     Some(fold) => {
                         let line = format!(
@@ -490,11 +562,16 @@ impl RootView {
                             entry.first_line()
                         );
                         drawn.push(format!("folded: {line}"));
-                        folded_line(entry, line, &theme, cx).into_any_element()
+                        folded_line(entry, line, &theme, cx)
+                            .when_some(arrived, |line, handle| {
+                                line.track_focus(handle)
+                                    .children(crate::app::shots_probe("conversation-arrived"))
+                            })
+                            .into_any_element()
                     }
                     None => {
                         drawn.push(format!("card: {}", card_text(entry, reads)));
-                        card(entry, reads, &theme, cx)
+                        card(entry, reads, arrived, &theme, cx)
                     }
                 };
                 sections.push(
@@ -596,6 +673,7 @@ fn inline_thread(entry: &Entry, reads: bool) -> Option<&str> {
 fn card(
     entry: &Entry,
     reads: bool,
+    arrived: Option<&gpui::FocusHandle>,
     theme: &gpui_component::Theme,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -642,6 +720,12 @@ fn card(
         .py(px(11.))
         .gap(px(7.))
         .rounded(px(8.))
+        .relative()
+        .when_some(arrived, |card, handle| {
+            card.track_focus(handle)
+                .focus(|card| card.border_color(theme.ring))
+                .children(crate::app::shots_probe("conversation-arrived"))
+        })
         .bg(theme.popover)
         .border_1()
         .border_color(theme.border)
@@ -649,8 +733,9 @@ fn card(
         .children(body)
         .when_some(inline_thread(entry, reads), |card, comment| {
             let comment = comment.to_owned();
+            // A row, so the link is as wide as its words, at the left.
             card.child(
-                div().child(
+                h_flex().child(
                     Button::new(SharedString::from(format!(
                         "conversation-inline-{}",
                         entry.id

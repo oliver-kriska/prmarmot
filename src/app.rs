@@ -700,6 +700,8 @@ impl RootView {
             "conversation-retry"
         } else if keys.earlier_retry.is_focused(window) {
             "earlier-retry"
+        } else if keys.arrived_entry.is_focused(window) {
+            "arrived-entry"
         } else if self.table.focus_handle(cx).is_focused(window) {
             "table"
         } else if self
@@ -4367,6 +4369,7 @@ impl Render for RootView {
                 .into_any_element();
         }
         if self.overview.is_some() {
+            self.focus_arrived_entry(window, cx);
             return self.render_overview_window(glacier, cx).into_any_element();
         }
         let details_right = self.details_open && self.details_on_right(cx);

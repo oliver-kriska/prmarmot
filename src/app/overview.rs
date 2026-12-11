@@ -83,6 +83,9 @@ pub(crate) struct Keys {
     /// Try again after the newest page failed, and after an earlier one.
     pub(crate) conversation_retry: gpui::FocusHandle,
     pub(crate) earlier_retry: gpui::FocusHandle,
+    /// The first entry of an earlier page, when the control that asked for
+    /// it is gone (not a tab stop).
+    pub(crate) arrived_entry: gpui::FocusHandle,
 }
 
 impl Keys {
@@ -97,6 +100,7 @@ impl Keys {
             load_earlier: cx.focus_handle(),
             conversation_retry: cx.focus_handle(),
             earlier_retry: cx.focus_handle(),
+            arrived_entry: cx.focus_handle(),
         }
     }
 }

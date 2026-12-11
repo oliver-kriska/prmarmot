@@ -1263,11 +1263,18 @@ impl super::ReaderView {
         let items = self.thread_items(cx);
         // View inline thread: the thread that review's first inline comment
         // opened, when it is among those read; else as Read threads.
-        let named = self
-            .target
-            .thread_comment
-            .take()
-            .and_then(|comment| named_thread(&self.review, &items, &comment));
+        let asked = self.target.thread_comment.take();
+        let named = asked
+            .as_deref()
+            .and_then(|comment| named_thread(&self.review, &items, comment));
+        // Not found: said where Read threads says what it opened, so its
+        // usual entry does not read as the review's thread.
+        if asked.is_some() && named.is_none() {
+            self.notice = Some(super::Notice {
+                text: copy::INLINE_THREAD_NOT_LOADED.into(),
+                action: None,
+            });
+        }
         match named.or_else(|| entry_thread(&self.review, &items, |t| self.turn_of(t))) {
             Some(id) => {
                 let placement = items

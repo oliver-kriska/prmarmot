@@ -80,7 +80,7 @@ impl Board {
             let busy = lines.is_empty()
                 || lines.iter().any(|line| {
                     line == prmarmot_core::reader::copy::CONVERSATION_LOADING
-                        || line == "load earlier (disabled)"
+                        || line.ends_with(" (disabled)")
                 });
             if !busy || start.elapsed() > Duration::from_secs(20) {
                 return lines;
@@ -139,7 +139,7 @@ impl Board {
 }
 
 fn with_earlier(lines: &[&str]) -> Vec<String> {
-    std::iter::once("load earlier")
+    std::iter::once(prmarmot_core::reader::copy::LOAD_EARLIER)
         .chain(lines.iter().copied())
         .map(str::to_owned)
         .collect()
@@ -234,8 +234,24 @@ fn load_earlier_keeps_the_heading_where_it_was() {
         board.press("space");
         assert_eq!(board.conversation_held(), Some(Some("c-284-1".into())));
         let lines = board.conversation();
-        assert_eq!(lines[0], "load earlier (disabled)");
+        assert_eq!(
+            lines[0],
+            format!(
+                "{} (disabled)",
+                prmarmot_core::reader::copy::LOADING_EARLIER
+            )
+        );
         assert_eq!(board.focused(), "load-earlier", "the keyboard stays");
+        // Disabled while it reads: a second press does nothing.
+        let presses = || crate::app::conversation::SHOTS_EARLIER_PRESSES.with(|n| n.get());
+        let pressed = presses();
+        board.press("space");
+        assert_eq!(
+            presses(),
+            pressed,
+            "Load earlier is disabled while it reads"
+        );
+        assert!(board.probe("conversation-earlier").is_some());
         board.shoot(&format!("overview-conversation-earlier-loading-{theme}"));
         board.release_conversation();
         let lines = board.conversation_settled();
@@ -257,6 +273,18 @@ fn load_earlier_keeps_the_heading_where_it_was() {
             after.top()
         );
         assert!((board.overview_scroll() - scroll).abs() < 0.5);
+        // The button went with the last page: the keyboard is on the first
+        // entry that came in, which is drawn.
+        assert_eq!(board.focused(), "arrived-entry");
+        let arrived = board
+            .probe("conversation-arrived")
+            .expect("the entry is drawn");
+        let first = board.probe("conversation-first").expect("first card");
+        // The card inside its border, in the first card's place.
+        assert!(
+            (f32::from(arrived.top()) - f32::from(first.top())).abs() <= 1.0,
+            "{arrived:?} vs {first:?}"
+        );
         board.shoot(&format!("overview-conversation-earlier-after-{theme}"));
         board.finish();
     }
@@ -323,7 +351,20 @@ fn the_conversation_says_what_it_has() {
         let mut expected = vec![copy::CONVERSATION_EARLIER_FAILED.to_owned()];
         expected.extend(HEAD_CARDS.iter().map(|line| (*line).to_owned()));
         assert_eq!(board.conversation_settled(), expected);
+        // Load earlier went for the failure's Try again, and so did the
+        // keyboard.
+        assert_eq!(board.focused(), "earlier-retry");
         board.shoot(&format!("overview-conversation-partial-{theme}"));
+        // Its Try again reads the page; Try again goes, and the keyboard
+        // with it to the first entry that came in.
+        std::env::remove_var("PRMARMOT_DEMO_CONVERSATION");
+        board.press("space");
+        assert_eq!(
+            board.conversation_settled().len(),
+            EARLIER_CARDS.len() + HEAD_CARDS.len()
+        );
+        assert_eq!(board.focused(), "arrived-entry");
+        assert!(board.probe("conversation-arrived").is_some());
         board.finish();
 
         // No comments.
@@ -488,22 +529,97 @@ fn view_inline_thread_opens_the_reader_at_the_review_thread() {
         "only the review with inline comments: {lines:?}"
     );
     assert!(links[0].contains("sol-reed"));
+    // The reader reads the hand-written fixture, whose one thread starts
+    // with PRRC_turns_1; the demo review's own comment is not in it.
+    std::env::set_var(
+        "PRMARMOT_DEMO_READER",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128"),
+    );
     let root = board.root.clone();
-    board
-        .cx
-        .update_window(board.any, |_, window, cx| {
-            root.update(cx, |app, cx| {
-                app.shots_view_inline_thread("PRRC_284_1", window, cx)
-            })
-        })
-        .expect("view inline thread");
-    board.cx.run_until_parked();
-    assert_eq!(
+    let land = |board: &mut Board, comment: &'static str| {
         board
             .cx
-            .update(|cx| root.read(cx).shots_reader_thread_target(cx)),
-        Some((true, Some("PRRC_284_1".to_owned())))
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.shots_view_inline_thread(comment, window, cx)
+                })
+            })
+            .expect("view inline thread");
+        let start = std::time::Instant::now();
+        loop {
+            board.rest(Duration::from_millis(50));
+            let landing = board.cx.update(|cx| root.read(cx).shots_reader_landing(cx));
+            if landing.is_some() || start.elapsed() > Duration::from_secs(30) {
+                board
+                    .cx
+                    .update_window(board.any, |_, window, cx| {
+                        root.update(cx, |app, cx| app.shots_close_reader(window, cx))
+                    })
+                    .expect("back");
+                board.cx.run_until_parked();
+                return landing;
+            }
+        }
+    };
+    // Found: at that thread, nothing said.
+    assert_eq!(
+        land(&mut board, "PRRC_turns_1"),
+        Some((None, Some("PRRT_turns".to_owned())))
     );
+    // Not among the threads read: Read threads' entry, and it says so.
+    let (notice, _) = land(&mut board, "PRRC_284_1").expect("the reader opened");
+    assert_eq!(
+        notice.as_deref(),
+        Some(prmarmot_core::reader::copy::INLINE_THREAD_NOT_LOADED)
+    );
+    // No conversation request of its own.
     assert_eq!(board.conversation_requests(), vec!["conversation 284 -"]);
+    std::env::remove_var("PRMARMOT_DEMO_READER");
+    board.finish();
+}
+
+/// A page before that has one more before it: Load earlier stays, and so
+/// does the keyboard; the last page takes the button, and the keyboard goes
+/// to the first entry that came in.
+#[test]
+fn the_keyboard_stays_on_load_earlier_while_it_is_offered() {
+    let mut board = open(Setup {
+        width: 1120.,
+        height: 820.,
+        ..Setup::default()
+    });
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "deeper");
+    board.open_overview_of(284);
+    assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+    assert!(board.tab_to("load-earlier", 14).is_ok());
+    board.press("space");
+    let lines = board.conversation_settled();
+    assert_eq!(lines[0], prmarmot_core::reader::copy::LOAD_EARLIER);
+    assert_eq!(lines.len(), 1 + EARLIER_CARDS.len() + HEAD_CARDS.len());
+    assert_eq!(board.focused(), "load-earlier", "the button stays");
+    board.press("space");
+    let lines = board.conversation_settled();
+    assert!(
+        lines[0].contains("mira-vale") && lines[0].contains("Opening this"),
+        "{lines:?}"
+    );
+    assert_eq!(board.focused(), "arrived-entry");
+    let arrived = board
+        .probe("conversation-arrived")
+        .expect("the entry is drawn");
+    let first = board.probe("conversation-first").expect("first card");
+    // The card inside its border, in the first card's place.
+    assert!(
+        (f32::from(arrived.top()) - f32::from(first.top())).abs() <= 1.0,
+        "{arrived:?} vs {first:?}"
+    );
+    assert_eq!(
+        board.conversation_requests(),
+        vec![
+            "conversation 284 -",
+            "conversation 284 c-284-1",
+            "conversation 284 c-284-0"
+        ]
+    );
     board.finish();
 }

@@ -495,6 +495,14 @@ impl ReaderView {
         self.shots_top_line(cx)
     }
 
+    /// The notice under the reader's header, if any, and the thread open.
+    pub(crate) fn shots_notice_and_thread(&self) -> (Option<String>, Option<String>) {
+        (
+            self.notice.as_ref().map(|n| n.text.to_string()),
+            self.review.current.clone(),
+        )
+    }
+
     /// What the step's next-frame callback does once its landing is laid
     /// out (the harness draws by hand and runs no frame callbacks); the
     /// notice left.
