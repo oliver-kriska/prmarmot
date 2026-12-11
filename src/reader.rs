@@ -993,6 +993,18 @@ impl ReaderView {
             .as_ref()
             .map(|place| place.unviewed.clone())
             .unwrap_or_default();
+        // A finished read (Done reading) brings its Viewed marks and
+        // nothing else: it opens as Read changes, and opening or leaving
+        // it saves nothing until a deliberate move or tick.
+        if this
+            .target
+            .resume
+            .as_ref()
+            .is_some_and(|place| place.finished_at.is_some())
+        {
+            this.target.resume = None;
+            this.finished = true;
+        }
         if this.target.threads {
             // A named thread entry overrides the landing, not the record
             // (R39): the saved place is kept, never landed on (P4).
@@ -1755,7 +1767,10 @@ impl ReaderView {
         }
         .filter(|id| !id.is_empty())
         .or_else(|| self.target.resume.as_ref().map(|p| p.pr_id.clone()));
+        // Nothing to finish: back to the board all the same, nothing
+        // recorded.
         let Some(pr_id) = pr_id else {
+            cx.emit(ReaderEvent::Back);
             return;
         };
         let place = self.place(cx);

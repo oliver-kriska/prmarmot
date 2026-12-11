@@ -587,6 +587,9 @@ enum Act {
     /// The tree follows a passive scroll of the code: steps, each checked
     /// against where the tree's current mark must be.
     Follow(&'static [tree_follow::Follow]),
+    /// The same, opened from a finished place (Done reading) that holds
+    /// these files' Viewed marks.
+    FollowFinished(&'static [tree_follow::Follow], &'static [&'static str]),
     /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
@@ -857,6 +860,10 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         threads: false,
         resume: match scene.act {
             Act::Resume { path, .. } => Some(saved_place(&pull, path)),
+            Act::FollowFinished(_, viewed) => Some(tree_follow::finished_place(
+                saved_place(&pull, "web/src/w050.ts"),
+                viewed,
+            )),
             _ => None,
         },
         layers: None,
@@ -941,7 +948,9 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 .expect("viewed");
             assert!(shared, "a render copied the Viewed sets");
         }
-        Act::Follow(steps) => tree_follow::run(&mut cx, any, &view, steps, &scene.name),
+        Act::Follow(steps) | Act::FollowFinished(steps, _) => {
+            tree_follow::run(&mut cx, any, &view, steps, &scene.name)
+        }
         Act::TreeAudit => {
             use prmarmot_core::reader::tree::Key;
             let step = |cx: &mut HeadlessAppContext, op: Option<TreeOp>| {

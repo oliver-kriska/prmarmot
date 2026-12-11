@@ -290,13 +290,12 @@ impl Places {
     /// Continue and Recent reads and keeps everything else, its Viewed
     /// marks included, until the next deliberate visit ([`Places::save`])
     /// or its expiry. Neither its visit time nor its insertion order
-    /// changes. False when there is no unexpired place to finish.
+    /// changes. False when there is no unexpired place still being read:
+    /// nothing left Continue.
     pub fn finish(&mut self, pr_id: &str, now: DateTime<Utc>) -> bool {
-        match self
-            .places
-            .iter_mut()
-            .find(|place| place.pr_id == pr_id && !place.expired(now))
-        {
+        match self.places.iter_mut().find(|place| {
+            place.pr_id == pr_id && !place.expired(now) && place.finished_at.is_none()
+        }) {
             Some(place) => {
                 place.finished_at = Some(now);
                 true
@@ -743,7 +742,14 @@ mod tests {
         places.save(place(1), at(0));
         assert!(!places.finish("PR_1", at(0) + ttl()), "expired");
         assert!(places.finish("PR_1", at(29)));
-        assert!(places.finish("PR_1", at(29)), "finishing twice is harmless");
+        assert!(
+            !places.finish("PR_1", at(29)),
+            "already finished: nothing left"
+        );
+        assert_eq!(
+            places.get("PR_1", at(29)).unwrap().finished_at,
+            Some(at(29))
+        );
     }
 
     /// With every slot taken, a new place evicts the oldest finished one

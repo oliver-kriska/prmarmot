@@ -2933,7 +2933,7 @@ impl RootView {
         // lands on its threads instead but keeps the saved place and its
         // cutoff (R39, R31, P4).
         let mut target = target;
-        target.resume = self.state.read(cx).place(&row.id).cloned();
+        target.resume = self.state.read(cx).kept_place(&row.id).cloned();
         self.reader_row = Some(row.id.clone());
         self.show_reader(target, window, cx);
     }
@@ -3113,7 +3113,7 @@ impl RootView {
             },
         };
         target.resume = match row.as_ref() {
-            Some(row) => state.place(&row.id).cloned(),
+            Some(row) => state.kept_place(&row.id).cloned(),
             None => state
                 .recent_places()
                 .into_iter()
@@ -3195,7 +3195,7 @@ impl RootView {
             },
         };
         target.resume = match row.as_ref() {
-            Some(row) => state.place(&row.id).cloned(),
+            Some(row) => state.kept_place(&row.id).cloned(),
             None => state
                 .recent_places()
                 .into_iter()
@@ -3299,6 +3299,9 @@ impl RootView {
                     this.state.update(cx, |state, cx| {
                         state.finish_place(account.as_ref(), &pr_id, place, cx)
                     });
+                    // Done reading returns to the board; the place is
+                    // finished, so Back's save finds nothing to keep.
+                    this.close_reader(window, cx);
                 }
                 crate::reader::ReaderEvent::OpenLayer(number) => {
                     this.open_layer(*number, window, cx)

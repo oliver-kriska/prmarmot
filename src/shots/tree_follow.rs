@@ -41,6 +41,8 @@ pub(crate) enum Follow {
     Finish,
     /// Whether the reader has a place to save now.
     Saves(bool),
+    /// How many files are viewed now.
+    Viewed(usize),
     /// Wheel the code down `count` steps of `step` points; at every step
     /// the mark is on the row the tree shows the current file on, and that
     /// row is in view.
@@ -261,6 +263,12 @@ pub(super) fn run(
                     .expect("place");
                 assert_eq!(place.is_some(), saves, "a place to save: {place:?}");
             }
+            Follow::Viewed(want) => {
+                let now = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_viewed().len())
+                    .expect("viewed");
+                assert_eq!(now, want, "files viewed");
+            }
             Follow::Probe { step, count } => {
                 let mut wrong = Vec::new();
                 let mut seen: Vec<String> = Vec::new();
@@ -294,6 +302,43 @@ pub(super) fn run(
             }
         }
     }
+}
+
+/// `place` finished (Done reading), with the Viewed marks of `viewed` at
+/// the fixture's versions.
+pub(super) fn finished_place(
+    mut place: prmarmot_core::reader::place::Place,
+    viewed: &[&str],
+) -> prmarmot_core::reader::place::Place {
+    let mut n = 0usize;
+    let mut version = std::collections::HashMap::new();
+    for (folder, stem, count) in FOLDERS {
+        let ext = match folder.split('/').next() {
+            Some("lib") => "ex",
+            Some("web") => "ts",
+            Some("docs") => "md",
+            _ => "rs",
+        };
+        for i in 1..=count {
+            n += 1;
+            version.insert(
+                format!("{folder}/{stem}{i:03}.{ext}"),
+                format!("{:07x}", 0x2_000_000 + n),
+            );
+        }
+        if folder == "docs" {
+            n += 1;
+        }
+    }
+    place.viewed = viewed
+        .iter()
+        .map(|path| {
+            prmarmot_core::reader::viewed::mark(path, version.get(*path).map(String::as_str))
+                .expect("a version")
+        })
+        .collect();
+    place.finished_at = Some(chrono::Utc::now());
+    place
 }
 
 fn follow_scene(theme: &'static str, steps: &'static [Follow], name: &str) {
@@ -500,4 +545,36 @@ fn finishing_stops_saves_until_the_reader_moves() {
         Follow::Saves(true),
     ];
     follow_scene("light", STEPS, "finish");
+}
+
+/// Opened again after Done reading: the read starts at the first file, not
+/// the saved line, with its Viewed marks; opening and leaving save nothing
+/// until the reader moves.
+#[test]
+fn a_finished_read_reopens_with_its_marks_and_saves_nothing_until_a_move() {
+    const STEPS: &[Follow] = &[
+        Follow::Expect {
+            label: "reopened",
+            current: "docs/guide001.md",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Viewed(2),
+        Follow::Saves(false),
+        Follow::Do(TreeOp::Wheel(-300.)),
+        Follow::Saves(true),
+    ];
+    reader(
+        Reader {
+            theme: "light",
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::FollowFinished(STEPS, &["docs/guide002.md", "lib/atlas/board/b001.ex"]),
+            width: 1200.,
+            height: 640.,
+            name: "tree-follow-finished-reopen-light".into(),
+        },
+        &fixture(),
+    );
 }

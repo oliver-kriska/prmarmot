@@ -2321,9 +2321,9 @@ impl AppState {
         pr_id: &str,
         place: Option<prmarmot_core::reader::place::Place>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(reading) = self.reading.as_mut() else {
-            return;
+            return false;
         };
         let before = marked(reading);
         let now = chrono::Utc::now();
@@ -2338,6 +2338,7 @@ impl AppState {
             self.remark(before);
             self.write_places(cx);
         }
+        finished
     }
 
     /// Forget this place: exactly one record (R45).
@@ -2400,7 +2401,16 @@ impl AppState {
     }
 
     /// The place saved for a pull request, by its stable ID.
+    /// The place to resume `pr_id` at: none once it is finished (Done
+    /// reading), so its row reads Read changes, not Resume.
     pub fn place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
+        self.kept_place(pr_id)
+            .filter(|place| place.finished_at.is_none())
+    }
+
+    /// The place kept for `pr_id`, finished or not: what a reader opens
+    /// with, so a finished read still brings its Viewed marks.
+    pub fn kept_place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
         self.reading.as_ref()?.places.get(pr_id, chrono::Utc::now())
     }
 
