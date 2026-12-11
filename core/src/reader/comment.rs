@@ -1,14 +1,15 @@
 //! A review comment's Markdown as inert blocks (spec R32, R33).
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
-//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes (an
-//! alert's kind in words), headings,
+//! breaks, emphasis, lists (task boxes read-only, in the bullet's place),
+//! sub- and superscripts as `_x` and `^x`, quotes (an alert's kind in
+//! words), headings,
 //! inline and fenced code,
 //! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
 //! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
-//! `<a href>`), and otherwise its tags are not shown and its text is; a
-//! tag's attributes never become anything but an `<a>`'s link and an
+//! `<a href>`, `<sup>`, `<sub>`), and otherwise its tags are not shown and
+//! its text is; a tag's attributes never become anything but an `<a>`'s link and an
 //! `<img>`'s alt. Everything else stays the literal text it was typed as.
 //! Images become their alt text: nothing here, and nothing drawn from it,
 //! ever fetches a URL.
@@ -141,6 +142,13 @@ pub enum Inline {
         alt: String,
     },
     Break,
+    /// A task list item's read-only box, open or done: only ever first in
+    /// its item's first paragraph. Its text is the box's glyph and a space
+    /// ([`TASK_OPEN`], [`TASK_DONE`]); an unordered list draws it where
+    /// the bullet would be ([`task`], [`without_task`]).
+    Task {
+        done: bool,
+    },
 }
 
 /// How a table column's cells sit, from its delimiter row's colons.
@@ -414,8 +422,35 @@ fn list_marker(line: &str) -> Option<(Option<u64>, usize)> {
 }
 
 fn dedent(line: &str, columns: usize) -> &str {
-    let spaces = line.len() - line.trim_start_matches(' ').len();
-    &line[spaces.min(columns)..]
+    let (mut column, mut at) = (0, 0);
+    for byte in line.bytes() {
+        if column >= columns {
+            break;
+        }
+        match byte {
+            b' ' => column += 1,
+            // A tab is one indentation level: to the next multiple of four,
+            // and never split.
+            b'\t' => column = (column / 4 + 1) * 4,
+            _ => break,
+        }
+        at += 1;
+    }
+    &line[at..]
+}
+
+/// A line's leading whitespace in columns, a tab to the next multiple of
+/// four.
+fn indent_of(line: &str) -> usize {
+    let mut column = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column = (column / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    column
 }
 
 impl Parser<'_> {
@@ -561,24 +596,30 @@ impl Parser<'_> {
                 if let Some((start, _)) = list_marker(line) {
                     let ordered = start.is_some();
                     let mut items: Vec<Vec<&str>> = Vec::new();
+                    // Where the last item's words start: a marker indented
+                    // that far or more opens a list inside that item
+                    // (CommonMark's content column), one less a sibling.
+                    let mut content = 0;
                     while i < lines.len() {
                         let current = lines[i];
+                        let indent = indent_of(current);
                         match list_marker(current) {
-                            Some((s, column)) if s.is_some() == ordered => {
+                            Some((s, column))
+                                if s.is_some() == ordered
+                                    && (items.is_empty() || indent < content) =>
+                            {
+                                content = column;
                                 items.push(vec![dedent(&current[column.min(current.len())..], 0)]);
                                 i += 1;
                             }
                             _ => {
-                                let indent = current.len() - current.trim_start_matches(' ').len();
                                 if current.trim().is_empty() {
                                     // A blank line continues the list only if
                                     // an item or its body follows.
                                     let next = lines.get(i + 1).copied().unwrap_or("");
                                     let continues = list_marker(next)
                                         .is_some_and(|(s, _)| s.is_some() == ordered)
-                                        || (!next.trim().is_empty()
-                                            && next.len() - next.trim_start_matches(' ').len()
-                                                >= 2);
+                                        || (!next.trim().is_empty() && indent_of(next) >= 2);
                                     if !continues || items.is_empty() {
                                         break;
                                     }
@@ -588,8 +629,10 @@ impl Parser<'_> {
                                     i += 1;
                                 } else if indent >= 2 || !items.is_empty() && !starts_block(current)
                                 {
+                                    // Dedented to the item's words, so what
+                                    // is nested deeper keeps its indent.
                                     if let Some(item) = items.last_mut() {
-                                        item.push(dedent(current, 4));
+                                        item.push(dedent(current, content.max(2)));
                                     }
                                     i += 1;
                                 } else {
@@ -608,15 +651,12 @@ impl Parser<'_> {
                             }
                             let mut blocks = self.blocks(&item, depth + 1);
                             if let Some((glyph, _)) = task {
-                                let mark = format!("{glyph} ");
+                                let mark = Inline::Task {
+                                    done: glyph == TASK_DONE,
+                                };
                                 match blocks.first_mut() {
-                                    Some(Block::Paragraph(inlines)) => match inlines.first_mut() {
-                                        Some(Inline::Text(words)) => words.insert_str(0, &mark),
-                                        _ => inlines.insert(0, Inline::Text(mark)),
-                                    },
-                                    _ => {
-                                        blocks.insert(0, Block::Paragraph(vec![Inline::Text(mark)]))
-                                    }
+                                    Some(Block::Paragraph(inlines)) => inlines.insert(0, mark),
+                                    _ => blocks.insert(0, Block::Paragraph(vec![mark])),
                                 }
                             }
                             blocks
@@ -1172,7 +1212,8 @@ impl Parser<'_> {
 
     /// An opened element whose meaning this subset has, read up to its
     /// closing tag later in `text` (from `from`): bold, emphasis, code (a
-    /// `<kbd>` too) or a link through [`safe_link`]. `None` for any other
+    /// `<kbd>` too), a link through [`safe_link`], or a super- or subscript
+    /// ([`marked`]). `None` for any other
     /// element, or when it is never closed: then only its tags go.
     fn html_element(
         &mut self,
@@ -1183,7 +1224,7 @@ impl Parser<'_> {
     ) -> Option<(Vec<Inline>, usize)> {
         if !matches!(
             tag.name,
-            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a"
+            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a" | "sup" | "sub"
         ) {
             return None;
         }
@@ -1195,6 +1236,8 @@ impl Parser<'_> {
         let read = match tag.name {
             "b" | "strong" => vec![Inline::Strong(inner)],
             "i" | "em" => vec![Inline::Emphasis(inner)],
+            "sup" => marked('^', inner, attached(text, from - tag.len)),
+            "sub" => marked('_', inner, attached(text, from - tag.len)),
             "a" => match tag.href.as_deref().and_then(safe_link) {
                 // A link never holds a link: the inner one wins.
                 Some(url) if !holds_link(&inner) && !inner.is_empty() => {
@@ -1377,6 +1420,91 @@ fn alert_label(line: &str) -> Option<&'static str> {
         "CAUTION" => copy::ALERT_CAUTION,
         _ => return None,
     })
+}
+
+/// Whether a tag at `at` in `text` is attached to a base: right after a
+/// letter, a digit, a closing bracket or a closing mark (`)`, `]`, `}`,
+/// `*`, `_`, a backtick). At the start of the text, after whitespace,
+/// opening or other punctuation, or another tag's `>`, it is not.
+fn attached(text: &str, at: usize) -> bool {
+    text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '*' | '_' | '`'))
+}
+
+/// Small print: two or more words of at least two letters ("Generated by
+/// a bot"), as `<sub>` and `<sup>` are used for footers and captions.
+fn small_print(words: &str) -> bool {
+    words
+        .split_whitespace()
+        .filter(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+        .nth(1)
+        .is_some()
+}
+
+/// A superscript as `^x` and a subscript as `_x`, so an exponent never
+/// reads as another digit of its base (`2^10`, `H_2O`, a footnote's
+/// `^*`); anything more than one run of letters or digits or one character
+/// is grouped (`2^(n+1)`, `x_(total cost)`). Small print not attached to a
+/// base reads as its words, its own marks kept ("Measured on 2^10 rows").
+/// Nothing for an empty one.
+fn marked(mark: char, mut inner: Vec<Inline>, attached: bool) -> Vec<Inline> {
+    if let Some(Inline::Text(first)) = inner.first_mut() {
+        *first = first.trim_start().to_owned();
+    }
+    if let Some(Inline::Text(last)) = inner.last_mut() {
+        *last = last.trim_end().to_owned();
+    }
+    inner.retain(|inline| !matches!(inline, Inline::Text(words) if words.is_empty()));
+    let words = plain_inlines(&inner);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if !attached && small_print(&words) {
+        return inner;
+    }
+    if words.chars().count() == 1 || words.chars().all(char::is_alphanumeric) {
+        inner.insert(0, Inline::Text(mark.to_string()));
+    } else {
+        inner.insert(0, Inline::Text(format!("{mark}(")));
+        inner.push(Inline::Text(")".to_owned()));
+    }
+    inner
+}
+
+/// A task box as text: its glyph and a space.
+pub fn task_mark(done: bool) -> String {
+    format!("{} ", if done { TASK_DONE } else { TASK_OPEN })
+}
+
+/// Whether a list item is a task, and if so whether it is done: its first
+/// paragraph opens with [`Inline::Task`].
+pub fn task(item: &[Block]) -> Option<bool> {
+    match item.first() {
+        Some(Block::Paragraph(inlines)) => match inlines.first() {
+            Some(Inline::Task { done }) => Some(*done),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A task item without its box, for a list that draws the box in the
+/// bullet's place; any other item as it is. A paragraph that held only the
+/// box is left out.
+pub fn without_task(item: &[Block]) -> std::borrow::Cow<'_, [Block]> {
+    if task(item).is_none() {
+        return std::borrow::Cow::Borrowed(item);
+    }
+    let mut owned = item.to_vec();
+    if let Some(Block::Paragraph(inlines)) = owned.first_mut() {
+        inlines.remove(0);
+        if inlines.is_empty() {
+            owned.remove(0);
+        }
+    }
+    std::borrow::Cow::Owned(owned)
 }
 
 /// A task list item's box opening an item's first line (`[ ]`, `[x]` or
@@ -1580,6 +1708,7 @@ fn inline_text(inlines: &[Inline], out: &mut String) {
             Inline::Link { label, .. } => inline_text(label, out),
             Inline::Image { alt } => out.push_str(&crate::reader::copy::image_not_loaded(alt)),
             Inline::Break => out.push('\n'),
+            Inline::Task { done } => out.push_str(&task_mark(*done)),
         }
     }
 }
@@ -2192,34 +2321,39 @@ mod tests {
         );
     }
 
-    /// Task list items draw their box as a glyph before their words, open
-    /// or done; nothing else that looks like one does.
+    /// Task list items say whether they are done with a read-only box
+    /// before their words, open or done; nothing else that looks like one
+    /// does. Their plain text keeps the box, with no bullet.
     #[test]
     fn task_list_items_show_whether_they_are_done() {
         let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        let task = |done: bool, rest: Vec<Inline>| {
+            let mut inlines = vec![Inline::Task { done }];
+            inlines.extend(rest);
+            vec![Block::Paragraph(inlines)]
+        };
+        let body = "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain";
         assert_eq!(
-            parse(
-                "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain",
-                false
-            ),
+            parse(body, false),
             vec![Block::List {
                 start: None,
                 items: vec![
-                    para("\u{2610} write tests"),
-                    para("\u{2611} ship it"),
-                    vec![Block::Paragraph(vec![
-                        text("\u{2611} "),
-                        Inline::Strong(vec![text("done")])
-                    ])],
+                    task(false, vec![text("write tests")]),
+                    task(true, vec![text("ship it")]),
+                    task(true, vec![Inline::Strong(vec![text("done")])]),
                     para("plain"),
                 ]
             }]
         );
         assert_eq!(
+            plain_text(&parse(body, false)),
+            "\u{2610} write tests\n\u{2611} ship it\n\u{2611} done\nplain"
+        );
+        assert_eq!(
             parse("1. [ ]\n2. [x] two", false),
             vec![Block::List {
                 start: Some(1),
-                items: vec![para("\u{2610} "), para("\u{2611} two")]
+                items: vec![task(false, vec![]), task(true, vec![text("two")])]
             }]
         );
         // Not a box: no space after it, another letter, or not in a list.
@@ -2596,7 +2730,7 @@ mod tests {
                 "H<sub>2</sub>O and x<sup>2</sup> <span title=\"t\">plain</span>",
                 false
             ),
-            para(vec![text("H2O and x2 plain")])
+            para(vec![text("H_2O and x^2 plain")])
         );
         // Block-like tags on lines of their own are no lines at all.
         assert_eq!(
@@ -2658,6 +2792,275 @@ mod tests {
                 &hostile[..6]
             );
             assert!(plain.ends_with("tail"), "{}", &hostile[..6]);
+        }
+    }
+
+    /// An item indented to the words of the item above (two to four
+    /// spaces, or a tab, per level) is a list inside that item, ordered and
+    /// unordered mixed; one indented less is the next item.
+    #[test]
+    fn indented_items_nest_under_the_item_above() {
+        let para = |s: &str| Block::Paragraph(vec![text(s)]);
+        let list = |start: Option<u64>, items: Vec<Vec<Block>>| Block::List { start, items };
+        assert_eq!(
+            parse(
+                "- parent\n  - child\n  - [ ] task\n    1. deep\n    2. deeper\n- next",
+                false
+            ),
+            vec![list(
+                None,
+                vec![
+                    vec![
+                        para("parent"),
+                        list(
+                            None,
+                            vec![
+                                vec![para("child")],
+                                vec![
+                                    Block::Paragraph(vec![
+                                        Inline::Task { done: false },
+                                        text("task")
+                                    ]),
+                                    list(Some(1), vec![vec![para("deep")], vec![para("deeper")]]),
+                                ],
+                            ]
+                        ),
+                    ],
+                    vec![para("next")],
+                ]
+            )]
+        );
+        // A tab is a level; an ordered item's words start after "1. ".
+        assert_eq!(
+            parse("- a\n\t- b\n\t\t- c", false),
+            vec![list(
+                None,
+                vec![vec![
+                    para("a"),
+                    list(
+                        None,
+                        vec![vec![para("b"), list(None, vec![vec![para("c")]])]]
+                    )
+                ]]
+            )]
+        );
+        assert_eq!(
+            parse("1. a\n   1. b\n   - c\n2. d", false),
+            vec![list(
+                Some(1),
+                vec![
+                    vec![
+                        para("a"),
+                        list(Some(1), vec![vec![para("b")]]),
+                        list(None, vec![vec![para("c")]]),
+                    ],
+                    vec![para("d")],
+                ]
+            )]
+        );
+        // Short of the words above: the next item, as CommonMark has it.
+        assert_eq!(
+            parse("1. a\n  2. b\n- x\n - y", false),
+            vec![
+                list(Some(1), vec![vec![para("a")], vec![para("b")]]),
+                list(None, vec![vec![para("x")], vec![para("y")]]),
+            ]
+        );
+        // A nested item's own lines stay with it; plain text reads in order.
+        let blocks = parse("- a\n  - b\n    more\n\n  after b", false);
+        assert_eq!(
+            blocks,
+            vec![list(
+                None,
+                vec![vec![
+                    para("a"),
+                    list(
+                        None,
+                        vec![vec![Block::Paragraph(vec![
+                            text("b"),
+                            Inline::Break,
+                            text("more")
+                        ])]]
+                    ),
+                    para("after b"),
+                ]]
+            )]
+        );
+        assert_eq!(plain_text(&blocks), "a\nb\nmore\nafter b");
+    }
+
+    /// Nesting stops at the depth cap, deeper markers reading as text, and
+    /// costs linear work however the lines are indented.
+    #[test]
+    fn nested_lists_stop_at_the_depth_cap() {
+        fn deepest(blocks: &[Block]) -> usize {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::List { items, .. } => {
+                        1 + items.iter().map(|item| deepest(item)).max().unwrap_or(0)
+                    }
+                    Block::Quote(inner) | Block::Details { blocks: inner, .. } => deepest(inner),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        let staircase: String = (0..40)
+            .map(|level| format!("{}- level {level}\n", "  ".repeat(level)))
+            .collect();
+        let blocks = parse(&staircase, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH, "{}", deepest(&blocks));
+        assert!(plain_text(&blocks).contains("level 39"));
+        let tabs: String = (0..40)
+            .map(|level| format!("{}- t{level}\n", "\t".repeat(level)))
+            .collect();
+        let blocks = parse(&tabs, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH);
+        assert!(plain_text(&blocks).contains("t39"));
+        // Many items at many depths: all there, within the block cap.
+        let wide: String = (0..20_000)
+            .map(|n| format!("{}- {n}\n", "  ".repeat(n % 8)))
+            .collect();
+        let blocks = parse(&wide, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH);
+        assert!(plain_text(&blocks).contains("19999"));
+    }
+
+    /// An unordered task's box stands where the bullet would, and its words
+    /// follow without it, so wrapped lines sit under the words; an ordered
+    /// task keeps its number and shows the box before its words.
+    #[test]
+    fn an_unordered_task_box_replaces_the_bullet_and_an_ordered_one_keeps_its_number() {
+        use crate::reader::comment_view::{flatten, list_item, Marks};
+        let shown = |body: &str| -> Vec<(String, String)> {
+            let Some(Block::List { start, items }) = parse(body, false).into_iter().next() else {
+                panic!("{body:?} is not a list");
+            };
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| {
+                    let (marker, rest) = list_item(start, n, item);
+                    let words = match rest.first() {
+                        Some(Block::Paragraph(inlines)) => flatten(inlines, Marks::default()).text,
+                        _ => String::new(),
+                    };
+                    (marker, words)
+                })
+                .collect()
+        };
+        let pair = |m: &str, w: &str| (m.to_owned(), w.to_owned());
+        assert_eq!(
+            shown("- [ ] tests\n- [x] docs\n- plain\n- [ ]"),
+            vec![
+                pair("\u{2610}", "tests"),
+                pair("\u{2611}", "docs"),
+                pair("\u{2022}", "plain"),
+                pair("\u{2610}", ""),
+            ]
+        );
+        assert_eq!(
+            shown("3. [ ] Docs\n4. [x] Ship\n5. plain"),
+            vec![
+                pair("3.", "\u{2610} Docs"),
+                pair("4.", "\u{2611} Ship"),
+                pair("5.", "plain"),
+            ]
+        );
+        // A box-only item keeps nothing after its box; a task's later
+        // paragraphs stay.
+        let Some(Block::List { items, .. }) = parse("- [x]\n\n  more", false).into_iter().next()
+        else {
+            panic!("not a list");
+        };
+        assert_eq!(task(&items[0]), Some(true));
+        assert_eq!(
+            without_task(&items[0]).as_ref(),
+            &[Block::Paragraph(vec![text("more")])][..]
+        );
+    }
+
+    /// Superscripts read as `^x` and subscripts as `_x`, grouped when they
+    /// hold more than one run of letters or digits, so an exponent never
+    /// reads as another digit of its base; plain text and previews keep it.
+    #[test]
+    fn superscripts_and_subscripts_keep_their_place_in_words() {
+        let reads = |body: &str| plain_text(&parse(body, false));
+        assert_eq!(reads("2<sup>10</sup> rows"), "2^10 rows");
+        assert_eq!(reads("H<sub>2</sub>O"), "H_2O");
+        assert_eq!(reads("2<sup>n+1</sup>"), "2^(n+1)");
+        assert_eq!(reads("x<SUB>i, j</SUB>"), "x_(i, j)");
+        assert_eq!(reads("e<sup> 2 </sup>"), "e^2");
+        // One character alone needs no grouping: a footnote mark.
+        assert_eq!(reads("rows<sup>*</sup>"), "rows^*");
+        assert_eq!(reads("10<sup>-3</sup>"), "10^(-3)");
+        // One word is always marked, attached or not.
+        assert_eq!(
+            reads("x<sup>max</sup> and CO<sub>2</sub>"),
+            "x^max and CO_2"
+        );
+        assert_eq!(reads("<sup>1</sup> See below"), "^1 See below");
+        assert_eq!(reads("see (<sup>note</sup>)"), "see (^note)");
+        // Small print not attached to a base reads as its words, its own
+        // marks kept; attached to one, it is grouped however long.
+        assert_eq!(
+            reads(
+                "<p align=\"center\">\n<sub>Measured on 2<sup>10</sup> rows<sup>*</sup>, \
+                 <a href=\"https://bench.example/run/7\">run 7</a>.</sub>\n</p>"
+            ),
+            "Measured on 2^10 rows^*, run 7."
+        );
+        assert_eq!(reads("<sub>Generated by a bot</sub>"), "Generated by a bot");
+        assert_eq!(reads("Done. <sup>Edited twice</sup>"), "Done. Edited twice");
+        assert_eq!(reads("x<sub>total cost</sub>"), "x_(total cost)");
+        assert_eq!(reads("f(x)<sup>two words</sup>"), "f(x)^(two words)");
+        assert_eq!(reads("**x**<sub>total cost</sub>"), "x_(total cost)");
+        // Empty adds nothing.
+        assert_eq!(reads("a<sup></sup>b<sub> </sub>c"), "abc");
+        // Marks inside are kept, inside the grouping.
+        assert_eq!(
+            parse("2<sup>**n**</sup> and x<sup>*a* b</sup>", false),
+            vec![Block::Paragraph(vec![
+                text("2^"),
+                Inline::Strong(vec![text("n")]),
+                text(" and x^("),
+                Inline::Emphasis(vec![text("a")]),
+                text(" b)"),
+            ])]
+        );
+        // Inside code nothing changes.
+        assert_eq!(
+            parse("`2<sup>10</sup>`\n\n```\nH<sub>2</sub>O\n```", false),
+            vec![
+                Block::Paragraph(vec![Inline::Code("2<sup>10</sup>".into())]),
+                Block::Code("H<sub>2</sub>O".into()),
+            ]
+        );
+        // Nested ones end at the first closing tag, and never loop.
+        assert_eq!(reads("2<sup>a<sup>b</sup></sup>"), "2^ab");
+        // Unclosed, only the tag goes.
+        assert_eq!(reads("2<sup>10 rows"), "210 rows");
+    }
+
+    #[test]
+    fn many_superscripts_cost_bounded_work() {
+        for hostile in [
+            format!("{}tail", "<sup>x ".repeat(100_000)),
+            format!("{}tail", "<sub><sup>".repeat(50_000)),
+            format!("{}x{}tail", "<sup>".repeat(5_000), "</sup>".repeat(5_000)),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            DEEPEST.with(|d| d.set(0));
+            let plain = plain_text(&parse(&hostile, false));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(
+                scanned <= MAX_INLINE_SCAN,
+                "{} scanned {scanned}",
+                &hostile[..10]
+            );
+            assert!(DEEPEST.with(std::cell::Cell::get) <= MAX_DEPTH);
+            assert!(plain.ends_with("tail"), "{}", &hostile[..10]);
         }
     }
 
