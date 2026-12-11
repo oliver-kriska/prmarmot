@@ -853,7 +853,10 @@ mod tests {
         };
         assert_eq!(
             failure_for(&denied(), RequestNoun::Merge),
-            "This sign-in can\u{2019}t read changes for this project."
+            crate::provider::said(
+                "This sign-in can\u{2019}t read changes for this project.",
+                NO_ACCESS
+            )
         );
         assert_eq!(failure_for(&denied(), RequestNoun::Pull), NO_ACCESS);
         assert_eq!(failure(&denied(), "pull request"), NO_ACCESS);
@@ -863,7 +866,10 @@ mod tests {
         });
         assert_eq!(
             failure_for(&missing, RequestNoun::Merge),
-            failure(&missing, "merge request")
+            failure(
+                &missing,
+                crate::provider::said("merge request", "pull request")
+            )
         );
     }
     /// Only GitLab's not-ready answer reads as a wait; a malformed reply on
@@ -1158,6 +1164,7 @@ mod tests {
 
     #[test]
     fn open_request_wording_follows_the_provider_noun() {
+        use crate::provider::said;
         use crate::provider::RequestNoun::{Merge, Pull};
         assert_eq!(open_request(Pull), OPEN_PR);
         assert_eq!(open_request_route(Pull), OPEN_PR_ROUTE);
@@ -1167,20 +1174,33 @@ mod tests {
         for here in [None, Some("acme/widgets")] {
             assert_eq!(open_request_help(Pull, here), open_pr_help(here));
         }
-        assert_eq!(open_request(Merge), "Open MR\u{2026}");
+        assert_eq!(open_request(Merge), said("Open MR\u{2026}", OPEN_PR));
         assert_eq!(
             open_request_route(Merge),
-            "Open a merge request by link or number"
+            said("Open a merge request by link or number", OPEN_PR_ROUTE)
         );
-        assert_eq!(open_request_field(Merge), "MR link or number");
+        assert_eq!(
+            open_request_field(Merge),
+            said("MR link or number", OPEN_PR_FIELD)
+        );
         assert_eq!(
             not_a_request(Merge),
-            "That isn\u{2019}t a merge request link or number."
+            said(
+                "That isn\u{2019}t a merge request link or number.",
+                NOT_A_PULL_REQUEST
+            )
         );
         assert_eq!(
             needs_project(Merge),
-            "Add the project, for example group/project!123."
+            said(
+                "Add the project, for example group/project!123.",
+                NEEDS_REPOSITORY
+            )
         );
+        // Without `providers` no Merge noun reaches a user, and this
+        // sentence would mix GitHub's words with GitLab's `!`: asserted only
+        // where it can be shown.
+        #[cfg(feature = "providers")]
         assert_eq!(
             open_request_help(Merge, Some("team/app")),
             "Paste a GitLab merge request link or enter group/project!123. Here, !123 means team/app!123."

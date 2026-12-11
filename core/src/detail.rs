@@ -1015,14 +1015,28 @@ mod tests {
             branch: None,
         });
         let items = RequestNoun::Merge.copy_items(&mr, Mode::Review, now(), 0);
-        assert_eq!(items[0], ("Copy MR URL", mr.url.clone()));
-        assert_eq!(items[1], ("Copy MR number", "!42".into()));
-        assert_eq!(items[2], ("Copy MR reference", "acme/widgets!42".into()));
+        use crate::provider::said;
+        assert_eq!(
+            items[0],
+            (said("Copy MR URL", "Copy PR URL"), mr.url.clone())
+        );
+        assert_eq!(
+            items[1],
+            (said("Copy MR number", "Copy PR number"), "!42".into())
+        );
+        assert_eq!(
+            items[2],
+            (
+                said("Copy MR reference", "Copy PR reference"),
+                "acme/widgets!42".into()
+            )
+        );
         assert!(items[4]
             .1
             .starts_with("acme/widgets!42 PR Marmot fixes #12\n"));
-        assert!(items[4]
-            .1
-            .contains("Based on !8\nStack from !1 · Layer 2 of 2 · Base: feature/PR-9"));
+        assert!(items[4].1.contains(said(
+            "Based on !8\nStack from !1 · Layer 2 of 2 · Base: feature/PR-9",
+            "Based on !8\nStack !1 · Layer 2 of 2 · Base: feature/PR-9"
+        )));
     }
 }

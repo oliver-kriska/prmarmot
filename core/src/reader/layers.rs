@@ -426,7 +426,13 @@ mod tests {
         let rows = vec![row(41, 7, 3, Some(1)), row(42, 7, 3, Some(2))];
         let stack = Layers::of_for(RequestNoun::Merge, &rows[1], &rows).unwrap();
         assert_eq!(stack.sign(), '!');
-        assert_eq!(stack.label(), "Stack from !7 \u{b7} Layer 2 of 3");
+        assert_eq!(
+            stack.label(),
+            crate::provider::said(
+                "Stack from !7 \u{b7} Layer 2 of 3",
+                "Stack !7 \u{b7} Layer 2 of 3"
+            )
+        );
         assert_eq!(
             Layers::of(&rows[1], &rows).unwrap().label(),
             "Stack #7 \u{b7} Layer 2 of 3"
