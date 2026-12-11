@@ -19,6 +19,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{self, Align, Block, Inline};
 use prmarmot_core::reader::comment_view;
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::MediaKind;
 
 /// How one stretch of a paragraph is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -109,7 +110,7 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
                     }
                 }
             }
-            Inline::Image { alt } => push(
+            Inline::Image { alt, .. } => push(
                 flat,
                 &copy::image_not_loaded(alt),
                 Marks {
@@ -159,16 +160,22 @@ pub fn render_description(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The alt texts of a paragraph that holds only images (and the spaces and
-/// breaks between them); `None` for anything else.
+/// The alt texts of an image block, or of a paragraph that holds only
+/// images (and the spaces and breaks between them); `None` for anything
+/// else.
 pub fn image_alts(block: &Block) -> Option<Vec<String>> {
-    let Block::Paragraph(inlines) = block else {
-        return None;
+    let inlines = match block {
+        Block::Paragraph(inlines) => inlines,
+        Block::Media {
+            media,
+            kind: MediaKind::Image,
+        } => return Some(vec![media.alt.clone()]),
+        _ => return None,
     };
     let mut alts = Vec::new();
     for inline in inlines {
         match inline {
-            Inline::Image { alt } => alts.push(alt.clone()),
+            Inline::Image { alt, .. } => alts.push(alt.clone()),
             Inline::Break => {}
             Inline::Text(text) if text.trim().is_empty() => {}
             _ => return None,
@@ -201,6 +208,13 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
         Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), cx),
+        // Drawn as the paragraph it reads as until media are drawn.
+        Block::Media { media, kind } => paragraph(
+            id,
+            &comment::media_inlines(media, *kind),
+            Marks::default(),
+            cx,
+        ),
         Block::Heading(inlines) => paragraph(
             id,
             inlines,
@@ -692,6 +706,7 @@ mod tests {
         "[link  \nover two lines](https://e.org/l)",
         "- [ ] open **task**\n- [x] done\n\n3. [ ] Docs",
         "2<sup>n+1</sup> and H<sub>2</sub>O",
+        "![one](https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b) ![two](https://img.example/b.png)\n\n[demo.mov](https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b)\n\n<video src=\"https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b\"></video>",
     ];
 
     fn core_marks(m: prmarmot_core::reader::comment_view::Marks) -> Marks {
@@ -708,6 +723,10 @@ mod tests {
         for block in blocks {
             match block {
                 Block::Paragraph(i) => out.push((i.clone(), false)),
+                Block::Media { media, kind } => out.push((
+                    prmarmot_core::reader::comment::media_inlines(media, *kind),
+                    false,
+                )),
                 Block::Heading(i) => out.push((i.clone(), true)),
                 Block::Quote(inner) => flats(inner, out),
                 Block::List { items, .. } => items.iter().for_each(|item| flats(item, out)),
@@ -769,7 +788,10 @@ mod tests {
                 url: "https://e.org".into(),
             }],
             vec![
-                Inline::Image { alt: String::new() },
+                Inline::Image {
+                    alt: String::new(),
+                    src: None,
+                },
                 Inline::Code(String::new()),
             ],
         ];

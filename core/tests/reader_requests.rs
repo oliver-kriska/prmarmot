@@ -1,7 +1,8 @@
 //! Spec R24-R34 acceptance, "remote image with a controlled request
 //! counter": opening a reader and a thread card whose comments carry a
 //! Markdown image, an HTML image and a link sends the comparison and review
-//! requests and nothing else, and no parsed comment keeps an image address.
+//! requests and nothing else: parsing never fetches, and an image keeps its
+//! address only as a checked media address for a front end to load.
 
 use std::cell::RefCell;
 
@@ -9,6 +10,7 @@ use prmarmot_core::github::diff::{fetch_comparison, Fetched};
 use prmarmot_core::github::review_threads::{fetch_replies, fetch_threads};
 use prmarmot_core::github::{GhError, TextBody};
 use prmarmot_core::reader::comment::{parse, Block, Inline};
+use prmarmot_core::reader::media::MediaOrigin;
 use serde_json::{json, Value};
 
 const PULL: &str = r#"{"number":42,"node_id":"PR_x","title":"Limit retries",
@@ -60,12 +62,26 @@ fn replies_page() -> Value {
     }}}})
 }
 
-/// Every inline image's alt text, and every link address, in a body.
+/// Every image's alt text, every image address (checked: `https`, served
+/// by the host it names), and every link address, in a body.
 fn walk(blocks: &[Block], images: &mut Vec<String>, links: &mut Vec<String>) {
+    fn image(alt: &str, url: &str, origin: &MediaOrigin, images: &mut Vec<String>) {
+        assert!(url.starts_with("https://img.example/"), "{url}");
+        assert_eq!(
+            *origin,
+            MediaOrigin::External {
+                host: "img.example".into()
+            }
+        );
+        images.push(alt.to_owned());
+    }
     fn inlines(items: &[Inline], images: &mut Vec<String>, links: &mut Vec<String>) {
         for item in items {
             match item {
-                Inline::Image { alt } => images.push(alt.clone()),
+                Inline::Image { alt, src } => {
+                    let src = src.as_ref().expect("a checked address");
+                    image(alt, &src.url, &src.origin, images);
+                }
                 Inline::Link { label, url } => {
                     links.push(url.clone());
                     inlines(label, images, links);
@@ -84,6 +100,7 @@ fn walk(blocks: &[Block], images: &mut Vec<String>, links: &mut Vec<String>) {
                     walk(item, images, links);
                 }
             }
+            Block::Media { media, .. } => image(&media.alt, &media.url, &media.origin, images),
             _ => {}
         }
     }
@@ -134,14 +151,8 @@ fn comments_with_images_send_no_request_beyond_the_diff_and_the_review() {
     let cursor = thread.replies_cursor.as_deref().expect("a reply cursor");
     let replies = fetch_replies(&graphql, &thread.id, cursor).unwrap();
     for reply in &replies.replies {
-        let blocks = parse(&reply.body, false);
-        walk(&blocks, &mut images, &mut links);
-        assert!(
-            !format!("{blocks:?}").contains("img.example"),
-            "a reply kept an image address: {blocks:?}"
-        );
+        walk(&parse(&reply.body, false), &mut images, &mut links);
     }
-    assert!(!format!("{:?}", parse(&root.body, false)).contains("img.example"));
 
     assert_eq!(
         *asked.borrow(),
@@ -152,8 +163,9 @@ fn comments_with_images_send_no_request_beyond_the_diff_and_the_review() {
             "GRAPHQL replies",
         ]
     );
-    // Markdown and HTML images became placeholders (alt text only); a link
-    // stays a link the reader only opens on a click.
+    // Markdown and HTML images kept their words and a checked address,
+    // and parsing them asked for nothing; a link stays a link the reader
+    // only opens on a click.
     assert_eq!(images, ["trace", "", "second", "x"]);
     assert_eq!(links, ["https://link.example/doc"]);
 }

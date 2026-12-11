@@ -446,7 +446,6 @@ impl Loads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader::comment::Inline;
 
     fn key(number: u64) -> Key {
         Key {
@@ -500,13 +499,9 @@ mod tests {
         assert!(matches!(preview(&code), Some(Block::Code(_))));
         let image = described("![Offline trail map](https://example.com/a.png)").blocks();
         match preview(&image) {
-            Some(Block::Paragraph(inlines)) => {
-                assert_eq!(
-                    inlines,
-                    &vec![Inline::Image {
-                        alt: "Offline trail map".into()
-                    }]
-                )
+            Some(Block::Media { media, kind }) => {
+                assert_eq!(media.alt, "Offline trail map");
+                assert_eq!(*kind, crate::reader::media::MediaKind::Image);
             }
             other => panic!("{other:?}"),
         }
