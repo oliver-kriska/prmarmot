@@ -120,6 +120,11 @@ pub struct Capabilities {
     pub bot_identity: bool,
     pub device_flow: bool,
     pub outdated_threads: bool,
+    /// The pull request's conversation (its comments and review summaries)
+    /// can be read for the overview. Not part of the board's JSON: the
+    /// front ends ask, the CLI prints nothing new.
+    #[serde(skip)]
+    pub conversation: bool,
 }
 
 impl Capabilities {
@@ -144,6 +149,7 @@ impl Capabilities {
         bot_identity: false,
         device_flow: false,
         outdated_threads: false,
+        conversation: false,
     };
 
     pub const GITLAB: Self = Self {
@@ -165,6 +171,7 @@ impl Capabilities {
         bot_identity: true,
         device_flow: false,
         outdated_threads: true, // the reader marks them and quotes their lines
+        conversation: false,
     };
 
     pub const GITHUB: Self = Self {
@@ -186,6 +193,7 @@ impl Capabilities {
         bot_identity: true,
         device_flow: true,
         outdated_threads: true,
+        conversation: true,
     };
 }
 
