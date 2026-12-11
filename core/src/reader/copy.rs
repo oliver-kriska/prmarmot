@@ -430,6 +430,79 @@ pub fn viewed_untick_not_kept(max: usize) -> String {
     )
 }
 
+fn files_noun(files: usize, narrowed: bool, unlisted: bool) -> &'static str {
+    match (narrowed, unlisted, files == 1) {
+        (false, false, true) => "file",
+        (false, false, false) => "files",
+        (true, false, true) => "matching file",
+        (true, false, false) => "matching files",
+        (false, true, true) => "listed file",
+        (false, true, false) => "listed files",
+        (true, true, true) => "listed match",
+        (true, true, false) => "listed matches",
+    }
+}
+
+/// A folder's command, counted: "Mark 2 files as viewed", "Mark 1 file as
+/// unviewed"; "matching" under a Files filter, "listed" while pages are
+/// still to come. A command with nothing to do is left out, never worded.
+pub fn folder_mark_command(files: usize, on: bool, narrowed: bool, unlisted: bool) -> String {
+    let state = if on { "viewed" } else { "unviewed" };
+    format!(
+        "Mark {files} {} as {state}",
+        files_noun(files, narrowed, unlisted)
+    )
+}
+
+/// What a folder's command did, said once with Undo beside it: "42 files
+/// marked viewed"; at the Viewed bound, what was left and why.
+pub fn folder_marked(changed: usize, on: bool, refused: usize, not_kept: usize) -> String {
+    const LIMIT: &str = "local mark limit reached";
+    let files = |n: usize| {
+        if n == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{n} files")
+        }
+    };
+    let state = if on { "viewed" } else { "unviewed" };
+    match (changed, refused, not_kept) {
+        (0, 0, _) => format!("No files marked {state}."),
+        (0, _, _) => format!("No files marked {state}: {LIMIT}."),
+        (n, 0, 0) => format!("{} marked {state}", files(n)),
+        (n, 0, kept) => format!(
+            "{} marked {state}. {} will show as viewed again next time: {LIMIT}.",
+            files(n),
+            files(kept)
+        ),
+        (n, left, _) => format!(
+            "{} marked {state}. {} left unchanged: {LIMIT}.",
+            files(n),
+            left
+        ),
+    }
+}
+
+/// A folder's Viewed tally under its name: "3 files · 1 viewed".
+pub fn folder_tally(files: usize, viewed: usize) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("{files} {noun} \u{b7} {viewed} viewed")
+}
+
+/// The action that ends a read: back to the board, out of Continue.
+pub const DONE_READING: &str = "Done reading";
+/// A notice's way back from the change it reports.
+pub const UNDO: &str = "Undo";
+
+/// The board's notice after Done reading: "Removed #128 from Continue and
+/// Recent reads." (`!128` where the provider says so).
+pub fn done_reading_removed(sign: char, number: u64) -> String {
+    format!("Removed {sign}{number} from Continue and Recent reads.")
+}
+
+/// The Files list when the file being read is one its filter leaves out.
+pub const CURRENT_HIDDEN_BY_FILTER: &str = "Current file hidden by filter";
+
 /// Settings, under syntax colouring: the bound, from its own limits (N7).
 pub fn syntax_bound() -> String {
     use super::admission::{MAX_SYNTAX_FILE_BYTES, MAX_SYNTAX_FILE_LINES};
@@ -846,7 +919,62 @@ mod review_progress_tests {
     use super::*;
 
     #[test]
-    fn progress_words() {
+    fn folder_commands_are_counted_and_say_what_narrows_them() {
+        assert_eq!(
+            folder_mark_command(2, true, false, false),
+            "Mark 2 files as viewed"
+        );
+        assert_eq!(
+            folder_mark_command(1, false, false, false),
+            "Mark 1 file as unviewed"
+        );
+        assert_eq!(
+            folder_mark_command(2, true, true, false),
+            "Mark 2 matching files as viewed"
+        );
+        assert_eq!(
+            folder_mark_command(1, true, true, false),
+            "Mark 1 matching file as viewed"
+        );
+        assert_eq!(
+            folder_mark_command(2, true, false, true),
+            "Mark 2 listed files as viewed"
+        );
+        assert_eq!(
+            folder_mark_command(2, false, true, true),
+            "Mark 2 listed matches as unviewed"
+        );
+        assert_eq!(
+            folder_mark_command(1, true, true, true),
+            "Mark 1 listed match as viewed"
+        );
+    }
+
+    #[test]
+    fn a_folder_mark_says_what_it_did_and_what_the_bound_left() {
+        assert_eq!(folder_marked(42, true, 0, 0), "42 files marked viewed");
+        assert_eq!(folder_marked(1, false, 0, 0), "1 file marked unviewed");
+        assert_eq!(
+            folder_marked(8, true, 4, 0),
+            "8 files marked viewed. 4 left unchanged: local mark limit reached."
+        );
+        assert_eq!(
+            folder_marked(0, true, 4, 0),
+            "No files marked viewed: local mark limit reached."
+        );
+        assert_eq!(
+            folder_marked(3, false, 0, 1),
+            "3 files marked unviewed. 1 file will show as viewed again next time: local mark limit reached."
+        );
+        assert_eq!(folder_tally(3, 1), "3 files \u{b7} 1 viewed");
+        assert_eq!(
+            done_reading_removed('#', 128),
+            "Removed #128 from Continue and Recent reads."
+        );
+        assert_eq!(
+            done_reading_removed('!', 12),
+            "Removed !12 from Continue and Recent reads."
+        );
         assert_eq!(all_viewed(6), "All 6 files viewed");
         assert_eq!(viewed_count_short(2, 6), "2/6 viewed");
     }
