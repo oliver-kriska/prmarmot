@@ -535,6 +535,8 @@ pub(crate) enum TreeOp {
 #[derive(Clone, Copy)]
 enum Act {
     Nothing,
+    /// Open this thread's card, as a click on it does.
+    Open(&'static str),
     /// Hub 1437 follow-up: page 2 fails, the reader moves, Try again
     /// brings the rest in and the line at the top stays at the top.
     TryAgainPage,
@@ -1916,6 +1918,13 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 .expect("focus");
             println!("shots: after the header's Show, focus on {at}");
             assert_eq!(at, "thread entry");
+        }
+        Act::Open(id) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.toggle_thread(id, window, cx));
+            })
+            .expect("open");
+            cx.run_until_parked();
         }
         Act::Hide(ids) => {
             cx.update_window(any, |_, window, cx| {

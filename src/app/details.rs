@@ -483,6 +483,8 @@ impl RootView {
             .flex_shrink_0()
             .border_color(theme.border)
             .bg(theme.background)
+            .relative()
+            .children(crate::app::shots_probe("details-panel"))
             .px(px(16.))
             // Glacier: a touch more air inside the sheet.
             .map(|panel| {
@@ -492,153 +494,185 @@ impl RootView {
                     panel.py(px(10.)).gap_2()
                 }
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().relative().map(|title| {
-                        let title = title.children(crate::app::shots_probe("detail-bar-title"));
-                        // The slot's width for the next frame's chip fit; a
-                        // change redraws once.
-                        let room = self.detail_bar_room.clone();
-                        let view = cx.entity().downgrade();
-                        let title = title.when(!right, |title| {
-                            title.child(
-                                gpui::canvas(
-                                    move |bounds, _, cx| {
-                                        let now = f32::from(bounds.size.width);
-                                        if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
-                                            room.set(Some(now));
-                                            cx.defer(move |cx| {
-                                                let _ = view.update(cx, |_, cx| cx.notify());
-                                            });
-                                        }
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                            )
-                        });
-                        match bar_heading {
-                            Some(heading) => title.child(heading),
-                            None if !right => title
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(noun.choose("PR details", "MR details")),
-                            None => title,
-                        }
-                    }))
-                    // Read changes: the reader for this one row (spec R1).
-                    .when(
-                        super::reader_target(
-                            selected,
-                            self.state.read(cx).transport.reads_changes(),
-                            None,
-                        )
-                        .is_some(),
-                        |bar| {
-                            bar.child(
-                                crate::skin::quiet(Button::new("read-detail"), cx)
-                                    .small()
-                                    // A saved place reopens where you were (R37).
-                                    .label(
-                                        if selected.is_some_and(|row| {
-                                            self.state.read(cx).place(&row.id).is_some()
-                                        }) {
-                                            crate::reader::places::CONTINUE_READING
-                                        } else {
-                                            "Read changes"
-                                        },
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_reader(window, cx)
-                                    })),
-                            )
-                        },
-                    )
-                    // Read threads: the same reader at its first thread, on
-                    // unresolved-thread evidence only (spec R2).
-                    .when(
-                        super::threads_target(
-                            selected,
-                            self.state.read(cx).transport.reads_changes(),
-                            None,
-                        )
-                        .is_some(),
-                        |bar| {
-                            bar.child(
-                                crate::skin::quiet(Button::new("read-threads-detail"), cx)
-                                    .small()
-                                    .label("Read threads")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_threads(window, cx)
-                                    })),
-                            )
-                        },
-                    )
-                    .when_some(selected, |bar, row| {
-                        // The menu reads the row when it opens, so a frame
-                        // copies nothing for it.
-                        let pr_id = row.id.clone();
-                        let table = self.table.downgrade();
-                        let view = cx.entity().downgrade();
-                        bar.child(
-                            crate::skin::quiet(Button::new("copy-detail"), cx)
-                                .small()
-                                .label("Copy")
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu, _, cx| {
-                                    let items = table
-                                        .upgrade()
-                                        .and_then(|table| {
-                                            table.read(cx).delegate().row_by_id(&pr_id).map(|row| {
-                                                crate::table::row_copy_items(row, mode, noun)
-                                            })
-                                        })
-                                        .unwrap_or_default();
-                                    for (label, text) in items {
-                                        let view = view.clone();
-                                        menu = menu.item(PopupMenuItem::new(label).on_click(
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    text.clone(),
-                                                ));
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.show_feedback("Copied to clipboard", cx)
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
-                        )
-                    })
-                    .when_some(selected, |bar, row| {
-                        let url = row.url.clone();
-                        bar.child(
-                            crate::skin::quiet(Button::new("open-detail"), cx)
-                                .small()
-                                .label(format!(
-                                    "Open on {}",
-                                    self.state.read(cx).transport.display_name()
-                                ))
-                                .on_click(move |_, _, cx| {
-                                    crate::open::open_web_url(cx, &url);
-                                }),
-                        )
-                    })
-                    .child(
-                        crate::skin::quiet(Button::new("close-details"), cx)
+            .child({
+                // In the side pane's 360 pt the actions never fit one row:
+                // whole actions wrap into two short left-aligned rows, the
+                // read actions together, then Copy / Open / Close (design
+                // review, hub 1800 #1). The bottom bar keeps one row.
+                let action = |key: &'static str, button: AnyElement| {
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .children(crate::app::shots_probe(key))
+                        .child(button)
+                        .into_any_element()
+                };
+                let mut reads: Vec<AnyElement> = Vec::new();
+                let mut rest: Vec<AnyElement> = Vec::new();
+                // Read changes: the reader for this one row (spec R1).
+                if super::reader_target(
+                    selected,
+                    self.state.read(cx).transport.reads_changes(),
+                    None,
+                )
+                .is_some()
+                {
+                    reads.push(action(
+                        "detail-action-read",
+                        crate::skin::quiet(Button::new("read-detail"), cx)
                             .small()
-                            .label("Close · Esc")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_details_open(false, cx);
-                                this.table.focus_handle(cx).focus(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
+                            // A saved place reopens where you were (R37).
+                            .label(
+                                if selected
+                                    .is_some_and(|row| self.state.read(cx).place(&row.id).is_some())
+                                {
+                                    crate::reader::places::CONTINUE_READING
+                                } else {
+                                    "Read changes"
+                                },
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_reader(window, cx)),
+                            )
+                            .into_any_element(),
+                    ));
+                }
+                // Read threads: the same reader at its first thread, on
+                // unresolved-thread evidence only (spec R2).
+                if super::threads_target(
+                    selected,
+                    self.state.read(cx).transport.reads_changes(),
+                    None,
+                )
+                .is_some()
+                {
+                    reads.push(action(
+                        "detail-action-threads",
+                        crate::skin::quiet(Button::new("read-threads-detail"), cx)
+                            .small()
+                            .label("Read threads")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_threads(window, cx)),
+                            )
+                            .into_any_element(),
+                    ));
+                }
+                if let Some(row) = selected {
+                    // The menu reads the row when it opens, so a frame
+                    // copies nothing for it.
+                    let pr_id = row.id.clone();
+                    let table = self.table.downgrade();
+                    let view = cx.entity().downgrade();
+                    rest.push(action(
+                        "detail-action-copy",
+                        crate::skin::quiet(Button::new("copy-detail"), cx)
+                            .small()
+                            .label("Copy")
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                let items = table
+                                    .upgrade()
+                                    .and_then(|table| {
+                                        table.read(cx).delegate().row_by_id(&pr_id).map(|row| {
+                                            crate::table::row_copy_items(row, mode, noun)
+                                        })
+                                    })
+                                    .unwrap_or_default();
+                                for (label, text) in items {
+                                    let view = view.clone();
+                                    menu = menu.item(PopupMenuItem::new(label).on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                text.clone(),
+                                            ));
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.show_feedback("Copied to clipboard", cx)
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            })
+                            .into_any_element(),
+                    ));
+                    let url = row.url.clone();
+                    rest.push(action(
+                        "detail-action-open",
+                        crate::skin::quiet(Button::new("open-detail"), cx)
+                            .small()
+                            .label(format!(
+                                "Open on {}",
+                                self.state.read(cx).transport.display_name()
+                            ))
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            })
+                            .into_any_element(),
+                    ));
+                }
+                rest.push(action(
+                    "detail-action-close",
+                    crate::skin::quiet(Button::new("close-details"), cx)
+                        .small()
+                        .label("Close · Esc")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_details_open(false, cx);
+                            this.table.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ));
+                let title = div().flex_1().min_w_0().relative().map(|title| {
+                    let title = title.children(crate::app::shots_probe("detail-bar-title"));
+                    // The slot's width for the next frame's chip fit; a
+                    // change redraws once.
+                    let room = self.detail_bar_room.clone();
+                    let view = cx.entity().downgrade();
+                    let title = title.when(!right, |title| {
+                        title.child(
+                            gpui::canvas(
+                                move |bounds, _, cx| {
+                                    let now = f32::from(bounds.size.width);
+                                    if room.get().is_none_or(|was| (was - now).abs() > 0.5) {
+                                        room.set(Some(now));
+                                        cx.defer(move |cx| {
+                                            let _ = view.update(cx, |_, cx| cx.notify());
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                    });
+                    match bar_heading {
+                        Some(heading) => title.child(heading),
+                        None if !right => title
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(noun.choose("PR details", "MR details")),
+                        None => title,
+                    }
+                });
+                if right {
+                    v_flex()
+                        .gap_1()
+                        .when(!reads.is_empty(), |rows| {
+                            rows.child(h_flex().flex_wrap().gap_2().children(reads))
+                        })
+                        .child(h_flex().flex_wrap().gap_2().children(rest))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .child(title)
+                        .children(reads)
+                        .children(rest)
+                        .into_any_element()
+                }
+            })
             .child(
                 div()
                     .relative()

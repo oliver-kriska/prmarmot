@@ -47,7 +47,7 @@ use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion}
 pub(crate) mod chrome;
 mod details;
 pub(crate) mod open_pr;
-mod overview;
+pub(crate) mod overview;
 mod pump;
 pub(crate) mod repo_list;
 mod setup;
@@ -182,7 +182,7 @@ pub(crate) fn comments_from(
 }
 
 /// The right-hand Details panel's width (the iPad's inspector is 360–400 pt).
-const DETAILS_PANEL_WIDTH: f32 = 360.;
+pub(crate) const DETAILS_PANEL_WIDTH: f32 = 360.;
 /// The label column of its rows: "Requested reviewers" on one line.
 const DETAILS_LABEL_WIDTH: f32 = 124.;
 
@@ -336,6 +336,9 @@ pub struct RootView {
     overview: Option<overview::OverviewPage>,
     /// Descriptions read for Details and the overview, and their load rule.
     descriptions: overview::Descriptions,
+    /// The description's and the overview's own controls, for the keyboard
+    /// (each a tab stop) and for the scenes that drive it.
+    overview_keys: overview::Keys,
     /// The account the open reader was opened under: its place is saved
     /// there or nowhere (R46).
     reader_account: Option<prmarmot_core::attention::SnapshotNamespace>,
@@ -634,18 +637,45 @@ impl RootView {
         self.overview.as_ref().map(|page| page.row_id.clone())
     }
 
+    /// Where the keyboard is, by name: the board's table, the overview page,
+    /// one of the description's or the overview's controls, or "elsewhere".
+    pub(crate) fn shots_focused(&self, window: &Window, cx: &App) -> &'static str {
+        let keys = &self.overview_keys;
+        if keys.read_overview.is_focused(window) {
+            "read-overview"
+        } else if keys.facts.is_focused(window) {
+            "facts"
+        } else if keys.conversation.is_focused(window) {
+            "conversation"
+        } else if keys.retry.is_focused(window) {
+            "retry"
+        } else if self.table.focus_handle(cx).is_focused(window) {
+            "table"
+        } else if self
+            .overview
+            .as_ref()
+            .is_some_and(|page| page.focus.is_focused(window))
+        {
+            "overview"
+        } else {
+            "elsewhere"
+        }
+    }
+
+    /// Give the board's table the keyboard, as a click on a row does.
+    pub(crate) fn shots_focus_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table.focus_handle(cx).focus(window, cx);
+    }
+
+    /// Whether the overview's facts are open.
+    pub(crate) fn shots_overview_facts_open(&self) -> Option<bool> {
+        self.overview.as_ref().map(|page| page.facts_open)
+    }
+
     /// Open or close the overview's facts, as their disclosure does.
     pub(crate) fn shots_overview_facts(&mut self, open: bool, cx: &mut Context<Self>) {
         if let Some(page) = self.overview.as_mut() {
             page.facts_open = open;
-        }
-        cx.notify();
-    }
-
-    /// Jump to conversation, as its link does.
-    pub(crate) fn shots_overview_jump(&mut self, cx: &mut Context<Self>) {
-        if let Some(page) = self.overview.as_ref() {
-            page.scroll.scroll_to_item(2);
         }
         cx.notify();
     }
@@ -1075,6 +1105,7 @@ impl RootView {
             reader_row: None,
             overview: None,
             descriptions: overview::Descriptions::default(),
+            overview_keys: overview::Keys::new(cx),
             reader_account: None,
             reader_syntax: launch.reader_syntax,
             reader_resolved: launch.reader_resolved,

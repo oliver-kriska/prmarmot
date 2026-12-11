@@ -59,6 +59,10 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/ellipsis.svg"),
     ),
     (
+        "icons/external-link.svg",
+        include_bytes!("../assets/icons/external-link.svg"),
+    ),
+    (
         "icons/inbox.svg",
         include_bytes!("../assets/icons/inbox.svg"),
     ),
@@ -119,6 +123,18 @@ mod tests {
         let svg = std::str::from_utf8(&bytes).unwrap();
         assert!(svg.contains("M22 17a2 2 0 0 1-2 2H6.828"), "{svg}");
         assert!(Assets.load("icons/eye-off.svg").unwrap().is_none());
+    }
+
+    /// The overview's Open on GitHub carries Lucide's external-link mark
+    /// (design review, hub 1800 #5), embedded.
+    #[test]
+    fn the_overview_open_mark_is_the_external_link() {
+        let bytes = Assets
+            .load(crate::app::overview::EXTERNAL_LINK_ICON)
+            .unwrap()
+            .expect("the mark is embedded");
+        let svg = std::str::from_utf8(&bytes).unwrap();
+        assert!(svg.contains("M10 14 21 3"), "{svg}");
     }
 
     /// Every icon the app names must be embedded: a missing asset draws

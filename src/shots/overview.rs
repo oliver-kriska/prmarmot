@@ -199,6 +199,61 @@ impl Board {
         self.shown(number)
     }
 
+    /// A real key press, down then up (Space activates a button on its
+    /// release), as the person's keyboard sends it.
+    fn press(&mut self, key: &'static str) {
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                let keystroke = gpui::Keystroke::parse(key).expect("key");
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            })
+            .expect("press");
+        self.cx.run_until_parked();
+        self.cx
+            .update_window(self.any, |_, window, _| window.refresh())
+            .expect("refresh");
+        self.cx.run_until_parked();
+    }
+
+    fn focused(&mut self) -> &'static str {
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.read(cx).shots_focused(window, cx)
+            })
+            .expect("focus")
+    }
+
+    /// Tab until `target` has the keyboard, at most `limit` presses; the
+    /// stops passed on the way.
+    fn tab_to(
+        &mut self,
+        target: &str,
+        limit: usize,
+    ) -> Result<Vec<&'static str>, Vec<&'static str>> {
+        let mut path = Vec::new();
+        for _ in 0..limit {
+            self.press("tab");
+            let now = self.focused();
+            path.push(now);
+            if now == target {
+                return Ok(path);
+            }
+        }
+        Err(path)
+    }
+
     /// Time passing on the app's clock only (a rate limit's pause).
     fn advance(&mut self, time: Duration) {
         self.cx.advance_clock(time);
@@ -289,8 +344,7 @@ fn details_show_the_description_and_the_exact_title() {
             // A template's description: its hint and heading stay out.
             board.select(418);
             board.rest(Duration::from_millis(600));
-            let shown = board.wait_for(418);
-            assert!(body(&shown).contains("## Summary"));
+            assert!(matches!(board.wait_for(418), Shown::Ready(_)));
             board.shoot(&format!("overview-details-template-{place}-{theme}"));
 
             // No description at all.
@@ -421,14 +475,6 @@ fn the_overview_reads_the_whole_description_and_back_restores_the_board() {
                     .expect("facts");
                 board.rest(Duration::from_millis(100));
                 board.shoot(&format!("overview-page-facts-{label}-{skin}-{theme}"));
-                board
-                    .cx
-                    .update_window(board.any, |_, _, cx| {
-                        root.update(cx, |app, cx| app.shots_overview_jump(cx))
-                    })
-                    .expect("jump");
-                board.rest(Duration::from_millis(100));
-                board.shoot(&format!("overview-page-jump-{label}-{skin}-{theme}"));
                 // Back: the board as it was.
                 board
                     .cx
@@ -559,4 +605,391 @@ fn descriptions_are_asked_for_only_where_the_selection_rests() {
     );
     board.shoot("overview-details-reversed");
     board.finish();
+}
+
+/// The side pane's actions stay inside its 360 pt (design review, hub 1800
+/// #1): whole actions on at most two left-aligned rows, the read actions
+/// first, then Copy / Open / Close; nothing widened or abbreviated. With the
+/// longer "Continue reading" and Read threads (#284, a saved place and an
+/// unresolved thread) and without threads (#412).
+#[test]
+fn side_details_actions_stay_inside_the_pane() {
+    let mut failures = Vec::new();
+    for glacier in [false, true] {
+        let skin = if glacier { "glacier" } else { "classic" };
+        let mut board = open(Setup {
+            glacier,
+            ..Setup::default()
+        });
+        // A saved place on #284: its read action says "Continue reading".
+        let state = board.state.clone();
+        board.cx.update(|cx| {
+            state.update(cx, |board, cx| {
+                let row = board
+                    .rows
+                    .iter()
+                    .find(|row| row.number == 284)
+                    .expect("#284")
+                    .clone();
+                let account = board.reading_account().expect("a places store");
+                let place = prmarmot_core::reader::place::Place {
+                    pr_id: row.id.clone(),
+                    repo: row.repo.clone(),
+                    number: row.number,
+                    inserted: 0,
+                    visited_at: chrono::Utc::now(),
+                    base_ref: row.base_ref_name.clone().unwrap_or_else(|| "main".into()),
+                    base_oid: None,
+                    head_oid: None,
+                    anchor: crate::reader::places::header_anchor("lib/sync/reconcile.ex"),
+                    threads_visit_cutoff: None,
+                    viewed: Vec::new(),
+                    unviewed: Vec::new(),
+                };
+                board.save_place(&account, place, cx);
+                cx.notify();
+            })
+        });
+        board.select(284);
+        board.open_details();
+        for (number, keys) in [
+            (
+                284,
+                &[
+                    "detail-action-read",
+                    "detail-action-threads",
+                    "detail-action-copy",
+                    "detail-action-open",
+                    "detail-action-close",
+                ][..],
+            ),
+            (
+                412,
+                &[
+                    "detail-action-read",
+                    "detail-action-copy",
+                    "detail-action-open",
+                    "detail-action-close",
+                ][..],
+            ),
+        ] {
+            board.select(number);
+            board.rest(Duration::from_millis(600));
+            board.shoot(&format!("overview-details-actions-{number}-{skin}"));
+            let drawn = crate::app::SHOTS_BOUNDS.with(|map| map.borrow().clone());
+            let panel = drawn["details-panel"];
+            // The probe sits inside the pane's 1 pt left border.
+            if (f32::from(panel.size.width) - crate::app::DETAILS_PANEL_WIDTH).abs() > 1.5 {
+                failures.push(format!(
+                    "{skin} #{number}: the pane is {:?} wide",
+                    panel.size.width
+                ));
+            }
+            let mut tops = Vec::new();
+            for key in keys {
+                let Some(action) = drawn.get(key) else {
+                    failures.push(format!("{skin} #{number}: {key} not drawn"));
+                    continue;
+                };
+                if action.right() > panel.right() - px(15.) || action.left() < panel.left() {
+                    failures.push(format!(
+                        "{skin} #{number}: {key} runs past the pane ({:?} > {:?})",
+                        action.right(),
+                        panel.right() - px(16.)
+                    ));
+                }
+                if !tops.contains(&action.top()) {
+                    tops.push(action.top());
+                }
+            }
+            if tops.len() > 2 {
+                failures.push(format!("{skin} #{number}: {} rows of actions", tops.len()));
+            }
+            let top = |key: &str| drawn.get(key).map(|b| b.top());
+            if top("detail-action-read") >= top("detail-action-copy") {
+                failures.push(format!(
+                    "{skin} #{number}: the read actions are not the first row"
+                ));
+            }
+            if keys.contains(&"detail-action-threads")
+                && top("detail-action-threads") != top("detail-action-read")
+            {
+                failures.push(format!(
+                    "{skin} #{number}: Read threads left Read changes' row"
+                ));
+            }
+        }
+        board.finish();
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The description and the overview from the keyboard alone (design review,
+/// hub 1800 #3): from the board, Tab reaches Read overview and Enter opens
+/// the overview; Tab reaches PR facts, Space opens and closes it; the next
+/// Tab is the conversation link (no Jump while Conversation is a link, #7);
+/// Esc returns to the board with the keyboard on the same selected row.
+#[test]
+fn the_overview_works_from_the_keyboard() {
+    let mut board = open(Setup::default());
+    board.select(284);
+    board.open_details();
+    board.rest(Duration::from_millis(600));
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_focus_board(window, cx))
+        })
+        .expect("board");
+    assert_eq!(board.focused(), "table");
+    let path = board.tab_to("read-overview", 12);
+    assert!(path.is_ok(), "Tab never reached Read overview: {path:?}");
+    board.shoot("overview-keys-read-overview");
+    board.press("enter");
+    let id = board.id_of(284);
+    assert_eq!(
+        board.cx.update(|cx| root.read(cx).shots_overview_open()),
+        Some(id.clone()),
+        "Enter on Read overview opens it"
+    );
+    board.rest(Duration::from_millis(300));
+    board.shoot("overview-keys-open");
+    let drawn = crate::app::SHOTS_BOUNDS.with(|map| map.borrow().clone());
+    // #5: Open on GitHub ends with the external-link mark, inside the button
+    // and after its words.
+    let open = drawn["overview-open"];
+    let mark = drawn
+        .get("overview-open-mark")
+        .copied()
+        .expect("the external-link mark is drawn");
+    assert!(
+        mark.left() > open.left() + px(40.) && mark.right() <= open.right(),
+        "the mark trails the words: {mark:?} in {open:?}"
+    );
+    assert!((f32::from(mark.size.width) - 11.).abs() < 0.5, "{mark:?}");
+    let overview_back = drawn["overview-back"].size;
+    // #7: no Jump to conversation while Conversation is only the link.
+    assert!(
+        !drawn.contains_key("overview-jump"),
+        "Jump to conversation is drawn"
+    );
+    let path = board.tab_to("facts", 8);
+    assert!(path.is_ok(), "Tab never reached PR facts: {path:?}");
+    let facts = |board: &mut Board| {
+        board
+            .cx
+            .update(|cx| root.read(cx).shots_overview_facts_open())
+    };
+    assert_eq!(facts(&mut board), Some(false));
+    board.press("space");
+    assert_eq!(facts(&mut board), Some(true), "Space opens PR facts");
+    board.shoot("overview-keys-facts-open");
+    board.press("space");
+    assert_eq!(facts(&mut board), Some(false), "Space closes PR facts");
+    board.press("enter");
+    assert_eq!(facts(&mut board), Some(true), "Enter opens PR facts");
+    board.press("enter");
+    assert_eq!(facts(&mut board), Some(false));
+    board.press("tab");
+    assert_eq!(
+        board.focused(),
+        "conversation",
+        "the next stop after PR facts"
+    );
+    board.shoot("overview-keys-conversation");
+    board.press("escape");
+    assert_eq!(
+        board.cx.update(|cx| root.read(cx).shots_overview_open()),
+        None
+    );
+    assert_eq!(
+        board.focused(),
+        "table",
+        "Esc gives the board the keyboard back"
+    );
+    let table = board.table.clone();
+    let selected = board.cx.update(|cx| {
+        let table = table.read(cx);
+        table
+            .selected_row()
+            .and_then(|ix| table.delegate().row(ix))
+            .map(|row| row.number)
+    });
+    assert_eq!(selected, Some(284));
+    // #5: the overview's way out is the reader's own, chevron and all: the
+    // same words, style and width.
+    board.press("d");
+    board.rest(Duration::from_millis(300));
+    let reader_back = crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get("reader-back").copied());
+    let reader_back = reader_back
+        .expect("the reader's Back to board is drawn")
+        .size;
+    assert!(
+        (f32::from(reader_back.width) - f32::from(overview_back.width)).abs() < 0.5
+            && (f32::from(reader_back.height) - f32::from(overview_back.height)).abs() < 0.5,
+        "overview {overview_back:?} vs reader {reader_back:?}"
+    );
+    board.finish();
+}
+
+/// How many lines `text` takes at `size` in `width`, as GPUI wraps it.
+fn lines_at(
+    window: &mut gpui::Window,
+    cx: &gpui::App,
+    text: &str,
+    size: gpui::Pixels,
+    width: gpui::Pixels,
+) -> usize {
+    use gpui_component::ActiveTheme as _;
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(cx.theme().font_family.clone()),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(text.to_owned().into(), size, &[run], Some(width), None)
+        .expect("shaped")
+        .iter()
+        .map(|line| line.wrap_boundaries().len() + 1)
+        .sum()
+}
+
+/// The overview's prose keeps the 13.5 pt its column sets (design review,
+/// hub 1800 #6); the comment's small size no longer overrides it. At a
+/// 448 pt window the description's first paragraph wraps to three lines at
+/// 13.5 pt and to two at the old 12.25, so the drawn height tells them apart.
+#[test]
+fn overview_prose_keeps_its_size() {
+    const TEXT: &str = "Downloaded maps used to disappear from the library after a restart. Atlas now restores them before checking for a connection.";
+    let mut board = open(Setup {
+        width: 448.,
+        ..Setup::default()
+    });
+    board.select(284);
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+        })
+        .expect("overview");
+    assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+    board.rest(Duration::from_millis(300));
+    board.shoot("overview-prose-448");
+    let first = crate::app::SHOTS_BOUNDS
+        .with(|map| map.borrow().get("overview-description-first").copied())
+        .expect("the first paragraph is drawn");
+    let (now, old) = board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            let old = gpui::rems(0.875).to_pixels(window.rem_size());
+            (
+                lines_at(window, cx, TEXT, px(13.5), first.size.width),
+                lines_at(window, cx, TEXT, old, first.size.width),
+            )
+        })
+        .expect("measure");
+    assert_ne!(now, old, "the width no longer tells the sizes apart");
+    let drawn = f32::from(first.size.height) / 21.6;
+    assert!(
+        (drawn - now as f32).abs() < 0.1,
+        "{drawn} lines drawn; {now} at 13.5 pt, {old} at the comment size"
+    );
+    board.finish();
+}
+
+/// Inline code reads as code on a thread card, whose fill is the muted
+/// colour the old code fill used (hub 1800 follow-up): the fill differs
+/// from the card and from the page in every look.
+#[test]
+fn inline_code_stands_out_on_a_card() {
+    fn luminance(c: gpui::Hsla) -> f32 {
+        let c = gpui::Rgba::from(c);
+        let f = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+    fn over(top: gpui::Hsla, under: gpui::Hsla) -> gpui::Hsla {
+        let (t, u) = (gpui::Rgba::from(top), gpui::Rgba::from(under));
+        let a = t.a;
+        gpui::Rgba {
+            r: t.r * a + u.r * (1. - a),
+            g: t.g * a + u.g * (1. - a),
+            b: t.b * a + u.b * (1. - a),
+            a: 1.,
+        }
+        .into()
+    }
+    fn ratio(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+        let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05);
+        x.max(y) / x.min(y)
+    }
+    let mut failures = Vec::new();
+    for theme in ["light", "dark"] {
+        for glacier in [false, true] {
+            let mut board = open(Setup {
+                theme,
+                glacier,
+                ..Setup::default()
+            });
+            let (card, page) = board.cx.update(|cx| {
+                use gpui_component::ActiveTheme as _;
+                let colors = cx.theme();
+                let fill = crate::reader::markdown::inline_code_fill(colors);
+                (
+                    ratio(over(fill, colors.secondary), colors.secondary),
+                    ratio(over(fill, colors.background), colors.background),
+                )
+            });
+            eprintln!("{theme} glacier={glacier}: card {card:.3} page {page:.3}");
+            if card < 1.12 || page < 1.12 {
+                failures.push(format!(
+                    "{theme} glacier={glacier}: card {card:.3}, page {page:.3}"
+                ));
+            }
+            board.finish();
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    // The picture: a reply with inline code on its card, light and dark.
+    let fixture = std::env::temp_dir().join(format!("prmarmot-inline-code-{}", std::process::id()));
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    std::fs::create_dir_all(&fixture).expect("fixture dir");
+    for entry in std::fs::read_dir(&source).expect("atlas-128") {
+        let entry = entry.expect("entry");
+        std::fs::copy(entry.path(), fixture.join(entry.file_name())).expect("copy");
+    }
+    let threads = std::fs::read_to_string(fixture.join("threads.json")).expect("threads");
+    let threads = threads.replace(
+        "Should running checks really make",
+        "Should `checks_running` really make",
+    );
+    assert!(threads.contains("`checks_running`"));
+    std::fs::write(fixture.join("threads.json"), threads).expect("threads");
+    for theme in ["light", "dark"] {
+        let scene = super::Reader {
+            theme,
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            // Tall enough for the whole diff, the thread's card open.
+            act: super::Act::Open("PRRT_turns"),
+            width: 1120.,
+            height: 2400.,
+            name: format!("overview-inline-code-card-{theme}"),
+        };
+        assert!(super::reader(scene, &fixture).exists());
+    }
+    let _ = std::fs::remove_dir_all(&fixture);
 }

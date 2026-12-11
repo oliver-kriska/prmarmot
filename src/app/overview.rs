@@ -39,6 +39,41 @@ pub(super) struct Descriptions {
     origin: Option<std::time::Instant>,
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The text each drawn description preview shows, by row; and the
+    /// overview's description as drawn, in plain text. Scenes read what was
+    /// drawn, not the response it came from.
+    pub(crate) static SHOTS_DRAWN_PREVIEW: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        Default::default();
+    pub(crate) static SHOTS_DRAWN_OVERVIEW: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lucide's external-link mark (ISC), after the overview's Open on GitHub.
+pub(crate) const EXTERNAL_LINK_ICON: &str = "icons/external-link.svg";
+
+/// The focus handles of the description's and the overview's controls:
+/// each is a real tab stop that Enter and Space activate (design review,
+/// hub 1800 #3); scenes read where the keyboard is from them.
+pub(crate) struct Keys {
+    pub(crate) read_overview: gpui::FocusHandle,
+    pub(crate) facts: gpui::FocusHandle,
+    pub(crate) conversation: gpui::FocusHandle,
+    pub(crate) retry: gpui::FocusHandle,
+}
+
+impl Keys {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            read_overview: cx.focus_handle(),
+            facts: cx.focus_handle(),
+            conversation: cx.focus_handle(),
+            retry: cx.focus_handle(),
+        }
+    }
+}
+
 /// How often a rate limit's countdown is redrawn.
 const PAUSE_TICK_MS: u64 = 30_000;
 
@@ -86,9 +121,6 @@ impl Descriptions {
         u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
     }
 }
-
-/// The overview's sections, in the scroll's order (for Jump to conversation).
-const CONVERSATION_SECTION: usize = 2;
 
 /// The design's reading column (Juice, 2026-12-11): 660 px at most, so a
 /// line stays within about 80 characters at 13.5 px.
@@ -298,20 +330,36 @@ impl RootView {
             // settles; "Loading description…" once the request went out.
             Shown::Idle => div().h(type_size::BODY * 1.4).into_any_element(),
             Shown::Ready(found) => match description::preview_text(&found.blocks()) {
-                None => quiet_line(description::EMPTY.into()).into_any_element(),
-                Some(preview) => div()
-                    .id(SharedString::from(format!("detail-description-{}", row.id)))
-                    .role(gpui::Role::Paragraph)
-                    .aria_label(preview.text.clone())
-                    .text_size(type_size::BODY)
-                    .when(preview.code, |text| {
-                        text.font_family(theme.mono_font_family.clone())
-                            .text_size(type_size::SMALL)
-                    })
-                    .text_ellipsis()
-                    .line_clamp(lines)
-                    .child(preview.text)
-                    .into_any_element(),
+                None => {
+                    #[cfg(all(test, feature = "shots"))]
+                    SHOTS_DRAWN_PREVIEW.with(|drawn| {
+                        drawn
+                            .borrow_mut()
+                            .insert(row.id.clone(), description::EMPTY.into())
+                    });
+                    quiet_line(description::EMPTY.into()).into_any_element()
+                }
+                Some(preview) => {
+                    #[cfg(all(test, feature = "shots"))]
+                    SHOTS_DRAWN_PREVIEW.with(|drawn| {
+                        drawn
+                            .borrow_mut()
+                            .insert(row.id.clone(), preview.text.clone())
+                    });
+                    div()
+                        .id(SharedString::from(format!("detail-description-{}", row.id)))
+                        .role(gpui::Role::Paragraph)
+                        .aria_label(preview.text.clone())
+                        .text_size(type_size::BODY)
+                        .when(preview.code, |text| {
+                            text.font_family(theme.mono_font_family.clone())
+                                .text_size(type_size::SMALL)
+                        })
+                        .text_ellipsis()
+                        .line_clamp(lines)
+                        .child(preview.text)
+                        .into_any_element()
+                }
             },
             standing => {
                 quiet_line(description::standing_line(standing, provider_name).unwrap_or_default())
@@ -319,16 +367,13 @@ impl RootView {
             }
         };
         let failed = matches!(shown, Shown::Failed { .. } | Shown::Paused { .. });
-        let link = |id: &'static str, label: &'static str| {
-            div()
-                .id(SharedString::from(format!("{id}-{}", row.id)))
-                .role(gpui::Role::Link)
-                .aria_label(label)
-                .cursor_pointer()
-                .text_size(type_size::SMALL)
-                .text_color(theme.link)
-                .hover(|style| style.underline())
-                .child(label)
+        // Link-styled buttons: tab stops with visible focus that Enter and
+        // Space activate, named by their words.
+        let link = |id: &'static str, label: SharedString| {
+            Button::new(SharedString::from(format!("{id}-{}", row.id)))
+                .link()
+                .small()
+                .label(label)
         };
         let url = row.url.clone();
         let provider = self.state.read(cx).transport.display_name();
@@ -337,28 +382,25 @@ impl RootView {
             .when(failed, |actions| {
                 actions
                     .child(
-                        link("detail-description-retry", description::TRY_AGAIN)
+                        link("detail-description-retry", description::TRY_AGAIN.into())
+                            .track_focus(&self.overview_keys.retry)
                             .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "detail-description-open-{}",
-                                row.id
-                            )))
-                            .role(gpui::Role::Link)
-                            .cursor_pointer()
-                            .text_size(type_size::SMALL)
-                            .text_color(theme.link)
-                            .hover(|style| style.underline())
-                            .child(format!("Open on {provider}"))
-                            .on_click(move |_, _, cx| {
-                                crate::open::open_web_url(cx, &url);
-                            }),
+                        link(
+                            "detail-description-open",
+                            format!("Open on {provider}").into(),
+                        )
+                        .role(gpui::Role::Link)
+                        .on_click(move |_, _, cx| {
+                            crate::open::open_web_url(cx, &url);
+                        }),
                     )
             })
             .child(
-                link("detail-read-overview", description::READ_OVERVIEW)
+                link("detail-read-overview", description::READ_OVERVIEW.into())
+                    .role(gpui::Role::Link)
+                    .track_focus(&self.overview_keys.read_overview)
                     .on_click(cx.listener(|this, _, window, cx| this.open_overview(window, cx))),
             );
         Some(
@@ -453,11 +495,22 @@ impl RootView {
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        crate::skin::quiet(Button::new("overview-back"), cx)
-                            .small()
-                            .label(prmarmot_core::reader::copy::BACK_TO_BOARD)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_overview(window, cx)),
+                        div()
+                            .relative()
+                            .children(crate::app::shots_probe("overview-back"))
+                            .child(
+                                // The reader's own way out (design review, hub
+                                // 1800 #5): bordered, a leading chevron, the same
+                                // words and tooltip.
+                                Button::new("overview-back")
+                                    .small()
+                                    .icon(gpui_component::IconName::ChevronLeft)
+                                    .border_color(crate::design::way_out_border(&cx.theme().colors))
+                                    .label(prmarmot_core::reader::copy::BACK_TO_BOARD)
+                                    .tooltip(prmarmot_core::reader::copy::BACK_TOOLTIP)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overview(window, cx)
+                                    })),
                             ),
                     )
                     .child(
@@ -471,12 +524,29 @@ impl RootView {
             )
             .child({
                 let url = url.clone();
-                crate::skin::quiet(Button::new("overview-open"), cx)
-                    .small()
-                    .label(format!("Open on {provider}"))
-                    .on_click(move |_, _, cx| {
-                        crate::open::open_web_url(cx, &url);
-                    })
+                div()
+                    .relative()
+                    .children(crate::app::shots_probe("overview-open"))
+                    .child(
+                        crate::skin::quiet(Button::new("overview-open"), cx)
+                            .small()
+                            .label(format!("Open on {provider}"))
+                            // The mark trails the words (design review,
+                            // hub 1800 #5); Details' button has none.
+                            .child(
+                                div()
+                                    .relative()
+                                    .children(crate::app::shots_probe("overview-open-mark"))
+                                    .child(
+                                        gpui_component::Icon::empty()
+                                            .path(EXTERNAL_LINK_ICON)
+                                            .size(px(11.)),
+                                    ),
+                            )
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    )
             });
 
         // Heading: the exact title, state and author, the Note, and what to
@@ -532,46 +602,28 @@ impl RootView {
                 )
             })
             .child(
-                h_flex()
-                    .id("overview-facts")
-                    .role(gpui::Role::Button)
-                    .aria_label(description::facts_label(noun.choose("PR", "MR")))
+                // A disclosure: a tab stop that Enter and Space open and
+                // close, saying whether it is open.
+                Button::new("overview-facts")
+                    .ghost()
+                    .small()
+                    .icon(if facts_open {
+                        gpui_component::IconName::ChevronDown
+                    } else {
+                        gpui_component::IconName::ChevronRight
+                    })
+                    .label(description::facts_label(noun.choose("PR", "MR")))
                     .aria_expanded(facts_open)
-                    .h(px(26.))
-                    .px(px(8.))
-                    .gap(px(5.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .text_color(theme.muted_foreground)
-                    .hover(|style| style.text_color(theme.foreground).bg(theme.secondary))
-                    .child(if facts_open { "\u{25BE}" } else { "\u{203A}" })
-                    .child(description::facts_label(noun.choose("PR", "MR")))
+                    .track_focus(&self.overview_keys.facts)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(page) = this.overview.as_mut() {
                             page.facts_open = !page.facts_open;
                         }
                         cx.notify();
                     })),
-            )
-            .child(
-                div()
-                    .id("overview-jump")
-                    .role(gpui::Role::Link)
-                    .ml_auto()
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(theme.link)
-                    .hover(|style| style.underline())
-                    .child(description::JUMP_TO_CONVERSATION)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(page) = this.overview.as_ref() {
-                            page.scroll.scroll_to_item(CONVERSATION_SECTION);
-                        }
-                        cx.notify();
-                    })),
             );
+        // No "Jump to conversation" while Conversation is only the browser
+        // link (design review, hub 1800 #7); it returns with the cards.
         let facts = facts_open.then(|| {
             // The labelled facts Details shows, the Note (already above)
             // left out.
@@ -692,14 +744,12 @@ impl RootView {
             .justify_between()
             .child(section_heading(description::CONVERSATION))
             .child(
-                div()
-                    .id("overview-conversation")
+                Button::new("overview-conversation")
+                    .link()
+                    .small()
                     .role(gpui::Role::Link)
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(theme.link)
-                    .hover(|style| style.underline())
-                    .child(description::open_conversation_on(provider))
+                    .label(description::open_conversation_on(provider))
+                    .track_focus(&self.overview_keys.conversation)
                     .on_click(move |_, _, cx| {
                         crate::open::open_web_url(cx, &url);
                     }),
@@ -767,6 +817,14 @@ impl RootView {
 fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let blocks = found.blocks();
+    #[cfg(all(test, feature = "shots"))]
+    SHOTS_DRAWN_OVERVIEW.with(|drawn| {
+        *drawn.borrow_mut() = Some(if blocks.is_empty() {
+            description::EMPTY.to_owned()
+        } else {
+            prmarmot_core::reader::comment::plain_text(&blocks)
+        })
+    });
     if blocks.is_empty() {
         return div()
             .text_size(px(13.5))

@@ -1045,7 +1045,7 @@ impl super::ReaderView {
         cx.notify();
     }
 
-    fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.review.toggle(id);
         self.review.current = Some(id.to_owned());
         if self.review.expanded.contains(id) {

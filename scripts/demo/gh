@@ -704,6 +704,22 @@ DESCRIPTIONS = {
 }
 
 
+# The overview scenes' templates (PRMARMOT_DEMO_OVERVIEW only, so no other
+# scene's Details changes): a description that is only a template's hint,
+# and one whose code shows a literal HTML comment as an example.
+TEMPLATE_DESCRIPTIONS = {
+    409: "<!--\nDescribe the change.\n\nLink the ticket.\n-->\n",
+    410: "Templates now open with a hint for the author:\n\n"
+         "```html\n<!-- Describe the change -->\n```\n",
+}
+
+
+def description_of(number):
+    if os.environ.get("PRMARMOT_DEMO_OVERVIEW") and number in TEMPLATE_DESCRIPTIONS:
+        return TEMPLATE_DESCRIPTIONS[number]
+    return DESCRIPTIONS.get(number, "")
+
+
 def description(query):
     """PRMARMOT_DEMO_DESCRIPTION=fail answers with GitHub's time-limit error,
     =ratelimit with its RATE_LIMITED error;
@@ -726,7 +742,7 @@ def description(query):
             "message": "Something went wrong while executing your query. This may be "
                        "the result of a timeout, or it could be a GitHub bug."}]}
     return {"data": {"rateLimit": rate(1), "repository": {"pullRequest": {
-        "body": DESCRIPTIONS.get(number, ""),
+        "body": description_of(number),
         "updatedAt": "2026-09-12T09:40:00Z"}}}}
 
 
