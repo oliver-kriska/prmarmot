@@ -4994,7 +4994,8 @@ mod tests {
     }
 
     /// The sheet's `i` line follows the descriptions capability, not the
-    /// changes one, and sits right after the reader's entry lines.
+    /// changes one, and sits beside `d`: right under the changes line,
+    /// before Continue last read.
     #[test]
     fn the_sheet_teaches_i_where_descriptions_are_read() {
         use prmarmot_core::provider::RequestNoun;
@@ -5011,9 +5012,10 @@ mod tests {
         let at = board.iter().position(|l| *l == line).expect("the line");
         assert_eq!(
             board[at - 1].0,
-            "Open PR\u{2026}",
-            "after the reader's entries"
+            "Read the selected PR's changes",
+            "beside d"
         );
+        assert_eq!(board[at + 1].0, "Continue last read");
         assert!(
             chrome::board_sheet_lines(RequestNoun::Merge, false, "views", true, true)
                 .contains(&("Read the selected MR's overview", "i"))
