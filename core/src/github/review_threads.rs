@@ -424,8 +424,8 @@ mod tests {
 
     /// Image privacy, counted (R32): a page whose comments carry images in
     /// every form GitHub accepts costs exactly the one threads request, and
-    /// what the reader keeps to draw names an image address only as a
-    /// checked media address, never a refused one.
+    /// drawn text never contains an address: the parsed image carries it,
+    /// checked, and a refused one is not kept at all.
     #[test]
     fn images_in_comments_cost_no_request_and_keep_only_checked_addresses() {
         let mut body = page();
@@ -494,6 +494,24 @@ mod tests {
                 ("idn".to_owned(), None),
             ]
         );
+        // What is drawn and read aloud names no image address.
+        let mut texts = vec![crate::reader::comment::plain_text(&blocks)];
+        for block in &blocks {
+            if let Block::Paragraph(inlines) = block {
+                texts.push(
+                    crate::reader::comment_view::flatten(
+                        inlines,
+                        crate::reader::comment_view::Marks::default(),
+                    )
+                    .text,
+                );
+            }
+        }
+        for text in &texts {
+            for address in ["p.png", "q.gif", "s.svg", "t.png", "u.png"] {
+                assert!(!text.contains(address), "{text}");
+            }
+        }
         let drawn = format!("{blocks:?}");
         for refused in ["javascript", "data:image", "u:p@", "ímg"] {
             assert!(!drawn.contains(refused), "{drawn}");

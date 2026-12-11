@@ -2756,6 +2756,11 @@ mod tests {
             "see ![a chart](https://tracker.example/p.png) and ![](x.png)",
             false,
         );
+        // Drawn text never contains an address; the parsed image carries it.
+        assert_eq!(
+            plain_text(&blocks),
+            "see Image not loaded: a chart and Image not loaded"
+        );
         assert_eq!(
             blocks,
             vec![Block::Paragraph(vec![

@@ -190,8 +190,15 @@ pub fn access(url: &str) -> Access {
         .map_or(Access::None, |expires_at| Access::Signed { expires_at })
 }
 
+/// The earliest and latest `exp` taken as a real expiry (2020-01-01 and
+/// 2100-01-01, in seconds since the Unix epoch); outside them, none.
+const EXP_RANGE: std::ops::RangeInclusive<u64> = 1_577_836_800..=4_102_444_800;
+
 /// The `exp` claim of a JSON Web Token, read without checking its
-/// signature (it is GitHub's to check; this only says when to ask again).
+/// signature. It is data about when to ask for the address again, never a
+/// reason to trust the address: GitHub checks the signature. A token with
+/// no `exp`, an `exp` that is not a whole number, or one outside
+/// [`EXP_RANGE`] gives none rather than a guess.
 fn jwt_exp(token: &str) -> Option<u64> {
     let payload = token.split('.').nth(1)?;
     if payload.len() > 4096 {
@@ -199,7 +206,10 @@ fn jwt_exp(token: &str) -> Option<u64> {
     }
     let bytes = base64url(payload)?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("exp")?.as_u64()
+    claims
+        .get("exp")?
+        .as_u64()
+        .filter(|exp| EXP_RANGE.contains(exp))
 }
 
 /// Base64url without padding (as in a JWT), or `None` for anything else.
@@ -397,6 +407,13 @@ pub enum Decision {
 /// The rule: GitHub-served addresses and GitHub's proxy load; an external
 /// `https` address with no proxy asks first; `http://` is never fetched
 /// directly. A proxy is used only if it is itself GitHub-served `https`.
+///
+/// A decision carries no credential, and none may be added to the fetch.
+/// A repository file ([`MediaOrigin::GithubRaw`]) loads only when the
+/// repository is public: on a private one GitHub refuses it without a
+/// token, and the item ends in the ordinary failed state, never a retry
+/// with a token. Private uploads load through the signed address the
+/// rendered body gives ([`signed_urls`]).
 pub fn policy(url: &str, proxy: Option<&str>) -> Decision {
     if let Some(proxy) = proxy
         .and_then(safe_link)
@@ -571,6 +588,30 @@ mod tests {
             )),
             Access::None
         );
+        // No exp, an exp that is not a whole number, or an absurd one:
+        // none, never a guess.
+        for claims in [
+            r#"{"iss":"github.com"}"#,
+            r#"{"exp":"1765000300"}"#,
+            r#"{"exp":1765000300.5}"#,
+            r#"{"exp":-1}"#,
+            r#"{"exp":0}"#,
+            r#"{"exp":99999999999999}"#,
+            r#"{"exp":18446744073709551615}"#,
+            "not json",
+        ] {
+            let url = format!(
+                "https://private-user-images.githubusercontent.com/1/9-{UUID}.png?jwt={}",
+                jwt(claims)
+            );
+            assert_eq!(access(&url), Access::None, "{claims}");
+        }
+        // The claim is read only from the jwt parameter, not from a look-alike.
+        let elsewhere = format!(
+            "https://private-user-images.githubusercontent.com/1/9-{UUID}.png?xjwt={}",
+            jwt(r#"{"exp":1765000300}"#)
+        );
+        assert_eq!(access(&elsewhere), Access::None);
         assert_eq!(base64url("eyJhIjoxfQ"), Some(br#"{"a":1}"#.to_vec()));
         assert_eq!(base64url("bad*"), None);
     }
@@ -629,6 +670,32 @@ mod tests {
         );
     }
 
+    /// Rendered HTML comes from the network: a hostile `src` or
+    /// `data-canonical-src` gives no entry, and neither does an address
+    /// past the link length bound.
+    #[test]
+    fn hostile_rendered_addresses_give_nothing() {
+        let long = format!(
+            "https://private-user-images.githubusercontent.com/1/9-{UUID}.png?jwt={}",
+            "x".repeat(super::super::comment::MAX_LINK_BYTES)
+        );
+        for tag in [
+            "<img src=\"javascript:alert(1)\">".to_owned(),
+            "<img src=\"data:image/png;base64,AAAA\">".to_owned(),
+            format!("<img src=\"https://u:p@github.com/user-attachments/assets/{UUID}\">"),
+            format!("<img src=\"https://gíthub.com/user-attachments/assets/{UUID}\">"),
+            format!("<img src=\"http://github.com/user-attachments/assets/{UUID}\">"),
+            format!("<img src=\"{long}\">"),
+            "<img src=\"https://camo.githubusercontent.com/a\" data-canonical-src=\"javascript:x\">"
+                .to_owned(),
+            "<img src=\"https://camo.githubusercontent.com/a\">".to_owned(),
+            "<img src=\"https://evil.example/a.png\" data-canonical-src=\"https://img.example/b\">"
+                .to_owned(),
+        ] {
+            assert!(signed_urls(&tag).is_empty(), "{tag}");
+        }
+    }
+
     /// Rendered HTML is read within its bounds: a huge body, unclosed tags
     /// and more media than kept.
     #[test]
@@ -656,6 +723,25 @@ mod tests {
         // A multi-byte character at the cut is never split.
         let cut = format!("{}é{one}", " ".repeat(MAX_BODY_HTML_SCAN - 1));
         assert!(signed_urls(&cut).is_empty());
+    }
+
+    /// A decision names no credential: every case, destructured whole, so a
+    /// field added to one fails here. A repository file loads as it is,
+    /// with nothing added (public files only; a private one fails).
+    #[test]
+    fn a_decision_carries_no_credential() {
+        let raw = "https://raw.githubusercontent.com/o/r/main/docs/a.png";
+        for decision in [
+            policy(raw, None),
+            policy("https://img.example/a.png", None),
+            policy("http://img.example/a.png", None),
+        ] {
+            match decision {
+                Decision::Load { url } => assert_eq!(url, raw),
+                Decision::Ask { host } => assert_eq!(host, "img.example"),
+                Decision::Refuse => {}
+            }
+        }
     }
 
     /// GitHub-served and proxied media load; an external host asks first;

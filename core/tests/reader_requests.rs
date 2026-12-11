@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use prmarmot_core::github::diff::{fetch_comparison, Fetched};
 use prmarmot_core::github::review_threads::{fetch_replies, fetch_threads};
 use prmarmot_core::github::{GhError, TextBody};
-use prmarmot_core::reader::comment::{parse, Block, Inline};
+use prmarmot_core::reader::comment::{parse, plain_text, Block, Inline};
 use prmarmot_core::reader::media::MediaOrigin;
 use serde_json::{json, Value};
 
@@ -151,8 +151,12 @@ fn comments_with_images_send_no_request_beyond_the_diff_and_the_review() {
     let cursor = thread.replies_cursor.as_deref().expect("a reply cursor");
     let replies = fetch_replies(&graphql, &thread.id, cursor).unwrap();
     for reply in &replies.replies {
-        walk(&parse(&reply.body, false), &mut images, &mut links);
+        let blocks = parse(&reply.body, false);
+        walk(&blocks, &mut images, &mut links);
+        // Drawn text never contains an address; the parsed image carries it.
+        assert!(!plain_text(&blocks).contains("img.example"));
     }
+    assert!(!plain_text(&parse(&root.body, false)).contains("img.example"));
 
     assert_eq!(
         *asked.borrow(),
