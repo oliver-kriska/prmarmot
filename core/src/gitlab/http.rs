@@ -237,6 +237,17 @@ impl GithubTransport for HttpTransport {
 
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
+/// What `glab auth status` says about the configured host at sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlabLogin {
+    /// glab could not be started: not on the PATH, or not runnable.
+    Missing,
+    /// glab ran and reported no login for the host, or gave no answer in
+    /// time.
+    SignedOut,
+    SignedIn,
+}
+
 pub struct GlabTransport {
     host: String,
     rate: Mutex<Option<RateLimitInfo>>,
@@ -269,13 +280,17 @@ impl GlabTransport {
         }
     }
 
-    /// Check the configured host once at sign-in. A missing, signed-out or
-    /// unresponsive glab does not qualify for automatic selection.
-    pub fn has_login(&self) -> bool {
+    /// Check the configured host once at sign-in. Only
+    /// [`GlabLogin::SignedIn`] qualifies for automatic selection; the other
+    /// two tell the sign-in screen which step is missing.
+    pub fn login(&self) -> GlabLogin {
         let mut cmd = self.command();
         cmd.args(["auth", "status", "--hostname", &self.host]);
-        crate::process::run_bounded(&mut cmd, Duration::from_secs(10), 0, false)
-            .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
+        match crate::process::run_bounded(&mut cmd, Duration::from_secs(10), 0, false) {
+            Err(_) => GlabLogin::Missing,
+            Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
+            Ok(_) => GlabLogin::SignedOut,
+        }
     }
 
     fn command(&self) -> Command {
@@ -790,6 +805,40 @@ mod tests {
             .unwrap()
             .with_program(script);
         (transport, dir)
+    }
+
+    /// The sign-in check tells three cases apart: glab cannot be started,
+    /// it runs and reports no login for the host, or it reports one.
+    #[cfg(unix)]
+    #[test]
+    fn the_glab_check_tells_a_missing_glab_from_a_signed_out_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let absent = std::env::temp_dir()
+            .join(format!("prmarmot-glab-{}-absent", std::process::id()))
+            .join("glab");
+        let missing = GlabTransport::new("gitlab.example")
+            .unwrap()
+            .with_program(absent);
+        assert_eq!(missing.login(), GlabLogin::Missing);
+        for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
+            let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
+            let script = dir.join("glab");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/args'\nexit {code}\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(transport.login(), expected, "exit {code}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("args")).unwrap(),
+                "auth\nstatus\n--hostname\ngitlab.example\n"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// gitlab.com's answer when a GraphQL query ran past its limit, written
