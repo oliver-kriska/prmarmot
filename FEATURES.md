@@ -402,6 +402,24 @@ values in the code. New features get the next free number in their area.
   that; each PR has one, so several `ci:` chips keep PRs matching any one of them. `is:draft` keeps drafts and
   `is:conflict` the PRs GitHub reports a merge conflict on (not ones whose mergeability GitHub has not worked out
   yet); like every `is:` term they must all match. Checked on the loaded PRs, in every view. _since v0.22.0_
+- **F-search-12** **Save filter…** beside the open search keeps the current search as a button after **Approved**,
+  up to three, under a name you choose (`state:requested` is offered as "Requested"). The name and the exact
+  search are kept in config.toml as `[[saved_filters]]`, in every view and repository.
+  - A click replaces the whole search, chips and text, with the saved one; it never adds to it. The button reads
+    pressed while the search is exactly that, and a second click clears the search. Edit the search and the button
+    comes up; the next click applies the saved search again.
+  - The same search can't be saved twice, and no two filters share a name. A fourth says "3 of 3 filters saved"
+    and offers **Manage saved filters…**.
+  - **Settings → Saved filters** renames, reorders and removes them; a removal waits for Save, and Cancel brings
+    it back. Removing a filter never clears the search it applied.
+  - Where the row is tight, **Save filter…** shows its bookmark alone first, then long names are shortened, the
+    longest first, never below ten characters. Where they still don't fit, or two would read the same, they move
+    into **Filters** with the quick filters, named in full. The row keeps room for the check mark a filter shows
+    when pressed, so clicking one never rearranges the row. The full name, the search and what a click does are
+    in the tooltip and the name VoiceOver reads.
+  - A filter with a term this board can't check is shown unavailable, says why, and applies nothing.
+  - To share a group: click the filter, select every PR with `⌘A`, and copy; folded sections and PRs the filter
+    leaves out are not copied. _unreleased_
 
 ## Change tracking
 
