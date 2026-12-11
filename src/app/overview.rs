@@ -566,6 +566,38 @@ impl RootView {
         let Some(row) = self.selected_row(cx) else {
             return;
         };
+        self.open_overview_for(row, window, cx);
+    }
+
+    /// `i` and View → Read Selected PR's Overview: the selected row's
+    /// overview, when [`super::overview_opens`] says so. Details may be
+    /// closed: the page asks for the description itself, and Back leaves
+    /// Details as it was.
+    pub(super) fn read_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() || window.has_active_dialog(cx) || !self.overview_offered(cx) {
+            return;
+        }
+        self.open_overview(window, cx);
+    }
+
+    /// Whether the selected row's overview can open now (the View menu's
+    /// enabled state and the key's guard).
+    pub(super) fn overview_offered(&self, cx: &App) -> bool {
+        super::overview_opens(
+            self.reader.is_none() && self.overview.is_none(),
+            self.selected_row(cx).is_some(),
+            self.multi_selection_active(cx),
+            self.reads_descriptions(cx),
+        )
+    }
+
+    /// Open `row`'s overview: the selected row's, or one a row menu names.
+    pub(super) fn open_overview_for(
+        &mut self,
+        row: prmarmot_core::board::BoardRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         self.overview = Some(OverviewPage {

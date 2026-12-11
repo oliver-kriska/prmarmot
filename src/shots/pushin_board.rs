@@ -899,6 +899,16 @@ fn pushin_board(theme: &str) {
     let _ = board.act(Box::new(crate::app::ReadChanges));
     let reader = board.cx.update(|cx| root.read(cx).shots_reader());
     assert!(reader.is_none(), "Read changes opens no reader on Pushin");
+    // Pushin serves no descriptions: `i` and the View menu's overview
+    // entry open nothing.
+    let menu = board
+        .cx
+        .update(|cx| root.read(cx).shots_menu_offers_overview());
+    assert_eq!(menu, Some(false), "no overview entry on Pushin");
+    board.key("i");
+    let _ = board.act(Box::new(crate::app::ReadOverview));
+    let page = board.cx.update(|cx| root.read(cx).shots_overview_open());
+    assert!(page.is_none(), "no overview on Pushin");
 
     // What Pushin cannot do: Open PR… is not offered beside Search, the
     // menu bar has it disabled, ⌘O opens nothing, and Read changes opens no
