@@ -1,0 +1,872 @@
+//! A pull request's description, read on demand: a short preview in Details
+//! and the whole of it on the PR overview. Separate from the board: the
+//! board query never carries it (60 bodies would cost GitHub's server time),
+//! so one bounded request per pull request is sent only when someone looks
+//! at that one pull request. Read-only.
+//!
+//! The body goes through the comment parser ([`super::comment`]) as typed;
+//! what that parser does not draw yet stays the text it was typed as.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::comment::{self, Block};
+use crate::github::diff::{valid_repo, ReaderError};
+use crate::github::review_threads::{missing, Graphql};
+use crate::github::GhError;
+
+/// The most of a description kept: GitHub allows 65,536 characters, which
+/// is at most 256 KiB of UTF-8, so only a body that grew past GitHub's own
+/// limit is cut, and the overview says so.
+pub const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
+/// The ceiling on the whole answer: the body with JSON's escapes, and the
+/// few fields around it.
+pub const MAX_DESCRIPTION_RESPONSE_BYTES: usize = 4 * MAX_DESCRIPTION_BYTES;
+/// How long a selection must rest before Details asks for its description,
+/// so arrowing through rows asks for none of the rows passed over.
+pub const SETTLE_MS: u64 = 400;
+/// Descriptions kept in memory, oldest out first; nothing is kept on disk.
+pub const MAX_CACHED_DESCRIPTIONS: usize = 64;
+/// The most bytes of descriptions kept in memory, oldest out first.
+pub const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
+/// Requests for descriptions running at once: one; a newer selection waits
+/// for it and then asks only if it is still selected.
+pub const MAX_IN_FLIGHT: usize = 1;
+/// At most this many description requests a minute while someone steps
+/// through rows (1,200 points an hour, a quarter of GitHub's 5,000)...
+pub const PER_MINUTE: u64 = 20;
+/// ...after a first few at once.
+pub const BURST: u64 = 5;
+/// Failed reads remembered, so Details shows the failure instead of asking
+/// again by itself; Try again asks.
+pub const MAX_FAILED: usize = 16;
+/// Rendered lines of the preview in Details.
+pub const PREVIEW_LINES: usize = 4;
+
+pub const LOADING: &str = "Loading description…";
+pub const EMPTY: &str = "No description provided.";
+pub const FAILED: &str = "Couldn't load description.";
+pub const TRY_AGAIN: &str = "Try again";
+pub const READ_OVERVIEW: &str = "Read overview";
+pub const DESCRIPTION: &str = "Description";
+pub const CONVERSATION: &str = "Conversation";
+pub const JUMP_TO_CONVERSATION: &str = "Jump to conversation";
+
+/// The overview's disclosure of the facts Details shows: "PR facts".
+pub fn facts_label(noun: &str) -> String {
+    format!("{noun} facts")
+}
+
+/// The overview's conversation link until the conversation is drawn here.
+pub fn open_conversation_on(provider: &str) -> String {
+    format!("Open conversation on {provider}")
+}
+
+/// The overview's line under the title: "Open · mira" (a draft says so).
+/// The board holds open requests only.
+pub fn state_line(draft: bool, author: Option<&str>) -> String {
+    let state = if draft { "Draft" } else { "Open" };
+    match author {
+        Some(author) if !author.is_empty() => format!("{state} \u{b7} {author}"),
+        _ => state.to_owned(),
+    }
+}
+
+/// Said under a description that was cut at [`MAX_DESCRIPTION_BYTES`].
+pub fn cut_note(provider: &str) -> String {
+    format!("This description is longer than PR Marmot shows. The rest is on {provider}.")
+}
+
+/// The request: the body and when the pull request last changed. The
+/// number is inlined, as in the reader's other pull-request queries.
+pub fn query(number: u64) -> String {
+    format!(
+        "query($owner:String!,$name:String!){{\n  rateLimit {{ limit cost remaining resetAt }}\n  repository(owner:$owner, name:$name){{ pullRequest(number:{number}){{ body updatedAt }} }}\n}}"
+    )
+}
+
+/// A pull request's description as GitHub gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Description {
+    /// The body as typed (markdown), cut at [`MAX_DESCRIPTION_BYTES`].
+    pub body: String,
+    /// The body was longer than that and was cut.
+    pub truncated: bool,
+    pub updated_at: Option<String>,
+}
+
+impl Description {
+    /// The body as the renderer draws it.
+    pub fn blocks(&self) -> Vec<Block> {
+        comment::parse(&self.body, self.truncated)
+    }
+}
+
+/// Fetch one pull request's description.
+pub fn fetch(graphql: Graphql, repo: &str, number: u64) -> Result<Description, GhError> {
+    let Some((owner, name)) = repo.split_once('/').filter(|_| valid_repo(repo)) else {
+        return Err(GhError::Parse(format!("not a repository: {repo}")));
+    };
+    let Some(body) = graphql(&query(number), &[("owner", owner), ("name", name)])? else {
+        return Err(GhError::Parse(
+            "description: the answer was too large".into(),
+        ));
+    };
+    parse_answer(&body)
+}
+
+/// Read GitHub's answer to [`query`].
+pub fn parse_answer(answer: &Value) -> Result<Description, GhError> {
+    let pull = answer
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| !v.is_null())
+        .ok_or_else(
+            || match missing(answer, "no pull request in the response") {
+                ReaderError::Gh(e) => e,
+                // Never `{:?}`: a derived Debug would link every error's
+                // name, other providers' included, into the iPad library.
+                _ => GhError::Parse("description: no pull request in the response".into()),
+            },
+        )?;
+    let body = pull
+        .get("body")
+        .map(|b| b.as_str().unwrap_or_default())
+        .ok_or_else(|| GhError::Parse("description: no body".into()))?;
+    let (body, truncated) = bounded(body);
+    Ok(Description {
+        body,
+        truncated,
+        updated_at: pull
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn bounded(body: &str) -> (String, bool) {
+    if body.len() <= MAX_DESCRIPTION_BYTES {
+        return (body.to_owned(), false);
+    }
+    let mut end = MAX_DESCRIPTION_BYTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    (body[..end].to_owned(), true)
+}
+
+/// What Details previews: the first block that says something, a leading
+/// heading (or rule) skipped, so a template's "## Summary" gives way to the
+/// paragraph under it (a template's HTML comments are the parser's to drop). A body that is only a checklist, code or an image
+/// shows that; only headings, the first of them. `None` for nothing visible.
+pub fn preview(blocks: &[Block]) -> Option<&Block> {
+    blocks
+        .iter()
+        .find(|b| !matches!(b, Block::Heading(_) | Block::Rule))
+        .or_else(|| blocks.first())
+}
+
+/// The preview as Details draws it: the [`preview`] block as plain text, a
+/// list's items each on their own line after their marker, an image as
+/// "Image not loaded: ALT". `code` when the block is code, drawn in the
+/// code face. Details clamps it to [`PREVIEW_LINES`] lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub text: String,
+    pub code: bool,
+}
+
+pub fn preview_text(blocks: &[Block]) -> Option<Preview> {
+    let block = preview(blocks)?;
+    let text = match block {
+        Block::List { start, items } => items
+            .iter()
+            .enumerate()
+            .map(|(n, item)| {
+                let marker = super::comment_view::list_marker(*start, n);
+                let item = comment::plain_text(item).replace('\n', " ");
+                format!("{marker} {item}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => comment::plain_text(std::slice::from_ref(other)),
+    };
+    let text = text.trim_end().to_owned();
+    (!text.trim().is_empty()).then_some(Preview {
+        text,
+        code: matches!(block, Block::Code(_)),
+    })
+}
+
+/// Which description, for whom, as of when: the account and host it was
+/// read with, the pull request, and the row's last change, so a pull request
+/// edited since is read again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub account: String,
+    pub host: String,
+    pub repo: String,
+    pub number: u64,
+    pub updated_at: Option<String>,
+}
+
+impl Key {
+    fn same_pull(&self, other: &Key) -> bool {
+        self.account == other.account
+            && self.host == other.host
+            && self.repo == other.repo
+            && self.number == other.number
+    }
+}
+
+/// What to show for the current pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// Nothing asked yet: the space stays reserved and says nothing.
+    Idle,
+    /// The request has started.
+    Loading,
+    Ready(Arc<Description>),
+    /// The last request failed; `gave_up` when GitHub stopped answering in
+    /// time, worded with the query-timeout sentence.
+    Failed {
+        gave_up: bool,
+    },
+}
+
+/// What the front end does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Nothing,
+    /// Wait `after_ms`, then call [`Loads::due`] with this generation: the
+    /// selection's rest ([`SETTLE_MS`]), or the time until the request
+    /// budget has room again.
+    Wait {
+        generation: u64,
+        after_ms: u64,
+    },
+    /// Send this request now, off the main thread, and report it with
+    /// [`Loads::arrived`].
+    Fetch(Key),
+}
+
+/// The load rule for descriptions: one pull request at a time is current;
+/// a resting selection asks after [`SETTLE_MS`], an explicit open at once,
+/// a cached one never; one request at a time, and at most [`PER_MINUTE`] a
+/// minute after a [`BURST`]; a moved selection drops the queued ask; an
+/// answer for another pull request is kept but not shown; a failure is
+/// never kept as an empty description and is not asked again by itself.
+/// Times are milliseconds on the front end's monotonic clock.
+#[derive(Debug, Default)]
+pub struct Loads {
+    cache: VecDeque<(Key, Arc<Description>)>,
+    cached_bytes: usize,
+    current: Option<Key>,
+    generation: u64,
+    in_flight: Vec<Key>,
+    waiting: Option<Key>,
+    failed: VecDeque<(Key, bool)>,
+    /// When the budget would be back to empty (a generic cell rate):
+    /// a request may go while this is within the burst of now.
+    budget_at: u64,
+}
+
+const INTERVAL_MS: u64 = 60_000 / PER_MINUTE;
+
+impl Loads {
+    /// The selection changed: `key` is the one pull request Details shows
+    /// (`None` with Details closed, nothing or several selected). `explicit`
+    /// for opening Details or the overview, which asks at once.
+    pub fn select(&mut self, key: Option<Key>, explicit: bool, now: u64) -> Step {
+        self.generation += 1;
+        self.waiting = None;
+        self.current = key.clone();
+        let Some(key) = key else {
+            return Step::Nothing;
+        };
+        if self.cached(&key).is_some() || self.in_flight.contains(&key) {
+            return Step::Nothing;
+        }
+        if self.failure(&key).is_some() && !explicit {
+            return Step::Nothing;
+        }
+        if explicit {
+            return self.start(key, now);
+        }
+        Step::Wait {
+            generation: self.generation,
+            after_ms: SETTLE_MS,
+        }
+    }
+
+    /// The wait for `generation` is over: ask, if the selection rested.
+    pub fn due(&mut self, generation: u64, now: u64) -> Step {
+        if generation != self.generation {
+            return Step::Nothing;
+        }
+        match self.current.clone() {
+            Some(key)
+                if self.cached(&key).is_none()
+                    && !self.in_flight.contains(&key)
+                    && self.failure(&key).is_none() =>
+            {
+                self.start(key, now)
+            }
+            _ => Step::Nothing,
+        }
+    }
+
+    /// Try again, for the current pull request.
+    pub fn retry(&mut self, now: u64) -> Step {
+        match self.current.clone() {
+            Some(key) if !self.in_flight.contains(&key) && self.cached(&key).is_none() => {
+                self.failed.retain(|(k, _)| k != &key);
+                self.start(key, now)
+            }
+            _ => Step::Nothing,
+        }
+    }
+
+    /// An answer for `key`: kept (also for a pull request no longer
+    /// current), or remembered as failed (`Err(gave_up)`), never as empty.
+    /// Returns the next request, when the current one was waiting for it.
+    pub fn arrived(&mut self, key: &Key, answer: Result<Description, bool>, now: u64) -> Step {
+        self.in_flight.retain(|k| k != key);
+        match answer {
+            Ok(description) => {
+                self.failed.retain(|(k, _)| k != key);
+                self.forget_pull(key);
+                self.cached_bytes += description.body.len();
+                self.cache.push_back((key.clone(), Arc::new(description)));
+                while self.cache.len() > MAX_CACHED_DESCRIPTIONS
+                    || (self.cached_bytes > MAX_CACHED_BYTES && self.cache.len() > 1)
+                {
+                    if let Some((_, gone)) = self.cache.pop_front() {
+                        self.cached_bytes -= gone.body.len();
+                    }
+                }
+            }
+            Err(gave_up) => {
+                self.failed.retain(|(k, _)| k != key);
+                self.failed.push_back((key.clone(), gave_up));
+                while self.failed.len() > MAX_FAILED {
+                    self.failed.pop_front();
+                }
+            }
+        }
+        match self.waiting.take() {
+            Some(next)
+                if self.current.as_ref() == Some(&next)
+                    && self.cached(&next).is_none()
+                    && !self.in_flight.contains(&next) =>
+            {
+                self.start(next, now)
+            }
+            _ => Step::Nothing,
+        }
+    }
+
+    /// What to show for the current pull request.
+    pub fn shown(&self) -> Shown {
+        match &self.current {
+            Some(key) => self.shown_for(key),
+            None => Shown::Idle,
+        }
+    }
+
+    /// What to show for `key`, current or not (the overview's pull request).
+    pub fn shown_for(&self, key: &Key) -> Shown {
+        if let Some(found) = self.cached(key) {
+            return Shown::Ready(found);
+        }
+        if self.in_flight.contains(key) {
+            return Shown::Loading;
+        }
+        match self.failure(key) {
+            Some(gave_up) => Shown::Failed { gave_up },
+            None => Shown::Idle,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Key> {
+        self.current.as_ref()
+    }
+
+    fn start(&mut self, key: Key, now: u64) -> Step {
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            self.waiting = Some(key);
+            return Step::Nothing;
+        }
+        let allowed_from = self.budget_at.saturating_sub((BURST - 1) * INTERVAL_MS);
+        if now < allowed_from {
+            self.waiting = Some(key);
+            return Step::Wait {
+                generation: self.generation,
+                after_ms: allowed_from - now,
+            };
+        }
+        self.budget_at = self.budget_at.max(now) + INTERVAL_MS;
+        // Asked now: no longer waiting for the budget or the one slot.
+        if self.waiting.as_ref() == Some(&key) {
+            self.waiting = None;
+        }
+        self.failed.retain(|(k, _)| k != &key);
+        self.in_flight.push(key.clone());
+        Step::Fetch(key)
+    }
+
+    fn forget_pull(&mut self, key: &Key) {
+        let mut freed = 0;
+        self.cache.retain(|(k, d)| {
+            let same = k.same_pull(key);
+            if same {
+                freed += d.body.len();
+            }
+            !same
+        });
+        self.cached_bytes -= freed;
+    }
+
+    fn cached(&self, key: &Key) -> Option<Arc<Description>> {
+        self.cache
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, d)| d.clone())
+    }
+
+    fn failure(&self, key: &Key) -> Option<bool> {
+        self.failed
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, gave_up)| *gave_up)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::comment::Inline;
+
+    fn key(number: u64) -> Key {
+        Key {
+            account: "github.com/octo".into(),
+            host: "github.com".into(),
+            repo: "demo-labs/atlas".into(),
+            number,
+            updated_at: Some("2026-12-11T09:00:00Z".into()),
+        }
+    }
+
+    fn described(body: &str) -> Description {
+        Description {
+            body: body.into(),
+            truncated: false,
+            updated_at: None,
+        }
+    }
+
+    fn text(block: Option<&Block>) -> String {
+        comment::plain_text(block.map(std::slice::from_ref).unwrap_or_default())
+    }
+
+    #[test]
+    fn the_preview_is_the_first_paragraph_or_list_after_a_heading() {
+        let blocks =
+            described("## Summary\n\nDownloaded maps used to disappear.\n\n- one\n").blocks();
+        assert_eq!(text(preview(&blocks)), "Downloaded maps used to disappear.");
+        // Headings with nothing under them give way to the next block, here
+        // a list.
+        let blocks = described("## What\n\n## Why\n\n- because\n").blocks();
+        assert!(
+            matches!(preview(&blocks), Some(Block::List { .. })),
+            "{blocks:?}"
+        );
+        assert_eq!(text(preview(&blocks)), "because");
+    }
+
+    #[test]
+    fn a_body_that_is_only_a_checklist_code_or_an_image_shows_that() {
+        let list = described("- [ ] tests\n- [x] docs\n").blocks();
+        assert_eq!(text(preview(&list)), "[ ] tests\n[x] docs");
+        let code = described("```\ncargo test\n```\n").blocks();
+        assert!(matches!(preview(&code), Some(Block::Code(_))));
+        let image = described("![Offline trail map](https://example.com/a.png)").blocks();
+        match preview(&image) {
+            Some(Block::Paragraph(inlines)) => {
+                assert_eq!(
+                    inlines,
+                    &vec![Inline::Image {
+                        alt: "Offline trail map".into()
+                    }]
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            text(preview(&described("## Only a heading").blocks())),
+            "Only a heading"
+        );
+        assert_eq!(preview(&described("").blocks()), None);
+    }
+
+    #[test]
+    fn the_preview_text_marks_list_items_and_names_images() {
+        let got = |body: &str| preview_text(&described(body).blocks());
+        assert_eq!(
+            got("## Summary\n\n- Restore the last download.\n- Keep the saved map.\n"),
+            Some(Preview {
+                text: "\u{2022} Restore the last download.\n\u{2022} Keep the saved map.".into(),
+                code: false
+            })
+        );
+        assert_eq!(got("3. three\n4. four").unwrap().text, "3. three\n4. four");
+        assert_eq!(
+            got("![Offline trail map](x.png)").unwrap().text,
+            "Image not loaded: Offline trail map"
+        );
+        assert_eq!(
+            got("Uses **bold** and `code` and [a link](https://example.com).").unwrap(),
+            Preview {
+                text: "Uses bold and code and a link.".into(),
+                code: false
+            }
+        );
+        assert!(got("```\ncargo test\n```").unwrap().code);
+        assert_eq!(got("   \n\n"), None);
+    }
+
+    #[test]
+    fn the_state_line_names_draft_and_author() {
+        assert_eq!(state_line(false, Some("mira")), "Open \u{b7} mira");
+        assert_eq!(state_line(true, Some("mira")), "Draft \u{b7} mira");
+        assert_eq!(state_line(false, None), "Open");
+        assert_eq!(facts_label("MR"), "MR facts");
+    }
+
+    #[test]
+    fn a_body_past_the_ceiling_is_cut_on_a_character_and_said_to_be() {
+        let long = "é".repeat(MAX_DESCRIPTION_BYTES);
+        let answer = serde_json::json!({ "data": { "repository": { "pullRequest": {
+            "body": long, "updatedAt": "2026-12-11T09:00:00Z" } } } });
+        let got = parse_answer(&answer).unwrap();
+        assert!(got.truncated);
+        assert!(got.body.len() <= MAX_DESCRIPTION_BYTES);
+        assert_eq!(got.updated_at.as_deref(), Some("2026-12-11T09:00:00Z"));
+        let empty = serde_json::json!({ "data": { "repository": { "pullRequest": {
+            "body": "", "updatedAt": null } } } });
+        assert_eq!(parse_answer(&empty).unwrap(), described(""));
+        let gone = serde_json::json!({ "data": { "repository": { "pullRequest": null } },
+            "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve" }] });
+        assert!(parse_answer(&gone).is_err());
+    }
+
+    #[test]
+    fn the_request_names_one_pull_request_and_sends_its_repository_as_variables() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let graphql = |query: &str, vars: &[(&str, &str)]| {
+            sent.borrow_mut().push((
+                query.to_owned(),
+                vars.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<Vec<_>>(),
+            ));
+            Ok(Some(
+                serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "body": "Hello", "updatedAt": "2026-12-11T09:00:00Z" } } } }),
+            ))
+        };
+        let got = fetch(&graphql, "demo-labs/atlas", 284).unwrap();
+        assert_eq!(got.body, "Hello");
+        let sent = sent.borrow().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]
+            .0
+            .contains("pullRequest(number:284){ body updatedAt }"));
+        assert!(!sent[0].0.contains("mutation"));
+        assert_eq!(
+            sent[0].1,
+            vec![
+                ("owner".to_owned(), "demo-labs".to_owned()),
+                ("name".to_owned(), "atlas".to_owned())
+            ]
+        );
+        assert!(fetch(&graphql, "not a repo", 1).is_err());
+        let too_large = |_: &str, _: &[(&str, &str)]| Ok(None);
+        assert!(fetch(&too_large, "demo-labs/atlas", 1).is_err());
+    }
+
+    /// Answers every bounded read with one description and counts them.
+    #[derive(Default)]
+    struct Counted(std::sync::Mutex<Vec<(String, usize)>>);
+
+    impl crate::github::GithubTransport for Counted {
+        fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
+            panic!("a description is read bounded")
+        }
+
+        fn graphql_bounded(
+            &self,
+            query: &str,
+            _: &[(&str, &str)],
+            max_bytes: usize,
+        ) -> Result<Option<Value>, GhError> {
+            self.0.lock().unwrap().push((query.to_owned(), max_bytes));
+            Ok(Some(
+                serde_json::json!({ "data": { "repository": { "pullRequest": {
+                "body": "Restores maps.", "updatedAt": "2026-12-11T09:00:00Z" } } } }),
+            ))
+        }
+    }
+
+    impl crate::github::RestTransport for Counted {
+        fn rest_get(&self, _: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
+            panic!("no REST for a description")
+        }
+    }
+
+    #[test]
+    fn only_github_reads_descriptions_and_with_one_bounded_request() {
+        use crate::provider::Provider;
+        let transport = Arc::new(Counted::default());
+        let github = crate::github::provider::GithubProvider::new(transport.clone(), None);
+        assert!(github.reads_descriptions());
+        let got = github.description("demo-labs/atlas", 284).unwrap();
+        assert_eq!(got.body, "Restores maps.");
+        let sent = transport.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, MAX_DESCRIPTION_RESPONSE_BYTES);
+        let gitlab = crate::gitlab::GitlabProvider::new(Arc::new(Counted::default()));
+        assert!(!gitlab.reads_descriptions());
+        let pushin = crate::pushin::PushinProvider::new(Arc::new(Counted::default()));
+        assert!(!pushin.reads_descriptions());
+    }
+
+    const REST: Step = Step::Nothing;
+
+    fn waits(step: Step) -> u64 {
+        match step {
+            Step::Wait {
+                generation,
+                after_ms,
+            } => {
+                assert_eq!(after_ms, SETTLE_MS);
+                generation
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_resting_selection_asks_once_and_passing_rows_ask_nothing() {
+        let mut loads = Loads::default();
+        // Arrowing through 20 rows: each selection replaces the last wait.
+        let mut generations = Vec::new();
+        for n in 1..=20 {
+            generations.push(waits(loads.select(Some(key(n)), false, n * 40)));
+        }
+        // Every wait but the last is over for nothing.
+        for generation in &generations[..19] {
+            assert_eq!(loads.due(*generation, 2_000), REST);
+        }
+        assert_eq!(loads.shown(), Shown::Idle);
+        assert_eq!(loads.due(generations[19], 2_000), Step::Fetch(key(20)));
+        assert_eq!(loads.shown(), Shown::Loading);
+        // Asking again while it runs sends nothing.
+        assert_eq!(loads.select(Some(key(20)), true, 2_100), REST);
+        assert_eq!(loads.arrived(&key(20), Ok(described("x")), 2_200), REST);
+        assert!(matches!(loads.shown(), Shown::Ready(_)));
+        // Back to a cached row: shown at once, nothing sent.
+        waits(loads.select(Some(key(3)), false, 2_300));
+        assert_eq!(loads.select(Some(key(20)), false, 2_340), REST);
+        assert!(matches!(loads.shown(), Shown::Ready(_)));
+    }
+
+    #[test]
+    fn an_explicit_open_asks_at_once_and_closed_details_ask_nothing() {
+        let mut loads = Loads::default();
+        assert_eq!(loads.select(Some(key(1)), true, 0), Step::Fetch(key(1)));
+        let mut loads = Loads::default();
+        let generation = waits(loads.select(Some(key(1)), false, 0));
+        // Details closed (or several rows selected) before the wait ended.
+        assert_eq!(loads.select(None, false, 100), REST);
+        assert_eq!(loads.due(generation, 400), REST);
+        assert_eq!(loads.shown(), Shown::Idle);
+    }
+
+    #[test]
+    fn one_request_at_a_time_and_a_newer_selection_waits_for_it() {
+        let mut loads = Loads::default();
+        assert_eq!(loads.select(Some(key(1)), true, 0), Step::Fetch(key(1)));
+        let generation = waits(loads.select(Some(key(2)), false, 100));
+        // 2 rested, but 1 is still out: 2 waits for it.
+        assert_eq!(loads.due(generation, 500), REST);
+        assert_eq!(loads.shown(), Shown::Idle);
+        assert_eq!(
+            loads.arrived(&key(1), Ok(described("one")), 900),
+            Step::Fetch(key(2))
+        );
+        // A waiting ask for a row no longer selected is dropped.
+        let mut loads = Loads::default();
+        loads.select(Some(key(1)), true, 0);
+        loads.select(Some(key(2)), true, 10);
+        loads.select(Some(key(3)), false, 20);
+        assert_eq!(loads.arrived(&key(1), Ok(described("a")), 30), REST);
+    }
+
+    #[test]
+    fn reversing_during_a_slow_request_shows_the_right_pull_request() {
+        let mut loads = Loads::default();
+        assert_eq!(loads.select(Some(key(1)), true, 0), Step::Fetch(key(1)));
+        let generation = waits(loads.select(Some(key(2)), false, 100));
+        assert_eq!(loads.due(generation, 500), REST);
+        // Back to 1 while its request runs: no second request for 1.
+        assert_eq!(loads.select(Some(key(1)), false, 600), REST);
+        assert_eq!(loads.shown(), Shown::Loading);
+        // 1 answers; 2 is no longer selected, so it is not asked for.
+        assert_eq!(loads.arrived(&key(1), Ok(described("one")), 2_000), REST);
+        match loads.shown() {
+            Shown::Ready(d) => assert_eq!(d.body, "one"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(loads.shown_for(&key(2)), Shown::Idle);
+    }
+
+    #[test]
+    fn at_most_twenty_requests_a_minute_after_a_burst_of_five() {
+        let mut loads = Loads::default();
+        let mut now = 0;
+        let mut sent = 0;
+        let mut n = 0;
+        // Someone stepping through rows for a minute, resting on each just
+        // long enough: every answer comes back at once.
+        while now < 60_000 {
+            n += 1;
+            let step = match loads.select(Some(key(n)), true, now) {
+                Step::Wait {
+                    generation,
+                    after_ms,
+                } => {
+                    assert!(after_ms <= INTERVAL_MS, "{after_ms}");
+                    now += after_ms;
+                    loads.due(generation, now)
+                }
+                step => step,
+            };
+            if let Step::Fetch(k) = step {
+                sent += 1;
+                // A request that waited for the budget is asked once.
+                assert_eq!(loads.arrived(&k, Ok(described("x")), now), Step::Nothing);
+            }
+            now += 100;
+        }
+        assert!((20..=BURST + 20).contains(&sent), "{sent}");
+        // The burst: five at once, the sixth waits about three seconds.
+        let mut loads = Loads::default();
+        for n in 1..=5 {
+            assert_eq!(loads.select(Some(key(n)), true, 0), Step::Fetch(key(n)));
+            loads.arrived(&key(n), Ok(described("x")), 0);
+        }
+        match loads.select(Some(key(6)), true, 0) {
+            Step::Wait {
+                after_ms,
+                generation,
+            } => {
+                assert_eq!(after_ms, INTERVAL_MS);
+                assert_eq!(loads.due(generation, INTERVAL_MS), Step::Fetch(key(6)));
+                assert_eq!(
+                    loads.arrived(&key(6), Ok(described("x")), INTERVAL_MS),
+                    Step::Nothing,
+                    "its answer does not ask again"
+                );
+                assert!(matches!(loads.shown(), Shown::Ready(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // One that waited for the budget and failed is not asked again by
+        // itself (only Try again asks).
+        let now = INTERVAL_MS;
+        match loads.select(Some(key(7)), true, now) {
+            Step::Wait {
+                generation,
+                after_ms,
+            } => {
+                let now = now + after_ms;
+                assert_eq!(loads.due(generation, now), Step::Fetch(key(7)));
+                assert_eq!(loads.arrived(&key(7), Err(false), now), Step::Nothing);
+                assert_eq!(loads.shown(), Shown::Failed { gave_up: false });
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_is_shown_never_kept_as_empty_and_asked_again_only_on_try_again() {
+        let mut loads = Loads::default();
+        loads.select(Some(key(1)), true, 0);
+        assert_eq!(loads.arrived(&key(1), Err(true), 100), REST);
+        assert_eq!(loads.shown(), Shown::Failed { gave_up: true });
+        assert!(loads.cache.is_empty());
+        // Selecting it again does not ask by itself.
+        loads.select(Some(key(2)), false, 200);
+        assert_eq!(loads.select(Some(key(1)), false, 300), REST);
+        assert_eq!(loads.shown(), Shown::Failed { gave_up: true });
+        assert_eq!(loads.retry(400), Step::Fetch(key(1)));
+        assert_eq!(loads.shown(), Shown::Loading);
+        loads.arrived(&key(1), Ok(described("ok")), 500);
+        assert!(matches!(loads.shown(), Shown::Ready(_)));
+    }
+
+    #[test]
+    fn the_cache_is_bounded_by_count_and_bytes_and_an_edited_pull_request_is_read_again() {
+        let mut loads = Loads::default();
+        let mut now = 0;
+        let mut fill = |loads: &mut Loads, k: Key, body: &str| {
+            now += INTERVAL_MS * BURST;
+            assert_eq!(
+                loads.select(Some(k.clone()), true, now),
+                Step::Fetch(k.clone())
+            );
+            loads.arrived(&k, Ok(described(body)), now);
+        };
+        for n in 0..(MAX_CACHED_DESCRIPTIONS as u64 + 5) {
+            fill(&mut loads, key(n), "x");
+        }
+        assert_eq!(loads.cache.len(), MAX_CACHED_DESCRIPTIONS);
+        // The oldest went first.
+        assert_eq!(loads.shown_for(&key(0)), Shown::Idle);
+        let last = MAX_CACHED_DESCRIPTIONS as u64 + 4;
+        assert!(matches!(loads.shown_for(&key(last)), Shown::Ready(_)));
+        // The same pull request, changed since: not the kept one, and the
+        // old copy goes.
+        let edited = Key {
+            updated_at: Some("2026-12-11T10:00:00Z".into()),
+            ..key(last)
+        };
+        fill(&mut loads, edited, "new");
+        assert_eq!(loads.cache.len(), MAX_CACHED_DESCRIPTIONS);
+        assert_eq!(loads.shown_for(&key(last)), Shown::Idle);
+        // Bytes: 40 bodies of 256 KiB are 10 MiB, more than kept.
+        let big = "b".repeat(MAX_DESCRIPTION_BYTES);
+        for n in 500..540 {
+            fill(&mut loads, key(n), &big);
+        }
+        assert!(
+            loads.cached_bytes <= MAX_CACHED_BYTES,
+            "{}",
+            loads.cached_bytes
+        );
+        assert_eq!(
+            loads.cached_bytes,
+            loads.cache.iter().map(|(_, d)| d.body.len()).sum::<usize>()
+        );
+        assert!(matches!(loads.shown_for(&key(539)), Shown::Ready(_)));
+        assert_eq!(loads.shown_for(&key(500)), Shown::Idle);
+        for n in 0..(MAX_FAILED as u64 + 3) {
+            now += INTERVAL_MS * BURST;
+            loads.select(Some(key(1000 + n)), true, now);
+            loads.arrived(&key(1000 + n), Err(false), now);
+        }
+        assert_eq!(loads.failed.len(), MAX_FAILED);
+    }
+}

@@ -590,6 +590,11 @@ pub struct BoardRow {
     pub number: u64,
     pub url: String,
     pub title: String,
+    /// The title exactly as the provider has it: issue prefix, `WIP` and
+    /// punctuation intact, for Details and the PR overview. `title` is the
+    /// board's cleaned one-line form. Empty on a row saved before this
+    /// field existed, which shows `title` until the next refresh.
+    pub authored_title: String,
     pub issue: Option<String>,
     pub issue_url: Option<String>,
     pub author: Option<String>,
@@ -681,6 +686,7 @@ impl Default for BoardRow {
             number: 0,
             url: String::new(),
             title: String::new(),
+            authored_title: String::new(),
             issue: None,
             issue_url: None,
             author: None,
@@ -1547,6 +1553,7 @@ fn github_facts(pr: &RawPr, repo: &str, me: &str, cfg: &BoardConfig) -> BoardRow
         number: pr.number,
         url,
         title,
+        authored_title: pr.title.clone(),
         issue,
         issue_url,
         author: pr.author.as_ref().and_then(|a| a.login.clone()),
