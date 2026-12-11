@@ -131,6 +131,62 @@ pub fn cover(entries: &[FileEntry], folder: &str, complete: bool, kept: Option<&
     }
 }
 
+/// A folder's Viewed commands over what a mark on it covers: how many of
+/// those files "Mark as viewed" would tick and "Mark as unviewed" untick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderCommands {
+    pub to_view: usize,
+    pub to_unview: usize,
+    pub narrowed: bool,
+    pub unlisted: bool,
+}
+
+impl FolderCommands {
+    /// Counted over `cover` against the ticks in `viewed` (a file changed
+    /// since it was viewed is not ticked: marking it again is a command).
+    pub fn new(entries: &[FileEntry], cover: &Cover, viewed: &HashSet<String>) -> Self {
+        let ticked = cover
+            .files
+            .iter()
+            .filter(|(at, _)| entries.get(*at).is_some_and(|e| viewed.contains(&e.path)))
+            .count();
+        FolderCommands {
+            to_view: cover.files.len() - ticked,
+            to_unview: ticked,
+            narrowed: cover.narrowed,
+            unlisted: cover.unlisted,
+        }
+    }
+
+    /// The menu's rows, worded and counted, each with whether it marks
+    /// viewed: mark first, then unmark; a command with nothing to do is
+    /// left out.
+    pub fn items(&self) -> Vec<(String, bool)> {
+        [(self.to_view, true), (self.to_unview, false)]
+            .into_iter()
+            .filter(|(files, _)| *files > 0)
+            .map(|(files, on)| {
+                (
+                    super::copy::folder_mark_command(files, on, self.narrowed, self.unlisted),
+                    on,
+                )
+            })
+            .collect()
+    }
+
+    /// What `v` on the folder does: marks the rest viewed, or unmarks all
+    /// once every covered file is viewed; nothing with nothing covered.
+    pub fn key(&self) -> Option<bool> {
+        if self.to_view > 0 {
+            Some(true)
+        } else if self.to_unview > 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// What marking or unmarking many files in one step did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Batch {
@@ -499,6 +555,52 @@ mod tests {
         let narrowed = cover(&entries, "src", true, Some(&kept));
         assert_eq!(narrowed.files, [(0, Covered::Saved), (4, Covered::Saved)]);
         assert!(narrowed.narrowed);
+    }
+
+    /// A mixed folder of 3 with 1 viewed offers "Mark 2 files as viewed"
+    /// and "Mark 1 file as unviewed"; a command with nothing to do is left
+    /// out; `v` marks the rest, or unmarks all once all are viewed; under
+    /// a filter and while pages remain the words say so.
+    #[test]
+    fn a_folder_offers_counted_commands() {
+        let entries = [
+            entry("src/a.rs", Some(blob(1))),
+            entry("src/b.rs", Some(blob(2))),
+            entry("src/c.rs", Some(blob(3))),
+            entry("lib/d.rs", Some(blob(4))),
+        ];
+        let viewed: HashSet<String> = ["src/b.rs", "lib/d.rs"].map(String::from).into();
+        let commands = FolderCommands::new(&entries, &cover(&entries, "src", true, None), &viewed);
+        assert_eq!(
+            commands.items(),
+            [
+                ("Mark 2 files as viewed".to_owned(), true),
+                ("Mark 1 file as unviewed".to_owned(), false)
+            ]
+        );
+        assert_eq!(commands.key(), Some(true));
+        let all: HashSet<String> = ["src/a.rs", "src/b.rs", "src/c.rs"]
+            .map(String::from)
+            .into();
+        let commands = FolderCommands::new(&entries, &cover(&entries, "src", true, None), &all);
+        assert_eq!(
+            commands.items(),
+            [("Mark 3 files as unviewed".to_owned(), false)]
+        );
+        assert_eq!(commands.key(), Some(false));
+        let none = FolderCommands::new(&entries, &cover(&entries, "web", true, None), &all);
+        assert!(none.items().is_empty());
+        assert_eq!(none.key(), None);
+        let kept = [true, false, true, true];
+        let narrowed = FolderCommands::new(
+            &entries,
+            &cover(&entries, "src", false, Some(&kept)),
+            &viewed,
+        );
+        assert_eq!(
+            narrowed.items(),
+            [("Mark 2 listed matches as viewed".to_owned(), true)]
+        );
     }
 
     /// One step over many files does what a tick on each would, in the
