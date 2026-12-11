@@ -278,7 +278,7 @@ fn provider_filters(capabilities: prmarmot_core::provider::Capabilities, noun: &
                 .to_owned()
         } else {
             format!(
-                "{}Longest wait first (default) or most recently updated first",
+                "{}Longest wait (default) or latest update first",
                 pad("  --sort wait|updated")
             )
         },
@@ -1426,7 +1426,7 @@ mod tests {
         let pushin = usage(ProviderKind::Pushin);
         assert!(pushin.contains(
             "\n  --sort wait|updated                   \
-             Longest wait first (default) or most recently updated first\n"
+             Longest wait (default) or latest update first\n"
         ));
         assert!(!pushin.contains("smallest"), "{pushin}");
         assert!(usage(ProviderKind::Gitlab).contains(
