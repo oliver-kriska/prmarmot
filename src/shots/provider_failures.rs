@@ -200,6 +200,30 @@ fn calls(home: &Path) -> Vec<String> {
 }
 
 fn github_failures(theme: &str) {
+    // Before any connection: the demo `gh` is not signed in and there is
+    // no token, so the board never connects. The default host still offers
+    // everything, as it did before offers followed the configured provider.
+    let mut board = github(theme, "demo-labs/atlas", |home| {
+        std::fs::write(home.join("unauthenticated"), "").expect("marker");
+    });
+    let setup = board.connected();
+    let me = board.cx.update(|cx| board.state.read(cx).me.clone());
+    println!("shots: github before connecting {setup:?}");
+    assert_eq!(me, None);
+    assert_ne!(setup, SetupStatus::Ready);
+    assert_eq!(path::offers(&mut board), crate::app::chrome::Offers::ALL);
+    // Its sign-in detail is one text, never laid out word by word.
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    board.draw();
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    assert!(words.is_empty(), "{words:?}");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("provider-failures-github-signed-out-{theme}"),
+    );
+    board.finish();
+
     // (a) A 401 for one request while the board is up.
     let mut board = github(theme, "demo-labs/atlas", |_| {});
     board.loaded(Mode::Authored);

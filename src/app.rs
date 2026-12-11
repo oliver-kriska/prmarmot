@@ -298,6 +298,23 @@ struct SnoozeDialog {
     picks: Vec<(String, SnoozePick)>,
 }
 
+/// What the board's provider can serve, which decides what the filter row,
+/// its menus, the sheet, Settings and the picker offer: the connection's
+/// own (`connected`), or before the first connection, when the transport
+/// is still a GitHub placeholder, the configured provider's.
+fn board_capabilities(
+    connected: Option<prmarmot_core::provider::Capabilities>,
+    configured: prmarmot_local::config::ProviderKind,
+) -> prmarmot_core::provider::Capabilities {
+    use prmarmot_core::provider::Capabilities;
+    use prmarmot_local::config::ProviderKind;
+    connected.unwrap_or(match configured {
+        ProviderKind::Gitlab => Capabilities::GITLAB,
+        ProviderKind::Pushin => Capabilities::PUSHIN,
+        ProviderKind::Github | ProviderKind::Unsupported => Capabilities::GITHUB,
+    })
+}
+
 /// A Settings draft survives moving between its dialog and the board preview.
 /// Cancel restores the live look and appearance captured when Settings opened.
 struct SettingsSession {
@@ -1488,7 +1505,7 @@ impl RootView {
 
     fn show_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &self.settings {
-            let capabilities = self.state.read(cx).transport.capabilities();
+            let capabilities = self.capabilities(cx);
             let reads_changes = self.state.read(cx).transport.reads_changes();
             session.view.update(cx, |settings, cx| {
                 settings.previewing = false;
@@ -1504,7 +1521,7 @@ impl RootView {
             state.signed_in_via.zip(state.me.clone())
         };
         let can_preview = self.reader.is_none();
-        let capabilities = self.state.read(cx).transport.capabilities();
+        let capabilities = self.capabilities(cx);
         let reads_changes = self.state.read(cx).transport.reads_changes();
         let settings = cx.new(|cx| {
             let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
@@ -1751,17 +1768,25 @@ impl RootView {
         }
     }
 
+    /// What this board's provider can serve (see [`board_capabilities`]).
+    pub(crate) fn capabilities(&self, cx: &App) -> prmarmot_core::provider::Capabilities {
+        let state = self.state.read(cx);
+        board_capabilities(
+            state.me.is_some().then(|| state.transport.capabilities()),
+            self.onboarding.read(cx).provider(),
+        )
+    }
+
     /// What the filter row and the sheet offer on this board's provider.
     pub(crate) fn offers(&self, cx: &App) -> chrome::Offers {
-        let state = self.state.read(cx);
         chrome::Offers::for_capabilities(
-            state.transport.capabilities(),
-            !state.config.agent_authors.is_empty(),
+            self.capabilities(cx),
+            !self.state.read(cx).config.agent_authors.is_empty(),
         )
     }
 
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
-        let capabilities = self.state.read(cx).transport.capabilities();
+        let capabilities = self.capabilities(cx);
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
             return Vec::new();
         }
@@ -1857,12 +1882,7 @@ impl RootView {
                 words: self.picker_words(cx),
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
-                all: self
-                    .state
-                    .read(cx)
-                    .transport
-                    .capabilities()
-                    .all_repositories,
+                all: self.capabilities(cx).all_repositories,
                 count: &self.repo_count,
                 discovery: self.discovery_can_run(cx),
                 current: self.state.read(cx).scope.repository().map(|repo| {
@@ -3813,9 +3833,9 @@ impl RootView {
                     input.set_placeholder(search_placeholder(mode, noun), window, cx)
                 });
             }
-            // The pickers drop or keep the All row as the connected
-            // provider can serve it.
-            let all = state.read(cx).transport.capabilities().all_repositories;
+            // The pickers drop or keep the All row as the provider can
+            // serve it (the configured one until it connects).
+            let all = this.capabilities(cx).all_repositories;
             if all != this.picker_all {
                 this.picker_all = all;
                 this.sync_repo_list(window, cx);
@@ -4674,6 +4694,41 @@ mod tests {
             crate::reader::more::shortcut_lines(false, prmarmot_core::provider::RequestNoun::Pull);
         assert!(reader.contains(&("Toggle Viewed (code focused)", "v")));
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
+    }
+
+    /// Before the first connection the transport is a GitHub placeholder:
+    /// the board offers what the configured provider serves, and the
+    /// default host still offers everything. Once connected, the
+    /// connection's own capabilities.
+    #[test]
+    fn before_a_connection_the_board_offers_what_the_configured_provider_serves() {
+        use chrome::Offers;
+        use prmarmot_core::provider::Capabilities;
+        use prmarmot_local::config::ProviderKind;
+        let before = |provider| super::board_capabilities(None, provider);
+        assert_eq!(before(ProviderKind::Github), Capabilities::GITHUB);
+        assert_eq!(
+            Offers::for_capabilities(before(ProviderKind::Github), false),
+            Offers::ALL
+        );
+        assert_eq!(before(ProviderKind::Gitlab), Capabilities::GITLAB);
+        assert_eq!(before(ProviderKind::Pushin), Capabilities::PUSHIN);
+        assert_eq!(before(ProviderKind::Unsupported), Capabilities::GITHUB);
+        let gitlab = Offers::for_capabilities(before(ProviderKind::Gitlab), false);
+        assert!(
+            !gitlab.stale && gitlab.agents && gitlab.smallest,
+            "{gitlab:?}"
+        );
+        assert_eq!(
+            Offers::for_capabilities(before(ProviderKind::Pushin), false).quick_filters(),
+            [crate::app::QuickFilter::Approved]
+        );
+        for provider in [ProviderKind::Github, ProviderKind::Gitlab] {
+            assert_eq!(
+                super::board_capabilities(Some(Capabilities::PUSHIN), provider),
+                Capabilities::PUSHIN
+            );
+        }
     }
 
     /// Design ruling (2026-12-11): where the provider cannot serve them,
