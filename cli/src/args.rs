@@ -188,8 +188,8 @@ Views: -f, --format table|markdown|json; --json; --no-color.
   --watched, --changed, --snoozed       PR Marmot's local attention state
   --filter QUERY                        Words, label:, author:, repo:, is:, state: or ci:
 {filters}
-  --sort wait|updated|smallest           Smallest first applies to the review queue
-  --pages N                             Load 1–5 pages per queue (default 1)
+{sort}
+  --pages N                             Load 1–{pages} pages per queue (default 1)
 
 Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
   --interval SECONDS                    Poll interval, at least 30 seconds
@@ -204,6 +204,8 @@ Exit codes: 0 ok, 1 provider/network/file error, 2 usage error, 3 sign-in error,
         provider.token_env(),
         filters = served.filters,
         until = served.until,
+        sort = served.sort,
+        pages = page_bound(name),
     )
 }
 
@@ -224,6 +226,7 @@ fn capabilities(provider: ProviderKind) -> prmarmot_core::provider::Capabilities
 struct ServedHelp {
     filters: String,
     until: &'static str,
+    sort: String,
 }
 
 fn provider_filters(capabilities: prmarmot_core::provider::Capabilities, noun: &str) -> ServedHelp {
@@ -270,12 +273,46 @@ fn provider_filters(capabilities: prmarmot_core::provider::Capabilities, noun: &
         lines.push(format!("{}(requires agent_authors in the config)", pad("")));
     }
     ServedHelp {
+        // Smallest first needs a change's size.
+        sort: if capabilities.change_size {
+            "  --sort wait|updated|smallest           Smallest first applies to the review queue"
+                .to_owned()
+        } else {
+            format!(
+                "{}Longest wait (default) or latest update first",
+                pad("  --sort wait|updated")
+            )
+        },
         filters: lines.join("\n"),
         until: if capabilities.mergeability {
             "ci-pass, approved, mergeable or merged"
         } else {
             "ci-pass, approved or merged"
         },
+    }
+}
+
+/// Why `--sort` asks for an order the provider can't serve (Smallest first
+/// without change sizes), refused before any request; `None` when served.
+fn unserved_sort(sort: Sort, provider: ProviderKind) -> Option<String> {
+    (sort == Sort::Smallest && !capabilities(provider).change_size).then(|| {
+        format!(
+            "{} doesn't report {} sizes. Use --sort wait or --sort updated.",
+            provider.display_name(),
+            provider.noun().short()
+        )
+    })
+}
+
+/// The most pages a queue loads for the provider named `provider_name`:
+/// Pushin's board stops at its own bound, every other provider at
+/// [`MAX_PAGES_PER_ALIAS`]. The footer and the help name this number, so
+/// neither offers pages the provider won't load.
+pub(crate) fn page_bound(provider_name: &str) -> u8 {
+    if provider_name == prmarmot_core::provider::PUSHIN_NAME {
+        prmarmot_core::pushin::MAX_BOARD_PAGES
+    } else {
+        MAX_PAGES_PER_ALIAS
     }
 }
 
@@ -593,6 +630,9 @@ pub fn parse(args: impl IntoIterator<Item = String>, file: &FileConfig) -> Resul
                         sort.key(),
                         command_name(mode)
                     ));
+                }
+                if let Some(refused) = unserved_sort(sort, provider) {
+                    return Err(refused);
                 }
             }
             "--interval" if watch => {
@@ -1354,6 +1394,109 @@ mod tests {
         ] {
             assert!(!gitlab.contains(word), "{word:?} offered:\n{gitlab}");
         }
+    }
+
+    fn parse_for(provider: &str, line: &str) -> Result<Command, String> {
+        let file = FileConfig {
+            auth: Some(prmarmot_local::config::AuthSection {
+                provider: Some(provider.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        parse(line.split_whitespace().map(str::to_owned), &file)
+    }
+
+    /// Pushin reports no change sizes, so Smallest first would list its
+    /// review queue in the default order under a "smallest first" label:
+    /// refused before any request, while the other orders and the
+    /// providers with sizes are unchanged.
+    #[test]
+    fn smallest_first_is_refused_where_the_provider_has_no_sizes() {
+        assert_eq!(
+            parse_for("pushin", "review --sort smallest").unwrap_err(),
+            "Pushin doesn't report PR sizes. Use --sort wait or --sort updated."
+        );
+        for line in [
+            "review --sort wait",
+            "review --sort updated",
+            "mine --sort updated",
+        ] {
+            assert!(parse_for("pushin", line).is_ok(), "{line}");
+        }
+        for provider in ["github", "gitlab"] {
+            match parse_for(provider, "review --sort smallest") {
+                Ok(Command::View(args)) => assert_eq!(args.sort, Sort::Smallest),
+                other => panic!("{provider}: {other:?}"),
+            }
+        }
+    }
+
+    /// The help's sort line names only the orders the provider serves; a
+    /// provider with sizes keeps the line it had.
+    #[test]
+    fn the_help_offers_smallest_first_only_with_change_sizes() {
+        let pushin = usage(ProviderKind::Pushin);
+        assert!(pushin.contains(
+            "\n  --sort wait|updated                   \
+             Longest wait (default) or latest update first\n"
+        ));
+        assert!(!pushin.contains("smallest"), "{pushin}");
+        assert!(usage(ProviderKind::Gitlab).contains(
+            "\n  --sort wait|updated|smallest           \
+             Smallest first applies to the review queue\n"
+        ));
+    }
+
+    /// The help's `--pages` range is the pages the provider loads: Pushin's
+    /// board stops at three; GitLab's line is the one it had (GitHub's help
+    /// is pinned whole above).
+    #[test]
+    fn the_help_offers_the_pages_the_provider_loads() {
+        assert!(usage(ProviderKind::Pushin).contains(
+            "\n  --pages N                             Load 1–3 pages per queue (default 1)\n"
+        ));
+        assert!(usage(ProviderKind::Gitlab).contains(
+            "\n  --pages N                             Load 1–5 pages per queue (default 1)\n"
+        ));
+        assert_eq!(
+            page_bound(prmarmot_core::provider::PUSHIN_NAME),
+            prmarmot_core::pushin::MAX_BOARD_PAGES
+        );
+    }
+
+    /// Before the refusal, Pushin's Smallest first was the default order:
+    /// with no sizes every row ties on size, so the rows come out as the
+    /// longest wait first puts them. This holds on both sides of the fix.
+    #[test]
+    fn without_sizes_smallest_first_is_the_wait_order() {
+        use prmarmot_core::board::{BoardRow, Category};
+        use prmarmot_core::layout::{layout, LayoutItem};
+        let row = |number: u64, waiting: Option<&str>| BoardRow {
+            id: format!("PR_{number}"),
+            number,
+            category: Category::Todo,
+            waiting_since: waiting.map(str::to_owned),
+            capabilities: prmarmot_core::provider::Capabilities::PUSHIN,
+            ..Default::default()
+        };
+        let rows = vec![
+            row(1, Some("2026-12-09T10:00:00Z")),
+            row(2, None),
+            row(3, Some("2026-12-01T10:00:00Z")),
+            row(4, Some("2026-12-05T10:00:00Z")),
+        ];
+        let order = |sort| -> Vec<u64> {
+            layout(&rows, Mode::Review, false, &Default::default(), false, sort)
+                .into_iter()
+                .filter_map(|item| match item {
+                    LayoutItem::Row(i) => Some(rows[i].number),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(order(Sort::Wait), [3, 4, 1, 2]);
+        assert_eq!(order(Sort::Smallest), order(Sort::Wait));
     }
 
     /// GitHub's help: its length and FNV-1a hash, recorded before the other

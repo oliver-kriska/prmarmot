@@ -999,8 +999,9 @@ fn footer_lines(view: &BoardView) -> Vec<String> {
     }
     if view.can_load_more {
         lines.push(format!(
-            "More results on {} — pass --pages N (up to 5) to load them",
-            view.provider_name
+            "More results on {} — pass --pages N (up to {}) to load them",
+            view.provider_name,
+            crate::args::page_bound(view.provider_name)
         ));
     } else if view.truncated {
         lines.push(if view.provider_name == GITHUB_NAME {
@@ -1760,6 +1761,35 @@ mod tests {
         let drafts = md.find("## Drafts (1)").unwrap();
         let requested = md.find("## Requested from you (1)").unwrap();
         assert!(drafts < requested, "{md}");
+    }
+
+    /// More pages there: the footer offers the pages the provider loads,
+    /// GitHub's and GitLab's line as it was.
+    #[test]
+    fn the_load_more_footer_names_the_providers_own_page_bound() {
+        for (provider, line) in [
+            (
+                GITHUB_NAME,
+                "More results on GitHub — pass --pages N (up to 5) to load them",
+            ),
+            (
+                prmarmot_core::provider::GITLAB_NAME,
+                "More results on GitLab — pass --pages N (up to 5) to load them",
+            ),
+            (
+                prmarmot_core::provider::PUSHIN_NAME,
+                "More results on Pushin — pass --pages N (up to 3) to load them",
+            ),
+        ] {
+            let mut view = all_open_view(None, None);
+            view.provider_name = provider;
+            view.can_load_more = true;
+            assert!(
+                footer_lines(&view).iter().any(|l| l == line),
+                "{provider}: {:?}",
+                footer_lines(&view)
+            );
+        }
     }
 
     #[test]

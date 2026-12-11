@@ -236,12 +236,38 @@ impl GithubTransport for HttpTransport {
     }
 }
 
+/// Where the token a GitLab connection sends came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOrigin {
+    /// The settings' inline token: `PRMARMOT_GITLAB_TOKEN`, read when the
+    /// settings were (the app reads them at launch, the CLI on
+    /// every run). It wins over a saved one.
+    Environment,
+    /// The token PR Marmot saved for the host, read again on every connect.
+    Saved,
+    /// A token just passed to `prmarmot-cli auth login --with-token`, checked
+    /// before anything is saved. No connect ever sends one.
+    Supplied,
+}
+
+/// What a GitLab sign-in learnt on the way, so a refusal can be worded by
+/// it: what automatic mode's glab check found (`None` when nothing asked
+/// glab), and where the token every request sends came from (`None` when no
+/// token is sent).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignInNotes {
+    pub glab: Option<GlabLogin>,
+    pub token: Option<TokenOrigin>,
+}
+
 /// What `glab auth status` says about the configured host at sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlabLogin {
-    /// glab could not be started: not on the PATH or in a standard install
-    /// location, or not runnable.
+    /// No glab to run: none on the PATH or at a standard install location.
     Missing,
+    /// glab was found but could not be started (a broken install, an
+    /// interpreter it names that is missing).
+    CouldNotStart,
     /// glab ran and reported no login for the host.
     SignedOut,
     /// glab gave no answer within [`CHECK_TIMEOUT`] and was stopped, so
@@ -251,7 +277,7 @@ pub enum GlabLogin {
 }
 
 /// How long the sign-in check waits for `glab auth status`.
-pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+pub use super::GLAB_CHECK_TIMEOUT as CHECK_TIMEOUT;
 
 /// Where `glab` is looked for when PATH has none. An app opened from the
 /// Dock, Spotlight or Finder inherits a minimal PATH (`/usr/bin:/bin`) that
@@ -320,9 +346,14 @@ fn runnable(path: &Path) -> bool {
     }
 }
 
+/// A glab request that could not run: no glab was found, or the one found
+/// could not be started. Shown as it is by the app and printed by the CLI.
 fn not_runnable() -> GhError {
-    GhError::Network("Could not run glab; check it is installed on PATH".into())
+    GhError::Network(NOT_RUNNABLE.into())
 }
+
+const NOT_RUNNABLE: &str = "Couldn't run glab, the GitLab CLI. Check that it's installed and \
+                            that glab --version runs in your terminal.";
 
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
@@ -385,7 +416,10 @@ impl GlabTransport {
         };
         cmd.args(["auth", "status", "--hostname", &self.host]);
         match crate::process::run_bounded(&mut cmd, self.check_timeout, 0, false) {
-            Err(_) => GlabLogin::Missing,
+            // Gone since it was found (or a test's stand-in that is not
+            // there): not found. Still there: found, but it would not start.
+            Err(_) if !self.program.as_deref().is_some_and(Path::exists) => GlabLogin::Missing,
+            Err(_) => GlabLogin::CouldNotStart,
             Ok(None) => GlabLogin::NoAnswer,
             Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
             Ok(Some(_)) => GlabLogin::SignedOut,
@@ -901,8 +935,9 @@ mod tests {
         (transport, dir)
     }
 
-    /// The sign-in check tells three cases apart: glab cannot be started,
-    /// it runs and reports no login for the host, or it reports one.
+    /// The sign-in check tells four cases apart: no glab, a glab that cannot
+    /// be started, one that reports no login for the host, or one that
+    /// reports a login.
     #[cfg(unix)]
     #[test]
     fn the_glab_check_tells_a_missing_glab_from_a_signed_out_one() {
@@ -914,6 +949,28 @@ mod tests {
             .unwrap()
             .with_program(absent);
         assert_eq!(missing.login(), GlabLogin::Missing);
+        // Found, runnable by its mode, but it cannot start: the interpreter
+        // it names is not there.
+        let (broken, dir) = fake_glab("broken", b"");
+        let script = dir.join("glab");
+        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(broken.login(), GlabLogin::CouldNotStart);
+        let _ = std::fs::remove_dir_all(dir);
+        // Found by the lookup (it has an execute bit, for others) but this
+        // user may not run it: starting it fails with a permission error,
+        // which is "couldn't start", never "couldn't find".
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-not-mine", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = stand_in(&root, "bin", "exit 0", 0o011);
+        let path = std::env::join_paths([theirs.parent().unwrap()]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(theirs.clone()));
+        let refused = GlabTransport::new("gitlab.example")
+            .unwrap()
+            .with_program(theirs);
+        assert_eq!(refused.login(), GlabLogin::CouldNotStart);
+        let _ = std::fs::remove_dir_all(root);
         for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
             let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
             let script = dir.join("glab");
@@ -1299,5 +1356,83 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("authorization:"));
+    }
+
+    /// A glab request that cannot run says so in the same words in the
+    /// app and the CLI, for a glab that is missing and one that cannot
+    /// start, over GraphQL and REST alike. It stays a network error, so the
+    /// CLI's exit code (by variant: a network error is the "GitHub, network
+    /// or file" code) and the retry rules are what they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_glab_request_that_cannot_run_names_glab_and_how_to_check_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let expected = "Couldn't run glab, the GitLab CLI. Check that it's installed and that \
+                        glab --version runs in your terminal.";
+        let missing = GlabTransport::with_lookup("gitlab.example", None, CHECK_TIMEOUT).unwrap();
+        let (broken, dir) = fake_glab("cannot-start", b"");
+        let script = dir.join("glab");
+        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (case, transport) in [("missing", &missing), ("cannot start", &broken)] {
+            let errors = [
+                transport
+                    .graphql("query { currentUser { username } }", &[])
+                    .unwrap_err(),
+                transport
+                    .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error, GhError::Network(expected.into()), "{case}");
+                assert_eq!(error.message_for("GitLab"), expected, "{case}");
+                assert_eq!(error.stream_message_for("GitLab"), expected, "{case}");
+                assert!(!error.is_query_timeout() && error.is_transient(), "{case}");
+                for word in ["PATH", "sign", "token", "Retry"] {
+                    assert!(!expected.contains(word), "{word}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review: the PATH shapes a person's machine has. Homebrew's bin entries
+    /// are symlinks; an earlier entry may hold a directory, a dangling link
+    /// or a file without the execute bit; entries may end in a slash or be
+    /// empty. The lookup takes the first runnable glab, as a shell would,
+    /// and never one relative to the working directory.
+    #[cfg(unix)]
+    #[test]
+    fn glab_lookup_on_the_path_shapes_a_machine_has() {
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-shapes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = stand_in(&root, "Cellar/glab/1.0/bin", "exit 0", 0o755);
+        // A Homebrew-style symlink to it, found by the link's own path.
+        let brew = root.join("brew/bin");
+        std::fs::create_dir_all(&brew).unwrap();
+        std::os::unix::fs::symlink(&real, brew.join("glab")).unwrap();
+        // Earlier entries that hold something called glab that cannot run.
+        let dangling = root.join("dangling");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere/glab"), dangling.join("glab")).unwrap();
+        let directory = root.join("directory");
+        std::fs::create_dir_all(directory.join("glab")).unwrap();
+        let locked = stand_in(&root, "locked", "exit 0", 0o644);
+        let locked = locked.parent().unwrap().to_path_buf();
+        let path = std::env::join_paths([&dangling, &directory, &locked, &brew]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(brew.join("glab")));
+        // A trailing slash and an empty entry (which a shell reads as the
+        // working directory) are both fine; the empty one is never used.
+        let slashed = std::ffi::OsString::from(format!(":{}/:", brew.display()));
+        assert_eq!(find_glab(Some(&slashed), &[]), Some(brew.join("glab")));
+        assert_eq!(find_glab(Some(std::ffi::OsStr::new("::")), &[]), None);
+        // A symlink at a standard install location counts too.
+        let empty = std::ffi::OsString::new();
+        assert_eq!(
+            find_glab(Some(&empty), &[dangling.join("glab"), brew.join("glab")]),
+            Some(brew.join("glab"))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

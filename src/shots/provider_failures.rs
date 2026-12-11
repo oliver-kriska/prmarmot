@@ -362,6 +362,84 @@ fn gitlab_failures(theme: &str) {
     fixture.stop();
 }
 
+/// A watched merge request whose read GitLab fails inside a refresh: the
+/// board loads, and the app keeps that watch's last state (no "unavailable"
+/// notice can follow, since nothing about it changed). The next refresh
+/// reads it again. Before, the whole refresh failed.
+fn gitlab_watched_read_left_out() {
+    use prmarmot_local::attention_state::TrackedStatus;
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = path::boot("light", &fixture);
+    board.loaded(Mode::Authored);
+    wait(&mut board, |s| s.attention.is_some());
+    let state = board.state.clone();
+    let id = board.cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let row = state.rows.first().expect("a loaded row").clone();
+            state.toggle_watch(&row, cx).expect("watching");
+            // A last state GitLab would not give now: a refresh that read
+            // the merge request would say open.
+            let attention = state
+                .attention
+                .as_mut()
+                .map(std::sync::Arc::make_mut)
+                .unwrap();
+            attention.apply_tracked_status(&row.id, TrackedStatus::Closed);
+            row.id
+        })
+    });
+    let watch_status = |board: &mut Board| {
+        let state = board.state.clone();
+        let id = id.clone();
+        board.cx.update(|cx| {
+            let s = state.read(cx);
+            let watch = s.attention.as_ref().unwrap().watch(&id).cloned();
+            (watch.map(|w| w.status), s.tracked_loaded, s.error.clone())
+        })
+    };
+    let tracked = |fixture: &Fixture| {
+        fixture
+            .api()
+            .into_iter()
+            .filter(|s| s.what == "query GitlabTracked")
+            .map(|s| s.status)
+            .collect::<Vec<_>>()
+    };
+    let before = tracked(&fixture).len();
+
+    fixture.control().fail_tracked = true;
+    retry(&mut board);
+    wait(&mut board, |s| !s.syncing());
+    let (status, loaded, error) = watch_status(&mut board);
+    let asked = tracked(&fixture);
+    println!("shots: gitlab watched read refused {status:?} loaded {loaded} {asked:?}");
+    assert_eq!(asked[before..], [500], "one watched read, refused");
+    assert_eq!(error, None, "the refresh loads");
+    assert_eq!(
+        status,
+        Some(TrackedStatus::Closed),
+        "the last state is kept"
+    );
+    assert_eq!(loaded, 0);
+
+    retry(&mut board);
+    wait(&mut board, |s| !s.syncing());
+    let (status, loaded, error) = watch_status(&mut board);
+    println!("shots: gitlab watched read again {status:?} loaded {loaded}");
+    assert_eq!(tracked(&fixture)[before + 1..], [200]);
+    assert_eq!(error, None);
+    assert_eq!(status, Some(TrackedStatus::Open), "read again, and open");
+    assert_eq!(loaded, 1);
+    assert!(fixture.seen().iter().all(|s| s.fault.is_none()));
+    board.finish();
+    fixture.stop();
+}
+
+#[test]
+fn a_watched_read_gitlab_fails_is_left_out_of_the_apps_refresh() {
+    gitlab_watched_read_left_out();
+}
+
 #[test]
 fn provider_failure_states() {
     for theme in ["light", "dark"] {

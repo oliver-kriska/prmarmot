@@ -93,14 +93,186 @@ pub fn sign_in_glab(host: &str) -> String {
     )
 }
 
-/// The sign-in screen's sentence when automatic mode could not start glab
-/// and found no token for `host`. It names no install command.
+/// How long the sign-in check waits for `glab auth status` before it gives
+/// up and says glab did not answer.
+pub const GLAB_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The sign-in screen's sentence when automatic mode found no token and no
+/// `glab` to run: not on PATH, not at a standard install location. It names
+/// no package manager and no PATH step.
 #[cfg(feature = "providers")]
 pub fn sign_in_glab_missing(host: &str) -> String {
     format!(
-        "PR Marmot couldn't find the GitLab CLI (glab). Once glab is on the app's PATH, run \
-         glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
+        "PR Marmot couldn't find glab, the GitLab CLI. If you don't have it, install it, then \
+         run glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
          prmarmot-cli auth login --with-token on standard input. Then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when automatic mode found no token and
+/// found `glab`, but it could not be started (not runnable here: a broken
+/// install, an interpreter it names that is missing).
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_could_not_start() -> String {
+    "PR Marmot couldn't start glab, the GitLab CLI. Check that glab --version runs in \
+     Terminal, or pass a read_api token to prmarmot-cli auth login --with-token on standard \
+     input. Then choose Retry."
+        .to_owned()
+}
+
+/// The sign-in screen's sentence when automatic mode found no token and
+/// `glab auth status` gave no answer within [`GLAB_CHECK_TIMEOUT`]: whether
+/// glab is signed in is not known, so it names no login and no token.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_no_answer(host: &str) -> String {
+    format!(
+        "glab didn't respond within {} seconds while checking your sign-in to {host}. Choose \
+         Retry.",
+        GLAB_CHECK_TIMEOUT.as_secs()
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token PR
+/// Marmot saved, the one `prmarmot-cli auth login --with-token` or the sign-in
+/// field stores. Retry reads the saved token again.
+#[cfg(feature = "providers")]
+pub fn sign_in_saved_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected your saved token. Pass a new read_api token to prmarmot-cli auth \
+         login --with-token on standard input, then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token from
+/// `PRMARMOT_GITLAB_TOKEN`. The app reads that variable once, at launch, so
+/// Retry cannot pick up a new one: no Retry step.
+#[cfg(feature = "providers")]
+pub fn sign_in_environment_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected the token in PRMARMOT_GITLAB_TOKEN. Relaunch PR Marmot with that \
+         variable set to a new read_api token."
+    )
+}
+
+/// The sign-in screen's sentence when `[auth] mode = "token"` is set and
+/// no token was found for `host`. That mode never uses glab.
+#[cfg(feature = "providers")]
+pub fn sign_in_no_token(host: &str) -> String {
+    format!(
+        "To sign in to {host}, pass a read_api token to prmarmot-cli auth login --with-token \
+         on standard input, then choose Retry."
+    )
+}
+
+/// Which way a GitLab configuration signs in, as far as wording a refusal
+/// needs it: `[auth] mode` (or `PRMARMOT_AUTH`) for this provider.
+#[cfg(all(feature = "providers", feature = "http"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInMode {
+    /// A token if one is set or saved, else glab's login.
+    Automatic,
+    /// A token only; glab is never asked.
+    Token,
+    /// glab's login only; no token is read.
+    Glab,
+    /// A mode this provider does not offer (`gh`, `device`).
+    Other,
+}
+
+/// What a GitLab sign-in attempt on `host` was and learnt, for wording the
+/// refusal it ended in.
+#[cfg(all(feature = "providers", feature = "http"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInFacts {
+    pub host: String,
+    pub mode: SignInMode,
+    pub notes: http::SignInNotes,
+}
+
+/// The text the command-line tool prints for `error` from `provider` (and
+/// the message a watch would carry for it). A GitLab sign-in refusal is
+/// worded by what the run's sign-in learnt, `sign_in`: which step is
+/// missing, or which token was rejected, on the host the run used. Commands
+/// keep their backticks, as in the rest of the terminal text. Every other
+/// error, every other provider, and a refusal the facts cannot place (`None`
+/// where nothing connected) print the error's own text, as before.
+#[cfg(all(feature = "providers", feature = "http"))]
+pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignInFacts>) -> String {
+    use http::{GlabLogin, TokenOrigin};
+    let own = || error.message_for(provider);
+    let Some(facts) = sign_in.filter(|_| provider == crate::provider::GITLAB_NAME) else {
+        return own();
+    };
+    // The host the run used, flag or config, so a token saved with this
+    // command lands under the key the run looked up.
+    let save = |host: &str| format!("`prmarmot-cli auth login --with-token --host {host}`");
+    let glab_login = |host: &str| format!("`glab auth login --hostname {host}`");
+    match error {
+        GhError::GitlabNotAuthenticated => {
+            let host = facts.host.as_str();
+            match (facts.notes.token, facts.mode, facts.notes.glab) {
+                (Some(TokenOrigin::Saved), _, _) => format!(
+                    "{host} rejected your saved token. Pass a new read_api token to {} on \
+                     standard input.",
+                    save(host)
+                ),
+                // Refused before anything was saved: a token saved earlier
+                // for the host is still there.
+                (Some(TokenOrigin::Supplied), _, _) => format!(
+                    "{host} rejected the token you supplied. Nothing was saved. Pass a \
+                     different read_api token for {host} to {} on standard input.",
+                    save(host)
+                ),
+                (Some(TokenOrigin::Environment), _, _) => format!(
+                    "{host} rejected the token in PRMARMOT_GITLAB_TOKEN. Set \
+                     PRMARMOT_GITLAB_TOKEN to a new read_api token for {host} and run the \
+                     original command again."
+                ),
+                (None, SignInMode::Token, _) => format!(
+                    "No token found for {host}. Pass a read_api token to {} on standard input.",
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::Missing)) => format!(
+                    "Couldn't find glab, the GitLab CLI. If you don't have it, install it, then \
+                     run {}. Or pass a read_api token to {} on standard input.",
+                    glab_login(host),
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::CouldNotStart)) => format!(
+                    "Couldn't start glab, the GitLab CLI. Check that `glab --version` runs, or \
+                     pass a read_api token to {} on standard input.",
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::SignedOut)) => {
+                    glab_signed_out_terminal(host, &save(host))
+                }
+                (None, SignInMode::Automatic, Some(GlabLogin::NoAnswer)) => format!(
+                    "glab didn't respond within {} seconds while checking your sign-in to \
+                     {host}. Try again in a moment.",
+                    GLAB_CHECK_TIMEOUT.as_secs()
+                ),
+                _ => own(),
+            }
+        }
+        // glab's own 401: `mode = "glab"` never uses a token; automatic
+        // mode can take one instead.
+        GhError::GlabNotAuthenticated(host) => match facts.mode {
+            SignInMode::Glab => {
+                format!("glab isn't signed in to {host}. Run {}.", glab_login(host))
+            }
+            SignInMode::Automatic => glab_signed_out_terminal(host, &save(host)),
+            SignInMode::Token | SignInMode::Other => own(),
+        },
+        _ => own(),
+    }
+}
+
+/// glab not signed in to `host` in automatic mode: its login, or a token.
+#[cfg(all(feature = "providers", feature = "http"))]
+fn glab_signed_out_terminal(host: &str, save: &str) -> String {
+    format!(
+        "glab isn't signed in to {host}. Run `glab auth login --hostname {host}`, or pass a \
+         read_api token to {save} on standard input."
     )
 }
 
@@ -178,6 +350,37 @@ impl ConflictStatus {
             Self::Unknown
         })
     }
+}
+
+/// A watched merge request's state, or why its answer is rejected.
+fn tracked_status(mr: &Value, id: &str) -> Result<TrackedPrStatus, GhError> {
+    match mr["state"].as_str() {
+        _ if mr.is_null() => Ok(TrackedPrStatus::Inaccessible),
+        _ if mr["id"].as_str() != Some(id) => Err(invalid(TRACKED_ID)),
+        // `locked` is a merge in progress: still open until GitLab says
+        // merged (it never means closed or merged).
+        Some("opened" | "locked") => Ok(TrackedPrStatus::Open),
+        Some("closed") => Ok(TrackedPrStatus::Closed),
+        Some("merged") => Ok(TrackedPrStatus::Merged),
+        // `all` (a filter, not a state) or one GitLab adds later.
+        _ => Err(invalid(TRACKED_STATE)),
+    }
+}
+
+/// An error no watched row causes on its own: a refused sign-in or a rate
+/// limit, which every later read would meet too.
+fn ends_refresh(error: &GhError) -> bool {
+    matches!(
+        error,
+        GhError::NotInstalled
+            | GhError::NotAuthenticated
+            | GhError::GitlabNotAuthenticated
+            | GhError::GlabNotAuthenticated(_)
+            | GhError::PushinTokenRejected
+            | GhError::RateLimited { .. }
+            | GhError::ProviderRateLimited { .. }
+            | GhError::Storage(_)
+    )
 }
 
 fn checked(body: Value) -> Result<Value, GhError> {
@@ -557,12 +760,19 @@ impl GitlabProvider {
         Ok(())
     }
 
+    /// Watched merge requests by id: rows (`full`) or states only. In a
+    /// refresh (`in_refresh`), a batch GitLab fails or an alias the code
+    /// rejects is left out of the results, and the refresh goes on: the
+    /// front end keeps that id's last state. Sign-in and rate-limit errors
+    /// still end it. Read alone (`pr`, `watch --pr`), every error is the
+    /// answer, as before.
     fn tracked(
         &self,
         ids: &[String],
         full: bool,
         me: &str,
         cfg: &BoardConfig,
+        in_refresh: bool,
     ) -> Result<TrackedFetch, GhError> {
         let mut tracked = Vec::new();
         if ids.len() > if full { MAX_TRACKED_ROWS } else { MAX_TRACKED }
@@ -574,30 +784,42 @@ impl GitlabProvider {
         let mut sources = Vec::new();
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
-            let (mut body, fields) = if full {
+            let read = if full {
                 self.facts(|f| {
                     query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment())
-                })?
+                })
             } else {
-                let body =
-                    query::by_id("Tracked", &ids, "id state", "").send(self.transport.as_ref())?;
-                (checked(body)?, Fields::for_metadata(&Value::Null))
+                query::by_id("Tracked", &ids, "id state", "")
+                    .send(self.transport.as_ref())
+                    .and_then(checked)
+                    .map(|body| (body, Fields::for_metadata(&Value::Null)))
+            };
+            let (mut body, fields) = match read {
+                Ok(read) => read,
+                Err(e) if in_refresh && !ends_refresh(&e) => continue,
+                Err(e) => return Err(e),
             };
             for (i, id) in ids.iter().enumerate() {
-                let mr = body["data"]
+                let read = body["data"]
                     .get_mut(format!("mr{i}"))
-                    .ok_or_else(|| invalid(TRACKED_ALIAS))?;
-                let status = match mr["state"].as_str() {
-                    _ if mr.is_null() => TrackedPrStatus::Inaccessible,
-                    _ if mr["id"].as_str() != Some(*id) => return Err(invalid(TRACKED_ID)),
-                    Some("opened") => TrackedPrStatus::Open,
-                    Some("closed") => TrackedPrStatus::Closed,
-                    Some("merged") => TrackedPrStatus::Merged,
-                    _ => return Err(invalid(TRACKED_STATE)),
+                    .ok_or_else(|| invalid(TRACKED_ALIAS))
+                    .and_then(|mr| {
+                        let status = tracked_status(mr, id)?;
+                        let row = if full && status == TrackedPrStatus::Open {
+                            Some((model::row(mr, Search::AllOpen, me, cfg, fields)?, mr.take()))
+                        } else {
+                            None
+                        };
+                        Ok((status, row))
+                    });
+                let (status, row) = match read {
+                    Ok(read) => read,
+                    Err(e) if in_refresh && !ends_refresh(&e) => continue,
+                    Err(e) => return Err(e),
                 };
-                if full && status == TrackedPrStatus::Open {
-                    rows.push(model::row(mr, Search::AllOpen, me, cfg, fields)?);
-                    sources.push((tracked.len(), mr.take()));
+                if let Some((row, mr)) = row {
+                    rows.push(row);
+                    sources.push((tracked.len(), mr));
                 }
                 tracked.push(TrackedPr {
                     pr_id: (*id).to_owned(),
@@ -807,7 +1029,9 @@ impl Provider for GitlabProvider {
         // Watched rows first, without `stack`: their stacks share the first
         // page's stack read instead of riding in their own two-row reads.
         let n = tracked.rows.len().min(MAX_TRACKED_ROWS);
-        let mut watched = self.tracked(&tracked.rows[..n], true, me, cfg)?.tracked;
+        let mut watched = self
+            .tracked(&tracked.rows[..n], true, me, cfg, true)?
+            .tracked;
         let slots: Vec<usize> = (0..watched.len())
             .filter(|&i| watched[i].row.is_some())
             .collect();
@@ -823,9 +1047,10 @@ impl Provider for GitlabProvider {
             .take(MAX_TRACKED - n)
             .cloned()
             .collect();
-        board
-            .tracked
-            .extend(self.fetch_tracked_status(&other)?.tracked);
+        board.tracked.extend(
+            self.tracked(&other, false, "", &BoardConfig::default(), true)?
+                .tracked,
+        );
         board.rate = self.transport.request_budget();
         Ok(board)
     }
@@ -873,7 +1098,7 @@ impl Provider for GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
     ) -> Result<TrackedFetch, GhError> {
-        let mut fetch = self.tracked(ids, true, me, cfg)?;
+        let mut fetch = self.tracked(ids, true, me, cfg, false)?;
         let known = *self.fields.lock().unwrap();
         if let Some(fields) = known {
             let mut rows: Vec<_> = fetch
@@ -889,7 +1114,7 @@ impl Provider for GitlabProvider {
         Ok(fetch)
     }
     fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError> {
-        self.tracked(ids, false, "", &BoardConfig::default())
+        self.tracked(ids, false, "", &BoardConfig::default(), false)
     }
 
     fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError> {
