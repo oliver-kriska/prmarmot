@@ -37,6 +37,7 @@ mod gitlab_whole_path;
 mod languages;
 mod more_menu;
 mod polish;
+mod provider_failures;
 mod pushin_board;
 mod pushin_setup;
 mod reader_scenes;

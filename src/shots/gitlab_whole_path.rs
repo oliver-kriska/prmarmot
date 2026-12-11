@@ -62,38 +62,40 @@ const SECRET: &str = "demo-labs/secret";
 
 /// One request as the fixture read it.
 #[derive(Debug, Clone)]
-struct Seen {
+pub(super) struct Seen {
     /// `GLAB` for the stand-in's own sign-in check, else the HTTP method.
-    method: String,
+    pub(super) method: String,
     /// The path, or for GraphQL the operation's first words.
-    what: String,
-    fault: Option<String>,
+    pub(super) what: String,
+    pub(super) fault: Option<String>,
     /// Sent by this run's `glab` stand-in (its nonce in a header).
     marked: bool,
-    status: u16,
+    pub(super) status: u16,
     /// A search's page size (`first: N`).
     first: Option<u32>,
 }
 
 /// Which way the app reaches the fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Via {
+pub(super) enum Via {
     Token,
     Glab,
 }
 
 /// What the fixture answers besides its data.
 #[derive(Debug, Default)]
-struct Control {
+pub(super) struct Control {
     /// `glab auth status` fails.
     signed_out: bool,
     /// The next API request is answered 401.
     refuse_next: bool,
     /// My MRs searches of 60 rows get GitLab's time-limit answer (504).
     time_limit_at_60: bool,
+    /// The next My MRs search fails with a server error (500), once.
+    pub(super) fail_authored: bool,
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     port: u16,
     via: Via,
     nonce: String,
@@ -103,7 +105,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn start(via: Via) -> Self {
+    pub(super) fn start(via: Via) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -137,23 +139,23 @@ impl Fixture {
         }
     }
 
-    fn control(&self) -> std::sync::MutexGuard<'_, Control> {
+    pub(super) fn control(&self) -> std::sync::MutexGuard<'_, Control> {
         self.control.lock().unwrap()
     }
 
     /// API requests only, not the stand-in's sign-in checks.
-    fn api(&self) -> Vec<Seen> {
+    pub(super) fn api(&self) -> Vec<Seen> {
         self.seen()
             .into_iter()
             .filter(|s| s.method != "GLAB")
             .collect()
     }
 
-    fn host(&self) -> String {
+    pub(super) fn host(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(super) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
@@ -161,7 +163,7 @@ impl Fixture {
         self.seen.lock().unwrap().len()
     }
 
-    fn stop(self) {
+    pub(super) fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
     }
@@ -339,6 +341,8 @@ fn serve(
             Some(401)
         } else if control.time_limit_at_60 && what == "query GitlabAuthored" && first == Some(60) {
             Some(504)
+        } else if what == "query GitlabAuthored" && std::mem::take(&mut control.fail_authored) {
+            Some(500)
         } else {
             None
         }
@@ -379,6 +383,7 @@ fn respond(socket: &mut TcpStream, status: u16, kind: &str, body: &str) {
         200 => "OK",
         401 => "Unauthorized",
         404 => "Not Found",
+        500 => "Internal Server Error",
         _ => "Gateway Timeout",
     };
     let response = format!(
@@ -713,13 +718,14 @@ fn rest(path: &str, query: &[(String, String)], port: u16) -> Option<Answer> {
 
 // --- The app ---------------------------------------------------------------
 
-struct Board {
-    cx: HeadlessAppContext,
-    any: AnyWindowHandle,
-    state: gpui::Entity<crate::state::AppState>,
+pub(super) struct Board {
+    pub(super) cx: HeadlessAppContext,
+    pub(super) any: AnyWindowHandle,
+    pub(super) state: gpui::Entity<crate::state::AppState>,
     root: gpui::Entity<crate::app::RootView>,
-    table: gpui::Entity<gpui_component::table::TableState<crate::table::BoardTableDelegate>>,
-    home: PathBuf,
+    pub(super) table:
+        gpui::Entity<gpui_component::table::TableState<crate::table::BoardTableDelegate>>,
+    pub(super) home: PathBuf,
 }
 
 fn config(theme: &str, host: &str, repo: &str, auth: &str) -> String {
@@ -854,7 +860,7 @@ enum Glab {
     Missing,
 }
 
-fn boot(theme: &str, fixture: &Fixture) -> Board {
+pub(super) fn boot(theme: &str, fixture: &Fixture) -> Board {
     boot_with(theme, fixture, ATLAS, "", Glab::StandIn)
 }
 
@@ -893,14 +899,26 @@ fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab)
         Via::Token => std::env::set_var("PRMARMOT_GITLAB_TOKEN", TOKEN),
         Via::Glab => std::env::remove_var("PRMARMOT_GITLAB_TOKEN"),
     }
+    let host = fixture.host();
+    open_board(home, |settings| {
+        assert_eq!(
+            settings.provider,
+            prmarmot_local::config::ProviderKind::Gitlab
+        );
+        assert_eq!(settings.host, host);
+    })
+}
+
+/// Opens the board `home`'s config describes, headless, after `check` has
+/// seen the sign-in settings it will use.
+pub(super) fn open_board(
+    home: PathBuf,
+    check: impl FnOnce(&prmarmot_local::config::AuthSettings),
+) -> Board {
     crate::open::SHOTS_OPENED.with(|opened| opened.borrow_mut().clear());
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
-    assert_eq!(
-        settings.provider,
-        prmarmot_local::config::ProviderKind::Gitlab
-    );
-    assert_eq!(settings.host, fixture.host());
+    check(&settings);
     let boot = crate::Boot::read(&file, warnings, settings, None, None);
     let mut cx = headless();
     cx.update(|cx| {
@@ -936,7 +954,7 @@ fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab)
 }
 
 impl Board {
-    fn draw(&mut self) {
+    pub(super) fn draw(&mut self) {
         self.cx
             .update_window(self.any, |_, window, cx| {
                 window.refresh();
@@ -948,7 +966,7 @@ impl Board {
     }
 
     /// Waits until `mode` has finished loading from the fixture.
-    fn loaded(&mut self, mode: Mode) {
+    pub(super) fn loaded(&mut self, mode: Mode) {
         let state = self.state.clone();
         settle(&mut self.cx, Duration::from_secs(30), |cx| {
             let board = state.read(cx);
@@ -962,7 +980,7 @@ impl Board {
         self.draw();
     }
 
-    fn act(&mut self, action: Box<dyn gpui::Action>) -> bool {
+    pub(super) fn act(&mut self, action: Box<dyn gpui::Action>) -> bool {
         self.cx
             .update_window(self.any, |_, window, cx| window.dispatch_action(action, cx))
             .expect("dispatch");
@@ -1030,7 +1048,7 @@ impl Board {
     }
 
     /// Each row's repo, number and the links it would open.
-    fn rows(&mut self) -> Vec<(String, u64, Vec<String>)> {
+    pub(super) fn rows(&mut self) -> Vec<(String, u64, Vec<String>)> {
         let table = self.table.clone();
         self.cx.update(|cx| {
             let delegate = table.read(cx).delegate();
@@ -1051,7 +1069,7 @@ impl Board {
     /// Every word the board's own furniture shows for this view: section
     /// headings, column names, the header's count line, its status, and
     /// the empty board's sentence and button.
-    fn words(&mut self) -> Vec<String> {
+    pub(super) fn words(&mut self) -> Vec<String> {
         let table = self.table.clone();
         let mut words = self.cx.update(|cx| {
             let delegate = table.read(cx).delegate();
@@ -1128,7 +1146,7 @@ impl Board {
         self.cx.update(|cx| root.read(cx).shots_reader().is_some())
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -1548,7 +1566,7 @@ fn gitlab_whole_path_scene() {
 
 impl Board {
     /// Waits for the connection to end, one way or the other.
-    fn connected(&mut self) -> SetupStatus {
+    pub(super) fn connected(&mut self) -> SetupStatus {
         let state = self.state.clone();
         settle(&mut self.cx, Duration::from_secs(20), |cx| {
             state.read(cx).setup != SetupStatus::Checking
