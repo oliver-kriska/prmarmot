@@ -32,21 +32,32 @@ use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 use model::{Comment, Details, PullRequest, Review, Status};
 
-/// The sign-in screen's sentence when no Pushin token is set or saved.
-/// `auth login --with-token` reads standard input and never prompts.
-#[cfg(feature = "providers")]
-pub const SIGN_IN_NO_TOKEN: &str = "Pass your Pushin token to prmarmot-cli auth login \
-     --with-token on standard input, then choose Retry. Or launch PR Marmot with \
-     PRMARMOT_PUSHIN_TOKEN set.";
+// Every step that saves a token names `--host` with the host the run or the
+// app used (its port included), so the token lands under the key that host
+// is read from, whatever the other environment's PRMARMOT_HOST says.
 
-/// The sign-in screen's sentence when Pushin refused the token (HTTP 401):
-/// the token there is replaced, not supplied. Retry reads a newly saved
-/// token, but the variable is read from the app's own environment at
-/// launch, so a changed value needs a relaunch.
+/// The sign-in screen's sentence when no Pushin token is set or saved for
+/// `host`. `auth login --with-token` reads standard input and never prompts.
 #[cfg(feature = "providers")]
-pub const SIGN_IN_TOKEN_REJECTED: &str = "Pushin rejected your token (HTTP 401). If \
-     PRMARMOT_PUSHIN_TOKEN is set, relaunch PR Marmot with the new value. Otherwise, pass a new \
-     token to prmarmot-cli auth login --with-token on standard input, then choose Retry.";
+pub fn sign_in_no_token(host: &str) -> String {
+    format!(
+        "Pass your Pushin token to prmarmot-cli auth login --with-token --host {host} on \
+         standard input, then choose Retry. Or launch PR Marmot with PRMARMOT_PUSHIN_TOKEN set."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) a token whose
+/// origin the sign-in did not note: the token there is replaced, not
+/// supplied. Retry reads a newly saved token, but the variable is read from
+/// the app's own environment at launch, so a changed value needs a relaunch.
+#[cfg(feature = "providers")]
+pub fn sign_in_token_rejected(host: &str) -> String {
+    format!(
+        "Pushin rejected your token (HTTP 401). If PRMARMOT_PUSHIN_TOKEN is set, relaunch PR \
+         Marmot with the new value. Otherwise, pass a new token to prmarmot-cli auth login \
+         --with-token --host {host} on standard input, then choose Retry."
+    )
+}
 
 /// The command-line tool's line when no Pushin token is set or saved for
 /// `host`. The variable is read for whichever host a run names.
