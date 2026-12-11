@@ -1773,7 +1773,7 @@ impl BoardTableDelegate {
 
 /// The theme colour for one of core's tones. Core decides *which* tone a cell
 /// has; each front end decides what that looks like.
-fn tone_color(tone: Tone, theme: &gpui_component::theme::Theme) -> Hsla {
+pub(crate) fn tone_color(tone: Tone, theme: &gpui_component::theme::Theme) -> Hsla {
     match tone {
         Tone::Danger => theme.danger,
         Tone::Warning => theme.warning,

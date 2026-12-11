@@ -24,6 +24,7 @@ mod top_file;
 mod tree_rail;
 mod word_marks;
 
+pub(crate) use threads::time_text;
 pub use threads::Comments;
 
 use std::cell::RefCell;
@@ -86,6 +87,10 @@ pub struct ReaderTarget {
     /// The identity Open PR… read before leaving the board: the first open
     /// uses it instead of reading it again; a reload reads afresh.
     pub known: Option<prmarmot_core::reader::comparison::PullIdentity>,
+    /// View inline thread on a review in the overview's conversation: the
+    /// review's first inline comment, whose thread Read threads opens at
+    /// instead of the first one (with `threads`).
+    pub thread_comment: Option<String>,
 }
 
 /// The window's Recent reads: whether there is any, and its menu.
@@ -489,6 +494,14 @@ impl ReaderView {
     ) -> Option<(String, usize)> {
         self.step_change(forward, window, cx);
         self.shots_top_line(cx)
+    }
+
+    /// The notice under the reader's header, if any, and the thread open.
+    pub(crate) fn shots_notice_and_thread(&self) -> (Option<String>, Option<String>) {
+        (
+            self.notice.as_ref().map(|n| n.text.to_string()),
+            self.review.current.clone(),
+        )
     }
 
     /// What the step's next-frame callback does once its landing is laid

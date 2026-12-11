@@ -336,6 +336,33 @@ pub const RESOLVED: &str = "Resolved";
 pub const AUTHOR_UNAVAILABLE: &str = "Author unavailable";
 pub const TIME_UNAVAILABLE: &str = "Time unavailable";
 
+// The PR overview's conversation.
+pub const CONVERSATION_LOADING: &str = "Loading conversation…";
+pub const CONVERSATION_EMPTY: &str = "No comments yet.";
+pub const CONVERSATION_FAILED: &str = "Couldn’t load the conversation.";
+pub const CONVERSATION_EARLIER_FAILED: &str = "Couldn’t load earlier comments.";
+pub const LOAD_EARLIER: &str = "Load earlier";
+/// Load earlier while its page is read: the button, disabled, says so.
+pub const LOADING_EARLIER: &str = "Loading earlier…";
+/// View inline thread could not find the review's thread among those the
+/// reader read: said where Read threads says what it opened.
+pub const INLINE_THREAD_NOT_LOADED: &str =
+    "That review’s thread isn’t among the threads loaded here.";
+pub const VIEW_INLINE_THREAD: &str = "View inline thread";
+pub const EDITED: &str = "edited";
+/// An entry whose author GitHub gives as null: a deleted account.
+pub const DELETED_USER: &str = "Deleted user";
+/// A folded bot entry's mark, before its first line.
+pub const BOT: &str = "bot";
+/// The field a review's decision is read out under: "Sol Reed. Review
+/// status: dismissed."
+pub const REVIEW_STATUS: &str = "Review status";
+/// The kept pages reached their bound and older entries are known to exist.
+pub const EARLIER_NOT_SHOWN: &str = "Earlier entries aren’t shown here.";
+/// The kept pages reached their bound and the answer did not say whether
+/// older entries exist.
+pub const HISTORY_MAY_BE_INCOMPLETE: &str = "Conversation history may be incomplete.";
+
 /// "Showing the first 100 threads. Open the review in your browser for the rest."
 pub fn first_threads_shown(count: usize) -> String {
     format!("Showing the first {count} threads. Open the review in your browser for the rest.")

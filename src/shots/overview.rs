@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{px, size, AnyWindowHandle, Entity, HeadlessAppContext};
-use prmarmot_core::reader::description::{Failure, Shown};
+use prmarmot_core::reader::description::{self, Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
 
@@ -76,6 +76,7 @@ fn open(setup: Setup) -> Board {
     std::env::remove_var("PRMARMOT_DEMO_EDITED");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION_DELAY");
+    std::env::remove_var("PRMARMOT_DEMO_CONVERSATION");
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     let boot = crate::Boot::read(&file, warnings, auth, None, None);
@@ -313,6 +314,7 @@ impl Board {
             "PRMARMOT_DEMO_DESCRIPTION",
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",
             "PRMARMOT_DEMO_BODY_FILE",
+            "PRMARMOT_DEMO_CONVERSATION",
         ] {
             std::env::remove_var(var);
         }
@@ -786,9 +788,9 @@ fn the_overview_works_from_the_keyboard() {
     );
     assert!((f32::from(mark.size.width) - 11.).abs() < 0.5, "{mark:?}");
     let overview_back = drawn["overview-back"].size;
-    // #7: no Jump to conversation while Conversation is only the link.
+    // #7: Jump to conversation comes back with the cards.
     assert!(
-        !drawn.contains_key("overview-jump"),
+        drawn.contains_key("overview-jump"),
         "Jump to conversation is drawn"
     );
     let path = board.tab_to("facts", 8);
@@ -809,10 +811,14 @@ fn the_overview_works_from_the_keyboard() {
     board.press("enter");
     assert_eq!(facts(&mut board), Some(false));
     board.press("tab");
-    assert_eq!(
-        board.focused(),
-        "conversation",
-        "the next stop after PR facts"
+    assert_eq!(board.focused(), "jump", "the next stop after PR facts");
+    // Then the conversation: Load earlier, the folded lines and the inline
+    // thread link, and the way to it on GitHub under the cards.
+    let path = board.tab_to("conversation", 12);
+    assert!(
+        path.as_ref()
+            .is_ok_and(|path| path.first() == Some(&"load-earlier")),
+        "{path:?}"
     );
     board.shoot("overview-keys-conversation");
     board.press("escape");
@@ -887,6 +893,8 @@ fn overview_prose_keeps_its_size() {
         width: 448.,
         ..Setup::default()
     });
+    // The page this was measured on, which does not scroll: no cards.
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "fail");
     board.select(284);
     let root = board.root.clone();
     board
@@ -1145,6 +1153,11 @@ fn description_links_are_underlined_at_rest() {
             .expect("overview");
         board.rest(Duration::from_millis(300));
         board.shoot(&format!("overview-link-page-{theme}"));
+        // The link sits under the cards: scrolled to.
+        board
+            .cx
+            .update(|cx| root.update(cx, |app, cx| app.shots_scroll_overview(5000., cx)));
+        board.rest(Duration::from_millis(100));
         let (run, width) = longest_run_in(&mut board, "overview-conversation", link, 1440.);
         assert!(
             run * 2 >= width,
@@ -1201,6 +1214,8 @@ fn a_details_block_and_a_table_read_as_prose() {
         // From the page to the block's chevron, then Space opens it.
         assert_eq!(board.tab_to("facts", 6).map(|_| ()), Ok(()));
         board.press("tab");
+        assert_eq!(board.focused(), "jump", "Jump to conversation follows");
+        board.press("tab");
         assert_eq!(board.focused(), "elsewhere", "the chevron is the next stop");
         board.press("space");
         board.rest(Duration::from_millis(100));
@@ -1235,6 +1250,40 @@ impl Board {
             })
             .expect("draw");
         crate::app::overview::SHOTS_DRAWN_OVERVIEW.with(|drawn| drawn.borrow().clone())
+    }
+
+    /// Hold the next description request: it counts as sent, and stays
+    /// out until [`Board::answer_held`] (a request on the wire, without
+    /// a subprocess the headless executor would wait for).
+    fn hold_descriptions(&mut self) {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.update(cx, |root, _| root.shots_hold_descriptions()));
+    }
+
+    fn holding(&mut self) -> bool {
+        let root = self.root.clone();
+        self.cx.update(|cx| root.read(cx).shots_holding())
+    }
+
+    fn answer_held(&mut self, answer: Result<description::Description, Failure>) {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.update(cx, |root, cx| root.shots_answer_held(answer, cx)));
+        self.cx.run_until_parked();
+    }
+
+    /// How often the app's one-second mark told the overview to draw.
+    fn updating_marks(&self) -> usize {
+        crate::app::overview::SHOTS_UPDATING_MARKS.with(std::cell::Cell::get)
+    }
+
+    /// The kept description's line in a frame drawn now; `""` for none.
+    fn kept_line(&mut self) -> String {
+        self.drawn_overview();
+        crate::app::overview::SHOTS_DRAWN_KEPT_LINE
+            .with(|kept| kept.borrow().clone())
+            .expect("the overview rendered")
     }
 
     fn overview_scroll(&mut self) -> f32 {
@@ -1358,8 +1407,106 @@ fn an_edited_pull_request_that_cannot_be_read_again_keeps_its_page() {
         "the quiet line is drawn"
     );
     assert!((board.overview_scroll() - 120.).abs() < 0.5);
+    assert_eq!(board.kept_line(), description::REFRESH_FAILED);
     board.shoot("overview-edited-outdated");
+
+    // Try again: the body stays, the same line says it is updating, and
+    // the keyboard stays on Try again (design answer on the kept line).
+    board
+        .tab_to("kept-retry", 12)
+        .expect("Try again is a tab stop");
+    board.hold_descriptions();
+    board.press("space");
+    assert!(board.holding(), "Try again asked");
+    assert_eq!(
+        board.kept_line(),
+        description::UPDATING,
+        "at once for Try again"
+    );
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    board.drawn_overview();
+    assert!(
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow().contains_key("overview-kept-retry")),
+        "Try again stays drawn where the keyboard is"
+    );
+    assert_eq!(board.focused(), "kept-retry", "focus did not move");
+    assert_eq!(
+        board.drawn_overview().as_deref(),
+        Some(old.as_str()),
+        "the body stays"
+    );
+    board.shoot("overview-edited-retrying");
+    board.answer_held(Ok(description::Description::new(
+        format!("{old}\n\nEdited since."),
+        false,
+        None,
+    )));
+    assert!(board
+        .drawn_overview()
+        .unwrap_or_default()
+        .contains("Edited since"));
+    assert_eq!(board.kept_line(), "", "the line goes with the new version");
     board.finish();
+}
+
+/// Design answer on the kept line: a background re-read says nothing for
+/// its first second and "Updating description…" after it, the app drawing
+/// that by itself (its own one timer, no spinner); the line goes when the
+/// newer version comes.
+#[test]
+fn a_slow_re_read_says_it_is_updating_after_a_second() {
+    for (answer_after, says) in [(900, false), (1_100, true)] {
+        let mut board = open(Setup {
+            height: 420.,
+            ..Setup::default()
+        });
+        let old = board.overview_scrolled(0.);
+        board.hold_descriptions();
+        std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+        board.refresh_board();
+        let start = std::time::Instant::now();
+        while !board.holding() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no re-read");
+            board.rest(Duration::from_millis(20));
+        }
+        let marks = board.updating_marks();
+        assert_eq!(board.kept_line(), "", "nothing at once");
+        board.advance(Duration::from_millis(answer_after - 200));
+        assert_eq!(board.kept_line(), "", "nothing under a second");
+        assert_eq!(board.updating_marks(), marks, "and no redraw asked yet");
+        board.advance(Duration::from_millis(200));
+        assert_eq!(
+            board.updating_marks() - marks,
+            usize::from(says),
+            "the app asks for one redraw at the second, by itself"
+        );
+        assert_eq!(
+            board.kept_line(),
+            if says { description::UPDATING } else { "" },
+            "at {answer_after} ms"
+        );
+        if says {
+            board.shoot("overview-edited-updating");
+        }
+        assert_eq!(board.drawn_overview().as_deref(), Some(old.as_str()));
+        board.answer_held(Ok(description::Description::new(
+            format!("{old}\n\nEdited since."),
+            false,
+            None,
+        )));
+        assert!(board
+            .drawn_overview()
+            .unwrap_or_default()
+            .contains("Edited since"));
+        assert_eq!(board.kept_line(), "", "the line goes with the new version");
+        board.advance(Duration::from_millis(1_000));
+        assert_eq!(
+            board.updating_marks() - marks,
+            usize::from(says),
+            "an answer before the second drops the mark"
+        );
+        board.finish();
+    }
 }
 
 /// Second-author read, 4: what was read for one connection is never shown
@@ -1391,3 +1538,5 @@ fn a_new_connection_reads_descriptions_again() {
     );
     board.finish();
 }
+
+mod conversation;
