@@ -105,19 +105,27 @@ pub(crate) fn signed_out(error: &GhError, gitlab: &GitlabSignIn) -> Option<Strin
         GhError::GlabNotAuthenticated(host) => {
             Some(prmarmot_core::gitlab::sign_in_glab_signed_out(host))
         }
-        GhError::PushinTokenRejected => {
-            Some(prmarmot_core::pushin::SIGN_IN_TOKEN_REJECTED.to_owned())
-        }
+        // Pushin refused the token every request sent: name where it came
+        // from when the sign-in noted it, else both ways to replace it.
+        GhError::PushinTokenRejected => Some(match gitlab.token {
+            Some(TokenOrigin::Environment) => {
+                prmarmot_core::pushin::sign_in_environment_token_rejected(host)
+            }
+            Some(TokenOrigin::Saved) => prmarmot_core::pushin::sign_in_saved_token_rejected(host),
+            Some(TokenOrigin::Supplied) | None => {
+                prmarmot_core::pushin::sign_in_token_rejected(host)
+            }
+        }),
         GhError::Network(message) if message == prmarmot_local::session::PUSHIN_NEEDS_TOKEN => {
-            Some(prmarmot_core::pushin::SIGN_IN_NO_TOKEN.to_owned())
+            Some(prmarmot_core::pushin::sign_in_no_token(host))
         }
         _ => None,
     }
 }
 
 /// Whether the sign-in screen for the refusal `gitlab` words offers Retry:
-/// not when GitLab rejected the token from `PRMARMOT_GITLAB_TOKEN`, which
-/// Retry does not read again (only a relaunch does). A rejected saved token
+/// not when GitLab or Pushin rejected the token from its environment
+/// variable, which Retry does not read again (only a relaunch does). A rejected saved token
 /// can be replaced and retried, and every other refusal keeps the button.
 pub(crate) fn sign_in_retries(gitlab: &GitlabSignIn) -> bool {
     gitlab.token != Some(prmarmot_local::session::TokenOrigin::Environment)
@@ -2623,40 +2631,68 @@ mod tests {
     }
 
     /// Pushin's missing token and refused token read as sign-in problems,
-    /// each with its own step; network failures, a 403 and rate limits do
-    /// not, and GitHub's sentence is what it was.
+    /// each with its own step, every token-saving command with `--host` and
+    /// the app's host (its port included). A refused token names where it
+    /// came from when the sign-in noted it, and only a refused environment
+    /// token drops Retry. Network failures, a 403 and rate limits are not
+    /// sign-in problems, and GitHub's sentence is what it was.
     #[test]
     fn a_missing_or_refused_pushin_token_asks_for_a_sign_in() {
-        use prmarmot_core::pushin::{SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED};
+        use prmarmot_local::session::TokenOrigin;
+        let sign_in = |token| super::GitlabSignIn {
+            host: "pushin.example:8443".into(),
+            mode: AuthMode::Auto,
+            check: None,
+            token,
+        };
         let missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
-        assert_eq!(
-            super::signed_out(&missing, &super::GitlabSignIn::default()).as_deref(),
-            Some(SIGN_IN_NO_TOKEN)
-        );
-        assert_eq!(
-            super::signed_out(
+        let cases = [
+            (
+                "no token",
+                &missing,
+                None,
+                "Pass your Pushin token to prmarmot-cli auth login --with-token --host \
+                 pushin.example:8443 on standard input, then choose Retry. Or launch PR Marmot \
+                 with PRMARMOT_PUSHIN_TOKEN set.",
+                true,
+            ),
+            (
+                "rejected, origin unknown",
                 &GhError::PushinTokenRejected,
-                &super::GitlabSignIn::default()
-            )
-            .as_deref(),
-            Some(SIGN_IN_TOKEN_REJECTED)
-        );
-        assert_eq!(
-            SIGN_IN_NO_TOKEN,
-            "Pass your Pushin token to prmarmot-cli auth login --with-token on standard \
-             input, then choose Retry. Or launch PR Marmot with PRMARMOT_PUSHIN_TOKEN set."
-        );
-        assert_eq!(
-            SIGN_IN_TOKEN_REJECTED,
-            "Pushin rejected your token (HTTP 401). If PRMARMOT_PUSHIN_TOKEN is set, relaunch \
-             PR Marmot with the new value. Otherwise, pass a new token to prmarmot-cli auth \
-             login --with-token on standard input, then choose Retry."
-        );
-        for plain in [SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED] {
+                None,
+                "Pushin rejected your token (HTTP 401). If PRMARMOT_PUSHIN_TOKEN is set, \
+                 relaunch PR Marmot with the new value. Otherwise, pass a new token to \
+                 prmarmot-cli auth login --with-token --host pushin.example:8443 on standard \
+                 input, then choose Retry.",
+                true,
+            ),
+            (
+                "rejected, from the environment",
+                &GhError::PushinTokenRejected,
+                Some(TokenOrigin::Environment),
+                "pushin.example:8443 rejected the token in PRMARMOT_PUSHIN_TOKEN. Relaunch PR \
+                 Marmot with that variable set to a new Pushin token for pushin.example:8443.",
+                false,
+            ),
+            (
+                "rejected, saved",
+                &GhError::PushinTokenRejected,
+                Some(TokenOrigin::Saved),
+                "pushin.example:8443 rejected your saved Pushin token. Pass a new token to \
+                 prmarmot-cli auth login --with-token --host pushin.example:8443 on standard \
+                 input, then choose Retry.",
+                true,
+            ),
+        ];
+        for (case, error, token, sentence, retry) in cases {
+            let sign_in = sign_in(token);
+            let shown = super::signed_out(error, &sign_in).expect(case);
+            assert_eq!(shown, sentence, "{case}");
             assert!(
-                !plain.contains('`'),
-                "on-screen text without backticks: {plain}"
+                !shown.contains('`'),
+                "on-screen text without backticks: {case}"
             );
+            assert_eq!(super::sign_in_retries(&sign_in), retry, "{case}");
         }
         assert_eq!(
             super::signed_out(&GhError::NotAuthenticated, &super::GitlabSignIn::default()),

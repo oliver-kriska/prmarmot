@@ -74,6 +74,22 @@ pub fn connect(
     } else {
         session::connect_noting(&setup.auth, &agent, notes)
     }
+    .map_err(|error| pushin_refusal(error, &setup.auth))
+}
+
+/// Pushin's missing token in the run's words: the host it looked for (flag
+/// or config, port included) and the command that saves a token under that
+/// host's key. Every other error as it is.
+pub fn pushin_refusal(error: GhError, auth: &config::AuthSettings) -> GhError {
+    match error {
+        GhError::Network(message)
+            if auth.provider == config::ProviderKind::Pushin
+                && message == session::PUSHIN_NEEDS_TOKEN =>
+        {
+            GhError::Network(prmarmot_core::pushin::terminal_no_token(&auth.host))
+        }
+        other => other,
+    }
 }
 
 /// What this run's GitLab sign-in was and learnt, for wording its refusal;
