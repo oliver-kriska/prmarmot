@@ -217,7 +217,8 @@ fn gitlab_board(
     })
     .expect("lay out again");
     settle(&mut cx, Duration::from_secs(5), |_| true);
-    std::env::remove_var("PRMARMOT_DEMO_NOW");
+    // The demo clock stays pinned until the caller has its picture: the
+    // board's ages are drawn against it (`table::board_now`).
     (cx, any, table, home)
 }
 
@@ -233,6 +234,7 @@ fn empty_project(theme: &str) -> PathBuf {
     assert!(text.contains("open MR"), "{text}");
     assert_eq!(label, Some("Show all projects"));
     let path = shoot(&mut cx, any, &format!("gitlab-empty-project-{theme}"));
+    std::env::remove_var("PRMARMOT_DEMO_NOW");
     let _ = std::fs::remove_dir_all(home);
     path
 }
@@ -275,7 +277,13 @@ fn all_projects(theme: &str) -> PathBuf {
             .any(|l| l == prmarmot_core::reader::description::READ_OVERVIEW),
         "{menu:?}"
     );
+    // Ages are drawn against the demo clock, not the day the scene runs.
+    assert_eq!(
+        crate::table::board_now(),
+        chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z").unwrap()
+    );
     let path = shoot(&mut cx, any, &format!("gitlab-all-projects-{theme}"));
+    std::env::remove_var("PRMARMOT_DEMO_NOW");
     let _ = std::fs::remove_dir_all(home);
     path
 }
