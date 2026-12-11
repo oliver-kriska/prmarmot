@@ -1479,9 +1479,11 @@ impl RootView {
     fn show_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &self.settings {
             let capabilities = self.state.read(cx).transport.capabilities();
+            let reads_changes = self.state.read(cx).transport.reads_changes();
             session.view.update(cx, |settings, cx| {
                 settings.previewing = false;
                 settings.capabilities = capabilities;
+                settings.reads_changes = reads_changes;
                 cx.notify();
             });
             self.open_settings_dialog(window, cx);
@@ -1493,10 +1495,12 @@ impl RootView {
         };
         let can_preview = self.reader.is_none();
         let capabilities = self.state.read(cx).transport.capabilities();
+        let reads_changes = self.state.read(cx).transport.reads_changes();
         let settings = cx.new(|cx| {
             let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
             view.can_preview = can_preview;
             view.capabilities = capabilities;
+            view.reads_changes = reads_changes;
             view
         });
         self.settings = Some(SettingsSession {
