@@ -338,10 +338,56 @@ impl GitlabProvider {
         }
     }
 
-    /// Whether [`Fields::lighter`] would leave anything out of this
-    /// server's selection: not once it has, nor where `stack` is unknown.
-    fn lighter_differs(&self, lighter: bool) -> bool {
-        !lighter && self.fields.lock().unwrap().is_some_and(|f| f.stack)
+    /// Native stacks for one page's rows, asked after the page: one request
+    /// per [`query::MAX_STACK_PROJECTS`] projects (one for a project's
+    /// board, at most three for a 60-row page across projects). A row whose
+    /// source branch has its target branch's name is not asked: GitLab's
+    /// walk for such a fork MR (`master` into `master`) ran past its limit
+    /// alone, while the 52 other rows of the same page took 0.3 s. Such a
+    /// row's stack is drawn from branches, as every row's is when this
+    /// fails. Stops at the first failure and never resends it.
+    fn stacks(&self, rows: &mut [BoardRow], fields: Fields) -> Result<(), GhError> {
+        let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+        for row in rows.iter().take(PAGE) {
+            if row.head_ref_name.is_some() && row.head_ref_name == row.base_ref_name {
+                continue;
+            }
+            match groups.iter_mut().find(|(path, _)| *path == row.repo) {
+                Some((_, iids)) => iids.push(row.number),
+                None => groups.push((row.repo.clone(), vec![row.number])),
+            }
+        }
+        for chunk in groups.chunks(query::MAX_STACK_PROJECTS) {
+            let body = query::stacks(chunk).send(self.transport.as_ref())?;
+            if let Some(errors) = body["errors"].as_array() {
+                // A server without `stack` says so once; later pages skip it.
+                let mut known = fields;
+                if known.downgrade(errors) {
+                    self.remember(known);
+                }
+            }
+            let body = checked(body)?;
+            for (p, (path, iids)) in chunk.iter().enumerate() {
+                let Some(nodes) = body
+                    .pointer(&format!("/data/p{p}/mergeRequests/nodes"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for node in nodes.iter().take(iids.len()) {
+                    let Some(iid) = node["iid"].as_str() else {
+                        continue;
+                    };
+                    if let Some(row) = rows
+                        .iter_mut()
+                        .find(|r| r.repo == *path && iid.parse() == Ok(r.number))
+                    {
+                        row.stack = model::stack(&node["stack"], iid);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn advance(
@@ -353,8 +399,8 @@ impl GitlabProvider {
         board: &mut BoardFetch,
     ) -> Result<(), GhError> {
         let mut small = board.pagination.small_pages();
-        // GitLab's last step: 30 rows without `stack` ([`Fields::lighter`]),
-        // kept for the view like GitHub's 15-row pages.
+        // GitLab's last step: 30 rows and no `stack` follow-up, kept for the
+        // view like GitHub's 15-row pages. Pages never carry `stack`.
         let mut lighter = board.pagination.pages() == PageSize::Tiny;
         let pagination = board
             .pagination
@@ -365,7 +411,7 @@ impl GitlabProvider {
             return Err(invalid("cursor belongs to a different board"));
         }
         for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
-            let read = |first, lighter| {
+            let read = |first| {
                 self.facts(|fields| {
                     cursor.search.page(
                         scope,
@@ -373,20 +419,17 @@ impl GitlabProvider {
                         first,
                         cursor.after.as_deref(),
                         &pagination.filter,
-                        fields.lighter(lighter),
+                        fields.lighter(true),
                     )
                 })
-                .map(|(body, fields)| (body, fields.lighter(lighter)))
             };
             let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
-            // One more request at most, and only when it asks for less: fewer
-            // rows, or the same rows without `stack`.
-            let (body, fields) = match read(first, lighter) {
-                Err(e) if refused(&e) && (first > SMALL || self.lighter_differs(lighter)) => {
-                    lighter |= self.lighter_differs(lighter);
-                    first = first.min(SMALL);
+            // One more request at most, and only when it asks for fewer rows.
+            let (body, fields) = match read(first) {
+                Err(e) if refused(&e) && first > SMALL => {
+                    first = SMALL;
                     small = true;
-                    read(first, lighter)?
+                    read(first)?
                 }
                 result => result?,
             };
@@ -421,7 +464,7 @@ impl GitlabProvider {
                     board.access.pull_requests += 1;
                     continue;
                 }
-                let row = model::row(node, cursor.search, me, cfg, fields)?;
+                let row = model::row(node, cursor.search, me, cfg, fields.lighter(lighter))?;
                 if mode == Mode::Review
                     && row
                         .author
@@ -432,6 +475,16 @@ impl GitlabProvider {
                 }
                 source.push(node);
                 page.push(row);
+            }
+            if fields.stack && !lighter {
+                if let Err(e) = self.stacks(&mut page, fields) {
+                    for row in &mut page {
+                        row.capabilities.native_stacks = false;
+                    }
+                    // Kept like a refused page's step: no later page or
+                    // refresh of this view walks into the same refusal.
+                    lighter = refused(&e);
+                }
             }
             self.enrich(&mut page, mode, me, cfg);
             for (mut row, node) in page.into_iter().zip(source) {
@@ -694,7 +747,8 @@ impl Provider for GitlabProvider {
                 .collect(),
             filter: filter.clone(),
         });
-        // A view keeps the step it needed, 30 rows or 30 without `stack`.
+        // A view keeps the step it needed: 30 rows, or 30 rows without the
+        // `stack` follow-up.
         pagination.mark_pages(pages);
         let mut board = BoardFetch {
             rows: Vec::new(),

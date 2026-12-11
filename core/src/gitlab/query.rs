@@ -44,10 +44,10 @@ impl Fields {
         }
     }
 
-    /// The same rows without `stack`, for a view GitLab gave up on. On a
-    /// large project that one field is what runs past GitLab's limit: with it
-    /// a page timed out at 60, 30 and 15 rows alike, without it the same 60
-    /// rows came back in about 6 s. Stacks are then drawn from branches.
+    /// The same selection without `stack`. Search pages always ask this:
+    /// on a large project `stack` is what runs past GitLab's limit (one
+    /// merge request's walk alone took over 15 s), so it is asked after the
+    /// page by [`stacks`], where one slow row cannot cost the page.
     pub fn lighter(self, lighter: bool) -> Self {
         Self {
             stack: self.stack && !lighter,
@@ -247,6 +247,46 @@ pub(super) fn size(path: &str, iids: &[u64]) -> Request {
         text: format!("query GitlabSize({}) {{ project(fullPath: $path) {{ mergeRequests(iids: [{}], first: {}) {{
             nodes {{ id diffStatsSummary {{ additions deletions fileCount }} }}
         }} }} }}", defs.join(", "), args.join(", "), iids.len()),
+        vars,
+    }
+}
+
+/// Projects in one [`stacks`] request. GitLab scores about 8 complexity
+/// points a project and a third of one a row (measured with
+/// `queryComplexity`, 2026-12-11; the limit is 250): 20 projects of a
+/// 60-row page score about 184.
+pub(super) const MAX_STACK_PROJECTS: usize = 20;
+
+/// `stack` for rows of one page, by project and iid, the way [`size`] asks
+/// for sizes: one aliased `project` per path, at most
+/// [`MAX_STACK_PROJECTS`]. Paths and iids go through variables.
+pub(super) fn stacks(groups: &[(String, Vec<u64>)]) -> Request {
+    let mut defs = Vec::new();
+    let mut vars = Vec::new();
+    let mut aliases = Vec::new();
+    for (p, (path, iids)) in groups.iter().take(MAX_STACK_PROJECTS).enumerate() {
+        defs.push(format!("$path{p}: ID!"));
+        vars.push((format!("path{p}"), path.clone()));
+        let mut args = Vec::new();
+        for (i, iid) in iids.iter().enumerate() {
+            defs.push(format!("$iid{p}_{i}: String!"));
+            vars.push((format!("iid{p}_{i}"), iid.to_string()));
+            args.push(format!("$iid{p}_{i}"));
+        }
+        aliases.push(format!(
+            "p{p}: project(fullPath: $path{p}) {{ mergeRequests(iids: [{}], first: {}) {{
+            nodes {{ iid stack {{ iid targetBranch }} }}
+        }} }}",
+            args.join(", "),
+            iids.len()
+        ));
+    }
+    Request {
+        text: format!(
+            "query GitlabStack({}) {{ {} }}",
+            defs.join(", "),
+            aliases.join(" ")
+        ),
         vars,
     }
 }
