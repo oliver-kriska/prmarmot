@@ -62,6 +62,10 @@ pub(crate) enum Follow {
     ClickDone,
     /// Whether the footer draws Done reading now.
     DoneShown(bool),
+    /// Rest the pointer on the footer's Done reading until its tooltip
+    /// is up (0.5 s and its 0.15 s entrance) and the code's scrollbar has
+    /// faded (2 s idle and its 0.5 s exit): 3.2 s of real time.
+    HoverDone,
     /// Choose Done reading in More.
     MoreDone,
     /// Whether this visit was finished.
@@ -127,10 +131,31 @@ const FOLDERS: [(&str, &str, usize); 6] = [
     ("web/src", "w", 55),
 ];
 
-/// The fictional 240-file pull request, written beside the pictures.
-fn fixture() -> PathBuf {
-    let dir = out_dir().join("fixture-tree-follow");
+/// A scene's own copy of the fixture, in a temporary directory of its
+/// own (never among the pictures), removed when the scene is done with it.
+struct Fixture(PathBuf);
+
+impl std::ops::Deref for Fixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The fictional 240-file pull request, written for one scene.
+fn fixture() -> Fixture {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("prmarmot-tree-follow-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("fixture dir");
+    let fixture = Fixture(dir);
+    let dir: &Path = &fixture;
     let atlas = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
     let mut pull: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(atlas.join("pull.json")).expect("pull.json"))
@@ -167,7 +192,7 @@ fn fixture() -> PathBuf {
     std::fs::write(dir.join("compare.diff"), diff).expect("compare.diff");
     std::fs::write(dir.join("threads.json"), "[]").expect("threads.json");
     std::fs::write(dir.join("viewed.json"), "[]").expect("viewed.json");
-    dir
+    fixture
 }
 
 /// A left click at `at`, the pointer moved there first.
@@ -640,6 +665,23 @@ pub(super) fn run(
                     .expect("Done reading drawn")
                     .center();
                 click(cx, any, at);
+            }
+            Follow::HoverDone => {
+                draw(cx, any);
+                let at = crate::reader::ReaderView::shots_done_at()
+                    .expect("Done reading drawn")
+                    .center();
+                cx.update_window(any, |_, window, cx| {
+                    let event = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                })
+                .expect("hover");
+                let_time_pass(cx, any, Duration::from_millis(3200));
+                draw(cx, any);
             }
             Follow::DoneShown(want) => {
                 draw(cx, any);
@@ -1493,4 +1535,15 @@ fn done_reading_from_the_footer_and_from_more() {
         Follow::Finished(true),
     ];
     folder_scene("light", "classic", 460., MORE_DONE, "done-more");
+    // Last, in scenes of their own: the pointer resting on the button,
+    // its tooltip up. The wait outlasts the scrollbar's idle fade, so the
+    // code's scrollbar is fully gone in every run.
+    const HINT: &[Follow] = &[
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::DoneShown(true),
+        Follow::HoverDone,
+    ];
+    folder_scene("light", "classic", 1200., HINT, "done-hint");
+    folder_scene("light", "classic", 740., HINT, "done-hint-740");
+    folder_scene("light", "classic", 470., HINT, "done-hint-470");
 }

@@ -2022,13 +2022,29 @@ impl RootView {
         let reads_descriptions = self.reads_descriptions(cx);
         let opens_links = self.opens_links(cx);
         let offers = self.offers(cx);
+        // The list's place, kept between the dialog's frames: its standing
+        // thumb and the keys read and move it.
+        let scroll = gpui::ScrollHandle::new();
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_SHEET_SCROLL.with(|slot| *slot.borrow_mut() = Some(scroll.clone()));
         window.open_dialog(cx, move |dialog, window, cx| {
-            // Tall enough for the whole list on a laptop screen; the key
-            // column keeps its width and the words give way.
+            // As tall as the window allows: the whole list (about 1,140 pt)
+            // fits a tall window, and the smallest one (560 pt) keeps 280 pt
+            // of it with the thumb and the keys for the rest. The title,
+            // notes, Done and the dialog's margins take about 244 pt: left
+            // less, the dialog's own body overflows and takes the wheel from
+            // the list. The key column keeps its width and the words give way.
+            let max_h = (window.viewport_size().height - px(280.)).max(px(120.));
             let mut rows = v_flex()
                 .id("shortcut-list")
+                .role(gpui::Role::ScrollView)
+                .aria_label("Keyboard shortcuts list")
+                .track_scroll(&scroll)
                 .overflow_y_scroll()
-                .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
+                .max_h(max_h)
+                // The thumb's own lane (gpui-base: 6 pt, 8 pt while dragged,
+                // 4 pt from the edge), so it never covers a keycap.
+                .pr(px(14.))
                 .gap_2()
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
@@ -2094,11 +2110,30 @@ impl RootView {
                 }
             }
             let focus = focus.clone();
-            dialog
-                .title("Keyboard shortcuts")
-                .w(px(460.))
-                .close_button(false)
+            // A thumb that stands while the list is longer than the sheet,
+            // so a cut line reads as more below; none when it all fits.
+            let list = div()
+                .relative()
                 .child(rows)
+                .child(
+                    gpui_component::scroll::Scrollbar::vertical(&scroll)
+                        .mode(gpui_component::scroll::ScrollbarMode::Always),
+                )
+                .children(crate::app::shots_probe("shortcut-list"));
+            let keys = scroll.clone();
+            // The keys scroll the list wherever focus is in the sheet (Done
+            // has it on opening, inside this column); Tab, Enter and Esc are
+            // left to the sheet.
+            let body = v_flex()
+                .on_key_down(move |event, window, cx| {
+                    if sheet_scroll_key(&keys, &event.keystroke) {
+                        cx.stop_propagation();
+                        // The handle is read by the dialog's frame, not a view
+                        // that is told: draw the window again.
+                        window.refresh();
+                    }
+                })
+                .child(list)
                 .child(
                     div()
                         .mt_3()
@@ -2119,7 +2154,12 @@ impl RootView {
                             .label("Done")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
-                )
+                );
+            dialog
+                .title("Keyboard shortcuts")
+                .w(px(460.))
+                .close_button(false)
+                .child(body)
                 .on_close(move |_, window, cx| focus.focus(window, cx))
         });
     }
@@ -2703,9 +2743,33 @@ pub(super) fn view_toggle(
         )
 }
 
+/// One row of Forget reading position and viewed marks: "owner/repo #N",
+/// and in full what it clears as its tooltip and its spoken name (design).
+pub(crate) fn forget_row(
+    ix: usize,
+    place: &prmarmot_core::reader::place::Place,
+    sign: char,
+) -> PopupMenuItem {
+    let label = SharedString::from(format!("{} {sign}{}", place.repo, place.number));
+    let full = SharedString::from(prmarmot_core::reader::copy::forget_reading_position_of(
+        &place.repo,
+        sign,
+        place.number,
+    ));
+    let tip = full.clone();
+    PopupMenuItem::element(move |_, _| {
+        let tip = tip.clone();
+        div()
+            .id(("forget-place", ix))
+            .child(label.clone())
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    })
+    .accessibility_label(full)
+}
+
 /// The Recent reads menu (R36, R45): every saved place newest first, then
-/// Forget this place and Clear. The board's chevron and the reader's
-/// Recent reads both draw this one.
+/// Forget reading position and viewed marks, and Clear. The board's
+/// chevron and the reader's Recent reads both draw this one.
 pub(crate) fn recent_reads_menu(
     view: gpui::WeakEntity<RootView>,
     menu: gpui_component::menu::PopupMenu,
@@ -2739,23 +2803,27 @@ pub(crate) fn recent_reads_menu(
     let forget_view = view.clone();
     let forget = places.clone();
     menu.separator()
-        .submenu("Forget this place", window, cx, move |mut sub, _, _| {
-            for place in &forget {
-                let view = forget_view.clone();
-                let id = place.pr_id.clone();
-                sub = sub.item(
-                    PopupMenuItem::new(format!("{} {sign}{}", place.repo, place.number)).on_click(
-                        move |_, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.state
-                                    .update(cx, |state, cx| state.forget_place(&id, cx))
-                            });
-                        },
-                    ),
-                );
-            }
-            sub
-        })
+        // Its title says the Viewed marks go too (design); each row keeps
+        // "owner/repo #N" and says in full what it clears, as its tooltip
+        // and its spoken name.
+        .submenu(
+            prmarmot_core::reader::copy::FORGET_READING_POSITION,
+            window,
+            cx,
+            move |mut sub, _, _| {
+                for (ix, place) in forget.iter().enumerate() {
+                    let view = forget_view.clone();
+                    let id = place.pr_id.clone();
+                    sub = sub.item(forget_row(ix, place, sign).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.forget_place(&id, cx))
+                        });
+                    }));
+                }
+                sub
+            },
+        )
         .item(
             PopupMenuItem::new("Clear reading history for this account\u{2026}").on_click(
                 move |_, window, cx| {
@@ -3175,6 +3243,40 @@ pub(crate) type SheetLines<'a> = Vec<(&'a str, &'a str)>;
 /// the board's own when it comes first): the reader's keys first while
 /// reading, after the board's otherwise, and not at all where the provider
 /// has no reader (its board lines already leave out the ways in).
+/// The shortcut sheet's list scrolled by a key: a line with ↑ and ↓, a
+/// page with Page Up and Page Down, the ends with Home and End. True when
+/// the key is one of them (even at an end, so it does nothing else).
+pub(crate) fn sheet_scroll_key(scroll: &gpui::ScrollHandle, key: &gpui::Keystroke) -> bool {
+    if key.modifiers.modified() {
+        return false;
+    }
+    let max = f32::from(scroll.max_offset().y).max(0.);
+    let page = (f32::from(scroll.bounds().size.height) - SHEET_LINE).max(SHEET_LINE);
+    let down = -f32::from(scroll.offset().y);
+    let to = match key.key.as_str() {
+        "up" => down - SHEET_LINE,
+        "down" => down + SHEET_LINE,
+        "pageup" => down - page,
+        "pagedown" => down + page,
+        "home" => 0.,
+        "end" => max,
+        _ => return false,
+    };
+    let offset = scroll.offset();
+    scroll.set_offset(gpui::point(offset.x, px(-to.clamp(0., max))));
+    true
+}
+
+/// One step of the sheet's keys: about one line and its gap.
+const SHEET_LINE: f32 = 32.;
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The open shortcut sheet's list, for the scenes.
+    pub(crate) static SHOTS_SHEET_SCROLL: std::cell::RefCell<Option<gpui::ScrollHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn sheet_sections<'a>(
     reading: bool,
     reads_changes: bool,
@@ -3246,8 +3348,15 @@ pub(crate) fn board_sheet_lines(
             if mac { "/ or ⌘F" } else { "/ or Ctrl+F" },
         ),
     ];
-    lines.extend(reader_entry_lines(noun, mac, reads_changes));
-    lines.extend(overview_entry_lines(noun, reads_descriptions));
+    // The overview's `i` beside `d` (design): right under the changes
+    // line, before Continue last read and Open PR….
+    let mut reader = reader_entry_lines(noun, mac, reads_changes);
+    let beside_d = reader.len().min(1);
+    reader.splice(
+        beside_d..beside_d,
+        overview_entry_lines(noun, reads_descriptions),
+    );
+    lines.extend(reader);
     // The grammar's lines are core's, so the iPad teaches the same.
     lines.extend(noun.search_help());
     lines.extend([
@@ -3334,6 +3443,55 @@ pub(crate) fn shortcut_notes(noun: RequestNoun) -> [&'static str; 2] {
             "Typing in search, the project picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
         ),
     ]
+}
+
+#[cfg(test)]
+mod forget_row_tests {
+    use super::forget_row;
+    use gpui_component::menu::PopupMenuItem;
+    use prmarmot_core::reader::place::{Anchor, AnchorKind, Place};
+
+    /// Design: a Forget row reads "owner/repo #N" and is named in full,
+    /// with what it clears, for VoiceOver (its tooltip says the same).
+    #[test]
+    fn a_forget_row_is_named_with_what_it_clears() {
+        let place = Place {
+            pr_id: "PR_128".into(),
+            repo: "demo-labs/atlas".into(),
+            number: 128,
+            inserted: 0,
+            visited_at: chrono::Utc::now(),
+            base_ref: "main".into(),
+            base_oid: None,
+            head_oid: None,
+            anchor: Anchor {
+                kind: AnchorKind::Line,
+                path: "src/turns.rs".into(),
+                side: None,
+                line: Some(1),
+                blob: None,
+                renamed_from: None,
+                thread_id: None,
+            },
+            threads_visit_cutoff: None,
+            viewed: Vec::new(),
+            unviewed: Vec::new(),
+            finished_at: None,
+        };
+        let PopupMenuItem::ElementItem {
+            accessibility_label,
+            ..
+        } = forget_row(0, &place, '#')
+        else {
+            panic!("a Forget row draws its own element");
+        };
+        assert_eq!(
+            accessibility_label.as_deref(),
+            Some(
+                "Clear the saved reading position and viewed marks for demo-labs/atlas#128 on this computer."
+            )
+        );
+    }
 }
 
 #[cfg(test)]
