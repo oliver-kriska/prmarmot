@@ -126,7 +126,10 @@ fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
         );
     }
     if settings.provider != ProviderKind::Github {
-        eprintln!("Pushin has no device flow; use `prmarmot-cli auth login --with-token`.");
+        eprintln!(
+            "{}",
+            prmarmot_core::pushin::terminal_no_device_flow(&settings.host)
+        );
         return Outcome::NotSignedIn;
     }
     if settings.client_id_is_placeholder() {
@@ -244,7 +247,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
                 );
                 Outcome::Ok
             }
-            Err(error) => Outcome::Failed(error, None),
+            Err(error) => Outcome::Failed(crate::view::pushin_refusal(error, settings), None),
         };
     }
     let store = token_store(settings.store);

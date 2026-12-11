@@ -385,8 +385,9 @@ fn gitlab_session(
     })
 }
 
-/// Pushin's error when no token is set or saved. The CLI prints it as it
-/// is; the app tells it apart from a real network failure by this value.
+/// Pushin's error when no token is set or saved. The app tells it apart from
+/// a real network failure by this value, and the command-line tool words it
+/// with the run's host.
 pub const PUSHIN_NEEDS_TOKEN: &str =
     "Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login --with-token`";
 

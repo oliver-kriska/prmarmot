@@ -48,6 +48,25 @@ pub const SIGN_IN_TOKEN_REJECTED: &str = "Pushin rejected your token (HTTP 401).
      PRMARMOT_PUSHIN_TOKEN is set, relaunch PR Marmot with the new value. Otherwise, pass a new \
      token to prmarmot-cli auth login --with-token on standard input, then choose Retry.";
 
+/// The command-line tool's line when no Pushin token is set or saved for
+/// `host`. The variable is read for whichever host a run names.
+#[cfg(feature = "providers")]
+pub fn terminal_no_token(host: &str) -> String {
+    format!(
+        "No Pushin token found for {host}. Set PRMARMOT_PUSHIN_TOKEN to a token for {host}, or \
+         pass one to `prmarmot-cli auth login --with-token --host {host}` on standard input."
+    )
+}
+
+/// The command-line tool's line for `auth login` without `--with-token`.
+#[cfg(feature = "providers")]
+pub fn terminal_no_device_flow(host: &str) -> String {
+    format!(
+        "Pushin doesn't support device sign-in. Pass a Pushin token to `prmarmot-cli auth login \
+         --with-token --host {host}` on standard input."
+    )
+}
+
 pub const PAGE_SIZE: usize = 30;
 pub const MAX_BOARD_PAGES: u8 = 3;
 pub const MAX_DETAIL_PAGES: usize = 2;
