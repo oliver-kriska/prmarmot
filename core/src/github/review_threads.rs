@@ -444,23 +444,17 @@ mod tests {
         let root = page.threads[0].root.as_ref().unwrap();
         let blocks = crate::reader::comment::parse(&root.body, root.body_truncated);
         let drawn = format!("{blocks:?}");
-        // Inline, linked and HTML images keep only their words.
+        // Inline, linked and HTML images keep only their words. The
+        // reference definition is literal text, drawn, never followed.
         assert!(!drawn.contains("p.png"), "{drawn}");
         assert!(!drawn.contains("s.svg"), "{drawn}");
         assert!(!drawn.contains("q.gif"), "{drawn}");
         assert!(drawn.contains("Image { alt: \"chart\" }"));
         assert!(drawn.contains("Image { alt: \"badge\" }"));
-        // The links left are the explicit one around the badge and the
-        // reference line's bare address, shown as typed as GitHub shows
-        // it (no reference here is a valid definition): opened only by a
-        // click, never followed to draw anything.
+        // The only link left is the explicit one around the badge.
         let links: Vec<&str> = drawn.matches("url: ").collect();
-        assert_eq!(links.len(), 2, "{drawn}");
+        assert_eq!(links.len(), 1, "{drawn}");
         assert!(drawn.contains("url: \"https://ci.example/run\""));
-        assert!(drawn.contains(
-            "Link { label: [Text(\"https://img.tracker.example/r.svg\")], \
-             url: \"https://img.tracker.example/r.svg\" }"
-        ));
     }
 
     #[test]

@@ -667,7 +667,12 @@ impl Parser<'_> {
                 continue;
             }
             let line = hard_break_trimmed(line, n + 1 == lines.len());
+            // A line shaped like a reference definition names an address
+            // something (often an image) pointed at: it is never a link.
+            let reference = reference_shaped(line);
+            self.in_link += usize::from(reference);
             let inlines = self.inlines(line, 0);
+            self.in_link -= usize::from(reference);
             if inlines.is_empty() && !line.is_empty() {
                 continue;
             }
@@ -1164,6 +1169,21 @@ fn task_box(line: &str) -> Option<(char, &str)> {
         return None;
     }
     Some((glyph, rest.trim_start_matches([' ', '\t'])))
+}
+
+/// A line shaped like a reference definition, valid or not: up to three
+/// spaces, then `[label]:`.
+fn reference_shaped(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let Some(label) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    label
+        .find(']')
+        .is_some_and(|end| end > 0 && label[end + 1..].starts_with(':'))
 }
 
 /// Whether a bare address starts at `at`: `http://` or `https://`, any
@@ -1720,6 +1740,35 @@ mod tests {
         assert_eq!(
             parse("https://user@evil.example https:// http://", false),
             para(vec![text("https://user@evil.example https:// http://")])
+        );
+        // A line shaped like a reference definition, valid or not, keeps
+        // its address as text: what an image pointed at is never a link.
+        assert_eq!(
+            parse(
+                "[logo]: https://img.example/r.svg\n  [x]: https://img.example/s.svg \"t\"",
+                false
+            ),
+            para(vec![
+                text("[logo]: https://img.example/r.svg"),
+                Inline::Break,
+                text("[x]: https://img.example/s.svg \"t\"")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "> - [ref]: https://img.example/r.svg [after](https://ok.example)",
+                false
+            ),
+            vec![Block::Quote(vec![Block::List {
+                start: None,
+                items: vec![para(vec![
+                    text("[ref]: https://img.example/r.svg "),
+                    Inline::Link {
+                        label: vec![text("after")],
+                        url: "https://ok.example".into()
+                    }
+                ])]
+            }])]
         );
         // Longer than a link can be: text, as typed.
         let long = format!("https://x.example/{}", "a".repeat(MAX_LINK_BYTES));
