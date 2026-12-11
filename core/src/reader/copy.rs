@@ -268,6 +268,17 @@ pub fn load_image_from(host: &str) -> String {
     format!("Load image from {host}")
 }
 
+/// An image slot while its picture is fetched and decoded.
+pub const IMAGE_LOADING: &str = "Loading image…";
+
+/// An image slot whose picture did not load; [`TRY_AGAIN`] beside it when
+/// a retry may help, the provider's Open on … when it will not.
+pub const IMAGE_FAILED: &str = "Couldn’t load image";
+
+/// An image slot whose picture is past the size the reader decodes; Open
+/// on … beside it, never a retry.
+pub const IMAGE_TOO_LARGE: &str = "Image too large to preview";
+
 /// Why an `http://` image with no proxy is not loaded.
 pub const MEDIA_INSECURE: &str = "Not loaded: insecure address";
 
