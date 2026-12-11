@@ -116,8 +116,24 @@ pub struct Folds {
     shape: Shape,
     browse: Bounded,
     search: Bounded,
+    /// Folders the reading opened on its way ([`Folds::follow`]), to close
+    /// once it has left them; at most [`MAX_FOLDS`], oldest first out.
+    followed: VecDeque<String>,
+    /// A folder the reader closed by hand while reading inside it: it stays
+    /// closed while the reading moves within it.
+    held: Option<String>,
     /// Counts every change, so a cached projection knows it is stale.
     generation: u64,
+}
+
+/// `path` lies inside the real folder `folder`.
+fn within(path: &str, folder: &str) -> bool {
+    path.len() > folder.len() && path.starts_with(folder) && path.as_bytes()[folder.len()] == b'/'
+}
+
+/// The real folders on the way to the file `path`, outermost first.
+fn folders_of(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(at, _)| &path[..at])
 }
 
 impl Folds {
@@ -128,6 +144,8 @@ impl Folds {
             shape,
             browse: Bounded::default(),
             search: Bounded::default(),
+            followed: VecDeque::new(),
+            held: None,
             generation: 0,
         };
         if shape == Shape::Compact {
@@ -160,14 +178,117 @@ impl Folds {
         self.browse.get(key).unwrap_or(self.shape == Shape::Open)
     }
 
-    /// Open or close the folder kept by `key`.
+    /// Open or close the folder kept by `key`. Opening one the reader
+    /// held closed ends that hold.
     pub fn set(&mut self, key: &str, open: bool, searching: bool) {
         if searching {
             self.search.set(key, open);
         } else {
             self.browse.set(key, open);
+            if open && self.held.as_deref() == Some(key) {
+                self.held = None;
+            }
         }
         self.generation += 1;
+    }
+
+    /// The reader opened or closed a folder row by hand: [`Folds::open_row`],
+    /// and the folder is the reader's, no longer the reading's to close.
+    /// Closed while `current` (the file being read) is inside, it stays
+    /// closed while the reading moves within it ([`Folds::hold_closed`]).
+    pub fn by_hand(&mut self, folder: &Folder, open: bool, searching: bool, current: Option<&str>) {
+        self.open_row(folder, open, searching);
+        if searching {
+            return;
+        }
+        let key = folder.key.as_str();
+        if open {
+            // The row's chain, from its outer folder to its inner one.
+            let inner = folder.path.as_str();
+            self.followed
+                .retain(|k| !(k == key || (within(k, key) && (k == inner || within(inner, k)))));
+            if self
+                .held
+                .as_deref()
+                .is_some_and(|held| held == key || within(held, key))
+            {
+                self.held = None;
+            }
+        } else {
+            self.followed.retain(|k| !(k == key || within(k, key)));
+            self.hold_closed(key, current);
+        }
+    }
+
+    /// The reading moved to the file `path` by itself (a passive scroll):
+    /// the closed folders on its way open, and the folders it opened before
+    /// and has now left close again ([`Folds::closes_on_leave`]). Only for
+    /// browsing: the caller leaves the folds alone under a text query or
+    /// when the filter hides the file. One update; true when anything
+    /// opened or closed.
+    pub fn follow(&mut self, path: &str) -> bool {
+        if self.held.as_deref().is_some_and(|held| !within(path, held)) {
+            self.held = None;
+        }
+        let left: Vec<String> = self
+            .followed
+            .iter()
+            .filter(|key| !within(path, key))
+            .cloned()
+            .collect();
+        let closing: Vec<String> = left
+            .iter()
+            .filter(|key| self.closes_on_leave(key))
+            .cloned()
+            .collect();
+        self.followed.retain(|key| within(path, key));
+        let mut changed = !closing.is_empty();
+        for key in &closing {
+            self.browse.set(key, false);
+        }
+        for dir in folders_of(path) {
+            if self.held.as_deref() == Some(dir) {
+                break;
+            }
+            if !self.is_open(dir, false) {
+                self.browse.set(dir, true);
+                self.followed.push_back(dir.to_owned());
+                while self.followed.len() > MAX_FOLDS {
+                    self.followed.pop_front();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// One place for the first rule: a folder the reading opened closes
+    /// once the reading has left it, unless the reader opened a folder
+    /// inside it by hand, which needs it open to stay in sight.
+    fn closes_on_leave(&self, key: &str) -> bool {
+        self.is_open(key, false)
+            && !self
+                .browse
+                .open
+                .iter()
+                .any(|(k, &open)| open && within(k, key) && !self.followed.iter().any(|f| f == k))
+    }
+
+    /// One place for the second rule: a folder closed by hand around the
+    /// file being read stays closed while the reading moves inside it;
+    /// leaving it, or opening it, ends that.
+    fn hold_closed(&mut self, key: &str, current: Option<&str>) {
+        if current.is_some_and(|current| within(current, key)) {
+            self.held = Some(key.to_owned());
+        }
+    }
+
+    /// The folders the reading opened and still holds open, oldest first.
+    pub fn opened_by_reading(&self) -> impl Iterator<Item = &str> {
+        self.followed.iter().map(String::as_str)
     }
 
     /// Open or close a folder row. Opening a chain row `a/b/c` opens
@@ -814,6 +935,132 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    const FOLLOW: [&str; 6] = [
+        "docs/a.md",
+        "lib/x.ex",
+        "src/api/a.rs",
+        "src/api/b.rs",
+        "src/ui/b.rs",
+        "src/ui/deep/c.rs",
+    ];
+
+    fn shown_rows(folds: &Folds, current: usize) -> Vec<String> {
+        outline(&rows(&all(&FOLLOW), folds, false, Some(current)))
+    }
+
+    fn opened(folds: &Folds) -> Vec<&str> {
+        let mut v: Vec<&str> = folds.opened_by_reading().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The owner's ruling: scrolling into a closed folder opens it, so the
+    /// file's own row carries the mark; leaving closes again only what the
+    /// reading opened. src/api -> src/ui keeps src open and closes api.
+    #[test]
+    fn the_reading_opens_the_folders_it_enters_and_closes_them_behind_it() {
+        let mut folds = Folds::new(Shape::Compact, Some("docs/a.md"));
+        assert!(!folds.follow("docs/a.md"), "already open: nothing to do");
+        assert!(folds.follow("src/api/a.rs"));
+        assert_eq!(opened(&folds), ["src", "src/api"]);
+        assert!(shown_rows(&folds, 2).contains(&"    a.rs *".to_owned()));
+        assert!(!folds.follow("src/api/b.rs"), "same folder: nothing moves");
+        assert!(folds.follow("src/ui/b.rs"));
+        assert_eq!(opened(&folds), ["src", "src/ui"], "src stays, api closes");
+        assert!(!folds.is_open("src/api", false));
+        assert!(folds.is_open("src", false));
+        folds.follow("lib/x.ex");
+        assert_eq!(opened(&folds), ["lib"]);
+        assert!(!folds.is_open("src", false) && !folds.is_open("src/ui", false));
+        assert!(folds.is_open("docs", false), "open before: left alone");
+        // In one update, the generation moves once.
+        let at = folds.generation();
+        folds.follow("src/ui/deep/c.rs");
+        assert_eq!(folds.generation(), at + 1);
+        assert_eq!(opened(&folds), ["src", "src/ui", "src/ui/deep"]);
+    }
+
+    /// A folder opened by hand stays open when the reading leaves it, and
+    /// so do the folders the reading opened around it.
+    #[test]
+    fn hand_opened_folders_stay_open() {
+        let mut folds = Folds::new(Shape::Compact, None);
+        let rows_now = rows(&all(&FOLLOW), &folds, false, None);
+        let lib = rows_now
+            .iter()
+            .find_map(|r| match r {
+                Row::Folder(f) if f.key == "lib" => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap();
+        folds.by_hand(&lib, true, false, None);
+        folds.follow("lib/x.ex");
+        folds.follow("src/api/a.rs");
+        assert!(folds.is_open("lib", false), "opened by hand");
+        // Inside a folder the reading opened, a branch opened by hand.
+        folds.follow("src/ui/b.rs");
+        let rows_now = rows(&all(&FOLLOW), &folds, false, None);
+        let deep = rows_now
+            .iter()
+            .find_map(|r| match r {
+                Row::Folder(f) if f.path == "src/ui/deep" => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap();
+        folds.by_hand(&deep, true, false, None);
+        folds.follow("docs/a.md");
+        assert!(folds.is_open("src/ui/deep", false));
+        assert!(
+            folds.is_open("src/ui", false) && folds.is_open("src", false),
+            "kept open so the hand-opened branch stays in sight"
+        );
+        assert!(opened(&folds).contains(&"docs"));
+    }
+
+    /// Closed by hand around the file being read: closed it stays, its row
+    /// "Reading", while the reading moves inside it; leaving ends that,
+    /// and coming back opens it again. Opening it by hand ends it sooner.
+    #[test]
+    fn a_folder_closed_by_hand_around_the_reading_stays_closed() {
+        let mut folds = Folds::new(Shape::Compact, None);
+        folds.follow("src/api/a.rs");
+        let src = rows(&all(&FOLLOW), &folds, false, Some(2))
+            .into_iter()
+            .find_map(|r| match r {
+                Row::Folder(f) if f.key == "src" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        folds.by_hand(&src, false, false, Some("src/api/a.rs"));
+        assert!(!folds.follow("src/api/b.rs"));
+        assert!(!folds.follow("src/ui/b.rs"));
+        assert_eq!(
+            shown_rows(&folds, 4)
+                .iter()
+                .filter(|r| r.starts_with("> "))
+                .collect::<Vec<_>>(),
+            ["> src/ +4"]
+        );
+        folds.follow("lib/x.ex");
+        folds.follow("src/ui/b.rs");
+        assert!(folds.is_open("src", false), "re-entered: revealed again");
+        // Opening by hand sooner.
+        let src = rows(&all(&FOLLOW), &folds, false, Some(4))
+            .into_iter()
+            .find_map(|r| match r {
+                Row::Folder(f) if f.key == "src" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        folds.by_hand(&src, false, false, Some("src/ui/b.rs"));
+        folds.by_hand(&src, true, false, Some("src/ui/b.rs"));
+        folds.by_hand(&src, false, false, None);
+        assert!(
+            folds.follow("src/ui/deep/c.rs"),
+            "no hold: the reading opens it"
+        );
     }
 
     #[test]
