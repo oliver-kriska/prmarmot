@@ -46,14 +46,19 @@ impl Condition {
 
 /// Why `--until` asks for something the provider can never report, so the
 /// wait is refused before it starts; `None` when every condition can be met.
-/// PLACEHOLDER wording: the final sentence is the design session's to give.
+/// Never met by waiting for a merge instead: the caller chooses again.
 pub fn refusal(
     conditions: &[Condition],
     capabilities: prmarmot_core::provider::Capabilities,
     provider: &str,
+    noun: prmarmot_core::provider::RequestNoun,
 ) -> Option<String> {
     (conditions.contains(&Condition::Mergeable) && !capabilities.mergeability).then(|| {
-        format!("{provider} does not report mergeability; --until mergeable is unavailable")
+        format!(
+            "{provider} doesn't report whether a {} is mergeable. Choose a different --until \
+             condition.",
+            noun.short()
+        )
     })
 }
 
@@ -247,7 +252,7 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
-    use prmarmot_core::provider::Capabilities;
+    use prmarmot_core::provider::{Capabilities, RequestNoun};
 
     #[test]
     fn mergeable_is_refused_where_the_provider_cannot_report_mergeability() {
@@ -257,19 +262,38 @@ mod refusal_tests {
             Condition::Mergeable,
             Condition::Merged,
         ];
-        let refused = refusal(&[Condition::Mergeable], Capabilities::PUSHIN, "Pushin")
-            .expect("mergeable is refused on Pushin");
-        assert!(refused.starts_with("Pushin "), "{refused}");
-        assert!(refused.contains("mergeable"), "{refused}");
+        let refused = refusal(
+            &[Condition::Mergeable],
+            Capabilities::PUSHIN,
+            "Pushin",
+            RequestNoun::Pull,
+        )
+        .expect("mergeable is refused on Pushin");
+        assert_eq!(
+            refused,
+            "Pushin doesn't report whether a PR is mergeable. Choose a different --until condition."
+        );
         // Among others it is still refused: it could never be met.
-        assert!(refusal(&all, Capabilities::PUSHIN, "Pushin").is_some());
+        assert!(refusal(&all, Capabilities::PUSHIN, "Pushin", RequestNoun::Pull).is_some());
         // Everything else waits as before, and nothing is refused where
         // mergeability is reported.
         let rest = [Condition::CiPass, Condition::Approved, Condition::Merged];
-        assert_eq!(refusal(&rest, Capabilities::PUSHIN, "Pushin"), None);
-        assert_eq!(refusal(&all, Capabilities::GITHUB, "GitHub"), None);
-        assert_eq!(refusal(&all, Capabilities::GITLAB, "GitLab"), None);
-        assert_eq!(refusal(&[], Capabilities::PUSHIN, "Pushin"), None);
+        assert_eq!(
+            refusal(&rest, Capabilities::PUSHIN, "Pushin", RequestNoun::Pull),
+            None
+        );
+        assert_eq!(
+            refusal(&all, Capabilities::GITHUB, "GitHub", RequestNoun::Pull),
+            None
+        );
+        assert_eq!(
+            refusal(&all, Capabilities::GITLAB, "GitLab", RequestNoun::Merge),
+            None
+        );
+        assert_eq!(
+            refusal(&[], Capabilities::PUSHIN, "Pushin", RequestNoun::Pull),
+            None
+        );
     }
 }
 

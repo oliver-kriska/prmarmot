@@ -71,7 +71,9 @@ pub fn scope_json(scope: &BoardScope) -> Value {
 }
 
 fn unavailable_terms(view: &BoardView) -> Vec<&'static str> {
-    view.filters.search().unavailable_terms(view.capabilities)
+    view.filters
+        .search()
+        .unavailable_terms_for(view.capabilities, view.filters.agent_patterns)
 }
 
 fn empty_message(view: &BoardView) -> String {
@@ -1715,6 +1717,18 @@ mod tests {
         assert_eq!(
             board_json(&human)["filters"]["unavailable"],
             json!(["is:stale", "is:human"])
+        );
+        // agent_authors set: is:agent is served by the patterns, is:human
+        // still is not.
+        let mut agents = make_view("is:agent is:human", Capabilities::PUSHIN);
+        assert_eq!(
+            board_json(&agents)["filters"]["unavailable"],
+            json!(["is:agent", "is:human"])
+        );
+        agents.filters.agent_patterns = true;
+        assert_eq!(
+            board_json(&agents)["filters"]["unavailable"],
+            json!(["is:human"])
         );
         let supported = make_view("state:approved ci:pass", Capabilities::PUSHIN);
         assert_eq!(supported.rows.len(), 1);

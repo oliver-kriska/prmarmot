@@ -157,6 +157,7 @@ pub fn usage(provider: ProviderKind) -> String {
     let name = provider.display_name();
     let reference = pr_reference(provider == ProviderKind::Gitlab);
     let noun = provider.noun().short();
+    let served = provider_filters(capabilities(provider), noun);
     // GitLab keeps merge requests in projects; the others in repositories.
     let place = provider.noun().choose("repository", "project");
     // Both GitLab and Pushin have the standup report.
@@ -186,23 +187,113 @@ Set {} or run `prmarmot-cli auth login --with-token`.
 Views: -f, --format table|markdown|json; --json; --no-color.
   --watched, --changed, --snoozed       PR Marmot's local attention state
   --filter QUERY                        Words, label:, author:, repo:, is:, state: or ci:
-  --stale, --agent, --no-agent           Filters depend on the facts {name} supplies
+{filters}
   --sort wait|updated|smallest           Smallest first applies to the review queue
-  --pages N                             Load 1–5 pages per queue (default 1)
-  --authored                            With mine: only {noun}s you authored
+  --pages N                             Load 1–5 pages per queue (default 1){authored}
 
 Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
   --interval SECONDS                    Poll interval, at least 30 seconds
   --events N                            Stop after N change events
-  --until CONDITION                     With --pr: ci-pass, approved, mergeable or merged
+  --until CONDITION                     With --pr: {until}
   --timeout DURATION                    With --pr: e.g. 90s, 30m or 2h
 
 -h, --help: show help. -V, --version: show version.
 Exit codes: 0 ok, 1 provider/network/file error, 2 usage error, 3 sign-in error,
             4 rate limited, 5 --until can no longer be met, 6 --timeout reached.",
         provider.auth_mode_choices(),
-        provider.token_env()
+        provider.token_env(),
+        filters = served.filters,
+        authored = served.authored,
+        until = served.until,
     )
+}
+
+/// What a provider serves, for its help (GitHub's help is [`USAGE`]).
+fn capabilities(provider: ProviderKind) -> prmarmot_core::provider::Capabilities {
+    use prmarmot_core::provider::Capabilities;
+    match provider {
+        ProviderKind::Gitlab => Capabilities::GITLAB,
+        ProviderKind::Pushin => Capabilities::PUSHIN,
+        ProviderKind::Github | ProviderKind::Unsupported => Capabilities::GITHUB,
+    }
+}
+
+/// The help's filter, `--authored` and `--until` lines, naming only the
+/// options and values the provider can serve.
+struct ServedHelp {
+    filters: String,
+    authored: String,
+    until: &'static str,
+}
+
+fn provider_filters(capabilities: prmarmot_core::provider::Capabilities, noun: &str) -> ServedHelp {
+    let pad = |text: &str| format!("{text:<40}");
+    let mut is = Vec::new();
+    if capabilities.review_request_times {
+        is.push("is:stale");
+    }
+    is.push("is:draft");
+    if capabilities.mergeability {
+        is.push("is:conflict");
+    }
+    let is_values = if capabilities.bot_identity {
+        is.extend(["is:agent", "is:human"]);
+        join_or(&is)
+    } else {
+        format!("{}, or is:agent with agent_authors set", is.join(", "))
+    };
+    let states = if capabilities.reviewer_requests {
+        "approved, changes, commented, waiting or none"
+    } else {
+        "approved, changes, commented or none"
+    };
+    let mut lines = vec![
+        format!("{}{is_values}", pad("")),
+        format!("{}state:{states}", pad("")),
+    ];
+    if capabilities.review_request_times {
+        lines.push(format!(
+            "{}Only {noun}s waiting stale_after_days for a reviewer",
+            pad("  --stale")
+        ));
+    }
+    if capabilities.bot_identity {
+        lines.push(format!(
+            "{}Only {noun}s a coding agent or bot opened, or a person's",
+            pad("  --agent, --no-agent")
+        ));
+    } else {
+        lines.push(format!(
+            "{}Only {noun}s whose author matches agent_authors",
+            pad("  --agent")
+        ));
+        lines.push(format!("{}(requires agent_authors in the config)", pad("")));
+    }
+    ServedHelp {
+        filters: lines.join("\n"),
+        authored: if capabilities.all_repositories {
+            format!(
+                "\n{}With mine: only {noun}s you authored",
+                pad("  --authored")
+            )
+        } else {
+            String::new()
+        },
+        until: if capabilities.mergeability {
+            "ci-pass, approved, mergeable or merged"
+        } else {
+            "ci-pass, approved or merged"
+        },
+    }
+}
+
+/// "a, b or c".
+fn join_or(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1214,6 +1305,62 @@ mod tests {
             assert!(!help.contains("Standup reports are unavailable"));
         }
     }
+
+    /// The other providers' help lists only the options and values each
+    /// serves; GitHub's help is byte for byte what it was.
+    #[test]
+    fn provider_help_lists_only_what_the_provider_serves() {
+        // FNV-1a over GitHub's help as it was before provider-aware lines.
+        let fnv = |text: &str| {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+        };
+        let github = usage(ProviderKind::Github);
+        assert_eq!(github, USAGE);
+        assert_eq!((github.len(), fnv(&github)), GITHUB_HELP_FINGERPRINT);
+
+        let pushin = usage(ProviderKind::Pushin);
+        for word in [
+            "--agent ",
+            "requires agent_authors",
+            "is:draft",
+            "ci-pass, approved or merged",
+        ] {
+            assert!(pushin.contains(word), "missing {word:?}:\n{pushin}");
+        }
+        for word in [
+            "--no-agent",
+            "--stale",
+            "mergeable",
+            "--authored",
+            "is:human",
+            "is:conflict",
+            "is:stale",
+            "waiting",
+        ] {
+            assert!(!pushin.contains(word), "{word:?} offered:\n{pushin}");
+        }
+
+        let gitlab = usage(ProviderKind::Gitlab);
+        for word in [
+            "--agent, --no-agent",
+            "is:conflict",
+            "is:human",
+            "waiting",
+            "ci-pass, approved, mergeable or merged",
+            "--authored",
+        ] {
+            assert!(gitlab.contains(word), "missing {word:?}:\n{gitlab}");
+        }
+        for word in ["--stale", "is:stale", "requires agent_authors"] {
+            assert!(!gitlab.contains(word), "{word:?} offered:\n{gitlab}");
+        }
+    }
+
+    /// GitHub's help: its length and FNV-1a hash, recorded before the other
+    /// providers' help listed only what they serve.
+    const GITHUB_HELP_FINGERPRINT: (usize, u64) = (7997, 11468399811448515554);
 
     #[test]
     fn gitlab_request_errors_use_merge_request_terms() {

@@ -228,7 +228,11 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(noun.agent_toggle_tooltip(agent_on, self.counts.agent))
+                .tooltip(if offers.humans {
+                    noun.agent_toggle_tooltip(agent_on, self.counts.agent)
+                } else {
+                    noun.agent_authors_toggle_tooltip(agent_on)
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_agent_filter(window, cx);
                 }))
@@ -2762,8 +2766,10 @@ pub(crate) fn filters_label(on: usize) -> String {
 pub(crate) struct Offers {
     /// Stale and `is:stale`: a review request's time.
     pub stale: bool,
-    /// Agents and `is:agent` / `is:human`: who is a bot.
+    /// Agents and `is:agent`: who is a bot, or `agent_authors` names.
     pub agents: bool,
+    /// `is:human`: who is a bot, which says who is a person.
+    pub humans: bool,
     /// Smallest first: the change's size.
     pub smallest: bool,
     /// `is:conflict`: mergeability.
@@ -2776,14 +2782,21 @@ impl Offers {
     pub(crate) const ALL: Self = Self {
         stale: true,
         agents: true,
+        humans: true,
         smallest: true,
         conflict: true,
     };
 
-    pub(crate) fn for_capabilities(capabilities: prmarmot_core::provider::Capabilities) -> Self {
+    /// `agent_patterns`: `agent_authors` names someone, which serves the
+    /// Agents filter where the provider cannot tell a bot.
+    pub(crate) fn for_capabilities(
+        capabilities: prmarmot_core::provider::Capabilities,
+        agent_patterns: bool,
+    ) -> Self {
         Self {
             stale: capabilities.review_request_times,
-            agents: capabilities.bot_identity,
+            agents: capabilities.bot_identity || agent_patterns,
+            humans: capabilities.bot_identity,
             smallest: capabilities.change_size,
             conflict: capabilities.mergeability,
         }
@@ -2810,6 +2823,10 @@ impl Offers {
             .filter_map(|(what, keys)| match keys {
                 "is:stale" if !self.stale => None,
                 "is:agent is:human" if !self.agents => None,
+                "is:agent is:human" if !self.humans => Some((
+                    "Search PRs whose author matches your agent_authors setting",
+                    "is:agent",
+                )),
                 "is:draft is:conflict" if !self.conflict => Some(("Search drafts", "is:draft")),
                 _ => Some((what, keys)),
             })

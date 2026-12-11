@@ -1743,7 +1743,11 @@ impl RootView {
 
     /// What the filter row and the sheet offer on this board's provider.
     pub(crate) fn offers(&self, cx: &App) -> chrome::Offers {
-        chrome::Offers::for_capabilities(self.state.read(cx).transport.capabilities())
+        let state = self.state.read(cx);
+        chrome::Offers::for_capabilities(
+            state.transport.capabilities(),
+            !state.config.agent_authors.is_empty(),
+        )
     }
 
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
@@ -1751,7 +1755,9 @@ impl RootView {
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
             return Vec::new();
         }
-        Search::new(&self.filter_text, &self.filter_chips).unavailable_terms(capabilities)
+        let agent_patterns = !self.state.read(cx).config.agent_authors.is_empty();
+        Search::new(&self.filter_text, &self.filter_chips)
+            .unavailable_terms_for(capabilities, agent_patterns)
     }
 
     /// The picker's words for this run's provider.
@@ -4669,17 +4675,23 @@ mod tests {
         use crate::app::QuickFilter;
         use chrome::Offers;
         use prmarmot_core::provider::{Capabilities, RequestNoun};
-        let pushin = Offers::for_capabilities(Capabilities::PUSHIN);
+        let pushin = Offers::for_capabilities(Capabilities::PUSHIN, false);
         assert_eq!(
             pushin,
             Offers {
                 stale: false,
                 agents: false,
+                humans: false,
                 smallest: false,
                 conflict: false
             }
         );
-        assert_eq!(Offers::for_capabilities(Capabilities::GITHUB), Offers::ALL);
+        for patterns in [false, true] {
+            assert_eq!(
+                Offers::for_capabilities(Capabilities::GITHUB, patterns),
+                Offers::ALL
+            );
+        }
         assert_eq!(pushin.quick_filters(), [QuickFilter::Approved]);
         assert_eq!(
             Offers::ALL.quick_filters(),
@@ -4722,6 +4734,28 @@ mod tests {
         }
         assert!(served.contains(&("Search drafts", "is:draft")));
         assert_eq!(served.len(), all.len() - 2);
+
+        // agent_authors set: Agents and is:agent are offered by the patterns
+        // alone, is:human still is not (nobody is a confirmed person).
+        let patterns = Offers::for_capabilities(Capabilities::PUSHIN, true);
+        assert_eq!(
+            patterns,
+            Offers {
+                agents: true,
+                ..pushin
+            }
+        );
+        assert_eq!(
+            patterns.quick_filters(),
+            [QuickFilter::Agent, QuickFilter::Approved]
+        );
+        let named = sheet(patterns);
+        assert!(named.contains(&(
+            "Search PRs whose author matches your agent_authors setting",
+            "is:agent"
+        )));
+        assert!(!named.iter().any(|(_, keys)| keys.contains("is:human")));
+        assert_eq!(named.len(), all.len() - 1);
     }
 
     /// The sheet lists the reader's keys only where a reader can open: a

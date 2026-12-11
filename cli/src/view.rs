@@ -113,6 +113,9 @@ pub struct Filters {
     pub agent: Option<bool>,
     /// What stale means, also for each PR's `stale` mark.
     pub stale_after_days: u64,
+    /// `agent_authors` names someone: `--agent` is served by those patterns
+    /// even where the provider cannot tell a bot.
+    pub agent_patterns: bool,
     /// `--filter`: the app's search grammar, from `prmarmot_core::search`.
     /// Free words plus `label:`, `author:`, `repo:`, `is:`, `state:` and
     /// `ci:`, ANDed, except that one of several `author:`, `repo:`, `state:`
@@ -156,6 +159,7 @@ impl Default for Filters {
             stale: false,
             agent: None,
             stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+            agent_patterns: false,
             query: None,
         }
     }
