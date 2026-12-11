@@ -365,6 +365,7 @@ mod tests {
             threads_visit_cutoff: None,
             viewed: Vec::new(),
             unviewed: Vec::new(),
+            finished_at: None,
         }
     }
 
@@ -460,5 +461,30 @@ mod tests {
         std::fs::write(&path, vec![b' '; MAX_READING_BYTES + 1]).unwrap();
         let state = ReadingState::load_from(&path, ns("me"), now());
         assert!(state.storage_error().unwrap().contains("too large"));
+    }
+
+    /// A finished place goes through the reading file as it is, under the
+    /// same schema version: written, read back finished, its marks kept;
+    /// a v0.24.0 file, which has no such field, reads unfinished.
+    #[test]
+    fn a_finished_place_survives_the_reading_file() {
+        let mut state = ReadingState::empty(ns("me"));
+        let mut p = place(1, 10);
+        p.viewed = vec![prmarmot_core::reader::viewed::mark("a.rs", Some("0123456789")).unwrap()];
+        state.places.save(p, now());
+        state.places.save(place(2, 10), now());
+        assert!(state.places.finish("PR_1", now()));
+        let bytes = state.to_bytes().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with(r#"{"schema_version":1,"#), "{text}");
+        let back = ReadingState::from_bytes(ns("me"), &bytes, now()).unwrap();
+        let finished = back.places.get("PR_1", now()).unwrap();
+        assert_eq!(finished.finished_at, Some(now()));
+        assert_eq!(finished.viewed.len(), 1);
+        assert_eq!(back.places.last(now()).unwrap().pr_id, "PR_2");
+        let v024 = br#"{"schema_version":1,"namespace":{"host":"github.com","account":"me"},"places":[{"pr_id":"PR_7","repo":"demo-labs/atlas","number":7,"inserted":0,"visited_at":1796000000,"base_ref":"main","anchor":{"kind":"header","path":"src/turns.rs"},"viewed":["0123456789abcdef01234567.0123456789abcdef"]}]}"#;
+        let old = ReadingState::from_bytes(ns("me"), v024, now()).unwrap();
+        let p = old.places.get("PR_7", now()).unwrap();
+        assert_eq!((p.finished_at, p.viewed.len()), (None, 1));
     }
 }

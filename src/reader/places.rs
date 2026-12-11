@@ -373,6 +373,7 @@ pub fn checkpoint(
         threads_visit_cutoff: cutoff,
         viewed: Vec::new(),
         unviewed: Vec::new(),
+        finished_at: None,
     }
 }
 

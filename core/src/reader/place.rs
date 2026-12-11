@@ -96,6 +96,12 @@ pub struct Place {
     /// and counted inside the same cap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unviewed: Vec<String>,
+    /// The reader said it is done with this pull request: the place leaves
+    /// Continue and Recent reads but keeps its marks, until a deliberate
+    /// visit saves it again. Absent in files written before it existed,
+    /// and ignored by readers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "epoch_opt")]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 impl Place {
@@ -181,6 +187,7 @@ impl Places {
             // A visit stamped ahead of the clock (set ahead, then fixed)
             // counts as a visit now: never first forever, never past its TTL.
             place.visited_at = place.visited_at.min(now);
+            place.finished_at = place.finished_at.map(|at| at.min(now));
             if restored.places.iter().any(|p| p.pr_id == place.pr_id) {
                 return Err("two places for one pull request".into());
             }
@@ -217,11 +224,14 @@ impl Places {
 
     /// Save a deliberate visit. A known pull request keeps its insertion
     /// order; a new one is appended and the oldest inserted is evicted past
-    /// the bound. `None` when the place has an unfit required field.
+    /// the bound. A visit reads the pull request again, so a finished place
+    /// is no longer finished. `None` when the place has an unfit required
+    /// field.
     pub fn save(&mut self, place: Place, now: DateTime<Utc>) -> Option<&Place> {
         let mut place = place.validated()?;
         self.purge(now);
         place.visited_at = now;
+        place.finished_at = None;
         match self.places.iter().position(|p| p.pr_id == place.pr_id) {
             Some(index) => {
                 place.inserted = self.places[index].inserted;
@@ -267,6 +277,25 @@ impl Places {
             .find(|place| place.pr_id == pr_id && !place.expired(now))
     }
 
+    /// The reader is done with this pull request: its place leaves
+    /// Continue and Recent reads and keeps everything else, its Viewed
+    /// marks included, until the next deliberate visit ([`Places::save`])
+    /// or its expiry. Neither its visit time nor its insertion order
+    /// changes. False when there is no unexpired place to finish.
+    pub fn finish(&mut self, pr_id: &str, now: DateTime<Utc>) -> bool {
+        match self
+            .places
+            .iter_mut()
+            .find(|place| place.pr_id == pr_id && !place.expired(now))
+        {
+            Some(place) => {
+                place.finished_at = Some(now);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Forget this place, or a pull request confirmed closed or merged.
     pub fn forget(&mut self, pr_id: &str) -> Option<Place> {
         let index = self.places.iter().position(|place| place.pr_id == pr_id)?;
@@ -277,9 +306,14 @@ impl Places {
         self.places.clear();
     }
 
-    /// Recent reads: newest deliberate visit first, unexpired only.
+    /// Recent reads: newest deliberate visit first, unexpired and not
+    /// finished.
     pub fn recent(&self, now: DateTime<Utc>) -> Vec<&Place> {
-        let mut list: Vec<&Place> = self.places.iter().filter(|p| !p.expired(now)).collect();
+        let mut list: Vec<&Place> = self
+            .places
+            .iter()
+            .filter(|p| !p.expired(now) && p.finished_at.is_none())
+            .collect();
         list.sort_by(|a, b| {
             b.visited_at
                 .cmp(&a.visited_at)
@@ -396,6 +430,7 @@ mod tests {
             threads_visit_cutoff: None,
             viewed: Vec::new(),
             unviewed: Vec::new(),
+            finished_at: None,
         }
     }
 
@@ -422,9 +457,10 @@ mod tests {
         assert_eq!(places.len(), 2);
     }
 
-    /// R43: there is no "finished". A place on the last line of the last
-    /// file is saved like any other; with the store full, revisiting a
-    /// pull request there evicts nothing and keeps its order.
+    /// R43: reaching the end is not finishing. A place on the last line of
+    /// the last file is saved like any other; with the store full,
+    /// revisiting a pull request there evicts nothing and keeps its order.
+    /// Only an explicit [`Places::finish`] finishes a place.
     #[test]
     fn reaching_the_last_line_is_neither_an_eviction_nor_a_removal() {
         let mut places = Places::default();
@@ -619,5 +655,122 @@ mod tests {
         );
         let newest = restored.get("PR_3", at(1)).unwrap().inserted;
         assert!(restored.iter().all(|p| p.inserted <= newest));
+    }
+
+    /// A finished place leaves Continue and Recent reads and keeps its
+    /// marks, anchor, visit time and order; the board's marks still list
+    /// it (whether they should is the front end's to decide).
+    #[test]
+    fn a_finished_place_leaves_continue_and_keeps_its_marks() {
+        use super::super::viewed::mark;
+        let mut places = Places::default();
+        let mut read = place(1);
+        read.viewed = vec![mark("src/retry.rs", Some("0123456789abcdef")).unwrap()];
+        places.save(read, at(0));
+        places.save(place(2), at(1));
+        assert_eq!(places.last(at(2)).unwrap().pr_id, "PR_2");
+        assert!(places.finish("PR_2", at(2)));
+        assert_eq!(
+            places.last(at(2)).unwrap().pr_id,
+            "PR_1",
+            "Continue skips it"
+        );
+        let recent: Vec<&str> = places
+            .recent(at(2))
+            .iter()
+            .map(|p| p.pr_id.as_str())
+            .collect();
+        assert_eq!(recent, ["PR_1"]);
+        assert!(places.finish("PR_1", at(2)));
+        assert!(places.last(at(2)).is_none() && places.recent(at(2)).is_empty());
+        let kept = places.get("PR_1", at(2)).expect("still kept");
+        assert_eq!(kept.viewed.len(), 1, "its Viewed marks stay");
+        assert_eq!((kept.visited_at, kept.inserted), (at(0), 0));
+        assert_eq!(kept.finished_at, Some(at(2)));
+        assert_eq!(places.marked(at(2)), ["PR_1", "PR_2"]);
+        // Expiry still counts from the last visit.
+        assert!(places.get("PR_1", at(0) + ttl()).is_none());
+    }
+
+    /// A deliberate visit reads the pull request again: saved, it is back
+    /// in Continue and no longer finished, its order unchanged.
+    #[test]
+    fn a_visit_after_finishing_brings_the_place_back() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(0));
+        places.finish("PR_1", at(1));
+        let mut again = place(1);
+        // Even a place handed back with its finish still on it.
+        again.finished_at = Some(at(1));
+        let saved = places.save(again, at(3)).unwrap();
+        assert_eq!((saved.finished_at, saved.inserted), (None, 0));
+        assert_eq!(places.last(at(3)).unwrap().pr_id, "PR_1");
+    }
+
+    #[test]
+    fn only_a_kept_unexpired_place_can_be_finished() {
+        let mut places = Places::default();
+        assert!(!places.finish("PR_1", at(0)), "no place");
+        places.save(place(1), at(0));
+        assert!(!places.finish("PR_1", at(0) + ttl()), "expired");
+        assert!(places.finish("PR_1", at(29)));
+        assert!(places.finish("PR_1", at(29)), "finishing twice is harmless");
+    }
+
+    /// The reading file stays readable both ways. A file written before
+    /// finishing existed has no `finished_at` and loads unfinished; a
+    /// finished place written now loads in a reader that predates the
+    /// field (`V024Place` is v0.24.0's `Place`, attributes included),
+    /// which ignores it, so the place is simply back under Continue there.
+    #[test]
+    fn finished_places_round_trip_and_older_readers_ignore_the_field() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct V024Place {
+            pr_id: String,
+            repo: String,
+            number: u64,
+            inserted: u64,
+            #[serde(with = "epoch")]
+            visited_at: DateTime<Utc>,
+            base_ref: String,
+            #[serde(default)]
+            base_oid: Option<String>,
+            #[serde(default)]
+            head_oid: Option<String>,
+            anchor: Anchor,
+            #[serde(default, with = "epoch_opt")]
+            threads_visit_cutoff: Option<DateTime<Utc>>,
+            #[serde(default)]
+            viewed: Vec<String>,
+            #[serde(default)]
+            unviewed: Vec<String>,
+        }
+        let mut places = Places::default();
+        let mut p = place(1);
+        p.viewed = vec![super::super::viewed::mark("a.rs", Some("0123456789")).unwrap()];
+        places.save(p, at(0));
+        places.finish("PR_1", at(1));
+        let written = serde_json::to_string(places.get("PR_1", at(1)).unwrap()).unwrap();
+        assert!(written.contains(&format!("\"finished_at\":{}", at(1).timestamp())));
+        // Read back now: the same place, still finished.
+        let back: Place = serde_json::from_str(&written).unwrap();
+        assert_eq!(&back, places.get("PR_1", at(1)).unwrap());
+        // Read by v0.24.0: accepted, the field ignored, the marks kept.
+        let old: V024Place = serde_json::from_str(&written).expect("v0.24.0 reads it");
+        assert_eq!((old.pr_id.as_str(), old.viewed.len()), ("PR_1", 1));
+        // Written by v0.24.0 (no field at all): read as unfinished.
+        let v024 = r#"{"pr_id":"PR_9","repo":"demo-labs/atlas","number":9,"inserted":0,
+            "visited_at":1796000000,"base_ref":"main",
+            "anchor":{"kind":"header","path":"src/turns.rs"}}"#;
+        let p: Place = serde_json::from_str(v024).unwrap();
+        assert_eq!(p.finished_at, None);
+        let mut restored = Places::restore(vec![p], at(0)).unwrap();
+        assert_eq!(restored.last(at(0)).unwrap().pr_id, "PR_9");
+        assert!(restored.finish("PR_9", at(0)));
+        // Without the field the bytes are exactly what v0.24.0 wrote.
+        let unfinished = serde_json::to_string(&place(3)).unwrap();
+        assert!(!unfinished.contains("finished_at"));
     }
 }

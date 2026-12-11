@@ -159,6 +159,7 @@ impl ReadingPlace {
             threads_visit_cutoff: self.threads_visit_cutoff_epoch.map(instant).transpose()?,
             viewed: self.viewed,
             unviewed: self.unviewed,
+            finished_at: None,
         })
     }
 }
