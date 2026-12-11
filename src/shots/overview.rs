@@ -998,3 +998,76 @@ fn inline_code_stands_out_on_a_card() {
     }
     let _ = std::fs::remove_dir_all(&fixture);
 }
+/// A template's HTML comments (design review, hub 1800 #2), read from what
+/// is drawn, not from the response: a comment is never the preview and
+/// never shows in the overview; the preview is the first authored content
+/// below it; a description that is only a comment is the empty state; a
+/// literal example inside code stays.
+#[test]
+fn template_comments_are_never_shown() {
+    let mut board = open(Setup::default());
+    board.open_details();
+    let mut failures = Vec::new();
+    let drawn = |board: &mut Board, number: u64| -> (String, String) {
+        board.select(number);
+        board.rest(Duration::from_millis(600));
+        assert!(
+            matches!(board.wait_for(number), Shown::Ready(_)),
+            "#{number}"
+        );
+        board.rest(Duration::from_millis(100));
+        let id = board.id_of(number);
+        let preview = crate::app::overview::SHOTS_DRAWN_PREVIEW
+            .with(|drawn| drawn.borrow().get(&id).cloned())
+            .unwrap_or_else(|| panic!("#{number}: no preview drawn"));
+        let root = board.root.clone();
+        crate::app::overview::SHOTS_DRAWN_OVERVIEW.with(|drawn| drawn.borrow_mut().take());
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        board.rest(Duration::from_millis(300));
+        board.shoot(&format!("overview-template-{number}"));
+        let overview = crate::app::overview::SHOTS_DRAWN_OVERVIEW
+            .with(|drawn| drawn.borrow().clone())
+            .unwrap_or_else(|| panic!("#{number}: no overview drawn"));
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_close_overview(window, cx))
+            })
+            .expect("back");
+        board.rest(Duration::from_millis(100));
+        (preview, overview)
+    };
+    // A hint, then a heading, then the first authored paragraph.
+    let (preview, overview) = drawn(&mut board, 418);
+    let expected =
+        "The cache now reconciles after a dropped connection instead of keeping both copies.";
+    if preview != expected {
+        failures.push(format!("#418 preview: {preview:?}"));
+    }
+    if overview.contains("<!--") || overview.contains("Describe the change") {
+        failures.push(format!("#418 overview shows the hint: {overview:?}"));
+    }
+    // Only a hint, over several lines (#409): nothing authored.
+    let (preview, overview) = drawn(&mut board, 409);
+    let empty = prmarmot_core::reader::description::EMPTY;
+    if preview != empty || overview != empty {
+        failures.push(format!("#409: preview {preview:?}, overview {overview:?}"));
+    }
+    // A literal comment inside code is the author's example: it stays.
+    let (preview, overview) = drawn(&mut board, 410);
+    if preview != "Templates now open with a hint for the author:" {
+        failures.push(format!("#410 preview: {preview:?}"));
+    }
+    if !overview.contains("<!-- Describe the change -->") {
+        failures.push(format!(
+            "#410 overview lost the code's example: {overview:?}"
+        ));
+    }
+    board.finish();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
