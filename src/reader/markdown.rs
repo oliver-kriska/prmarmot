@@ -131,6 +131,67 @@ pub fn render_blocks(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A pull request's description on the overview: the same inert drawing as
+/// a comment, wider spaced, and a paragraph that is only images as the
+/// overview's dashed placeholder, "Image not loaded: ALT", one per image.
+pub fn render_description(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
+    v_flex()
+        .gap(px(10.))
+        .children(blocks.iter().enumerate().map(|(n, block)| {
+            let id = format!("{id}-{n}");
+            match image_alts(block) {
+                Some(alts) => v_flex()
+                    .gap(px(6.))
+                    .children(
+                        alts.into_iter()
+                            .enumerate()
+                            .map(|(k, alt)| image_placeholder(&format!("{id}-{k}"), &alt, cx)),
+                    )
+                    .into_any_element(),
+                None => render_block(&id, block, cx),
+            }
+        }))
+        .into_any_element()
+}
+
+/// The alt texts of a paragraph that holds only images (and the spaces and
+/// breaks between them); `None` for anything else.
+pub fn image_alts(block: &Block) -> Option<Vec<String>> {
+    let Block::Paragraph(inlines) = block else {
+        return None;
+    };
+    let mut alts = Vec::new();
+    for inline in inlines {
+        match inline {
+            Inline::Image { alt } => alts.push(alt.clone()),
+            Inline::Break => {}
+            Inline::Text(text) if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    (!alts.is_empty()).then_some(alts)
+}
+
+fn image_placeholder(id: &str, alt: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let text = copy::image_not_loaded(alt);
+    div()
+        .id(SharedString::from(format!("mdi-{id}")))
+        .role(gpui::Role::Image)
+        .aria_label(text.clone())
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(6.))
+        .bg(theme.muted)
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .text_size(px(12.))
+        .text_color(theme.muted_foreground)
+        .child(text)
+        .into_any_element()
+}
+
 fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {

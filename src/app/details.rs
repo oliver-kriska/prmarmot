@@ -394,21 +394,38 @@ impl RootView {
         // when they fit whole beside the heading, else they are a row below.
         let chips_in_heading = right || self.detail_chips_in_bar;
         let field_rows: Vec<AnyElement> = selected
-            .map(|row| self.detail_field_rows(row, mode, !right, !chips_in_heading, cx))
+            .map(|row| {
+                let mut rows = self.detail_field_rows(row, mode, !right, !chips_in_heading, cx);
+                // Title, Note, then the description's first lines, then the
+                // facts (design session, item 7).
+                if let Some(preview) = self.render_description_preview(row, right, cx) {
+                    rows.insert(1.min(rows.len()), preview);
+                }
+                rows
+            })
             .unwrap_or_default();
         // The PR's title and its labels as chips, on one line when they fit;
         // a chip click filters by the label, as in the table. It heads the
         // right panel, and takes the place of "PR details" in the bottom pane
         // so the short pane keeps room for the facts.
         let heading = selected.map(|row| {
-            let title = format!("{}{}  {}", noun.prefix(), row.number, row.title);
+            // The title exactly as the provider has it (the board's column
+            // shows the cleaned one).
+            let title = format!(
+                "{}{}  {}",
+                noun.prefix(),
+                row.number,
+                super::overview::exact_title(row)
+            );
             let name = div()
                 .id(SharedString::from(format!("detail-heading-{}", row.id)))
                 .role(gpui::Role::Heading)
                 .aria_label(title.clone())
                 .font_weight(FontWeight::SEMIBOLD);
             let name = if right {
-                name.child(SelectableText::new(
+                // Wrapped within the panel (design session, item 7), never
+                // cut at its edge.
+                name.min_w_0().max_w_full().child(SelectableText::new(
                     SharedString::from(format!("detail-title-{}", row.id)),
                     title,
                 ))

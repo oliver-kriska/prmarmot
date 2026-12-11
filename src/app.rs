@@ -47,6 +47,7 @@ use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion}
 pub(crate) mod chrome;
 mod details;
 pub(crate) mod open_pr;
+mod overview;
 mod pump;
 pub(crate) mod repo_list;
 mod setup;
@@ -330,6 +331,11 @@ pub struct RootView {
     reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
     /// The board row the open reader came from, by stable ID.
     reader_row: Option<String>,
+    /// The open PR overview, shown in place of the board (under an open
+    /// reader); `None` on the board.
+    overview: Option<overview::OverviewPage>,
+    /// Descriptions read for Details and the overview, and their load rule.
+    descriptions: overview::Descriptions,
     /// The account the open reader was opened under: its place is saved
     /// there or nowhere (R46).
     reader_account: Option<prmarmot_core::attention::SnapshotNamespace>,
@@ -606,6 +612,63 @@ impl RootView {
     pub(crate) fn shots_open_details(&mut self, cx: &mut Context<Self>) {
         self.set_details_open(true, cx);
         cx.notify();
+    }
+
+    /// Close Details, as Esc does.
+    pub(crate) fn shots_close_details(&mut self, cx: &mut Context<Self>) {
+        self.set_details_open(false, cx);
+        cx.notify();
+    }
+
+    /// Read overview, as Details' link does.
+    pub(crate) fn shots_open_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_overview(window, cx);
+    }
+
+    /// Back to board, as the overview's button and Esc do.
+    pub(crate) fn shots_close_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overview(window, cx);
+    }
+
+    pub(crate) fn shots_overview_open(&self) -> Option<String> {
+        self.overview.as_ref().map(|page| page.row_id.clone())
+    }
+
+    /// Open or close the overview's facts, as their disclosure does.
+    pub(crate) fn shots_overview_facts(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(page) = self.overview.as_mut() {
+            page.facts_open = open;
+        }
+        cx.notify();
+    }
+
+    /// Jump to conversation, as its link does.
+    pub(crate) fn shots_overview_jump(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.overview.as_ref() {
+            page.scroll.scroll_to_item(2);
+        }
+        cx.notify();
+    }
+
+    /// What Details or the overview shows for the description of `row_id`.
+    pub(crate) fn shots_description(
+        &self,
+        row_id: &str,
+        cx: &App,
+    ) -> prmarmot_core::reader::description::Shown {
+        let state = self.state.read(cx);
+        match state.rows.iter().find(|row| row.id == row_id) {
+            Some(row) => self
+                .descriptions
+                .loads
+                .shown_for(&overview::key_for(row, state.me.as_deref())),
+            None => prmarmot_core::reader::description::Shown::Idle,
+        }
+    }
+
+    /// Try again, as the failed description's link does.
+    pub(crate) fn shots_retry_description(&mut self, cx: &mut Context<Self>) {
+        self.retry_description(cx);
     }
 
     /// Turn Filters' choices on, as their menu does.
@@ -1012,6 +1075,8 @@ impl RootView {
             onboarding,
             reader: None,
             reader_row: None,
+            overview: None,
+            descriptions: overview::Descriptions::default(),
             reader_account: None,
             reader_syntax: launch.reader_syntax,
             reader_resolved: launch.reader_resolved,
@@ -1439,6 +1504,8 @@ impl RootView {
         if self.table.read(cx).selected_row().is_none() {
             self.set_details_open(false, cx);
         }
+        self.update_overview_row(cx);
+        self.refresh_description(false, cx);
         cx.notify();
     }
 
@@ -2076,6 +2143,8 @@ impl RootView {
         if self.details_open != open {
             self.details_open = open;
             self.fit_columns(cx);
+            // Opening Details asks for the row's description at once.
+            self.refresh_description(open, cx);
         }
     }
 
@@ -2188,6 +2257,7 @@ impl RootView {
                 // A folded section header: there is no PR to show.
                 self.set_details_open(false, cx);
             }
+            self.refresh_description(false, cx);
             cx.notify();
             return;
         }
@@ -3275,7 +3345,12 @@ impl RootView {
                 .detach();
             }
         }
-        self.table.focus_handle(cx).focus(window, cx);
+        // Back to the overview the reader was opened from, or the board.
+        match self.overview.as_ref() {
+            Some(page) => page.focus.focus(window, cx),
+            None => self.table.focus_handle(cx).focus(window, cx),
+        }
+        self.refresh_description(false, cx);
         // The board left behind is still here; say so if the row is not
         // (R3). Selection is kept by ID through refreshes.
         if let Some(id) = self.reader_row.take() {
@@ -4189,6 +4264,9 @@ impl Render for RootView {
             return self
                 .render_reader_window(reader.clone(), glacier, cx)
                 .into_any_element();
+        }
+        if self.overview.is_some() {
+            return self.render_overview_window(glacier, cx).into_any_element();
         }
         let details_right = self.details_open && self.details_on_right(cx);
 

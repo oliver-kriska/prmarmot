@@ -9,6 +9,7 @@ pub mod comment;
 pub mod comment_view;
 pub mod comparison;
 pub mod copy;
+pub mod description;
 pub mod entry;
 pub mod files;
 pub mod find;

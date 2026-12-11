@@ -832,6 +832,9 @@ impl PullRequest {
             number: self.number,
             url: self.url,
             title: self.title,
+            // Not carried across: the iPad has no Details description yet,
+            // and an empty exact title reads as an old saved row's.
+            authored_title: String::new(),
             issue: self.issue.as_ref().map(|issue| issue.key.clone()),
             issue_url: self.issue.and_then(|issue| issue.url),
             author: self.author,

@@ -16,6 +16,7 @@ use crate::github::review_threads::{self, ReplyPage, ThreadPage};
 use crate::github::{gh_cli::RepoDiscovery, GhError};
 use crate::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
 use crate::reader::comparison::{Evidence, ManifestFile, PullIdentity};
+use crate::reader::description::{self, Description};
 use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 
@@ -238,6 +239,22 @@ pub trait Provider: Send + Sync {
     /// provider that says so is offered Read changes.
     fn reads_changes(&self) -> bool {
         false
+    }
+
+    /// Whether Details and the overview can read a request's description
+    /// on demand: GitHub's, whose answer [`description::query`] reads. Off
+    /// for every other provider until it has its own.
+    fn reads_descriptions(&self) -> bool {
+        self.display_name() == GITHUB_NAME
+    }
+
+    /// One request's description, for Details and the overview: one bounded
+    /// read, sent only for the request someone is looking at.
+    fn description(&self, repo: &str, number: u64) -> Result<Description, GhError> {
+        let graphql = |query: &str, vars: &[(&str, &str)]| {
+            self.reader_graphql(query, vars, description::MAX_DESCRIPTION_RESPONSE_BYTES)
+        };
+        description::fetch(&graphql, repo, number)
     }
 
     /// Whether Open PR… can name one of this provider's requests by a link
