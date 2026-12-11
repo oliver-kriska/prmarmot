@@ -110,6 +110,14 @@ pub(crate) fn signed_out(error: &GhError, gitlab: &GitlabSignIn) -> Option<Strin
     }
 }
 
+/// Whether the sign-in screen for the refusal `gitlab` words offers Retry:
+/// not when GitLab rejected the token from `PRMARMOT_GITLAB_TOKEN`, which
+/// Retry does not read again (only a relaunch does). A rejected saved token
+/// can be replaced and retried, and every other refusal keeps the button.
+pub(crate) fn sign_in_retries(gitlab: &GitlabSignIn) -> bool {
+    gitlab.token != Some(prmarmot_local::session::TokenOrigin::Environment)
+}
+
 /// The sign-in screen's title for the refusal `gitlab` words: "Couldn't
 /// check sign-in" when automatic mode's glab check gave no answer (the
 /// screen cannot claim a sign-in is required), else "Sign-in required" as
@@ -2455,9 +2463,9 @@ mod tests {
                 &refused,
                 sign_in(auto, Some(CouldNotStart), None),
                 required,
-                "PR Marmot couldn't start glab, the GitLab CLI. Check that glab runs in Terminal, \
-                 or pass a read_api token to prmarmot-cli auth login --with-token on standard \
-                 input. Then choose Retry.",
+                "PR Marmot couldn't start glab, the GitLab CLI. Check that glab --version runs \
+                 in Terminal, or pass a read_api token to prmarmot-cli auth login --with-token on \
+                 standard input. Then choose Retry.",
             ),
             (
                 "glab signed out",
@@ -2545,6 +2553,15 @@ mod tests {
             assert!(shown.is_ascii(), "{case}: {shown}");
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Retry is offered on every one of these screens but the one asking
+        // for a relaunch with a new PRMARMOT_GITLAB_TOKEN.
+        for (case, _, sign_in, _, sentence) in &cases {
+            assert_eq!(
+                super::sign_in_retries(sign_in),
+                !sentence.contains("Relaunch"),
+                "{case}"
+            );
+        }
         // "Rejected" only for a token that was sent; glab's login is never
         // offered for a rejected token.
         for (case, _, sign_in, _, sentence) in &cases {

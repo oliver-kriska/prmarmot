@@ -322,9 +322,14 @@ fn runnable(path: &Path) -> bool {
     }
 }
 
+/// A glab request that could not run: no glab was found, or the one found
+/// could not be started. Shown as it is by the app and printed by the CLI.
 fn not_runnable() -> GhError {
-    GhError::Network("Could not run glab; check it is installed on PATH".into())
+    GhError::Network(NOT_RUNNABLE.into())
 }
+
+const NOT_RUNNABLE: &str = "Couldn't run glab, the GitLab CLI. Check that it's installed and \
+                            that glab --version runs in your terminal.";
 
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
@@ -1327,6 +1332,44 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("authorization:"));
+    }
+
+    /// A glab request that cannot run says so in the same words in the
+    /// app and the CLI, for a glab that is missing and one that cannot
+    /// start, over GraphQL and REST alike. It stays a network error, so the
+    /// CLI's exit code (by variant: a network error is the "GitHub, network
+    /// or file" code) and the retry rules are what they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_glab_request_that_cannot_run_names_glab_and_how_to_check_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let expected = "Couldn't run glab, the GitLab CLI. Check that it's installed and that \
+                        glab --version runs in your terminal.";
+        let missing = GlabTransport::with_lookup("gitlab.example", None, CHECK_TIMEOUT).unwrap();
+        let (broken, dir) = fake_glab("cannot-start", b"");
+        let script = dir.join("glab");
+        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (case, transport) in [("missing", &missing), ("cannot start", &broken)] {
+            let errors = [
+                transport
+                    .graphql("query { currentUser { username } }", &[])
+                    .unwrap_err(),
+                transport
+                    .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error, GhError::Network(expected.into()), "{case}");
+                assert_eq!(error.message_for("GitLab"), expected, "{case}");
+                assert_eq!(error.stream_message_for("GitLab"), expected, "{case}");
+                assert!(!error.is_query_timeout() && error.is_transient(), "{case}");
+                for word in ["PATH", "sign", "token", "Retry"] {
+                    assert!(!expected.contains(word), "{word}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Review: the PATH shapes a person's machine has. Homebrew's bin entries

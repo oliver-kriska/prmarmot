@@ -27,6 +27,10 @@ fn signed_out(
     // no-answer title, which no attempt here learnt.
     let title = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
     assert_eq!(title, "Sign-in required", "{name}");
+    assert!(
+        crate::app::SHOTS_RETRY.with(std::cell::Cell::get),
+        "{name}: Retry offered"
+    );
     let shown: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
     assert_eq!(
         shown.join(" "),
@@ -244,6 +248,10 @@ fn the_sign_in_command_is_not_split_inside_its_flag() {
         assert_eq!(
             title, "GitHub could not be reached",
             "GitHub's title is untouched"
+        );
+        assert!(
+            crate::app::SHOTS_RETRY.with(std::cell::Cell::get),
+            "GitHub's Retry is untouched"
         );
     }
 }
