@@ -443,6 +443,7 @@ impl TreeInputs<'_> {
                     .collect(),
             ),
             matching: shown.iter().filter(|&&s| s).count(),
+            shown: std::rc::Rc::new(shown),
         }
     }
 }
@@ -469,6 +470,8 @@ pub(super) struct Projection {
     pub rows: std::rc::Rc<Vec<tree::Row>>,
     pub marks: std::rc::Rc<Vec<Mark>>,
     pub matching: usize,
+    /// Which entries the filters keep, by index.
+    pub shown: std::rc::Rc<Vec<bool>>,
 }
 
 /// The single cached projection, and the listing it was built from (held,

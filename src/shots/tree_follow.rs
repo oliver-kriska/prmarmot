@@ -55,6 +55,20 @@ pub(crate) enum Follow {
     Saves(bool),
     /// How many files are viewed now.
     Viewed(usize),
+    /// The folders the reading holds open now, sorted.
+    Opened(&'static [&'static str]),
+    /// Whether the folder kept by this path is open.
+    IsOpen(&'static str, bool),
+    /// Whether the list says the current file is hidden by its filter.
+    Hidden(bool),
+    /// Remember the tree as it is now.
+    Snapshot,
+    /// Since the snapshot, the folds changed this many times and the list
+    /// moved (or not).
+    Since {
+        folds: u64,
+        list_moved: bool,
+    },
     /// Wheel the code down `count` steps of `step` points; at every step
     /// the mark is on the row the tree shows the current file on, and that
     /// row is in view.
@@ -168,8 +182,31 @@ pub(super) fn run(
         cx.update_window(any, |_, _, cx| view.read(cx).shots_tree_mark())
             .expect("mark")
     };
+    let mut snap: Option<crate::shots::TreeMark> = None;
     for step in steps {
         match *step {
+            Follow::Opened(want) => {
+                let now = mark(cx);
+                assert_eq!(now.opened, want, "folders the reading holds open");
+            }
+            Follow::IsOpen(key, open) => {
+                let now = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_folder_open(key))
+                    .expect("open");
+                assert_eq!(now, open, "{key} open");
+            }
+            Follow::Hidden(hidden) => {
+                let now = mark(cx);
+                assert_eq!(now.hidden, hidden, "hidden by filter: {now:?}");
+            }
+            Follow::Snapshot => snap = Some(mark(cx)),
+            Follow::Since { folds, list_moved } => {
+                let then = snap.clone().expect("a snapshot");
+                let now = mark(cx);
+                println!("follow {name} since: {then:?} -> {now:?}");
+                assert_eq!(now.folds_gen - then.folds_gen, folds, "fold updates");
+                assert_eq!(now.list_top != then.list_top, list_moved, "the list moved");
+            }
             Follow::Do(TreeOp::Hover(x, y)) => {
                 cx.update_window(any, |_, window, cx| {
                     let event = gpui::MouseMoveEvent {
@@ -337,9 +374,16 @@ pub(super) fn run(
                     if seen.last() != Some(&file) {
                         seen.push(file.clone());
                     }
+                    // At most the current file's own chain is held open
+                    // by the reading.
+                    let chain = now
+                        .opened
+                        .iter()
+                        .all(|folder| file.starts_with(&format!("{folder}/")));
                     let follows = now.marked.is_some()
                         && now.marked == now.located
-                        && (now.hovered || now.shown == Some(true));
+                        && (now.hovered || now.shown == Some(true))
+                        && chain;
                     if !follows {
                         println!("follow {name} probe {n}: {now:?}");
                         wrong.push(n);
@@ -414,9 +458,9 @@ fn follow_scene(theme: &'static str, steps: &'static [Follow], name: &str) {
     );
 }
 
-/// A passive scroll into files of closed folders: the mark goes to the
-/// closed folder holding the current file ("Reading"); the folder stays
-/// closed and the list keeps that row in view.
+/// The owner's ruling: a passive scroll into files of closed folders opens
+/// them, so the file's own row carries the mark, in view; leaving them for
+/// another folder closes again what the reading opened.
 #[test]
 fn tree_follow_into_a_closed_folder() {
     const STEPS: &[Follow] = &[
@@ -428,20 +472,107 @@ fn tree_follow_into_a_closed_folder() {
         },
         Follow::Do(TreeOp::Wheel(-900.)),
         Follow::Expect {
-            label: "closed",
+            label: "opened",
             current: "lib/atlas/board/",
-            mark: Want::Folder("lib/atlas"),
+            mark: Want::Own,
             shown: Some(true),
         },
+        Follow::Opened(&["lib", "lib/atlas", "lib/atlas/board"]),
         Follow::Do(TreeOp::CodeTo("web/src/w050.ts", 1)),
         Follow::Expect {
             label: "far",
             current: "web/src/w050.ts",
-            mark: Want::Folder("web/src"),
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Opened(&["web", "web/src"]),
+        Follow::IsOpen("lib", false),
+        Follow::IsOpen("lib/atlas/board", false),
+        Follow::IsOpen("docs", true),
+    ];
+    follow_scene("light", STEPS, "closed");
+}
+
+/// Between sibling folders: src stays open, the folder left closes.
+#[test]
+fn tree_follow_between_sibling_folders() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::CodeTo("src/board/g010.rs", 1)),
+        Follow::Opened(&["src", "src/board"]),
+        Follow::Do(TreeOp::CodeTo("src/turns/r010.rs", 1)),
+        Follow::Expect {
+            label: "sibling",
+            current: "src/turns/r010.rs",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Opened(&["src", "src/turns"]),
+        Follow::IsOpen("src/board", false),
+    ];
+    follow_scene("light", STEPS, "sibling");
+}
+
+/// A folder opened by hand stays open when the reading leaves it; only
+/// what the reading opened inside it closes.
+#[test]
+fn tree_follow_leaves_hand_opened_folders_open() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Fold("lib", true)),
+        Follow::Do(TreeOp::FocusCode),
+        Follow::Do(TreeOp::CodeTo("lib/atlas/board/b010.ex", 1)),
+        Follow::Opened(&["lib/atlas/board"]),
+        Follow::Do(TreeOp::CodeTo("web/src/w010.ts", 1)),
+        Follow::IsOpen("lib", true),
+        Follow::IsOpen("lib/atlas/board", false),
+        Follow::Expect {
+            label: "left",
+            current: "web/src/w010.ts",
+            mark: Want::Own,
             shown: Some(true),
         },
     ];
-    follow_scene("light", STEPS, "closed");
+    follow_scene("light", STEPS, "hand-opened");
+}
+
+/// Closed by hand while reading inside it: src stays closed, "Reading",
+/// while the reading moves between its files; leaving and coming back
+/// opens it again.
+#[test]
+fn tree_follow_keeps_a_hand_closed_folder_closed() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::CodeTo("src/board/g010.rs", 1)),
+        Follow::Do(TreeOp::Fold("src", false)),
+        Follow::Do(TreeOp::FocusCode),
+        Follow::Do(TreeOp::CodeTo("src/turns/r010.rs", 1)),
+        Follow::Expect {
+            label: "held",
+            current: "src/turns/r010.rs",
+            mark: Want::Folder("src"),
+            shown: Some(true),
+        },
+        Follow::IsOpen("src", false),
+        Follow::Do(TreeOp::CodeTo("web/src/w010.ts", 1)),
+        Follow::Do(TreeOp::CodeTo("src/board/g020.rs", 1)),
+        Follow::Expect {
+            label: "back",
+            current: "src/board/g020.rs",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+    ];
+    follow_scene("light", STEPS, "hand-closed");
+}
+
+/// The 241-file tree opens compact; the wheel through three folders keeps
+/// the mark on the current file's own row, in view, with at most that
+/// file's chain held open by the reading at every step.
+#[test]
+fn tree_follow_compact_probe() {
+    const STEPS: &[Follow] = &[Follow::Probe {
+        step: 240.,
+        count: 90,
+    }];
+    follow_scene("light", STEPS, "compact-probe");
 }
 
 /// Every folder opened by hand: the wheel through 240 files keeps the mark
@@ -465,43 +596,91 @@ fn tree_follow_open_folders_probe() {
 }
 
 /// The pointer resting on the list while the code moves by its keys: the
-/// mark moves to the current file's row, but the list does not scroll to
-/// it (ruling 1234), and it does not catch up once the pointer leaves.
+/// mark stays live (on the closed folder holding the file), but nothing
+/// opens, closes or scrolls (ruling 1234); once the pointer leaves, the
+/// tree follows the current file once, in one update, without opening the
+/// folders passed meanwhile.
 #[test]
 fn tree_follow_under_the_pointer() {
     const STEPS: &[Follow] = &[
-        Follow::Do(TreeOp::Fold("web", true)),
         Follow::Do(TreeOp::Hover(120., 300.)),
+        Follow::Snapshot,
+        Follow::Do(TreeOp::CodeTo("lib/atlas/board/b010.ex", 1)),
+        Follow::Do(TreeOp::CodeTo("src/board/g010.rs", 1)),
         Follow::Do(TreeOp::CodeTo("web/src/w050.ts", 1)),
         Follow::Expect {
             label: "hovered",
             current: "web/src/w050.ts",
-            mark: Want::Own,
-            shown: Some(false),
+            mark: Want::Folder("web/src"),
+            shown: None,
+        },
+        Follow::Since {
+            folds: 0,
+            list_moved: false,
         },
         Follow::Do(TreeOp::Hover(800., 300.)),
         Follow::Expect {
-            label: "left",
+            label: "released",
             current: "web/src/w050.ts",
             mark: Want::Own,
-            shown: Some(false),
+            shown: Some(true),
+        },
+        Follow::Opened(&["web", "web/src"]),
+        Follow::Since {
+            folds: 1,
+            list_moved: true,
         },
     ];
     follow_scene("light", STEPS, "pointer");
 }
 
+/// The tree in use by the keyboard: the same wait, and one catch-up when
+/// focus leaves it.
+#[test]
+fn tree_follow_waits_for_keyboard_focus() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Focus),
+        Follow::Snapshot,
+        Follow::Do(TreeOp::CodeTo("src/turns/r020.rs", 1)),
+        Follow::Do(TreeOp::CodeTo("web/src/w030.ts", 1)),
+        Follow::Since {
+            folds: 0,
+            list_moved: false,
+        },
+        Follow::Do(TreeOp::FocusCode),
+        Follow::Expect {
+            label: "released",
+            current: "web/src/w030.ts",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Since {
+            folds: 1,
+            list_moved: true,
+        },
+    ];
+    follow_scene("light", STEPS, "focus");
+}
+
 /// Find file by path keeps only matching files: a current file the query
-/// leaves out carries no mark anywhere, and no folder says "Reading".
+/// leaves out carries no mark anywhere, the list says so with Clear
+/// filters and stays still; a matching file is followed as ever.
 #[test]
 fn tree_follow_under_find_file() {
     const STEPS: &[Follow] = &[
         Follow::Do(TreeOp::Filter("board")),
+        Follow::Snapshot,
         Follow::Do(TreeOp::CodeTo("src/turns/r010.rs", 1)),
         Follow::Expect {
             label: "filtered-out",
             current: "src/turns/r010.rs",
             mark: Want::Unmarked,
             shown: None,
+        },
+        Follow::Hidden(true),
+        Follow::Since {
+            folds: 0,
+            list_moved: false,
         },
         Follow::Do(TreeOp::CodeTo("src/board/g020.rs", 1)),
         Follow::Expect {
@@ -510,12 +689,13 @@ fn tree_follow_under_find_file() {
             mark: Want::Own,
             shown: Some(true),
         },
+        Follow::Hidden(false),
     ];
     follow_scene("light", STEPS, "find");
 }
 
 /// Unviewed only: a viewed current file has left the tree, so no row
-/// carries the mark.
+/// carries the mark, and the list says the filter hides it.
 #[test]
 fn tree_follow_under_unviewed_only() {
     const STEPS: &[Follow] = &[
@@ -530,6 +710,7 @@ fn tree_follow_under_unviewed_only() {
             mark: Want::Unmarked,
             shown: None,
         },
+        Follow::Hidden(true),
     ];
     follow_scene("light", STEPS, "unviewed");
 }

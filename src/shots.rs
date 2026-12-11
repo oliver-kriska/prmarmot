@@ -516,6 +516,8 @@ pub(crate) enum TreeOp {
     Fold(&'static str, bool),
     /// Give the tree keyboard focus.
     Focus,
+    /// Give the code keyboard focus, as a click in it does.
+    FocusCode,
     /// Open the narrow picker.
     Picker,
     /// A key in the tree.
@@ -555,6 +557,16 @@ pub(crate) struct TreeMark {
     pub located: Option<(String, bool)>,
     /// A pointer is over the list.
     pub hovered: bool,
+    /// The tree holds keyboard focus, as the reader knows it.
+    pub focused: bool,
+    /// The folders the reading opened and holds open, sorted.
+    pub opened: Vec<String>,
+    /// How many changes the folds have seen.
+    pub folds_gen: u64,
+    /// The list says the current file is hidden by its filter.
+    pub hidden: bool,
+    /// The list's scroll offset, in points from its top.
+    pub list_top: f32,
 }
 
 /// What a scene does once the changes are shown.

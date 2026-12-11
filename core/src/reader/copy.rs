@@ -502,6 +502,8 @@ pub fn done_reading_removed(sign: char, number: u64) -> String {
 
 /// The Files list when the file being read is one its filter leaves out.
 pub const CURRENT_HIDDEN_BY_FILTER: &str = "Current file hidden by filter";
+/// Its way out: Find file by path and Unviewed only both cleared.
+pub const CLEAR_FILTERS: &str = "Clear filters";
 
 /// Settings, under syntax colouring: the bound, from its own limits (N7).
 pub fn syntax_bound() -> String {

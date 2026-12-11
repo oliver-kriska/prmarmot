@@ -278,8 +278,15 @@ pub struct ReaderView {
     tree_cursor: Option<String>,
     /// The tree's one tab stop.
     tree_focus: FocusHandle,
-    /// A pointer over the list: passive follow leaves its scroll alone.
+    /// A pointer over the list: passive follow leaves the tree alone.
     rail_hovered: bool,
+    /// Keyboard focus in the tree: the same.
+    tree_has_focus: bool,
+    /// The reading moved while the tree was in use: it follows once when
+    /// released.
+    follow_pending: bool,
+    _tree_focus_in: Subscription,
+    _tree_focus_out: Subscription,
     /// The last folder mark, for its notice's Undo; dropped by the next
     /// tick or mark and when the marks are settled again.
     mark_undo: Option<MarkUndo>,
@@ -422,7 +429,19 @@ impl ReaderView {
                 }
             }
             TreeOp::Fold(key, open) => self.fold_folder(key, open, cx),
-            TreeOp::Focus => self.tree_focus.focus(window, cx),
+            // A headless window is never active, so GPUI delivers no focus
+            // events to it: these do what the tree's focus listeners do.
+            TreeOp::Focus => {
+                self.tree_focus.focus(window, cx);
+                self.tree_has_focus = true;
+            }
+            TreeOp::FocusCode => {
+                if let Body::Ready(ready) = &self.body {
+                    ready.state.focus_handle(cx).focus(window, cx);
+                }
+                self.tree_has_focus = false;
+                self.tree_released(cx);
+            }
             TreeOp::Picker => self.picker_open = true,
             TreeOp::Key(key) => self.tree_key(key, window, cx),
             TreeOp::ScrollRail(y) => {
@@ -525,6 +544,28 @@ impl ReaderView {
                     (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
                 }),
             hovered: self.rail_hovered,
+            focused: self.tree_has_focus,
+            opened: {
+                let mut v: Vec<String> = self
+                    .tree_folds
+                    .as_ref()
+                    .map(|f| f.opened_by_reading().map(str::to_owned).collect())
+                    .unwrap_or_default();
+                v.sort();
+                v
+            },
+            folds_gen: self.tree_folds.as_ref().map_or(0, |f| f.generation()),
+            hidden: (self.searching() || self.unviewed_only)
+                && !rows.is_empty()
+                && ready.current.is_some_and(|at| {
+                    !self
+                        .tree_projection()
+                        .shown
+                        .get(at)
+                        .copied()
+                        .unwrap_or(true)
+                }),
+            list_top: top,
         }
     }
 
@@ -683,6 +724,13 @@ impl ReaderView {
             Body::Empty(pull) => pull.state.label(),
             _ => None,
         }
+    }
+
+    /// Whether the tree's folder kept by `key` is open.
+    pub(crate) fn shots_folder_open(&self, key: &str) -> bool {
+        self.tree_folds
+            .as_ref()
+            .is_some_and(|folds| folds.is_open(key, self.searching()))
     }
 
     /// The files folded in the code now, sorted.
@@ -940,6 +988,15 @@ impl ReaderView {
                 }
             }
         });
+        // The tree in use by the keyboard: a passive follow waits for it.
+        let tree_focus = cx.focus_handle().tab_stop(true);
+        let tree_focus_in = cx.on_focus_in(&tree_focus, window, |this, _, _| {
+            this.tree_has_focus = true;
+        });
+        let tree_focus_out = cx.on_focus_out(&tree_focus, window, |this, _, _, cx| {
+            this.tree_has_focus = false;
+            this.tree_released(cx);
+        });
         let keys = cx.observe_keystrokes(|this, event, _, _| {
             if event
                 .action
@@ -964,8 +1021,12 @@ impl ReaderView {
             tree_folds: None,
             unviewed_only: false,
             tree_cursor: None,
-            tree_focus: cx.focus_handle().tab_stop(true),
+            tree_focus,
             rail_hovered: false,
+            tree_has_focus: false,
+            follow_pending: false,
+            _tree_focus_in: tree_focus_in,
+            _tree_focus_out: tree_focus_out,
             mark_undo: None,
             tree_cache: RefCell::default(),
             viewed_gen: 0,
@@ -1207,8 +1268,20 @@ impl ReaderView {
 
     /// Which entries the Files filter keeps, by index; `None` with no
     /// filter in force.
-    fn tree_kept(&self, ready: &Ready) -> Option<Vec<bool>> {
-        (self.searching() || self.unviewed_only).then(|| self.tree_inputs(ready).shown())
+    fn tree_kept(&self, _ready: &Ready) -> Option<Rc<Vec<bool>>> {
+        (self.searching() || self.unviewed_only).then(|| self.tree_projection().shown)
+    }
+
+    /// Clear Find file by path and Unviewed only.
+    fn clear_tree_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unviewed_only = false;
+        self.filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filter_text.clear();
+        if let Some(folds) = &mut self.tree_folds {
+            folds.end_search();
+        }
+        cx.notify();
     }
 
     /// The tree as it is drawn now: built once per change of what it shows.
@@ -1303,8 +1376,15 @@ impl ReaderView {
             tree::Row::Folder(folder) if folder.key == key => Some(folder.clone()),
             _ => None,
         });
+        let current = match &self.body {
+            Body::Ready(ready) => ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|e| e.path.clone()),
+            _ => None,
+        };
         if let (Some(folds), Some(folder)) = (&mut self.tree_folds, &folder) {
-            folds.open_row(folder, open, searching);
+            folds.by_hand(folder, open, searching, current.as_deref());
         }
         // A deliberate fold: the folded row, if it straddles the list's
         // edge, comes fully into view, as little as needed (Amp 1244 #1). A
@@ -1573,7 +1653,12 @@ impl ReaderView {
         let kept = self.tree_kept(ready);
         // The set is taken before anything changes (Unviewed only would
         // otherwise shrink it as it goes).
-        let cover = marks::cover(&ready.entries, folder, complete, kept.as_deref());
+        let cover = marks::cover(
+            &ready.entries,
+            folder,
+            complete,
+            kept.as_deref().map(Vec::as_slice),
+        );
         let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
         let point = marks::undo_point(
             &self.viewed,
@@ -2502,8 +2587,58 @@ impl ReaderView {
         #[cfg(feature = "perf")]
         crate::perf::set_context(format!("file {at} (new file) {top:?}"));
         ready.current = Some(at);
+        self.follow_tree(cx);
+        cx.notify();
+    }
+
+    /// The pointer, keyboard focus or a menu is on the tree: a passive
+    /// follow leaves its folds and scroll alone until released.
+    fn tree_in_use(&self) -> bool {
+        self.rail_hovered || self.tree_has_focus
+    }
+
+    /// The tree follows the reading after a passive move: the folders on
+    /// the way to the current file open, those the reading opened and left
+    /// close (core's rules), and the file's row (or the closed folder the
+    /// reader keeps shut around it) comes into view at the nearest edge.
+    /// While the tree is in use it waits and follows once on release,
+    /// without replaying the files passed meanwhile. A file the Files
+    /// filter hides stays hidden: nothing opens or scrolls.
+    fn follow_tree(&mut self, cx: &mut Context<Self>) {
+        if self.tree_in_use() {
+            self.follow_pending = true;
+            return;
+        }
+        self.follow_pending = false;
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let Some(at) = ready.current else {
+            return;
+        };
+        let Some(path) = ready.entries.get(at).map(|e| e.path.clone()) else {
+            return;
+        };
+        if self
+            .tree_kept(ready)
+            .is_some_and(|kept| !kept.get(at).copied().unwrap_or(false))
+        {
+            return;
+        }
+        if !self.searching() {
+            if let Some(folds) = &mut self.tree_folds {
+                folds.follow(&path);
+            }
+        }
         self.reveal_in_rail(at);
         cx.notify();
+    }
+
+    /// The tree is no longer in use: catch up with the reading once.
+    fn tree_released(&mut self, cx: &mut Context<Self>) {
+        if self.follow_pending && !self.tree_in_use() {
+            self.follow_tree(cx);
+        }
     }
 
     /// Remember the line at the top, and its anchor when it changed.
@@ -2533,7 +2668,8 @@ impl ReaderView {
     }
 
     /// Bring the file's row (or the closed folder holding it) into the
-    /// list's view; never under a pointer browsing the list (ruling 1234).
+    /// list's view at the nearest edge, never moving a row already in
+    /// view; never under a pointer browsing the list (ruling 1234).
     fn reveal_in_rail(&self, at: usize) {
         if self.rail_hovered {
             return;
@@ -2545,7 +2681,8 @@ impl ReaderView {
             return;
         };
         if let Some(row) = tree::locate(&self.tree_rows(), &entry.path) {
-            self.rail_scroll.scroll_to_item(row, ScrollStrategy::Center);
+            self.rail_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
@@ -3939,6 +4076,39 @@ impl ReaderView {
         // 0c5ed7a M3), as the batches notice says.
         let partial = entries.len() < ready.pull.changed_files;
         let count_text = tree::header_count(projection.matching, entries.len(), partial);
+        // The file being read is one the filters leave out: say so, with
+        // the way out, and keep the results still (the empty list says it
+        // already when nothing is left).
+        let hidden = count > 0
+            && filtered
+            && ready
+                .current
+                .is_some_and(|at| !projection.shown.get(at).copied().unwrap_or(true));
+        let hidden_line = hidden.then(|| {
+            h_flex()
+                .id("reader-tree-hidden")
+                .px_3()
+                .py_1()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(copy::CURRENT_HIDDEN_BY_FILTER),
+                )
+                .child(
+                    Button::new("reader-tree-hidden-clear")
+                        .xsmall()
+                        .ghost()
+                        .label(copy::CLEAR_FILTERS)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.clear_tree_filters(window, cx)),
+                        ),
+                )
+        });
         let list = if count == 0 {
             let empty = tree::empty(&self.filter_text, self.unviewed_only);
             v_flex()
@@ -4024,9 +4194,13 @@ impl ReaderView {
             .min_h_0()
             .flex()
             .flex_col()
-            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.rail_hovered = *hovered;
+                if !*hovered {
+                    this.tree_released(cx);
+                }
             }))
+            .children(hidden_line)
             .child(list);
         let unviewed_only = self.unviewed_only;
         let filters = h_flex()
