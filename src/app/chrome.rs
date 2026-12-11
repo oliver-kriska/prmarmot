@@ -2029,10 +2029,12 @@ impl RootView {
         SHOTS_SHEET_SCROLL.with(|slot| *slot.borrow_mut() = Some(scroll.clone()));
         window.open_dialog(cx, move |dialog, window, cx| {
             // As tall as the window allows: the whole list (about 1,140 pt)
-            // fits a tall window, and the smallest one (560 pt) keeps 320 pt
-            // of it with the thumb and the keys for the rest. The key column
-            // keeps its width and the words give way.
-            let max_h = (window.viewport_size().height - px(240.)).max(px(320.));
+            // fits a tall window, and the smallest one (560 pt) keeps 280 pt
+            // of it with the thumb and the keys for the rest. The title,
+            // notes, Done and the dialog's margins take about 244 pt: left
+            // less, the dialog's own body overflows and takes the wheel from
+            // the list. The key column keeps its width and the words give way.
+            let max_h = (window.viewport_size().height - px(280.)).max(px(120.));
             let mut rows = v_flex()
                 .id("shortcut-list")
                 .role(gpui::Role::ScrollView)

@@ -103,6 +103,34 @@ impl Sheet {
         let_time_pass(&mut self.cx, self.any, Duration::from_millis(100));
     }
 
+    /// A wheel turned over the list, down by `pt`, as a mouse sends it.
+    fn wheel(&mut self, pt: f32) {
+        let list = self.list();
+        let at = gpui::point(list.left() + px(100.), list.top() + px(60.));
+        let wheel = gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-pt))),
+            ..Default::default()
+        });
+        self.cx
+            .update_window(self.any, |_, window, cx| window.dispatch_event(wheel, cx))
+            .expect("wheel");
+        for _ in 0..6 {
+            let_time_pass(&mut self.cx, self.any, Duration::from_millis(100));
+        }
+    }
+
+    /// The wheel scrolls the list itself, to its end, and the sheet around
+    /// it stays put: nothing else in the dialog has room to scroll.
+    fn wheel_reaches_the_end(&mut self) {
+        let top = self.list().top();
+        self.wheel(4000.);
+        let (down, max) = self.place();
+        assert_eq!(down, max, "the wheel scrolls the list to its last line");
+        assert_eq!(self.list().top(), top, "the sheet itself does not scroll");
+        self.press("home");
+    }
+
     fn list(&self) -> gpui::Bounds<Pixels> {
         crate::app::SHOTS_BOUNDS
             .with(|map| map.borrow().get("shortcut-list").copied())
@@ -163,20 +191,22 @@ fn the_sheet_shows_there_is_more_below() {
             run > 150.,
             "{theme}: a thumb stands at the list's edge ({run} pt)"
         );
+        sheet.wheel_reaches_the_end();
         sheet.shoot(&format!("keys-sheet-thumb-{theme}"));
         sheet.finish();
     }
-    // The smallest window the app allows: 320 pt of the list, the thumb
+    // The smallest window the app allows: 280 pt of the list, the thumb
     // shorter, the rest a key or a scroll away.
     let mut sheet = open("light", 560.);
     let list = sheet.list();
-    assert_eq!(f32::from(list.size.height), 320., "320 pt of the list");
+    assert_eq!(f32::from(list.size.height), 280., "280 pt of the list");
     assert!(sheet.place().1 > 600., "most of it below");
     let run = sheet.right_edge_run();
     assert!(
         run > 60.,
         "the thumb stands in the smallest window ({run} pt)"
     );
+    sheet.wheel_reaches_the_end();
     sheet.shoot("keys-sheet-smallest-light");
     sheet.finish();
 }
