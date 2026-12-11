@@ -648,6 +648,36 @@ pub fn section_explanation_for(
 }
 
 impl RequestNoun {
+    /// Help where another provider serves less than GitHub does, so that
+    /// a sentence names only causes its rows can carry; `None` keeps the
+    /// shared wording.
+    #[cfg(feature = "providers")]
+    fn provider_explanation(
+        self,
+        mode: Mode,
+        kind: SectionKind,
+        capabilities: crate::provider::Capabilities,
+        provider: &str,
+    ) -> Option<String> {
+        let _ = provider;
+        match kind {
+            // Direct requests only; in the Review queue the turns follow-up
+            // also returns a reviewed one whose author answered your thread.
+            SectionKind::Category(Category::Todo)
+                if capabilities.reviewer_requests && !capabilities.team_requests =>
+            {
+                Some(if mode == Mode::Review {
+                    "Someone requested your review directly, or the author replied in an open \
+                     thread you started."
+                        .into()
+                } else {
+                    "Someone requested your review directly.".into()
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn section_explanation_for(
         self,
         mode: Mode,
@@ -657,6 +687,10 @@ impl RequestNoun {
         provider: &str,
     ) -> Option<String> {
         let noun = self.short();
+        #[cfg(feature = "providers")]
+        if let Some(text) = self.provider_explanation(mode, kind, capabilities, provider) {
+            return Some(text);
+        }
         if !capabilities.reviewer_requests {
             match kind {
             SectionKind::Category(Category::Todo) => return Some("A review-request notification was found; the API cannot confirm a standing assignment. Future-snoozed notifications are absent.".into()),
@@ -961,6 +995,29 @@ Some("You snoozed these. Each comes back when its snooze ends, and counts toward
             (RequestNoun::Pull, crate::provider::Capabilities::PUSHIN),
         ] {
             assert_eq!(help(noun, caps), "You already reviewed it.");
+        }
+    }
+
+    /// Without team requests (GitLab), the Requested section holds direct
+    /// requests, and in the Review queue also what the turns follow-up
+    /// returned: a reviewed one whose author answered a thread you started.
+    #[cfg(feature = "providers")]
+    #[test]
+    fn the_requested_help_names_only_direct_requests_without_teams() {
+        let gitlab = crate::provider::Capabilities::GITLAB;
+        let todo = SectionKind::Category(Category::Todo);
+        let help = |mode| {
+            RequestNoun::Merge
+                .section_explanation_for(mode, todo, false, gitlab, "GitLab")
+                .unwrap()
+        };
+        assert_eq!(
+            help(Mode::Review),
+            "Someone requested your review directly, or the author replied in an open thread \
+             you started."
+        );
+        for mode in [Mode::AllOpen, Mode::Authored] {
+            assert_eq!(help(mode), "Someone requested your review directly.");
         }
     }
 
