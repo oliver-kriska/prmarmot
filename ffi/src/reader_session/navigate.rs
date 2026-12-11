@@ -376,6 +376,7 @@ mod tests {
             threads_visit_cutoff_epoch: None,
             viewed: Vec::new(),
             unviewed: Vec::new(),
+            finished_at_epoch: None,
         }
     }
 

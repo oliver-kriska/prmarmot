@@ -787,6 +787,9 @@ pub enum RowAction {
     Watch,
     Snooze,
     CancelSnooze,
+    /// Done reading, for a row with a saved place: it leaves Continue and
+    /// Recent reads without opening the reader.
+    DoneReading,
 }
 
 pub fn row_copy_items(
@@ -1347,6 +1350,47 @@ impl BoardTableDelegate {
     /// The selection's menu: the right-click menu of a row that is part of
     /// it, and the footer's "N selected" button (Amp, hub 1406). Every item
     /// acts on all of it, and says how many that is.
+    /// One row's menu in order, and where Done reading starts its own
+    /// group, if the row offers it.
+    pub(crate) fn row_actions(&self, row: &BoardRow) -> (Vec<(String, RowAction)>, Option<usize>) {
+        let mut actions = vec![
+            (format!("Open on {}", self.provider), RowAction::Open),
+            ("Show details".to_owned(), RowAction::Details),
+        ];
+        actions.extend(
+            row_copy_items(row, self.mode, self.noun)
+                .into_iter()
+                .map(|(label, value)| (label.to_owned(), RowAction::Copy(value))),
+        );
+        actions.push((
+            if self.watched.contains(&row.id) {
+                self.noun.choose("Unwatch PR", "Unwatch MR")
+            } else {
+                self.noun.choose("Watch PR", "Watch MR")
+            }
+            .to_owned(),
+            RowAction::Watch,
+        ));
+        actions.push(("Snooze…".to_owned(), RowAction::Snooze));
+        if self.snoozed.contains(&row.id) {
+            actions.push((
+                crate::attention_state::SNOOZE_CANCEL.to_owned(),
+                RowAction::CancelSnooze,
+            ));
+        }
+        // A resumable row can be finished from here: someone who approved
+        // on the web need not open the reader to do it.
+        let resumable = self.reading.contains(&row.id);
+        if resumable {
+            actions.push((
+                prmarmot_core::reader::copy::DONE_READING.to_owned(),
+                RowAction::DoneReading,
+            ));
+        }
+        let done_at = resumable.then(|| actions.len() - 1);
+        (actions, done_at)
+    }
+
     pub(crate) fn selection_menu(&self, mut menu: PopupMenu) -> PopupMenu {
         let Some(handler) = self.on_selection_action.clone() else {
             return menu;
@@ -3074,42 +3118,16 @@ impl TableDelegate for BoardTableDelegate {
         let Some(handler) = self.on_row_action.clone() else {
             return menu;
         };
-        let open = format!("Open on {}", self.provider);
-        let mut actions = vec![
-            (open.as_str(), RowAction::Open),
-            ("Show details", RowAction::Details),
-        ];
-        actions.extend(
-            row_copy_items(&row, self.mode, self.noun)
-                .into_iter()
-                .map(|(label, value)| (label, RowAction::Copy(value))),
-        );
-        actions.push((
-            if self.watched.contains(&row.id) {
-                self.noun.choose("Unwatch PR", "Unwatch MR")
-            } else {
-                self.noun.choose("Watch PR", "Watch MR")
-            },
-            RowAction::Watch,
-        ));
-        actions.push(("Snooze…", RowAction::Snooze));
-        if self.snoozed.contains(&row.id) {
-            actions.push((
-                crate::attention_state::SNOOZE_CANCEL,
-                RowAction::CancelSnooze,
-            ));
-        }
+        let (actions, done_at) = self.row_actions(&row);
         for (index, (label, action)) in actions.into_iter().enumerate() {
-            if index == 2 || index == 7 {
+            if index == 2 || index == 7 || Some(index) == done_at {
                 menu = menu.separator();
             }
             let pr_id = row.id.clone();
             let handler = handler.clone();
-            menu = menu.item(PopupMenuItem::new(label.to_owned()).on_click(
-                move |_, window, cx| {
-                    handler(pr_id.clone(), action.clone(), window, cx);
-                },
-            ));
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                handler(pr_id.clone(), action.clone(), window, cx);
+            }));
         }
         menu
     }
