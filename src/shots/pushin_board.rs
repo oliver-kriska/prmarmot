@@ -481,6 +481,7 @@ review = "smallest"
 [auth]
 provider = "pushin"
 host = "{host}"
+store = "file"
 "#
     )
 }
@@ -507,6 +508,8 @@ fn boot(theme: &str, fixture: &Fixture, scope: &str) -> Board {
         prmarmot_local::config::ProviderKind::Pushin
     );
     assert_eq!(settings.host, fixture.host());
+    // A file under the isolated home, never the keychain.
+    assert_eq!(settings.store, prmarmot_local::auth::StoreKind::File);
     let boot = crate::Boot::read(&file, warnings, settings, None, None);
     let mut cx = headless();
     cx.update(|cx| {
@@ -987,6 +990,12 @@ fn pushin_board(theme: &str) {
     assert!(drawn.contains("Review-request notifications"));
     assert!(!drawn.contains("Requested from you"));
     assert!(drawn.contains("Available to review"));
+    // No Involving me view on a provider that shows one repository at a
+    // time, and no Reading changes where no reader opens.
+    assert!(drawn.contains("Review queue, All open"));
+    assert!(drawn.contains("My PRs, All open"));
+    assert!(!drawn.iter().any(|key| key.contains("Involving me")));
+    assert!(!drawn.iter().any(|key| key.starts_with("reading-")));
     shoot(
         &mut board.cx,
         board.any,
