@@ -144,6 +144,8 @@ fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
 const RAIL_WIDTH: f32 = 280.;
+/// The footer's review progress track, width × height (design).
+const PROGRESS_TRACK: (f32, f32) = (84., 4.);
 
 enum Body {
     Loading,
@@ -4140,7 +4142,12 @@ impl ReaderView {
         )
     }
 
-    fn render_status(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_status(
+        &self,
+        narrow: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
@@ -4157,10 +4164,10 @@ impl ReaderView {
             shown: progress.shown,
             of: progress.total,
             lines: ready.used.lines,
-            listed: progress.listed,
-            viewed: progress.viewed,
         };
         let shown_text = more::footer_shown(footer);
+        let fit = more::footer_fit(narrow, compact);
+        let (progress_text, fill) = more::footer_progress(&progress, fit);
         let mut rest = more::footer_rest(footer, narrow);
         // What the last Load remaining files did, where it was asked for.
         if let Some(note) = &ready.bulk_note {
@@ -4170,7 +4177,39 @@ impl ReaderView {
         if self.seed_refused {
             rest.push(copy::viewed_seed_refused(self.provider.display_name()));
         }
-        let text = format!("\u{b7} {}", rest.join(" \u{b7} "));
+        let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
+        // Review progress: one quiet determinate bar, 84 × 4, its fill and
+        // its count changed together once per action, never animated; no
+        // bar while pages remain. Done reading beside it where it fits.
+        let bar = fill.map(|fill| {
+            div()
+                .id("reader-progress-bar")
+                .role(gpui::Role::ProgressIndicator)
+                .aria_label(copy::REVIEW_PROGRESS)
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(progress.total as f64)
+                .aria_numeric_value(progress.viewed.min(progress.total) as f64)
+                .aria_value(progress_text.clone())
+                .flex_none()
+                .w(px(PROGRESS_TRACK.0))
+                .h(px(PROGRESS_TRACK.1))
+                .rounded(px(PROGRESS_TRACK.1 / 2.))
+                .bg(theme.border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(PROGRESS_TRACK.0 * fill))
+                        .rounded(px(PROGRESS_TRACK.1 / 2.))
+                        .bg(theme.muted_foreground),
+                )
+        });
+        let done = fit.done.then(|| {
+            Button::new("reader-footer-done")
+                .xsmall()
+                .ghost()
+                .label(copy::DONE_READING)
+                .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx)))
+        });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).
         let remaining = self.remaining_button("reader-footer-load-remaining", cx);
@@ -4218,7 +4257,17 @@ impl ReaderView {
                 .border_color(theme.border)
                 .child(shown)
                 .children(remaining)
-                .child(div().flex_1().min_w_0().truncate().child(text))
+                .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .ml_2()
+                        .children(bar)
+                        .child(progress_text),
+                )
+                .children(done)
+                .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
                 // (hub 1219 A): it returns to the mode before.
                 .when(self.review.folds.mode == Comments::Hidden, |row| {
@@ -5393,7 +5442,8 @@ impl Render for ReaderView {
                 .children(threads_button)
         });
         let notice = self.render_notice(cx);
-        let status = self.render_status(narrow, cx);
+        let compact = f32::from(window.viewport_size().width) < more::FOOTER_COMPACT;
+        let status = self.render_status(narrow, compact, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")

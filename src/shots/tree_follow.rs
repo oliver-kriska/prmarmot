@@ -1196,3 +1196,32 @@ fn folder_row_keys_and_more() {
     ];
     folder_scene("light", "classic", 1200., STEPS, "keys");
 }
+
+/// The footer's review progress on the demo's six files: one quiet 84 × 4
+/// bar beside the count, "2 of 6 viewed" and Done reading; every file
+/// viewed, "All 6 files viewed" and a full bar. Both appearances, both
+/// skins; at the narrow width the line count goes first; below 760 pt the
+/// track and the inline Done go and the count is said "2/6 viewed".
+const FOOTER: &[Follow] = &[
+    Follow::Do(TreeOp::Jump("src/turns.rs")),
+    Follow::Do(TreeOp::View("src/lib.rs")),
+    Follow::Viewed(2),
+    Follow::Shoot("two"),
+    Follow::Do(TreeOp::View("lib/atlas/board.ex")),
+    Follow::Do(TreeOp::View("src/board/group.rs")),
+    Follow::Do(TreeOp::View("src/turns.rs")),
+    Follow::Do(TreeOp::View("web/src/board.ts")),
+    Follow::Viewed(6),
+    Follow::Shoot("all"),
+];
+
+#[test]
+fn footer_review_progress() {
+    for skin in ["classic", "glacier"] {
+        for theme in ["light", "dark"] {
+            folder_scene(theme, skin, 1200., FOOTER, "footer");
+        }
+    }
+    folder_scene("light", "classic", 900., FOOTER, "footer-900");
+    folder_scene("light", "classic", 740., FOOTER, "footer-740");
+}

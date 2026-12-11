@@ -169,18 +169,79 @@ pub struct Footer {
     /// GitHub's own count of changed files.
     pub of: usize,
     pub lines: usize,
-    /// Files the manifest has listed so far.
-    pub listed: usize,
-    pub viewed: usize,
 }
 
 /// "91 of 93 files shown · 12,006 lines · 2 of 93 viewed" (design 1169 #6);
 /// narrow drops the line count. The footer draws its parts apart.
 #[cfg(test)]
-pub fn footer_text(footer: Footer, narrow: bool) -> String {
+pub fn footer_text(
+    footer: Footer,
+    progress: &prmarmot_core::reader::progress::Progress,
+    narrow: bool,
+) -> String {
     let mut parts = vec![footer_shown(footer)];
     parts.extend(footer_rest(footer, narrow));
+    parts.push(footer_progress(progress, footer_fit(narrow, false)).0);
     parts.join(" \u{b7} ")
+}
+
+/// Below this window width the footer's progress gives way (design): the
+/// track and the inline Done reading go (Done stays in More), and the
+/// count is said short, "2/6 viewed"; the steps keep their size.
+pub const FOOTER_COMPACT: f32 = 760.;
+
+/// What the footer's progress keeps at a width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterFit {
+    /// The line count (gone first, at the narrow width).
+    pub lines: bool,
+    /// The 84 × 4 track.
+    pub bar: bool,
+    /// Done reading beside the count.
+    pub done: bool,
+    /// "2/6 viewed" for "2 of 6 viewed".
+    pub short: bool,
+}
+
+/// The order things give way in: lines when narrow, then below
+/// [`FOOTER_COMPACT`] the track and the inline Done, with the short count.
+pub fn footer_fit(narrow: bool, compact: bool) -> FooterFit {
+    FooterFit {
+        lines: !narrow,
+        bar: !compact,
+        done: !compact,
+        short: compact,
+    }
+}
+
+/// The footer's progress: its words, and the bar's fill when a bar is
+/// drawn (never while pages remain: the share of an unknown whole is not
+/// drawn; core's `Progress::fraction`).
+pub fn footer_progress(
+    progress: &prmarmot_core::reader::progress::Progress,
+    fit: FooterFit,
+) -> (String, Option<f32>) {
+    let text = if fit.short {
+        progress.short_text()
+    } else {
+        progress.viewed_text()
+    };
+    (text, progress.fraction().filter(|_| fit.bar))
+}
+
+/// The progress of `viewed` among `listed` of `total` files (tests).
+#[cfg(test)]
+fn progress_of(
+    viewed: usize,
+    listed: usize,
+    total: usize,
+) -> prmarmot_core::reader::progress::Progress {
+    prmarmot_core::reader::progress::Progress {
+        viewed,
+        total,
+        listed,
+        ..Default::default()
+    }
 }
 
 /// The footer's first part, "91 of 93 files shown": Load remaining files
@@ -189,20 +250,13 @@ pub fn footer_shown(footer: Footer) -> String {
     format!("{} of {} files shown", footer.shown, footer.of)
 }
 
-/// The footer's parts after the shown count.
+/// The footer's parts after the shown count and before its progress
+/// ([`footer_progress`], drawn apart with its bar).
 pub fn footer_rest(footer: Footer, narrow: bool) -> Vec<String> {
     let mut parts = Vec::new();
-    if !narrow {
+    if footer_fit(narrow, false).lines {
         parts.push(format!("{} lines", grouped(footer.lines)));
     }
-    // One phrase, one word for the number (N5), worded by core.
-    let progress = prmarmot_core::reader::progress::Progress {
-        viewed: footer.viewed,
-        total: footer.of,
-        listed: footer.listed,
-        ..Default::default()
-    };
-    parts.push(progress.viewed_text());
     parts
 }
 
@@ -597,22 +651,54 @@ mod tests {
             shown: 91,
             of: 93,
             lines: 12_006,
-            listed: 93,
-            viewed: 2,
         };
+        let listed = progress_of(2, 93, 93);
         assert_eq!(
-            footer_text(full, false),
+            footer_text(full, &listed, false),
             "91 of 93 files shown \u{b7} 12,006 lines \u{b7} 2 of 93 viewed"
         );
         assert_eq!(
-            footer_text(full, true),
+            footer_text(full, &listed, true),
             "91 of 93 files shown \u{b7} 2 of 93 viewed"
         );
         // While the list is still coming: counted among the files listed.
-        let partial = Footer { listed: 40, ..full };
         assert_eq!(
-            footer_text(partial, true),
+            footer_text(full, &progress_of(2, 40, 93), true),
             "91 of 93 files shown \u{b7} 2 viewed among 40 loaded"
+        );
+    }
+
+    /// Design: one bar beside the count with Done reading, never for an
+    /// unknown whole; below 760 pt the track and the inline Done give way
+    /// and the count is said short; "All 6 files viewed" fills the bar.
+    #[test]
+    fn the_footer_progress_gives_way_in_order() {
+        let six = |viewed, listed| progress_of(viewed, listed, 6);
+        let wide = footer_fit(false, false);
+        let narrow = footer_fit(true, false);
+        let compact = footer_fit(true, true);
+        assert!(wide.lines && wide.bar && wide.done && !wide.short);
+        assert!(!narrow.lines && narrow.bar && narrow.done && !narrow.short);
+        assert!(!compact.lines && !compact.bar && !compact.done && compact.short);
+        let (text, fill) = footer_progress(&six(2, 6), wide);
+        assert_eq!(text, "2 of 6 viewed");
+        assert!((fill.unwrap() - 2. / 6.).abs() < 1e-6);
+        assert_eq!(
+            footer_progress(&six(2, 6), compact),
+            ("2/6 viewed".to_owned(), None)
+        );
+        assert_eq!(
+            footer_progress(&six(6, 6), wide),
+            ("All 6 files viewed".to_owned(), Some(1.))
+        );
+        // Pages still to come: the sentence as before, no bar.
+        assert_eq!(
+            footer_progress(&six(2, 4), wide),
+            ("2 viewed among 4 loaded".to_owned(), None)
+        );
+        assert_eq!(
+            footer_progress(&six(2, 4), compact),
+            ("2 viewed among 4 loaded".to_owned(), None)
         );
     }
 

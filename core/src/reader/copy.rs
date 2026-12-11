@@ -494,6 +494,9 @@ pub fn folder_tally(files: usize, viewed: usize) -> String {
     format!("{files} {noun} \u{b7} {viewed} viewed")
 }
 
+/// The footer bar's spoken name; its value is the count beside it.
+pub const REVIEW_PROGRESS: &str = "Review progress";
+
 /// The action that ends a read: back to the board, out of Continue.
 pub const DONE_READING: &str = "Done reading";
 /// A notice's way back from the change it reports.
