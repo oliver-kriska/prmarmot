@@ -3,9 +3,13 @@
 //! The subset GitHub review comments use most: paragraphs with their line
 //! breaks, emphasis, lists, quotes, headings, inline and fenced code,
 //! explicit HTTP(S) links and suggested changes. HTML comments are not
-//! shown, as GitHub shows none. Everything else stays the literal text it
-//! was typed as. Images become their alt text: nothing here, and nothing
-//! drawn from it, ever fetches a URL.
+//! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
+//! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
+//! `<a href>`), and otherwise its tags are not shown and its text is; a
+//! tag's attributes never become anything but an `<a>`'s link and an
+//! `<img>`'s alt. Everything else stays the literal text it was typed as.
+//! Images become their alt text: nothing here, and nothing drawn from it,
+//! ever fetches a URL.
 //!
 //! Bounded: blocks and inline spans are capped, nesting is capped, and the
 //! search for a closing delimiter draws on one scan budget per comment, so
@@ -24,8 +28,90 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_INLINE_SCAN: usize = 1 << 20;
 /// Longest link kept as a link.
 pub const MAX_LINK_BYTES: usize = 2_048;
-/// The longest HTML image tag looked for.
+/// The longest HTML tag looked for (an image's, or any other).
 pub const MAX_HTML_TAG_BYTES: usize = 2_048;
+
+/// The HTML elements GitHub keeps in a comment: their tags are not shown.
+/// A name outside it (`<T>`, `<String>`) is text as typed.
+const HTML_ELEMENTS: &[&str] = &[
+    "a",
+    "abbr",
+    "b",
+    "bdi",
+    "bdo",
+    "big",
+    "blockquote",
+    "br",
+    "center",
+    "cite",
+    "code",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "picture",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "section",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+];
+
+/// One HTML tag at the start of a text: its element (from
+/// [`HTML_ELEMENTS`]), whether it closes one, an `<a>`'s `href` as typed,
+/// and the tag's length.
+struct HtmlTag {
+    name: &'static str,
+    closing: bool,
+    href: Option<String>,
+    len: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
@@ -523,7 +609,8 @@ impl Parser<'_> {
     fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
         let mut out = Vec::new();
         // Whether a line before this one is shown: a line holding only
-        // what GitHub does not show (an HTML comment) is no line at all.
+        // what GitHub does not show (an HTML comment, tags) is no line at
+        // all.
         let mut shown = false;
         for (n, line) in lines.iter().enumerate() {
             if out.len() >= MAX_INLINES {
@@ -538,6 +625,9 @@ impl Parser<'_> {
             }
             let line = hard_break_trimmed(line, n + 1 == lines.len());
             let inlines = self.inlines(line, 0);
+            if inlines.is_empty() && !line.is_empty() {
+                continue;
+            }
             if n > 0 && shown {
                 // A comment's line breaks are kept, as GitHub shows them.
                 out.push(Inline::Break);
@@ -637,6 +727,29 @@ impl Parser<'_> {
                     i += len;
                     continue;
                 }
+                if let Some(tag) = self.html_tag(&text[i..]) {
+                    i += tag.len;
+                    if tag.name == "br" {
+                        flush(&mut plain, &mut out);
+                        out.push(Inline::Break);
+                    } else if !tag.closing && depth < MAX_DEPTH {
+                        if let Some((read, after)) = self.html_element(text, i, &tag, depth) {
+                            i = after;
+                            for inline in read {
+                                match inline {
+                                    Inline::Text(words) => plain.push_str(&words),
+                                    other => {
+                                        flush(&mut plain, &mut out);
+                                        out.push(other);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Any other tag, and a closing one met alone, is not
+                    // shown; the text around it is.
+                    continue;
+                }
                 // An autolink is short: look no further than a link can be.
                 let window = (i + 2 + MAX_LINK_BYTES).min(bytes.len());
                 let found = self.scan_for(&bytes[i + 1..window], b'>');
@@ -695,7 +808,105 @@ impl Parser<'_> {
         }
         let window = text.len().min(MAX_HTML_TAG_BYTES);
         let close = self.scan_for(&text.as_bytes()[..window], b'>')?;
-        Some((html_alt(&text[4..close]), close + 1))
+        Some((html_attribute(&text[4..close], "alt"), close + 1))
+    }
+
+    /// A tag of one of [`HTML_ELEMENTS`] at the start of `text`: `<name`,
+    /// `</name`, then whitespace, `/` or `>`, the `>` looked for no further
+    /// than `MAX_HTML_TAG_BYTES`.
+    fn html_tag(&mut self, text: &str) -> Option<HtmlTag> {
+        let bytes = text.as_bytes();
+        let closing = bytes.get(1) == Some(&b'/');
+        let from = if closing { 2 } else { 1 };
+        let len = bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if len == 0 || !bytes[from].is_ascii_alphabetic() {
+            return None;
+        }
+        let after = *bytes.get(from + len)?;
+        if !(after.is_ascii_whitespace() || after == b'/' || after == b'>') {
+            return None;
+        }
+        let typed = text[from..from + len].to_ascii_lowercase();
+        let name = *HTML_ELEMENTS.iter().find(|name| **name == typed)?;
+        let window = text.len().min(MAX_HTML_TAG_BYTES);
+        let close = self.scan_for(&bytes[..window], b'>')?;
+        let attributes = &text[from + len..close];
+        Some(HtmlTag {
+            name,
+            closing,
+            href: (name == "a" && !closing)
+                .then(|| html_attribute(attributes, "href"))
+                .filter(|href| !href.is_empty()),
+            len: close + 1,
+        })
+    }
+
+    /// An opened element whose meaning this subset has, read up to its
+    /// closing tag later in `text` (from `from`): bold, emphasis, code (a
+    /// `<kbd>` too) or a link through [`safe_link`]. `None` for any other
+    /// element, or when it is never closed: then only its tags go.
+    fn html_element(
+        &mut self,
+        text: &str,
+        from: usize,
+        tag: &HtmlTag,
+        depth: usize,
+    ) -> Option<(Vec<Inline>, usize)> {
+        if !matches!(
+            tag.name,
+            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a"
+        ) {
+            return None;
+        }
+        let (end, after) = self.closing_tag(text, from, tag.name)?;
+        let inner = self.inlines(&text[from..end], depth + 1);
+        let read = match tag.name {
+            "b" | "strong" => vec![Inline::Strong(inner)],
+            "i" | "em" => vec![Inline::Emphasis(inner)],
+            "a" => match tag.href.as_deref().and_then(safe_link) {
+                // A link never holds a link: the inner one wins.
+                Some(url) if !holds_link(&inner) && !inner.is_empty() => {
+                    vec![Inline::Link { label: inner, url }]
+                }
+                _ => inner,
+            },
+            _ => {
+                let code = plain_inlines(&inner);
+                if code.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Inline::Code(code)]
+                }
+            }
+        };
+        Some((read, after))
+    }
+
+    /// The first `</name>` in `text` after `from`, any case, spaces allowed
+    /// before its `>`: where it starts and where it ends. The bytes looked
+    /// at are charged to the scan budget.
+    fn closing_tag(&mut self, text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+        let bytes = text.as_bytes();
+        let mut j = from;
+        while j < bytes.len() {
+            let at = j + self.scan_for(&bytes[j..], b'<')?;
+            let rest = &text[at..];
+            let named = rest.len() >= 2 + name.len()
+                && rest.as_bytes()[1] == b'/'
+                && rest[2..2 + name.len()].eq_ignore_ascii_case(name);
+            if named {
+                let tail = &rest[2 + name.len()..];
+                let spaces = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+                if tail.as_bytes().get(spaces) == Some(&b'>') {
+                    return Some((at, at + 2 + name.len() + spaces + 1));
+                }
+            }
+            j = at + 1;
+        }
+        None
     }
 
     /// Look for `byte` in `hay`: the bytes looked at are charged to the
@@ -847,16 +1058,16 @@ fn starts_block(line: &str) -> bool {
             .is_some_and(|(start, column)| column < line.len() && matches!(start, None | Some(1)))
 }
 
-/// The `alt` attribute of an HTML tag's attribute text, quoted or bare;
-/// empty when there is none.
-fn html_alt(attributes: &str) -> String {
+/// The attribute `name` (lowercase) of an HTML tag's attribute text,
+/// quoted or bare; empty when there is none.
+fn html_attribute(attributes: &str, name: &str) -> String {
     let lower = attributes.to_ascii_lowercase();
     let mut from = 0;
-    while let Some(found) = lower[from..].find("alt") {
+    while let Some(found) = lower[from..].find(name) {
         let at = from + found;
-        from = at + 3;
+        from = at + name.len();
         let starts_word = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
-        let rest = attributes[at + 3..].trim_start();
+        let rest = attributes[at + name.len()..].trim_start();
         let Some(value) = rest.strip_prefix('=').filter(|_| starts_word) else {
             continue;
         };
@@ -1362,11 +1573,145 @@ mod tests {
     #[test]
     fn escapes_and_unsupported_markup_stay_literal() {
         assert_eq!(
-            parse("\\*not\\* ~~struck~~ <b>bold</b> | a | table |", false),
+            parse("\\*not\\* ~~struck~~ <T> | a | table |", false),
             vec![Block::Paragraph(vec![text(
-                "*not* ~~struck~~ <b>bold</b> | a | table |"
+                "*not* ~~struck~~ <T> | a | table |"
             )])]
         );
+    }
+
+    /// Raw HTML GitHub allows: `<br>` is a break, `<b>`/`<strong>` bold,
+    /// `<i>`/`<em>` emphasis, `<code>`/`<kbd>` code, `<a href>` a link
+    /// through the safe-link rule, `<img>` its alt; every other allowed
+    /// tag goes and its text stays. No other attribute becomes anything;
+    /// a name GitHub does not allow, and a tag never closed, is handled
+    /// as typed or loses only its tags.
+    #[test]
+    fn raw_html_is_read_for_what_it_means_and_its_tags_are_not_shown() {
+        let para = |inlines: Vec<Inline>| vec![Block::Paragraph(inlines)];
+        assert_eq!(
+            parse("one<br>two<BR/>three<br />four", false),
+            para(vec![
+                text("one"),
+                Inline::Break,
+                text("two"),
+                Inline::Break,
+                text("three"),
+                Inline::Break,
+                text("four")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "<b>bold</b> <strong>strong</strong> <i>it</i> <EM>em</EM>",
+                false
+            ),
+            para(vec![
+                Inline::Strong(vec![text("bold")]),
+                text(" "),
+                Inline::Strong(vec![text("strong")]),
+                text(" "),
+                Inline::Emphasis(vec![text("it")]),
+                text(" "),
+                Inline::Emphasis(vec![text("em")]),
+            ])
+        );
+        assert_eq!(
+            parse(
+                "Press <kbd>Ctrl</kbd>+<kbd>K</kbd> or <code>run *it*</code>",
+                false
+            ),
+            para(vec![
+                text("Press "),
+                Inline::Code("Ctrl".into()),
+                text("+"),
+                Inline::Code("K".into()),
+                text(" or "),
+                Inline::Code("run it".into()),
+            ])
+        );
+        assert_eq!(
+            parse(
+                "<a href=\"https://docs.example/x\">the docs</a>, \
+                 <a href='javascript:alert(1)'>refused</a>, <a name=top></a>.",
+                false
+            ),
+            para(vec![
+                Inline::Link {
+                    label: vec![text("the docs")],
+                    url: "https://docs.example/x".into()
+                },
+                text(", refused, .")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "H<sub>2</sub>O and x<sup>2</sup> <span title=\"t\">plain</span>",
+                false
+            ),
+            para(vec![text("H2O and x2 plain")])
+        );
+        // Block-like tags on lines of their own are no lines at all.
+        assert_eq!(
+            parse(
+                "<p align=\"center\">\n<img width=\"200\" alt=\"Logo\" src=\"x.png\">\n</p>",
+                false
+            ),
+            para(vec![Inline::Image { alt: "Logo".into() }])
+        );
+        assert!(parse("<div>\n</div>", false).is_empty());
+        // Not an allowed element, or no tag at all: as typed.
+        assert_eq!(
+            parse("Vec<String> and a < b > c and <T>", false),
+            para(vec![text("Vec<String> and a < b > c and <T>")])
+        );
+        // Never closed: only the tag goes; a closing tag alone goes too.
+        assert_eq!(
+            parse("<b>not bold and</b no> stray</i>", false),
+            para(vec![text("not bold and stray")])
+        );
+        // An attribute never becomes a link except an `<a>`'s href.
+        assert_eq!(
+            parse("<span data-url=\"https://x.example\">t</span>", false),
+            para(vec![text("t")])
+        );
+        // A link inside a link: the inner one wins.
+        assert_eq!(
+            parse(
+                "<a href=\"https://a.example\">[in](https://b.example)</a>",
+                false
+            ),
+            para(vec![Inline::Link {
+                label: vec![text("in")],
+                url: "https://b.example".into()
+            }])
+        );
+        // Code keeps tags as typed.
+        assert_eq!(
+            parse("`<b>x</b>`", false),
+            para(vec![Inline::Code("<b>x</b>".into())])
+        );
+    }
+
+    /// P7: unclosed tags by the hundred thousand charge their search for a
+    /// closing tag to the scan budget and keep the text after them.
+    #[test]
+    fn unclosed_html_tags_spend_the_scan_budget() {
+        for hostile in [
+            format!("{}tail", "<b>x ".repeat(100_000)),
+            format!("{}tail", "<a href=y>x ".repeat(50_000)),
+            format!("{}tail", "<span ".repeat(100_000)),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            let plain = plain_text(&parse(&hostile, false));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(
+                scanned <= MAX_INLINE_SCAN,
+                "{} scanned {scanned}",
+                &hostile[..6]
+            );
+            assert!(plain.ends_with("tail"), "{}", &hostile[..6]);
+        }
     }
 
     /// P8: image alt text nests no deeper than links and emphasis do.
