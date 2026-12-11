@@ -1017,21 +1017,25 @@ values in the code. New features get the next free number in their area.
   closed or merged PR says **Closed** or **Merged** beside its name, and **Back to board** returns where the first
   reader came from. Nothing reads the clipboard. GitHub only. _since v0.23.0_
 - **F-reader-20** Details shows the pull request's title exactly as written and, under the Note, the start of its
-  description: the first paragraph, list or code block (a leading heading skipped), up to 4 lines beside the
-  table and 2 below it, with **Read overview**. The description is asked for when the selection rests for 400 ms
-  with Details open and one row selected, or at once when Details or the overview opens: one request at a time,
-  at most 20 a minute, nothing while arrowing through rows or with Details closed. Each answer is kept in memory
-  (64 descriptions, 8 MB, a body cut at 256 KB with a note) until the pull request is edited. Until it comes the
-  line says "Loading description…"; a failure says "Couldn't load description." with **Try again** and **Open on
-  GitHub**, is never kept as an empty description, and is not asked again by itself. **Read overview** opens the
-  pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
-  changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
-  660-pixel column. Images are not loaded; each says "Image not loaded:" with its description in a dashed box.
-  **Jump to conversation** beside the actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to
-  the same row, filters and scroll. When a refresh shows the pull request changed, the description on screen is
-  asked for again; while that answer is slow the line says "Updating description…" after a second, and if it
-  fails the last loaded version stays under "Couldn’t refresh the description. Showing the last loaded version."
-  with **Try again**. Details' preview keeps the same line. GitHub only. _unreleased_
+  description: the first paragraph, list or code block (a leading heading skipped; a leading folded block shows its
+  summary, and a leading picture reads "Image: " and its description, or "Image attachment" without one), up to
+  4 lines beside the table and 2 below it, with **Read overview**. The description is asked for when the selection
+  rests for 400 ms with Details open and one row selected, or at once when Details or the overview opens: one
+  request at a time, at most 20 a minute, nothing while arrowing through rows or with Details closed. A rate-limited
+  answer stops every description request until GitHub's reset (one to fifteen minutes): Details and the overview say
+  "GitHub rate limited — try again in 4m" with **Try again** and **Open on GitHub**, and nothing is asked again by
+  itself; a selection that rests meanwhile is read at the reset. Each answer is kept in memory (64 descriptions,
+  8 MB, a body cut at 256 KB with a note) until the pull request is edited. Until it comes the line says "Loading
+  description…"; a failure says "Couldn't load description." with **Try again** and **Open on GitHub**, is never
+  kept as an empty description, and is not asked again by itself. **Read overview** opens the pull request's page in
+  the same window: **Back to board**, its title, state and author, the Note, **Read changes** / **Continue reading**
+  and **Read threads**, a folded **PR facts**, and the whole description in a 660-pixel column. Images are not
+  loaded; each says "Image not loaded:" with its description in a dashed box. **Jump to conversation** beside the
+  actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll.
+  When a refresh shows the pull request changed, the description on screen is asked for again; while that answer is
+  slow the line says "Updating description…" after a second, and if it fails the last loaded version stays under
+  "Couldn’t refresh the description. Showing the last loaded version." with **Try again**. Details' preview keeps
+  the same line. GitHub only. _unreleased_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
   Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
   what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
