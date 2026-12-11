@@ -45,6 +45,7 @@ use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
 pub(crate) mod chrome;
+pub(crate) mod conversation;
 mod details;
 pub(crate) mod open_pr;
 pub(crate) mod overview;
@@ -336,6 +337,7 @@ pub struct RootView {
     overview: Option<overview::OverviewPage>,
     /// Descriptions read for Details and the overview, and their load rule.
     descriptions: overview::Descriptions,
+    conversations: conversation::Conversations,
     /// The description's and the overview's own controls, for the keyboard
     /// (each a tab stop) and for the scenes that drive it.
     overview_keys: overview::Keys,
@@ -688,6 +690,18 @@ impl RootView {
             "conversation"
         } else if keys.retry.is_focused(window) {
             "retry"
+        } else if keys.kept_retry.is_focused(window) {
+            "kept-retry"
+        } else if keys.jump.is_focused(window) {
+            "jump"
+        } else if keys.load_earlier.is_focused(window) {
+            "load-earlier"
+        } else if keys.conversation_retry.is_focused(window) {
+            "conversation-retry"
+        } else if keys.earlier_retry.is_focused(window) {
+            "earlier-retry"
+        } else if keys.arrived_entry.is_focused(window) {
+            "arrived-entry"
         } else if self.table.focus_handle(cx).is_focused(window) {
             "table"
         } else if self
@@ -1159,6 +1173,7 @@ impl RootView {
             reader_row: None,
             overview: None,
             descriptions: overview::Descriptions::default(),
+            conversations: conversation::Conversations::default(),
             overview_keys: overview::Keys::new(cx),
             reader_account: None,
             reader_syntax: launch.reader_syntax,
@@ -1478,7 +1493,8 @@ impl RootView {
             .update(cx, |state, cx| state.set_remote_filter(remote, cx));
         let state = self.state.read(cx);
         let stale = StaleRule {
-            now: Utc::now(),
+            // The board's clock: pinned in the headless pictures.
+            now: crate::table::board_now(),
             after_days: state.config.stale_after_days,
         };
         // The stores are scanned once here, not once per row.
@@ -1589,6 +1605,7 @@ impl RootView {
         }
         self.update_overview_row(cx);
         self.refresh_description(false, cx);
+        self.reread_conversation(cx);
         cx.notify();
     }
 
@@ -2980,6 +2997,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = Some(place);
@@ -3110,6 +3128,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = match row.as_ref() {
@@ -3192,6 +3211,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = match row.as_ref() {
@@ -4349,6 +4369,7 @@ impl Render for RootView {
                 .into_any_element();
         }
         if self.overview.is_some() {
+            self.focus_arrived_entry(window, cx);
             return self.render_overview_window(glacier, cx).into_any_element();
         }
         let details_right = self.details_open && self.details_on_right(cx);
@@ -4573,6 +4594,7 @@ pub(crate) fn reader_target(
         layers: None,
         came_from: None,
         known: None,
+        thread_comment: None,
     })
 }
 
