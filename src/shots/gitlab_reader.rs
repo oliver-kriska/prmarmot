@@ -153,6 +153,7 @@ fn target() -> crate::reader::ReaderTarget {
         layers: None,
         came_from: None,
         known: None,
+        thread_comment: None,
     }
 }
 
@@ -187,6 +188,7 @@ fn scene(theme: &'static str, path: &'static str, name: &str) {
         layers: None,
         came_from: None,
         known: None,
+        thread_comment: None,
     };
     let defaults = crate::reader::Defaults {
         mode: gpui_component::diff::DiffMode::Unified,
