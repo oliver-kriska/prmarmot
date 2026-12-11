@@ -462,10 +462,13 @@ pub fn viewed_limit(max: usize) -> String {
 }
 
 /// Unticking a file at that bound when the untick has no room to be
-/// kept: it holds for this visit only.
-pub fn viewed_untick_not_kept(max: usize) -> String {
+/// kept: it holds for this visit only (design): "Unviewed for this visit
+/// only. This PR already has 1,000 saved file marks."
+pub fn viewed_untick_not_kept(max: usize, noun: crate::provider::RequestNoun) -> String {
     format!(
-        "Unmarked for this visit only: Viewed marks are kept for up to {max} files, so it shows as viewed again next time."
+        "Unviewed for this visit only. This {} already has {} saved file marks.",
+        noun.short(),
+        grouped(max)
     )
 }
 
@@ -1178,6 +1181,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_untick_at_the_bound_says_it_holds_for_this_visit() {
+        use crate::provider::{said, RequestNoun};
+        assert_eq!(
+            viewed_untick_not_kept(crate::reader::viewed::MAX_VIEWED_FILES, RequestNoun::Pull),
+            "Unviewed for this visit only. This PR already has 1,000 saved file marks."
+        );
+        assert_eq!(
+            viewed_untick_not_kept(1000, RequestNoun::Merge),
+            format!(
+                "Unviewed for this visit only. This {} already has 1,000 saved file marks.",
+                said("MR", "PR")
+            )
+        );
+    }
 
     /// N10: a refusal for size is not retried: the same request would be
     /// refused again, so the way on is the browser.

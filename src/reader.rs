@@ -1729,6 +1729,7 @@ impl ReaderView {
                     self.notice = Some(Notice {
                         text: copy::viewed_untick_not_kept(
                             prmarmot_core::reader::viewed::MAX_VIEWED_FILES,
+                            self.provider.noun(),
                         )
                         .into(),
                         action: None,

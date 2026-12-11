@@ -305,8 +305,12 @@ impl ReaderSession {
             &m.seeded,
             &entry,
         );
-        let note = matches!(toggle, marks::Toggle::UnmarkedThisVisit)
-            .then(|| copy::viewed_untick_not_kept(MAX_VIEWED_FILES));
+        let note = matches!(toggle, marks::Toggle::UnmarkedThisVisit).then(|| {
+            copy::viewed_untick_not_kept(
+                MAX_VIEWED_FILES,
+                prmarmot_core::provider::RequestNoun::Pull,
+            )
+        });
         let toggle = match toggle {
             marks::Toggle::Marked => {
                 m.changed.remove(&path);
