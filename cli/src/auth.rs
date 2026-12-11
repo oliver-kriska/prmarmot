@@ -83,6 +83,7 @@ fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
             let supplied = SignInNotes {
                 glab: None,
                 token: Some(prmarmot_core::gitlab::http::TokenOrigin::Supplied),
+                ..SignInNotes::default()
             };
             return Outcome::Failed(error, crate::view::sign_in_facts(settings, supplied));
         }
