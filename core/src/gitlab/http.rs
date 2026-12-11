@@ -1030,7 +1030,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn glab_is_given_a_hosts_name_without_its_port() {
-        use std::os::unix::fs::PermissionsExt;
         let reply = "HTTP/2.0 200 OK\r\n\r\n{\"data\":{}}";
         let (_, dir) = fake_glab("port", reply.as_bytes());
         let script = dir.join("glab");
@@ -1050,16 +1049,15 @@ mod tests {
             .rest_text("projects/a%2Fb", &[], "text/plain", 64)
             .unwrap();
         assert_eq!(hostname(&read()), "gitlab.example");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}/calls'\n\
                  [ \"$1\" = config ] && echo gitlab.example:8443\nexit 0\n",
                 dir.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         assert_eq!(transport.login(), GlabLogin::SignedIn);
         assert_eq!(
             std::fs::read_to_string(dir.join("calls")).unwrap(),
@@ -1067,14 +1065,14 @@ mod tests {
              config\nget\napi_host\n--host\ngitlab.example\n"
         );
         std::fs::write(dir.join("out"), "HTTP/2.0 401 Unauthorized\r\n\r\n{}").unwrap();
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat '{0}/out'\n",
                 dir.display()
             ),
-        )
-        .unwrap();
+            0o755,
+        );
         assert_eq!(
             transport.graphql("query { x }", &[]).unwrap_err(),
             GhError::GlabNotAuthenticated("gitlab.example:8443".into())
@@ -1090,21 +1088,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_glab_login_for_another_port_is_not_a_sign_in_to_this_one() {
-        use std::os::unix::fs::PermissionsExt;
         let (_, dir) = fake_glab("api-host", b"");
         let script = dir.join("glab");
         let answer = |api_host: &str, wait: bool| {
-            std::fs::write(
+            write_script(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}/calls'\n\
                      [ \"$1\" = config ] || exit 0\n{}printf '%s' '{api_host}'\n",
                     dir.display(),
                     if wait { "sleep 5\n" } else { "" }
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             let _ = std::fs::remove_file(dir.join("calls"));
         };
         let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
@@ -1325,26 +1321,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 
+    /// Writes an executable stand-in through a child process and waits for
+    /// it. Written by this process, the file would be open for writing for
+    /// a moment, and a child that another test starts in that moment keeps
+    /// it open until its own exec. Starting the script meanwhile fails on
+    /// Linux with "Text file busy", which `login` reports as
+    /// [`GlabLogin::CouldNotStart`].
+    #[cfg(unix)]
+    fn write_script(path: &Path, text: &str, mode: u32) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "sh"])
+            .arg(path)
+            .arg(format!("{mode:o}"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(writer.wait().unwrap().success(), "{}", path.display());
+    }
+
     /// A stand-in for glab in its own directory: it writes its arguments
     /// to `args` and prints `out` (status line, headers, body) as glab's
     /// `--include` does.
     #[cfg(unix)]
     fn fake_glab(name: &str, out: &[u8]) -> (GlabTransport, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("prmarmot-glab-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("out"), out).unwrap();
         let script = dir.join("glab");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat '{0}/out'\n",
                 dir.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let transport = GlabTransport::new("gitlab.example")
             .unwrap()
             .with_program(script);
@@ -1357,7 +1372,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_glab_check_tells_a_missing_glab_from_a_signed_out_one() {
-        use std::os::unix::fs::PermissionsExt;
         let absent = std::env::temp_dir()
             .join(format!("prmarmot-glab-{}-absent", std::process::id()))
             .join("glab");
@@ -1369,8 +1383,11 @@ mod tests {
         // it names is not there.
         let (broken, dir) = fake_glab("broken", b"");
         let script = dir.join("glab");
-        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(
+            &script,
+            "#!/nonexistent/prmarmot-interpreter\nexit 0\n",
+            0o755,
+        );
         assert_eq!(broken.login(), GlabLogin::CouldNotStart);
         let _ = std::fs::remove_dir_all(dir);
         // Found by the lookup (it has an execute bit, for others) but this
@@ -1390,15 +1407,14 @@ mod tests {
         for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
             let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
             let script = dir.join("glab");
-            std::fs::write(
+            write_script(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/args'\nexit {code}\n",
                     dir.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             assert_eq!(transport.login(), expected, "exit {code}");
             assert_eq!(
                 std::fs::read_to_string(dir.join("args")).unwrap(),
@@ -1412,12 +1428,10 @@ mod tests {
     /// the script after the shebang; `mode` its permissions.
     #[cfg(unix)]
     fn stand_in(root: &Path, dir: &str, body: &str, mode: u32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let dir = root.join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("glab");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        write_script(&script, &format!("#!/bin/sh\n{body}\n"), mode);
         script
     }
 
@@ -1782,14 +1796,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_glab_request_that_cannot_run_names_glab_and_how_to_check_it() {
-        use std::os::unix::fs::PermissionsExt;
         let expected = "Couldn't run glab, the GitLab CLI. Check that it's installed and that \
                         glab --version runs in your terminal.";
         let missing = GlabTransport::with_lookup("gitlab.example", None, CHECK_TIMEOUT).unwrap();
         let (broken, dir) = fake_glab("cannot-start", b"");
         let script = dir.join("glab");
-        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(
+            &script,
+            "#!/nonexistent/prmarmot-interpreter\nexit 0\n",
+            0o755,
+        );
         for (case, transport) in [("missing", &missing), ("cannot start", &broken)] {
             let errors = [
                 transport
