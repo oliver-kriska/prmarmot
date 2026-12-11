@@ -52,6 +52,9 @@ thread_local! {
     /// The text each drawn description preview shows, by row; and the
     /// overview's description as drawn, in plain text. Scenes read what was
     /// drawn, not the response it came from.
+    /// Details' kept-description line as last drawn: `""` for none.
+    pub(crate) static SHOTS_DRAWN_DETAIL_KEPT: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
     pub(crate) static SHOTS_DRAWN_PREVIEW: std::cell::RefCell<std::collections::HashMap<String, String>> =
         Default::default();
     pub(crate) static SHOTS_DRAWN_OVERVIEW: std::cell::RefCell<Option<String>> =
@@ -473,6 +476,9 @@ impl RootView {
             }
             _ => None,
         };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_DRAWN_DETAIL_KEPT
+            .with(|kept| *kept.borrow_mut() = kept_line.clone().unwrap_or_default());
         // Link-styled buttons: tab stops with visible focus that Enter and
         // Space activate, named by their words.
         // The kit's link: underlined at rest, never colour alone (design
@@ -492,10 +498,17 @@ impl RootView {
             .when(failed || retrying, |actions| {
                 actions
                     .child(
-                        link("detail-description-retry", description::TRY_AGAIN.into())
-                            .track_focus(&self.overview_keys.retry)
-                            .disabled(retrying)
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
+                        div()
+                            .relative()
+                            .children(crate::app::shots_probe("detail-description-retry"))
+                            .child(
+                                link("detail-description-retry", description::TRY_AGAIN.into())
+                                    .track_focus(&self.overview_keys.retry)
+                                    .disabled(retrying)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.retry_description(cx)),
+                                    ),
+                            ),
                     )
                     .child(
                         link(
@@ -534,7 +547,14 @@ impl RootView {
                 .border_b_1()
                 .border_color(theme.border)
                 .children(crate::app::shots_probe("detail-description"))
-                .when_some(kept_line, |block, line| block.child(quiet_line(line)))
+                .when_some(kept_line, |block, line| {
+                    block.child(
+                        div()
+                            .relative()
+                            .children(crate::app::shots_probe("detail-kept-line"))
+                            .child(quiet_line(line)),
+                    )
+                })
                 .child(body)
                 .child(actions)
                 .into_any_element(),

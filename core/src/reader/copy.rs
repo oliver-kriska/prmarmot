@@ -365,6 +365,10 @@ pub const EDITED: &str = "edited";
 pub const DELETED_USER: &str = "Deleted user";
 /// A folded bot entry's mark, before its first line.
 pub const BOT: &str = "bot";
+/// A comment hidden on GitHub, before GitHub's reason ("hidden as spam").
+pub const HIDDEN_AS: &str = "hidden as";
+/// A comment hidden on GitHub that GitHub gave no reason for.
+pub const HIDDEN_ON_GITHUB: &str = "hidden on GitHub";
 /// The field a review's decision is read out under: "Sol Reed. Review
 /// status: dismissed."
 pub const REVIEW_STATUS: &str = "Review status";

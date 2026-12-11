@@ -158,6 +158,22 @@ impl Entry {
         }
     }
 
+    /// A folded entry's one line, drawn and read out alike: who and the
+    /// fold's words, and for a bot's post its first words too. A comment
+    /// GitHub hid says who and why only: none of its words are shown
+    /// until it is opened.
+    pub fn folded_line(&self, fold: &Fold) -> String {
+        match fold {
+            Fold::Bot => format!(
+                "{} · {} · {}",
+                self.author.name(),
+                fold.words(),
+                self.first_line()
+            ),
+            Fold::Hidden(_) => format!("{} · {}", self.author.name(), fold.words()),
+        }
+    }
+
     /// The folded line's text: the first line that says something.
     pub fn first_line(&self) -> String {
         let text = comment::plain_text(&self.blocks);
@@ -186,11 +202,12 @@ pub enum Fold {
 }
 
 impl Fold {
-    /// What the folded line says before the first line.
+    /// What the folded line says after who: "bot", or why GitHub hid it.
     pub fn words(&self) -> String {
         match self {
             Fold::Bot => copy::BOT.to_owned(),
-            Fold::Hidden(reason) => format!("hidden as {}", hidden_words(reason)),
+            Fold::Hidden(reason) if reason.trim().is_empty() => copy::HIDDEN_ON_GITHUB.to_owned(),
+            Fold::Hidden(reason) => format!("{} {}", copy::HIDDEN_AS, hidden_words(reason)),
         }
     }
 }
