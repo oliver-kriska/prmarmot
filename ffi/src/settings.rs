@@ -202,6 +202,8 @@ impl From<AppConfig> for FileConfig {
             collapsed_sections: BTreeMap::new(),
             // Not offered on the iPad yet.
             sort: BTreeMap::new(),
+            // Saved filters are the desktop's for now.
+            saved_filters: None,
             // A desktop layout choice; the iPad has its own inspector.
             details_position: None,
             reader_layout: config.reader_layout.map(toml::Value::String),

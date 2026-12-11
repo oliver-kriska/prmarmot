@@ -419,6 +419,15 @@ host = "github.com"                      # or a GitHub Enterprise Server host
 client_id = "Iv1.xxxxxxxxxxxx"           # only for a GHES host; public by design
 mode = "auto"                            # auto (see Signing in) | gh | device | token
 store = "auto"                           # auto (keychain on macOS) | keychain | file
+
+# Saved filters: up to three, each a name and a search as typed in Search.
+[[saved_filters]]
+name = "Requested"
+query = "state:requested"
+
+[[saved_filters]]
+name = "Help wanted"
+query = 'label:"help wanted"'
 ```
 
 ### Look
@@ -571,6 +580,17 @@ Every feature, with its limits and the version it shipped in, is listed in
 - **Quick filters:** **Needs you**, **Changed**, **Stale**, **Agents**,
   **Approved** and **Snoozed** beside Search narrow the board with one click,
   each with its count.
+- **Saved filters:** while Search filters something, **Save filter…** beside it
+  keeps that search under a name as a button with a bookmark, up to three. The
+  dialog offers a name taken from the search (`state:requested` becomes
+  "Requested") and refuses a name already used or a search already saved.
+  Clicking a saved filter replaces the search with its own and shows it
+  pressed; clicking it again clears the search. Settings → **Saved filters**
+  renames, reorders and removes them, saved as `[[saved_filters]]` in the
+  config file. Where the row is tight, **Save filter…** shows only its bookmark
+  and long names are shortened, never below ten characters; past that, the
+  saved filters move into the **Filters** menu, named in full. The tooltip
+  always gives the full name and search.
 - **Details beside the table:** on a window 1,480 px or wider, Details opens on
   the right as a list of labels and values; narrower, it opens below. Settings
   → **Details position** can pin it to either place.
