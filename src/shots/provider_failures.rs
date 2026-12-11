@@ -211,7 +211,7 @@ fn github_failures(theme: &str) {
     println!("shots: github before connecting {setup:?}");
     assert_eq!(me, None);
     assert_ne!(setup, SetupStatus::Ready);
-    assert_eq!(board.offers(), crate::app::chrome::Offers::ALL);
+    assert_eq!(path::offers(&mut board), crate::app::chrome::Offers::ALL);
     // Its sign-in detail is one text, never laid out word by word.
     crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
     board.draw();

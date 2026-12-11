@@ -1566,24 +1566,6 @@ fn gitlab_whole_path_scene() {
 
 impl Board {
     /// Waits for the connection to end, one way or the other.
-    /// The names the last frame drew (probes and marked elements).
-    pub(super) fn drawn(&mut self) -> std::collections::BTreeSet<&'static str> {
-        crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow_mut().clear());
-        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
-        self.draw();
-        let mut drawn = crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow().clone());
-        drawn.extend(
-            crate::app::SHOTS_BOUNDS.with(|map| map.borrow().keys().copied().collect::<Vec<_>>()),
-        );
-        drawn
-    }
-
-    /// What the filter row, its menus and the sheet offer now.
-    pub(super) fn offers(&mut self) -> crate::app::chrome::Offers {
-        let root = self.root.clone();
-        self.cx.update(|cx| root.read(cx).offers(cx))
-    }
-
     pub(super) fn connected(&mut self) -> SetupStatus {
         let state = self.state.clone();
         settle(&mut self.cx, Duration::from_secs(20), |cx| {
@@ -1612,42 +1594,6 @@ fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
     );
 }
 
-/// The sign-in detail as drawn: glab's login for `host` on one line.
-fn assert_glab_login_whole(board: &mut Board, host: &str, case: &str) {
-    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
-    board.draw();
-    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
-    let command = ["glab", "auth", "login", "--hostname", host];
-    let at = words
-        .windows(command.len())
-        .position(|run| run.iter().map(|(word, _)| word.as_str()).eq(command))
-        .unwrap_or_else(|| panic!("{case}: {words:?}"));
-    let line = &words[at..at + command.len()];
-    assert!(
-        line.iter()
-            .all(|(_, bounds)| bounds.origin.y == line[0].1.origin.y),
-        "{case}: {line:?}"
-    );
-}
-
-/// Before any connection, a GitLab board offers what GitLab serves: no
-/// Stale pill (no review-request times), Agents still drawn.
-fn assert_gitlab_offers_before_connecting(board: &mut Board, case: &str) {
-    let me = board.cx.update(|cx| board.state.read(cx).me.clone());
-    assert_eq!(me, None, "{case}: not connected");
-    assert_eq!(
-        board.offers(),
-        crate::app::chrome::Offers::for_capabilities(
-            prmarmot_core::provider::Capabilities::GITLAB,
-            false
-        ),
-        "{case}"
-    );
-    let drawn = board.drawn();
-    assert!(!drawn.contains("stale-filter"), "{case}: {drawn:?}");
-    assert!(drawn.contains("agent-filter"), "{case}: {drawn:?}");
-}
-
 fn glab_refusals(theme: &str) {
     let gitlab = |s: &str| s.to_owned();
     use prmarmot_core::gitlab::{sign_in_glab, sign_in_glab_missing, sign_in_glab_signed_out};
@@ -1663,8 +1609,6 @@ fn glab_refusals(theme: &str) {
         setup,
         SetupStatus::NotAuthenticated(sign_in_glab_signed_out(&fixture.host()))
     );
-    assert_gitlab_offers_before_connecting(&mut board, "signed out");
-    assert_glab_login_whole(&mut board, &fixture.host(), "signed out");
     assert_sent(&fixture, 0, 1);
     shoot(
         &mut board.cx,
@@ -1684,8 +1628,6 @@ fn glab_refusals(theme: &str) {
         setup,
         SetupStatus::NotAuthenticated(sign_in_glab_missing(&fixture.host()))
     );
-    assert_gitlab_offers_before_connecting(&mut board, "missing (auto)");
-    assert_glab_login_whole(&mut board, &fixture.host(), "missing (auto)");
     assert_sent(&fixture, 0, 0);
     shoot(
         &mut board.cx,
@@ -1704,7 +1646,6 @@ fn glab_refusals(theme: &str) {
         setup,
         SetupStatus::Network(gitlab("Could not run glab; check it is installed on PATH"))
     );
-    assert_gitlab_offers_before_connecting(&mut board, "missing (glab mode)");
     assert_sent(&fixture, 0, 0);
     shoot(
         &mut board.cx,
@@ -1732,7 +1673,6 @@ fn glab_refusals(theme: &str) {
         let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
         println!("shots: gitlab glab 401 while up ({auth:?}) {setup:?}");
         let host = fixture.host();
-        assert_glab_login_whole(&mut board, &host, auth);
         assert_eq!(
             setup,
             SetupStatus::NotAuthenticated(if explicit {
@@ -1874,5 +1814,129 @@ fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui
         })
         .expect("click");
         cx.run_until_parked();
+    }
+}
+
+// Before a connection, and on every sign-in screen that names glab's login:
+// what the board offers, and how the command is laid out. Kept apart from
+// the refusal scene above, which asserts the sentences and requests.
+
+/// The names the last frame drew (probes and marked elements).
+fn drawn(board: &mut Board) -> std::collections::BTreeSet<&'static str> {
+    crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow_mut().clear());
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    board.draw();
+    let mut drawn = crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow().clone());
+    drawn.extend(
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow().keys().copied().collect::<Vec<_>>()),
+    );
+    drawn
+}
+
+/// What the filter row, its menus and the sheet offer now.
+pub(super) fn offers(board: &mut Board) -> crate::app::chrome::Offers {
+    let root = board.root.clone();
+    board.cx.update(|cx| root.read(cx).offers(cx))
+}
+
+/// Before any connection, a GitLab board offers what GitLab serves: no
+/// Stale pill (no review-request times), Agents still drawn.
+fn assert_gitlab_offers_before_connecting(board: &mut Board, case: &str) {
+    let me = board.cx.update(|cx| board.state.read(cx).me.clone());
+    assert_eq!(me, None, "{case}: not connected");
+    assert_eq!(
+        offers(board),
+        crate::app::chrome::Offers::for_capabilities(
+            prmarmot_core::provider::Capabilities::GITLAB,
+            false
+        ),
+        "{case}"
+    );
+    let drawn = drawn(board);
+    assert!(!drawn.contains("stale-filter"), "{case}: {drawn:?}");
+    assert!(drawn.contains("agent-filter"), "{case}: {drawn:?}");
+}
+
+/// The sign-in detail as drawn: glab's login for `host` on one line.
+fn assert_glab_login_whole(board: &mut Board, host: &str, case: &str) {
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    board.draw();
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    let command = ["glab", "auth", "login", "--hostname", host];
+    let at = words
+        .windows(command.len())
+        .position(|run| run.iter().map(|(word, _)| word.as_str()).eq(command))
+        .unwrap_or_else(|| panic!("{case}: {words:?}"));
+    let line = &words[at..at + command.len()];
+    assert!(
+        line.iter()
+            .all(|(_, bounds)| bounds.origin.y == line[0].1.origin.y),
+        "{case}: {line:?}"
+    );
+}
+
+fn sign_in_screens(theme: &str) {
+    // glab signed out, auto mode: no connection.
+    let fixture = Fixture::start(Via::Glab);
+    fixture.control().signed_out = true;
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::StandIn);
+    let setup = board.connected();
+    println!("shots: gitlab sign-in screen, glab signed out {setup:?}");
+    assert!(
+        matches!(setup, SetupStatus::NotAuthenticated(_)),
+        "{setup:?}"
+    );
+    assert_gitlab_offers_before_connecting(&mut board, "signed out");
+    assert_glab_login_whole(&mut board, &fixture.host(), "signed out");
+    board.finish();
+    fixture.stop();
+
+    // No glab on PATH, auto mode and `mode = "glab"`: no connection.
+    for (auth, case) in [
+        ("", "missing (auto)"),
+        (r#"mode = "glab""#, "missing (glab mode)"),
+    ] {
+        let fixture = Fixture::start(Via::Glab);
+        let mut board = boot_with(theme, &fixture, ATLAS, auth, Glab::Missing);
+        let setup = board.connected();
+        println!("shots: gitlab sign-in screen, {case} {setup:?}");
+        assert_ne!(setup, SetupStatus::Ready);
+        assert_gitlab_offers_before_connecting(&mut board, case);
+        if auth.is_empty() {
+            assert_glab_login_whole(&mut board, &fixture.host(), case);
+        }
+        board.finish();
+        fixture.stop();
+    }
+
+    // A 401 while the board is up, in auto mode and with `mode = "glab"`:
+    // the connection's own offers stay (no Stale on GitLab either way).
+    for auth in ["", r#"mode = "glab""#] {
+        let fixture = Fixture::start(Via::Glab);
+        let mut board = boot_with(theme, &fixture, ATLAS, auth, Glab::StandIn);
+        board.loaded(Mode::Authored);
+        fixture.control().refuse_next = true;
+        let _ = board.act(Box::new(crate::app::RefreshBoard));
+        let state = board.state.clone();
+        settle(&mut board.cx, Duration::from_secs(20), |cx| {
+            state.read(cx).setup != SetupStatus::Ready
+        });
+        let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
+        println!("shots: gitlab sign-in screen, 401 while up ({auth:?}) {setup:?}");
+        assert!(
+            matches!(setup, SetupStatus::NotAuthenticated(_)),
+            "{setup:?}"
+        );
+        assert!(!drawn(&mut board).contains("stale-filter"), "{auth:?}");
+        assert_glab_login_whole(&mut board, &fixture.host(), auth);
+        board.finish();
+        fixture.stop();
+    }
+}
+
+#[test]
+fn gitlab_sign_in_screens_offers_and_layout() {
+    for theme in ["light", "dark"] {
+        sign_in_screens(theme);
     }
 }
