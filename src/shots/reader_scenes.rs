@@ -80,7 +80,8 @@ fn reader_syntax_rust_and_elixir() {
 
 /// A thread whose comments use what comment bodies use beyond plain
 /// words (atlas-128-markdown): a template's HTML comment (not shown), raw
-/// HTML read for what it means, bare addresses as links and a task list.
+/// HTML read for what it means, bare addresses as links, a task list and
+/// an alert.
 #[test]
 fn reader_comment_markdown() {
     for theme in THEMES {

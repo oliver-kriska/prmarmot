@@ -208,8 +208,8 @@ threads = [{
          "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
     ]}]
 # The same thread, its comments written in what comment bodies use beyond
-# plain words: a template's HTML comment, raw HTML, bare addresses and a
-# task list.
+# plain words: a template's HTML comment, raw HTML, bare addresses, a
+# task list and an alert.
 markdown_threads = copy.deepcopy(threads)
 markdown_threads[0]["comments"] = [
     {"id": "PRRC_md_1", "author": "alex", "createdAt": "2026-12-09T10:12:00Z",
@@ -224,7 +224,8 @@ markdown_threads[0]["comments"] = [
      "body": "Plan for the next commit:\n\n"
              "- [x] Failed checks go to Action\n"
              "- [ ] Running checks stay here\n"
-             "- [ ] Note it in the guide (https://docs.example/atlas/turns#running)",
+             "- [ ] Note it in the guide (https://docs.example/atlas/turns#running)\n\n"
+             "> [!NOTE]\n> Running checks keep the row in *Waiting* until they finish.",
      "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
 ]
 # Files GitHub reports as viewed by the reader's account.

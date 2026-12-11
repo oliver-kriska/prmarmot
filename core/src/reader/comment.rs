@@ -1,7 +1,8 @@
 //! A review comment's Markdown as inert blocks (spec R32, R33).
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
-//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes, headings,
+//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes (an
+//! alert's kind in words), headings,
 //! inline and fenced code,
 //! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
@@ -477,7 +478,19 @@ impl Parser<'_> {
                     }
                     i += 1;
                 }
-                let blocks = self.blocks(&inner, depth + 1);
+                // An alert (`> [!NOTE]` on a line of its own): its kind in
+                // words over the rest, read as a quote.
+                let alert = inner.first().and_then(|first| alert_label(first));
+                let body = if alert.is_some() {
+                    &inner[1..]
+                } else {
+                    &inner[..]
+                };
+                let mut blocks = self.blocks(body, depth + 1);
+                if let Some(label) = alert {
+                    let label = Inline::Strong(vec![Inline::Text(label.to_owned())]);
+                    blocks.insert(0, Block::Paragraph(vec![label]));
+                }
                 out.push(Block::Quote(blocks));
                 continue;
             }
@@ -1123,6 +1136,21 @@ fn holds_link(inlines: &[Inline]) -> bool {
     })
 }
 
+/// The words for an alert's marker line (`[!NOTE]`, `[!TIP]`,
+/// `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`, any case, alone on it).
+fn alert_label(line: &str) -> Option<&'static str> {
+    let kind = line.trim().strip_prefix("[!")?.strip_suffix(']')?;
+    use crate::reader::copy;
+    Some(match kind.to_ascii_uppercase().as_str() {
+        "NOTE" => copy::ALERT_NOTE,
+        "TIP" => copy::ALERT_TIP,
+        "IMPORTANT" => copy::ALERT_IMPORTANT,
+        "WARNING" => copy::ALERT_WARNING,
+        "CAUTION" => copy::ALERT_CAUTION,
+        _ => return None,
+    })
+}
+
 /// A task list item's box opening an item's first line (`[ ]`, `[x]` or
 /// `[X]`, then a space or nothing): its glyph and the rest of the line.
 fn task_box(line: &str) -> Option<(char, &str)> {
@@ -1529,6 +1557,53 @@ mod tests {
             plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
         );
         assert!(!plain.contains("javascript"));
+    }
+
+    /// Alerts: the kind in words, bold, over the body as a quote; a marker
+    /// not alone on its line, or of another kind, stays as typed.
+    #[test]
+    fn alerts_name_their_kind_over_a_quote() {
+        let label = |s: &str| Block::Paragraph(vec![Inline::Strong(vec![text(s)])]);
+        let para = |s: &str| Block::Paragraph(vec![text(s)]);
+        assert_eq!(
+            parse("> [!NOTE]\n> Running checks stay here.", false),
+            vec![Block::Quote(vec![
+                label("Note"),
+                para("Running checks stay here.")
+            ])]
+        );
+        assert_eq!(
+            parse("> [!warning]  \n> Careful.\n>\n> - one", false),
+            vec![Block::Quote(vec![
+                label("Warning"),
+                para("Careful."),
+                Block::List {
+                    start: None,
+                    items: vec![vec![para("one")]]
+                }
+            ])]
+        );
+        for (kind, words) in [
+            ("TIP", "Tip"),
+            ("IMPORTANT", "Important"),
+            ("CAUTION", "Caution"),
+        ] {
+            assert_eq!(
+                parse(&format!("> [!{kind}]\n> x"), false),
+                vec![Block::Quote(vec![label(words), para("x")])]
+            );
+        }
+        assert_eq!(
+            parse("> [!NOTE] inline\n\n> [!OTHER]\n> y", false),
+            vec![
+                Block::Quote(vec![para("[!NOTE] inline")]),
+                Block::Quote(vec![Block::Paragraph(vec![
+                    text("[!OTHER]"),
+                    Inline::Break,
+                    text("y")
+                ])])
+            ]
+        );
     }
 
     /// Task list items draw their box as a glyph before their words, open
