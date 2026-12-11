@@ -1480,7 +1480,8 @@ impl RootView {
             .update(cx, |state, cx| state.set_remote_filter(remote, cx));
         let state = self.state.read(cx);
         let stale = StaleRule {
-            now: Utc::now(),
+            // The board's clock: pinned in the headless pictures.
+            now: crate::table::board_now(),
             after_days: state.config.stale_after_days,
         };
         // The stores are scanned once here, not once per row.

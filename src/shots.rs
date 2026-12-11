@@ -57,6 +57,9 @@ fn out_dir() -> PathBuf {
 /// A fresh config and state directory, the demo `gh` first on PATH, and
 /// none of the caller's PR Marmot environment. Returns the directory.
 /// Panics unless the config keeps its token store in that directory.
+/// The moment every scene's clock reads, unless the scene pins its own.
+pub(crate) const SHOTS_NOW: &str = "2026-12-10T12:00:00Z";
+
 fn isolate(config_toml: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!(
         "prmarmot-shots-home-{}-{}",
@@ -78,6 +81,12 @@ fn isolate(config_toml: &str) -> PathBuf {
     std::env::set_var("XDG_STATE_HOME", home.join("state"));
     std::env::set_var("PRMARMOT_DEMO_ATTENTION", "1");
     std::env::set_var("PRMARMOT_DEMO_NOTIFICATION_DENIED", "1");
+    // One clock and one zone for every picture, on any machine and any
+    // day: the demo's own clock (the board's ages, the demo `gh`'s
+    // timestamps), and times of day in UTC. A scene may pin another after
+    // this.
+    std::env::set_var("PRMARMOT_DEMO_NOW", SHOTS_NOW);
+    std::env::set_var("TZ", "UTC");
     std::env::remove_var("PRMARMOT_TOKEN");
     // Never a real `glab` from a standard install location, and the sign-in
     // check's usual wait: a scene that wants either sets it after this.
@@ -2017,6 +2026,24 @@ fn reader_unified_light_and_dark() {
         };
         assert!(reader(scene, &fixture).exists());
     }
+}
+
+/// Every picture reads one clock and one zone, whatever the day and the
+/// machine: the board's ages against the demo's moment, a time of day in
+/// UTC (the reader's comment times, the conversation's).
+#[test]
+fn every_scene_reads_the_demo_clock_in_utc() {
+    let _home = isolate(&demo_config("light"));
+    let pinned = chrono::DateTime::parse_from_rfc3339(SHOTS_NOW).expect("moment");
+    assert_eq!(crate::table::board_now(), pinned);
+    let comment = chrono::DateTime::parse_from_rfc3339("2026-12-11T09:12:00Z").expect("time");
+    assert_eq!(
+        comment
+            .with_timezone(&chrono::Local)
+            .format("%b %-d, %H:%M")
+            .to_string(),
+        "Dec 11, 09:12"
+    );
 }
 
 /// Hub 1345 (Oliver, 2026-12-09): someone else's PRs that wait on their
