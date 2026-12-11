@@ -28,6 +28,15 @@ pub(crate) enum Follow {
         mark: Want,
         shown: Option<bool>,
     },
+    /// Mark (`on`) or unmark every file of `folder` in one step: `changed`
+    /// files change and `refused` are refused; `viewed` are viewed after.
+    MarkFolder {
+        folder: &'static str,
+        on: bool,
+        changed: usize,
+        refused: usize,
+        viewed: usize,
+    },
     /// Wheel the code down `count` steps of `step` points; at every step
     /// the mark is on the row the tree shows the current file on, and that
     /// row is in view.
@@ -200,6 +209,40 @@ pub(super) fn run(
                 if let Some(shown) = shown {
                     assert_eq!(now.shown, Some(shown), "{label}: the marked row in view");
                 }
+            }
+            Follow::MarkFolder {
+                folder,
+                on,
+                changed,
+                refused,
+                viewed,
+            } => {
+                let top = |cx: &mut HeadlessAppContext| {
+                    cx.update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
+                        .expect("top line")
+                };
+                let before = top(cx);
+                let done = cx
+                    .update_window(any, |_, _, cx| {
+                        view.update(cx, |reader, cx| reader.mark_folder(folder, on, cx))
+                    })
+                    .expect("mark folder");
+                cx.run_until_parked();
+                draw(cx, any);
+                let (batch, _) = done.expect("the code is in");
+                let now = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_viewed().len())
+                    .expect("viewed");
+                let after = top(cx);
+                println!(
+                    "follow {name} mark {folder} {on}: {batch:?}, {now} viewed, top {before:?} -> {after:?}"
+                );
+                shoot(cx, any, &format!("{name}-mark"));
+                assert_eq!(
+                    (batch.changed, batch.refused, now),
+                    (changed, refused, viewed),
+                    "{folder}"
+                );
             }
             Follow::Probe { step, count } => {
                 let mut wrong = Vec::new();
@@ -387,4 +430,42 @@ fn tree_follow_folded_and_held_back_probe() {
         },
     ];
     follow_scene("light", STEPS, "folded-probe");
+}
+
+/// A folder marked in one step: its 40 files viewed and folded, one save
+/// of the place; a second folder past the bound is refused file by file
+/// and counted, never dropped; unmarking the first frees its room.
+#[test]
+fn folder_marked_viewed_in_one_step() {
+    const STEPS: &[Follow] = &[
+        Follow::MarkFolder {
+            folder: "lib/atlas/board",
+            on: true,
+            changed: 40,
+            refused: 0,
+            viewed: 40,
+        },
+        Follow::MarkFolder {
+            folder: "lib/atlas/board",
+            on: true,
+            changed: 0,
+            refused: 0,
+            viewed: 40,
+        },
+        Follow::MarkFolder {
+            folder: "src",
+            on: true,
+            changed: 60,
+            refused: 40,
+            viewed: 100,
+        },
+        Follow::MarkFolder {
+            folder: "lib",
+            on: false,
+            changed: 40,
+            refused: 0,
+            viewed: 60,
+        },
+    ];
+    follow_scene("light", STEPS, "mark-folder");
 }

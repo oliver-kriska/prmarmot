@@ -57,7 +57,7 @@ use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
 use prmarmot_core::reader::review;
-use prmarmot_core::reader::{anchor, copy, tree};
+use prmarmot_core::reader::{anchor, copy, marks, tree};
 
 /// What the reader was opened for: enough to fetch it and to name it while
 /// it loads.
@@ -1464,6 +1464,88 @@ impl ReaderView {
         }
         self.schedule_checkpoint(cx);
         cx.notify();
+    }
+
+    /// Mark (`on`) or unmark every listed file below the real folder
+    /// `folder`, as a tick on each would, in list order, with one save of
+    /// the place. Files over the bound are refused and counted in the
+    /// result, for the caller to say; nothing is dropped. `None` before
+    /// the code is in.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    pub(crate) fn mark_folder(
+        &mut self,
+        folder: &str,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(marks::Batch, marks::Cover)> {
+        let Body::Ready(ready) = &mut self.body else {
+            return None;
+        };
+        let complete = every_file_listed(ready);
+        let cover = marks::cover(&ready.entries, folder, complete);
+        let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
+        let before: HashSet<String> = files
+            .iter()
+            .map(|&at| ready.entries[at].path.clone())
+            .filter(|path| self.viewed.contains(path))
+            .collect();
+        let batch = marks::mark_many(
+            Rc::make_mut(&mut self.viewed),
+            &mut self.marks,
+            &mut self.unviewed,
+            &self.seeded,
+            &ready.entries,
+            &files,
+            on,
+        );
+        if batch.changed == 0 {
+            return Some((batch, cover));
+        }
+        self.viewed_gen += 1;
+        let current = ready.current;
+        let mut first = None;
+        let mut fold = Vec::new();
+        let mut unfold = Vec::new();
+        for &at in &files {
+            let entry = &ready.entries[at];
+            let now = self.viewed.contains(&entry.path);
+            if now == before.contains(&entry.path) {
+                continue;
+            }
+            first.get_or_insert(at);
+            if now {
+                Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
+                fold.push(SharedString::from(entry.path.clone()));
+            } else if entry.note().is_none() {
+                unfold.push(SharedString::from(entry.path.clone()));
+            }
+        }
+        let keep: Option<SharedString> = current
+            .filter(|at| files.contains(at))
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.clone().into());
+        ready.state.update(cx, |state, cx| {
+            for path in &fold {
+                state.set_file_collapsed(path, true, cx);
+            }
+            for path in &unfold {
+                state.set_file_collapsed(path, false, cx);
+            }
+            // Folding the file being read keeps its header in view.
+            if let Some(path) = keep.filter(|path| fold.contains(path)) {
+                state.scroll_to_file(&path, cx);
+            }
+        });
+        own_scroll(ready);
+        // A visit, saved at the current file or the folder's first changed.
+        if let Some(at) = current.or(first) {
+            if let Some(entry) = ready.entries.get(at) {
+                self.visit.toggled_viewed(&entry.path);
+            }
+        }
+        self.schedule_checkpoint(cx);
+        cx.notify();
+        Some((batch, cover))
     }
 
     fn ready(
