@@ -220,6 +220,8 @@ pub fn preview_text(blocks: &[Block]) -> Option<Preview> {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        // A folded block previews as it is drawn: its summary only.
+        Block::Details { summary, .. } => comment::plain_text(&[Block::Paragraph(summary.clone())]),
         other => comment::plain_text(std::slice::from_ref(other)),
     };
     let text = text.trim_end().to_owned();
@@ -1107,5 +1109,16 @@ mod tests {
             loads.arrived(&key(1000 + n), Err(Failure::Refused), now);
         }
         assert_eq!(loads.failed.len(), MAX_FAILED);
+    }
+
+    /// A description that opens with a details block previews its summary
+    /// only, as the block is drawn folded.
+    #[test]
+    fn a_details_block_first_previews_its_summary_only() {
+        let body = "<details>\n<summary>Why a steady connection</summary>\n\n\
+                    A dropped link mid-sync left half a map.\n\n</details>\n\nAfter.";
+        let preview = preview_text(&described(body).blocks()).expect("a preview");
+        assert_eq!(preview.text, "Why a steady connection");
+        assert!(!preview.code);
     }
 }
