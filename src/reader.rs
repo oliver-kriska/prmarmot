@@ -151,9 +151,6 @@ fn is_narrow(width: f32) -> bool {
 const RAIL_WIDTH: f32 = 280.;
 /// The footer's review progress track, width × height (design).
 const PROGRESS_TRACK: (f32, f32) = (84., 4.);
-/// The footer's height: one row of xsmall buttons and its padding, the
-/// same with or without its notice, so nothing above it moves.
-const FOOTER_HEIGHT: f32 = 29.;
 /// The footer's side padding, its gap between parts, an xsmall ghost
 /// button's own padding and border, and the progress group's lead and
 /// inner gap (`ml_2`, `gap_2`), for measuring what fits.
@@ -4471,10 +4468,9 @@ impl ReaderView {
         Some(
             h_flex()
                 .w_full()
-                .h(px(FOOTER_HEIGHT))
-                .flex_none()
                 .gap_1()
                 .px(px(FOOTER_PAD_X))
+                .py_1()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .border_t_1()
