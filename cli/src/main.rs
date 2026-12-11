@@ -602,7 +602,19 @@ mod tests {
         let facts = |mode, glab, token| SignInFacts {
             host: host.into(),
             mode,
-            notes: SignInNotes { glab, token },
+            notes: SignInNotes {
+                glab,
+                token,
+                ..SignInNotes::default()
+            },
+        };
+        // GitLab's last answer through glab was a 401.
+        let refused_401 = |mode, glab| SignInFacts {
+            notes: SignInNotes {
+                glab_refused: true.into(),
+                ..facts(mode, glab, None).notes
+            },
+            ..facts(mode, glab, None)
         };
         let refused = GhError::GitlabNotAuthenticated;
         let glab_401 = GhError::GlabNotAuthenticated(host.into());
@@ -682,7 +694,7 @@ mod tests {
                  input.",
             ),
             (
-                "h. glab mode 401",
+                "h. glab mode, GitLab answered as nobody",
                 &glab_401,
                 Some(facts(SignInMode::Glab, None, None)),
                 "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab auth login \
@@ -697,13 +709,40 @@ mod tests {
                  `prmarmot-cli auth login --with-token --host gitlab.example:8443` on standard \
                  input.",
             ),
-            // glab's 401 while a run is under way in automatic mode: c.
+            // GitLab answering a request through glab as nobody while a run
+            // is under way in automatic mode: c.
             (
-                "glab 401, auto",
+                "glab answered as nobody, auto",
                 &glab_401,
                 Some(facts(auto, Some(GlabLogin::SignedIn), None)),
                 signed_out,
             ),
+            // GitLab refused (401) the sign-in glab sent: the host didn't
+            // accept it, with no claim why.
+            (
+                "j. glab mode 401",
+                &glab_401,
+                Some(refused_401(SignInMode::Glab, None)),
+                "prmarmot-cli: gitlab.example:8443 didn't accept glab's sign-in. Run `glab auth \
+                 login --hostname gitlab.example --api-host gitlab.example:8443`.",
+            ),
+            (
+                "k. glab 401, auto",
+                &glab_401,
+                Some(refused_401(auto, Some(GlabLogin::SignedIn))),
+                "prmarmot-cli: gitlab.example:8443 didn't accept glab's sign-in. Run `glab auth \
+                 login --hostname gitlab.example --api-host gitlab.example:8443`, or pass a \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            // The flag speaks only for glab's own refusal.
+            (
+                "glab 401 flag, no facts for glab",
+                &refused,
+                Some(refused_401(auto, Some(GlabLogin::SignedOut))),
+                signed_out,
+            ),
+            ("glab 401 flag, token mode", &glab_401, Some(refused_401(SignInMode::Token, None)), glab_line),
             // What the facts cannot place keeps the error's own text: no
             // facts, a glab that signed in, a mode this provider does not
             // offer.
@@ -734,7 +773,10 @@ mod tests {
         let plain = |mode, glab| SignInFacts {
             host: "gitlab.example".into(),
             mode,
-            notes: SignInNotes { glab, token: None },
+            notes: SignInNotes {
+                glab,
+                ..SignInNotes::default()
+            },
         };
         for (error, sign_in, line) in [
             (

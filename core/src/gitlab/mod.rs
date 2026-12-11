@@ -65,10 +65,6 @@ pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
     .then(|| format!("GraphQL errors: GitLab: {}", reason.replace("PR", "MR")))
 }
 
-/// GitLab gave up on the request rather than refused it: the cut-off words
-/// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
-/// gitlab.com answers with "Request timed out" when a GraphQL query runs
-/// past its limit (about 17 s on 2026-12-10).
 /// The name in a GitLab host, without its port: what glab files a login
 /// under and the only form its `--hostname` takes outside `auth login`.
 #[cfg(any(feature = "providers", feature = "http"))]
@@ -90,6 +86,10 @@ pub fn glab_login(host: &str) -> String {
     }
 }
 
+/// GitLab gave up on the request rather than refused it: the cut-off words
+/// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
+/// gitlab.com answers with "Request timed out" when a GraphQL query runs
+/// past its limit (about 17 s on 2026-12-10).
 fn refused(e: &GhError) -> bool {
     e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
@@ -109,6 +109,30 @@ pub const SIGN_IN_NOT_AUTHENTICATED: &str = "Not signed in to GitLab. Use a read
 pub fn sign_in_glab(host: &str) -> String {
     format!(
         "glab isn't signed in to {host}. Run {} in Terminal. Then choose Retry.",
+        glab_login(host)
+    )
+}
+
+/// The sign-in screen's sentence when GitLab refused (HTTP 401) the
+/// sign-in glab sent for `host` and `[auth] mode = "glab"` is set. It says
+/// only that the host did not accept it, not why.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_refused(host: &str) -> String {
+    format!(
+        "{host} didn't accept glab's sign-in. Run {} in Terminal. Then choose Retry.",
+        glab_login(host)
+    )
+}
+
+/// The sign-in screen's sentence when, in automatic mode, GitLab refused
+/// (HTTP 401) the sign-in glab sent for `host`: glab's login again, or a
+/// token saved for the host.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_refused_or_token(host: &str) -> String {
+    format!(
+        "{host} didn't accept glab's sign-in. Run {} in Terminal. Or pass a read_api token to \
+         prmarmot-cli auth login --with-token --host {host} on standard input. Then choose \
+         Retry.",
         glab_login(host)
     )
 }
@@ -275,8 +299,25 @@ pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignIn
                 _ => own(),
             }
         }
-        // glab's own 401: `mode = "glab"` never uses a token; automatic
-        // mode can take one instead.
+        // GitLab refused (401) the sign-in glab sent: `mode = "glab"` never
+        // uses a token; automatic mode can take one instead.
+        GhError::GlabNotAuthenticated(host) if facts.notes.glab_refused.seen() => {
+            match facts.mode {
+                SignInMode::Glab => format!(
+                    "{host} didn't accept glab's sign-in. Run {}.",
+                    glab_login(host)
+                ),
+                SignInMode::Automatic => format!(
+                    "{host} didn't accept glab's sign-in. Run {}, or pass a read_api token to {} \
+                     on standard input.",
+                    glab_login(host),
+                    save(host)
+                ),
+                SignInMode::Token | SignInMode::Other => own(),
+            }
+        }
+        // GitLab answered a request through glab as nobody: glab has no
+        // login for the host, so it sent none.
         GhError::GlabNotAuthenticated(host) => match facts.mode {
             SignInMode::Glab => {
                 format!("glab isn't signed in to {host}. Run {}.", glab_login(host))
@@ -299,8 +340,8 @@ fn glab_signed_out_terminal(host: &str, save: &str) -> String {
 }
 
 /// The sign-in screen's sentence when, in automatic mode, glab runs but is
-/// not signed in to `host` (at sign-in, or a 401 while the board is up) and
-/// no token was found.
+/// not signed in to `host` (at sign-in, or GitLab answering a request
+/// through glab as nobody while the board is up) and no token was found.
 #[cfg(feature = "providers")]
 pub fn sign_in_glab_signed_out(host: &str) -> String {
     format!(

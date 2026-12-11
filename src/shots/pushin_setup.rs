@@ -234,9 +234,11 @@ fn the_sign_in_command_is_not_split_inside_its_flag() {
         }
     }
 
-    // Narrower than the command: it breaks between its arguments, never
-    // inside one.
-    struct Column(String);
+    // Narrower than the whole command (design ruling: keep it whole while
+    // it fits a line of its own): it breaks first before --host, which
+    // stays with its host while the two fit, and only then between the
+    // other arguments; never inside one.
+    struct Column(String, f32);
     impl gpui::Render for Column {
         fn render(
             &mut self,
@@ -245,43 +247,92 @@ fn the_sign_in_command_is_not_split_inside_its_flag() {
         ) -> impl gpui::IntoElement {
             use gpui::{ParentElement as _, Styled as _};
             gpui::div()
-                .w(px(150.))
+                .w(px(self.1))
                 .child(crate::app::between_words(&self.0))
         }
     }
     let mut cx = headless();
     cx.update(gpui_component::init);
-    let window = cx
-        .open_window(size(px(200.), px(400.)), |_, cx| {
-            cx.new(|_| Column(rejected.clone()))
+    let mut in_column = |width: f32| -> Vec<Word> {
+        let text = rejected.clone();
+        let window = cx
+            .open_window(size(px(width + 50.), px(400.)), move |_, cx| {
+                cx.new(|_| Column(text, width))
+            })
+            .expect("window");
+        crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
         })
-        .expect("window");
-    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
-    cx.update_window(window.into(), |_, window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    })
-    .expect("draw");
-    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
-    let command: Vec<&Word> = words
-        .iter()
-        .filter(|(w, _)| command.contains(&w.as_str()))
-        .collect();
-    let line = words[0].1.size.height;
-    for (word, bounds) in &command {
-        println!(
-            "  150 px: {word} y={:.1} h={:.1}",
-            f32::from(bounds.top()),
-            f32::from(bounds.size.height)
-        );
-        assert_eq!(bounds.size.height, line, "{word:?} is one line tall");
-    }
+        .expect("draw");
+        let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+        let line = words[0].1.size.height;
+        let at = words
+            .windows(command.len())
+            .position(|run| run.iter().zip(&command).all(|((w, _), c)| w == c))
+            .expect("the command, drawn in order");
+        let drawn = words[at..at + command.len()].to_vec();
+        for (word, bounds) in &drawn {
+            println!(
+                "  {width:.0} px: {word} y={:.1} w={:.1} h={:.1}",
+                f32::from(bounds.top()),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height)
+            );
+            assert_eq!(bounds.size.height, line, "{word:?} is one line tall");
+        }
+        drawn
+    };
+    let top = |words: &[Word], ix: usize| f32::from(words[ix].1.top());
+    let width = |words: &[Word], range: std::ops::Range<usize>| -> f32 {
+        words[range]
+            .iter()
+            .map(|(_, b)| f32::from(b.size.width))
+            .sum()
+    };
+    let host = command.len() - 2; // `--host`
+
+    // 150 px: narrower than either part, so each part breaks inside too;
+    // the break before --host is there all the same.
+    let narrow = in_column(150.);
     assert!(
-        command
-            .windows(2)
-            .any(|pair| pair[0].1.top() != pair[1].1.top()),
-        "at 150 px the command breaks between its arguments"
+        top(&narrow, host) > top(&narrow, host - 1),
+        "at 150 px --host starts a line"
     );
+    assert!(
+        narrow
+            .windows(2)
+            .take(host - 1)
+            .any(|pair| pair[0].1.top() != pair[1].1.top()),
+        "at 150 px the part before --host breaks between its arguments"
+    );
+
+    // Columns wider than each part and narrower than the whole command,
+    // from just wide enough for the first part to just short of the whole
+    // (where `--host` alone would still fit the first line): exactly one
+    // break, before --host.
+    let (first, tail, whole) = (
+        width(&narrow, 0..host),
+        width(&narrow, host..command.len()),
+        width(&narrow, 0..command.len()),
+    );
+    let columns = [first.max(tail) + 8., whole - 8.];
+    assert!(
+        columns[1] > first + width(&narrow, host..host + 1),
+        "{first} {tail} {whole}"
+    );
+    for column in columns {
+        let split = in_column(column);
+        assert!(
+            (0..host).all(|ix| top(&split, ix) == top(&split, 0)),
+            "at {column:.0} px the command's first part stays on one line"
+        );
+        assert!(
+            top(&split, host) > top(&split, 0) && top(&split, host + 1) == top(&split, host),
+            "at {column:.0} px --host and its host start the next line together"
+        );
+    }
 
     // GitHub's setup screen keeps its one text: no words are laid out.
     for theme in ["light", "dark"] {

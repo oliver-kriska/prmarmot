@@ -43,6 +43,7 @@ mod pushin_board;
 mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
+mod review_host_port;
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {

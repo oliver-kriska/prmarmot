@@ -164,8 +164,11 @@ pub fn row(
         }),
         base_ref_name: pr.base.name.clone(),
         head_ref_name: pr.head.name.clone(),
-        // The spec has no head repository. Do not invent same-repo ancestry.
-        head_repo: None,
+        // Pushin has no cross-repository pull requests: a head branch is
+        // resolved in this repository (spec, `POST …/pulls`: "head_repo:
+        // Ignored"), which the CI read by branch name relies on too. That
+        // lets a branch tree link a PR to the one whose branch it targets.
+        head_repo: pr.head.name.as_ref().map(|_| repo.to_owned()),
         draft: pr.draft,
         author,
         labels: pr.labels.iter().map(|l| l.name.clone()).collect(),
