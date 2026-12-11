@@ -143,7 +143,7 @@ impl Board {
     }
 
     /// Until nothing is under way (or 10 s).
-    fn settle_pictures(&mut self) {
+    pub(super) fn settle_pictures(&mut self) {
         let media = self.media();
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(10) {

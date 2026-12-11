@@ -812,12 +812,14 @@ fn the_overview_works_from_the_keyboard() {
     assert_eq!(facts(&mut board), Some(false));
     board.press("tab");
     assert_eq!(board.focused(), "jump", "the next stop after PR facts");
-    // Then the conversation: Load earlier, the folded lines and the inline
-    // thread link, and the way to it on GitHub under the cards.
+    // Then the description's map (a loaded picture is a tab stop) and Load
+    // image for its second picture; then the conversation: Load earlier,
+    // the folded lines and the inline thread link, and the way to it on
+    // GitHub under the cards.
     let path = board.tab_to("conversation", 12);
     assert!(
         path.as_ref()
-            .is_ok_and(|path| path.first() == Some(&"load-earlier")),
+            .is_ok_and(|path| path.starts_with(&["picture", "elsewhere", "load-earlier"])),
         "{path:?}"
     );
     board.shoot("overview-keys-conversation");
@@ -1152,6 +1154,7 @@ fn description_links_are_underlined_at_rest() {
             })
             .expect("overview");
         board.rest(Duration::from_millis(300));
+        board.settle_pictures();
         board.shoot(&format!("overview-link-page-{theme}"));
         // The link sits under the cards: scrolled to.
         board

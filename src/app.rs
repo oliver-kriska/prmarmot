@@ -706,6 +706,13 @@ impl RootView {
             "arrived-entry"
         } else if self.table.focus_handle(cx).is_focused(window) {
             "table"
+        } else if crate::reader::media::SHOTS_FOCUS.with(|pictures| {
+            pictures
+                .borrow()
+                .values()
+                .any(|handle| handle.is_focused(window))
+        }) {
+            "picture"
         } else if self
             .overview
             .as_ref()
