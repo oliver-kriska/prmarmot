@@ -611,10 +611,12 @@ mod tests {
                        auto mode, you can also sign in to this host with `glab auth login`.";
         let glab_line = "prmarmot-cli: glab is not signed in to gitlab.example:8443 \u{2014} run \
                          `glab auth login --hostname gitlab.example:8443`";
+        // glab's login for a host on a port: its name, the port in its API
+        // host.
         let signed_out = "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab \
-                          auth login --hostname gitlab.example:8443`, or pass a read_api token to \
-                          `prmarmot-cli auth login --with-token --host gitlab.example:8443` on \
-                          standard input.";
+                          auth login --hostname gitlab.example --api-host gitlab.example:8443`, \
+                          or pass a read_api token to `prmarmot-cli auth login --with-token \
+                          --host gitlab.example:8443` on standard input.";
         let auto = SignInMode::Automatic;
         let cases: Vec<(&str, &GhError, Option<SignInFacts>, &str)> = vec![
             (
@@ -622,8 +624,8 @@ mod tests {
                 &refused,
                 Some(facts(auto, Some(GlabLogin::Missing), None)),
                 "prmarmot-cli: Couldn't find glab, the GitLab CLI. If you don't have it, install \
-                 it, then run `glab auth login --hostname gitlab.example:8443`. Or pass a \
-                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 it, then run `glab auth login --hostname gitlab.example --api-host \
+                 gitlab.example:8443`. Or pass a read_api token to `prmarmot-cli auth login --with-token --host \
                  gitlab.example:8443` on standard input.",
             ),
             (
@@ -684,7 +686,7 @@ mod tests {
                 &glab_401,
                 Some(facts(SignInMode::Glab, None, None)),
                 "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab auth login \
-                 --hostname gitlab.example:8443`.",
+                 --hostname gitlab.example --api-host gitlab.example:8443`.",
             ),
             (
                 "i. supplied token rejected",
@@ -727,6 +729,40 @@ mod tests {
                 "{case}"
             );
             assert!(line.is_ascii() || line.contains('\u{2014}'), "{case}");
+        }
+        // A host without a port: glab's login exactly as before.
+        let plain = |mode, glab| SignInFacts {
+            host: "gitlab.example".into(),
+            mode,
+            notes: SignInNotes { glab, token: None },
+        };
+        for (error, sign_in, line) in [
+            (
+                &refused,
+                plain(auto, Some(GlabLogin::Missing)),
+                "prmarmot-cli: Couldn't find glab, the GitLab CLI. If you don't have it, install \
+                 it, then run `glab auth login --hostname gitlab.example`. Or pass a read_api \
+                 token to `prmarmot-cli auth login --with-token --host gitlab.example` on \
+                 standard input.",
+            ),
+            (
+                &refused,
+                plain(auto, Some(GlabLogin::SignedOut)),
+                "prmarmot-cli: glab isn't signed in to gitlab.example. Run `glab auth login \
+                 --hostname gitlab.example`, or pass a read_api token to `prmarmot-cli auth login \
+                 --with-token --host gitlab.example` on standard input.",
+            ),
+            (
+                &GhError::GlabNotAuthenticated("gitlab.example".into()),
+                plain(SignInMode::Glab, None),
+                "prmarmot-cli: glab isn't signed in to gitlab.example. Run `glab auth login \
+                 --hostname gitlab.example`.",
+            ),
+        ] {
+            assert_eq!(
+                failure(error, "GitLab", Some(&sign_in)),
+                (line.to_owned(), EXIT_AUTH)
+            );
         }
         // The number is the check's own wait.
         assert_eq!(

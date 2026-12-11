@@ -414,7 +414,7 @@ impl GlabTransport {
         let Some(mut cmd) = self.command() else {
             return GlabLogin::Missing;
         };
-        cmd.args(["auth", "status", "--hostname", &self.host]);
+        cmd.args(["auth", "status", "--hostname", self.glab_hostname()]);
         match crate::process::run_bounded(&mut cmd, self.check_timeout, 0, false) {
             // Gone since it was found (or a test's stand-in that is not
             // there): not found. Still there: found, but it would not start.
@@ -424,6 +424,14 @@ impl GlabTransport {
             Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
             Ok(Some(_)) => GlabLogin::SignedOut,
         }
+    }
+
+    /// The host as glab's `--hostname` takes it: its name, port left out.
+    /// glab refuses a name with a port there (outside `auth login`), and a
+    /// login for a host on a port is filed under its name, with the port in
+    /// its API host ([`super::glab_login`]).
+    fn glab_hostname(&self) -> &str {
+        super::host_name(&self.host)
     }
 
     /// `glab` with its environment cleaned, or `None` when none was found.
@@ -471,7 +479,7 @@ impl GlabTransport {
             "api",
             "graphql",
             "--hostname",
-            &self.host,
+            self.glab_hostname(),
             "--include",
             "-f",
         ])
@@ -584,7 +592,7 @@ impl GithubTransport for GlabTransport {
         cmd.args([
             "api",
             "--hostname",
-            &self.host,
+            self.glab_hostname(),
             "--method",
             "GET",
             "--include",
@@ -907,6 +915,62 @@ mod tests {
             seen
         });
         (host, server)
+    }
+
+    /// A host on a port: glab is given its name, never `name:port`. glab
+    /// refuses a `--hostname` with a port in `auth status`'s lookup and in
+    /// `api` (it validates the name before reading anything), and files the
+    /// login for such a host under its name, with the port in its API host.
+    /// Before, every request to such a host failed as "no HTTP response".
+    /// The error a 401 carries still names the whole host, port included.
+    #[cfg(unix)]
+    #[test]
+    fn glab_is_given_a_hosts_name_without_its_port() {
+        use std::os::unix::fs::PermissionsExt;
+        let reply = "HTTP/2.0 200 OK\r\n\r\n{\"data\":{}}";
+        let (_, dir) = fake_glab("port", reply.as_bytes());
+        let script = dir.join("glab");
+        let transport = GlabTransport::new("gitlab.example:8443")
+            .unwrap()
+            .with_program(&script);
+        let hostname = |args: &str| {
+            let args: Vec<&str> = args.lines().collect();
+            let at = args.iter().position(|a| *a == "--hostname").unwrap();
+            assert!(!args.iter().any(|a| a.contains(":8443")), "{args:?}");
+            args[at + 1].to_owned()
+        };
+        let read = || std::fs::read_to_string(dir.join("args")).unwrap();
+        transport.graphql("query { x }", &[]).unwrap();
+        assert_eq!(hostname(&read()), "gitlab.example");
+        transport
+            .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+            .unwrap();
+        assert_eq!(hostname(&read()), "gitlab.example");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/args'\nexit 0\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(transport.login(), GlabLogin::SignedIn);
+        assert_eq!(read(), "auth\nstatus\n--hostname\ngitlab.example\n");
+        std::fs::write(dir.join("out"), "HTTP/2.0 401 Unauthorized\r\n\r\n{}").unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\ncat '{0}/out'\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.graphql("query { x }", &[]).unwrap_err(),
+            GhError::GlabNotAuthenticated("gitlab.example:8443".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stand-in for glab in its own directory: it writes its arguments

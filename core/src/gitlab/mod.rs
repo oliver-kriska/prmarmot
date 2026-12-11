@@ -69,6 +69,27 @@ pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
 /// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
 /// gitlab.com answers with "Request timed out" when a GraphQL query runs
 /// past its limit (about 17 s on 2026-12-10).
+/// The name in a GitLab host, without its port: what glab files a login
+/// under and the only form its `--hostname` takes outside `auth login`.
+#[cfg(any(feature = "providers", feature = "http"))]
+pub(crate) fn host_name(host: &str) -> &str {
+    host.split_once(':').map_or(host, |(name, _)| name)
+}
+
+/// glab's login command for `host`, without quotes or backticks. For a host
+/// on a port it signs in under the host's name, and `--api-host` carries
+/// the port: glab's other commands refuse a name with a port, and send to
+/// the login's API host.
+#[cfg(feature = "providers")]
+pub fn glab_login(host: &str) -> String {
+    let name = host_name(host);
+    if name == host {
+        format!("glab auth login --hostname {host}")
+    } else {
+        format!("glab auth login --hostname {name} --api-host {host}")
+    }
+}
+
 fn refused(e: &GhError) -> bool {
     e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
@@ -87,8 +108,8 @@ pub const SIGN_IN_NOT_AUTHENTICATED: &str = "Not signed in to GitLab. Use a read
 #[cfg(feature = "providers")]
 pub fn sign_in_glab(host: &str) -> String {
     format!(
-        "glab isn't signed in to {host}. Run glab auth login --hostname {host} in Terminal. \
-         Then choose Retry."
+        "glab isn't signed in to {host}. Run {} in Terminal. Then choose Retry.",
+        glab_login(host)
     )
 }
 
@@ -103,8 +124,9 @@ pub const GLAB_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 pub fn sign_in_glab_missing(host: &str) -> String {
     format!(
         "PR Marmot couldn't find glab, the GitLab CLI. If you don't have it, install it, then \
-         run glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
-         prmarmot-cli auth login --with-token on standard input. Then choose Retry."
+         run {} in Terminal. Or pass a read_api token to prmarmot-cli auth login --with-token \
+         on standard input. Then choose Retry.",
+        glab_login(host)
     )
 }
 
@@ -205,7 +227,7 @@ pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignIn
     // The host the run used, flag or config, so a token saved with this
     // command lands under the key the run looked up.
     let save = |host: &str| format!("`prmarmot-cli auth login --with-token --host {host}`");
-    let glab_login = |host: &str| format!("`glab auth login --hostname {host}`");
+    let glab_login = |host: &str| format!("`{}`", glab_login(host));
     match error {
         GhError::GitlabNotAuthenticated => {
             let host = facts.host.as_str();
@@ -270,8 +292,9 @@ pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignIn
 #[cfg(all(feature = "providers", feature = "http"))]
 fn glab_signed_out_terminal(host: &str, save: &str) -> String {
     format!(
-        "glab isn't signed in to {host}. Run `glab auth login --hostname {host}`, or pass a \
-         read_api token to {save} on standard input."
+        "glab isn't signed in to {host}. Run `{}`, or pass a read_api token to {save} on \
+         standard input.",
+        glab_login(host)
     )
 }
 
@@ -281,9 +304,9 @@ fn glab_signed_out_terminal(host: &str, save: &str) -> String {
 #[cfg(feature = "providers")]
 pub fn sign_in_glab_signed_out(host: &str) -> String {
     format!(
-        "glab isn't signed in to {host}. Run glab auth login --hostname {host} in Terminal. \
-         Or pass a read_api token to prmarmot-cli auth login --with-token on standard input. \
-         Then choose Retry."
+        "glab isn't signed in to {host}. Run {} in Terminal. Or pass a read_api token to \
+         prmarmot-cli auth login --with-token on standard input. Then choose Retry.",
+        glab_login(host)
     )
 }
 
