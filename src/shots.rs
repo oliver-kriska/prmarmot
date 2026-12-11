@@ -267,6 +267,9 @@ enum Then {
     /// The selected PR's changes open, then the sheet: the reader's section
     /// comes first while reading.
     ReaderSheet,
+    /// Done reading from the saved-place row's menu: the board's notice is
+    /// drawn (`{name}-notice`), then its Undo is pressed.
+    DoneReading,
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
@@ -401,6 +404,7 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
+        Then::DoneReading => done_reading_on_the_board(&mut cx, any, &state, scene),
         Then::Select(places) => {
             let table = crate::table::SHOTS_TABLE
                 .with(|slot| slot.borrow().clone())
@@ -472,6 +476,134 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     std::env::remove_var("PRMARMOT_DEMO_WAITING");
     let _ = std::fs::remove_dir_all(home);
     path
+}
+
+/// Then::DoneReading: only the row with a saved place offers Done
+/// reading; choosing it takes the place out of Continue and Recent reads
+/// and says so with Undo; Undo puts it back where it stood without opening
+/// the reader. A row with no place records nothing and says nothing.
+fn done_reading_on_the_board(
+    cx: &mut HeadlessAppContext,
+    any: gpui::AnyWindowHandle,
+    state: &gpui::Entity<crate::state::AppState>,
+    scene: &BoardScene,
+) {
+    let n = scene.reading.expect("a row with a saved place");
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    let other = if n == 0 { 1 } else { 0 };
+    let (id, other_id, offers, other_offers) = cx.update(|cx| {
+        let delegate = table.read(cx).delegate();
+        let (id, other_id) = (delegate.shots_pr_id(n), delegate.shots_pr_id(other));
+        let offers = |id: &str| {
+            let row = delegate.row_by_id(id).expect("the row").clone();
+            let (actions, done_at) = delegate.row_actions(&row);
+            let done = actions
+                .iter()
+                .position(|(_, action)| matches!(action, crate::table::RowAction::DoneReading));
+            assert_eq!(done, done_at, "Done reading heads its own group");
+            done.map(|at| actions[at].0.clone())
+        };
+        (id.clone(), other_id.clone(), offers(&id), offers(&other_id))
+    });
+    assert_eq!(
+        offers.as_deref(),
+        Some(prmarmot_core::reader::copy::DONE_READING)
+    );
+    assert_eq!(
+        other_offers, None,
+        "a row with no place offers no Done reading"
+    );
+    let recent = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .recent_places()
+                .into_iter()
+                .map(|place| place.pr_id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = recent(cx);
+    assert!(before.contains(&id), "the place is in Recent reads");
+    let choose = |cx: &mut HeadlessAppContext, id: &str| {
+        let id = id.to_owned();
+        cx.update_window(any, |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.shots_row_action(&id, crate::table::RowAction::DoneReading, window, cx)
+            })
+        })
+        .expect("done reading");
+        settle(cx, Duration::from_secs(5), |_| true);
+    };
+    // No place: nothing recorded, nothing said.
+    choose(cx, &other_id);
+    assert_eq!(cx.update(|cx| root.read(cx).shots_done_notice()), None);
+    assert_eq!(recent(cx), before);
+    choose(cx, &id);
+    let number = cx.update(|cx| state.read(cx).kept_place(&id).map(|place| place.number));
+    let number = number.expect("the place is kept, finished");
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_done_notice()),
+        Some(prmarmot_core::reader::copy::done_reading_removed(
+            '#', number
+        ))
+    );
+    assert!(!recent(cx).contains(&id), "out of Recent reads");
+    assert_eq!(
+        cx.update(|cx| state.read(cx).place(&id).cloned()),
+        None,
+        "out of Continue"
+    );
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_reader()).map(|_| ()),
+        None,
+        "the reader did not open"
+    );
+    let_time_pass(cx, any, Duration::from_millis(300));
+    shoot(cx, any, &format!("{}-notice", scene.name));
+    cx.update_window(any, |_, _, cx| {
+        root.update(cx, |root, cx| root.shots_undo_done(cx))
+    })
+    .expect("undo");
+    settle(cx, Duration::from_secs(5), |_| true);
+    assert_eq!(recent(cx), before, "back where it stood");
+    assert!(
+        cx.update(|cx| state.read(cx).place(&id).cloned()).is_some(),
+        "back in Continue"
+    );
+    assert_eq!(cx.update(|cx| root.read(cx).shots_done_notice()), None);
+    assert!(
+        cx.update(|cx| root.read(cx).shots_reader()).is_none(),
+        "Undo opens nothing"
+    );
+    let_time_pass(cx, any, Duration::from_millis(300));
+}
+
+/// Done reading from a resumable row's menu: the board's notice with
+/// Undo, in both skins; Undo puts the place back without opening it.
+#[test]
+fn done_reading_from_a_board_row() {
+    // Done reading from a resumable row's menu, its notice and Undo.
+    for (skin, theme) in [("classic", "light"), ("glacier", "dark")] {
+        board_scene(&BoardScene {
+            theme,
+            skin,
+            width: 1200.,
+            select: None,
+            hover: None,
+            reading: Some(1),
+            waiting: false,
+            name: format!("done-reading-{skin}-{theme}"),
+            then: Then::DoneReading,
+        });
+    }
 }
 
 /// Done reading in the reader after a deliberate move (a Viewed mark):

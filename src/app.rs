@@ -602,6 +602,17 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// A row's menu entry, chosen as its row does.
+    pub(crate) fn shots_row_action(
+        &mut self,
+        pr_id: &str,
+        action: crate::table::RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.row_action(pr_id, action, window, cx);
+    }
+
     /// The board's Done reading notice, if one is up.
     pub(crate) fn shots_done_notice(&self) -> Option<String> {
         self.done_notice
@@ -3610,6 +3621,10 @@ impl RootView {
                 self.show_feedback("Copied to clipboard", cx);
             }
             RowAction::Read => self.open_reader_for(Some(row), false, window, cx),
+            RowAction::DoneReading => {
+                let account = self.state.read(cx).reading_account();
+                self.finish_reading(account.as_ref(), &row.id, None, cx);
+            }
             RowAction::Watch => self.watch_row(&row, cx),
             RowAction::Snooze => self.snooze_row(row, window, cx),
             RowAction::CancelSnooze => self
