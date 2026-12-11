@@ -978,6 +978,41 @@ fn pushin_board(theme: &str) {
     shoot(&mut board.cx, board.any, &format!("pushin-picker-{theme}"));
     board.key("escape");
 
+    // Settings offer nothing the provider cannot serve and name the
+    // requested section as the board does.
+    assert!(board.act(Box::new(crate::app::OpenSettings)), "Settings");
+    let drawn = board.drawn();
+    println!("shots: pushin settings drew {drawn:?}");
+    assert!(!drawn.contains("reviewer-suggestions"));
+    assert!(drawn.contains("Review-request notifications"));
+    assert!(!drawn.contains("Requested from you"));
+    assert!(drawn.contains("Available to review"));
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-settings-{theme}"),
+    );
+    for (row, name) in [("refresh", "fields"), ("sections", "sections")] {
+        let settings = board
+            .cx
+            .update(|cx| root.read(cx).shots_settings_view())
+            .expect("the Settings view");
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                settings.update(cx, |view, cx| view.shots_focus(row, window, cx));
+            })
+            .expect("focus");
+        board.cx.run_until_parked();
+        board.draw();
+        shoot(
+            &mut board.cx,
+            board.any,
+            &format!("pushin-settings-{name}-{theme}"),
+        );
+    }
+    board.close_dialog();
+
     // Every link the app handed to the browser was Pushin's.
     let opened = board.opened();
     assert!(!opened.is_empty());
