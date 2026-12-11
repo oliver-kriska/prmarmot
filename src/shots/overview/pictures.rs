@@ -112,9 +112,14 @@ impl MediaFetch for Mock {
 /// The board with the overview example's description replaced by `body`,
 /// its overview open and its description in.
 fn overview(body: &str, theme: &str, mock: &Arc<Mock>, height: f32) -> Board {
+    overview_at(body, theme, mock, 1120., height)
+}
+
+/// [`overview`] in a window `width` wide.
+fn overview_at(body: &str, theme: &str, mock: &Arc<Mock>, width: f32, height: f32) -> Board {
     let mut board = open(Setup {
         theme,
-        width: 1120.,
+        width,
         height,
         fetcher: Some(mock.clone()),
         ..Setup::default()
@@ -716,5 +721,23 @@ fn the_demo_draws_its_map_and_sends_nothing() {
         Some(prmarmot_core::reader::media::fetch::SlotAction::OpenOnProvider)
     );
     board.shoot("overview-pictures-demo");
+    board.finish();
+}
+
+/// In a column narrower than a picture's drawn width, the picture keeps its
+/// shape: its height follows its width, with no empty band above or below.
+#[test]
+fn a_picture_keeps_its_shape_in_a_narrow_column() {
+    let url = upload(1);
+    let mock = Mock::new(vec![(url.clone(), picture(1600, 900, [72, 120, 200]))]);
+    let body = format!("The map after restart:\n\n![Map]({url})\n");
+    let mut board = overview_at(&body, "light", &mock, 448., 1000.);
+    board.settle_pictures();
+    assert!(board.ready(&url));
+    let slot = board.slot(&url);
+    let (w, h) = (f32::from(slot.size.width), f32::from(slot.size.height));
+    assert!(w < 640., "narrower than drawn: {w}");
+    assert!((h - w * 900. / 1600.).abs() < 1., "{w} x {h}");
+    board.shoot("overview-pictures-narrow");
     board.finish();
 }

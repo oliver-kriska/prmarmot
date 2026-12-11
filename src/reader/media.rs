@@ -467,8 +467,9 @@ impl MediaCache {
             } => {
                 self.remember_size(&url, (width, height));
                 if let Some(slotted) = self.slots.get(&url).copied() {
+                    let column = f32::from(slotted.bounds.size.width);
                     let height = drawn_size(slotted.attrs, Some((width, height)))
-                        .map_or(LOADING_HEIGHT, |(_, h)| h);
+                        .map_or(LOADING_HEIGHT, |size| height_in(size, column));
                     self.keep_place(&url, height);
                 }
                 self.states.insert(url.clone(), State::Decoding);
@@ -753,6 +754,16 @@ pub fn watch_scroll<E: InteractiveElement>(element: E, cache: &Entity<MediaCache
 /// A picture's drawn size in points from its `width`/`height` attributes
 /// and its own size: what the page asks for, within 660 × 360, never
 /// enlarged. `None` while neither says.
+/// The height a picture drawn at `size` takes in a slot `column` wide: as
+/// drawn when it fits, scaled with its width when the column is narrower.
+pub fn height_in((width, height): (f32, f32), column: f32) -> f32 {
+    if column > 0. && column < width {
+        height * column / width
+    } else {
+        height
+    }
+}
+
 pub fn drawn_size(
     attrs: (Option<u32>, Option<u32>),
     own: Option<(u32, u32)>,
@@ -953,6 +964,15 @@ mod tests {
         // Red and blue swapped: the first pixel is (0, 0, 128) RGBA.
         let bgra = image.as_bytes(0).expect("pixels");
         assert_eq!(&bgra[..4], &[128, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_narrow_column_scales_a_picture_with_its_width() {
+        assert_eq!(super::height_in((640., 360.), 1000.), 360.);
+        assert_eq!(super::height_in((640., 360.), 640.), 360.);
+        assert_eq!(super::height_in((640., 360.), 320.), 180.);
+        // Not laid out yet: as drawn.
+        assert_eq!(super::height_in((640., 360.), 0.), 360.);
     }
 
     #[test]

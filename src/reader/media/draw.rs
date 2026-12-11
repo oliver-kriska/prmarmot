@@ -272,11 +272,12 @@ fn slot(
         div()
             .relative()
             .flex_none()
+            // A known size keeps its shape in a column narrower than it:
+            // the height follows the width.
             .map(|d| match width {
-                Some(w) => d.w(px(w)).max_w_full(),
-                None => d.w_full(),
+                Some(w) => d.w(px(w)).max_w_full().aspect_ratio(w / height),
+                None => d.w_full().h(px(height)),
             })
-            .h(px(height))
             .child(body)
             .child(probe(&pictures.cache, media))
             .into_any_element()
