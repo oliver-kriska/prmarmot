@@ -207,6 +207,7 @@ reorder this list.
 | 22 | **Released in v0.23.0:** **read any PR by its link or number** (Open PR…) — open a pull request that is not on your board in the diff view | app | S–M | Decided 2026-12-10: the reader only opens PRs the board lists |
 | 23 | **Released in v0.23.0:** **load all files of a big PR** (Load remaining files) — one action that opens the files the reader keeps closed, within a stated limit | app | S | Decided 2026-12-10: on a very large PR most files stay closed until opened one by one |
 | 24 | **In progress:** **the diff view on iPad** — the reader and the features that came with it | core → iPad | L | Decided 2026-12-10: the iPad app keeps the desktop's features |
+| 25 | **In progress:** **read a PR's description and conversation in the app** — Details previews the description, and an overview page shows the whole of it with the comments and review summaries, as rich Markdown: tables, folded details, task lists, images and videos | core → app → iPad | L | Decided 2026-12-11: the conversation is built with the description; images are loaded and videos supported; still read-only |
 
 **Not on the list, on purpose:** saved-view systems and a filter language of our own (GitHub's filtered
 lists do that, free; All open is one fixed view, and its chips are GitHub's own `label:` and `author:`); stack
