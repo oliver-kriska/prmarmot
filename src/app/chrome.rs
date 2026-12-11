@@ -3246,8 +3246,15 @@ pub(crate) fn board_sheet_lines(
             if mac { "/ or ⌘F" } else { "/ or Ctrl+F" },
         ),
     ];
-    lines.extend(reader_entry_lines(noun, mac, reads_changes));
-    lines.extend(overview_entry_lines(noun, reads_descriptions));
+    // The overview's `i` beside `d` (design): right under the changes
+    // line, before Continue last read and Open PR….
+    let mut reader = reader_entry_lines(noun, mac, reads_changes);
+    let beside_d = reader.len().min(1);
+    reader.splice(
+        beside_d..beside_d,
+        overview_entry_lines(noun, reads_descriptions),
+    );
+    lines.extend(reader);
     // The grammar's lines are core's, so the iPad teaches the same.
     lines.extend(noun.search_help());
     lines.extend([
