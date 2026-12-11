@@ -37,6 +37,18 @@ pub(crate) enum Follow {
         refused: usize,
         viewed: usize,
     },
+    /// The notice's words now, offering Undo; and how many files are
+    /// folded in the code.
+    Notice {
+        text: &'static str,
+        folded: usize,
+    },
+    /// The notice's Undo; then `viewed` files are viewed and `folded`
+    /// folded, the line at the top where it was.
+    Undo {
+        viewed: usize,
+        folded: usize,
+    },
     /// The reader finishes the pull request.
     Finish,
     /// Whether the reader has a place to save now.
@@ -243,12 +255,57 @@ pub(super) fn run(
                 println!(
                     "follow {name} mark {folder} {on}: {batch:?}, {now} viewed, top {before:?} -> {after:?}"
                 );
-                shoot(cx, any, &format!("{name}-mark"));
+                shoot(
+                    cx,
+                    any,
+                    &format!("{name}-mark-{}", folder.replace('/', "-")),
+                );
                 assert_eq!(
                     (batch.changed, batch.refused, now),
                     (changed, refused, viewed),
                     "{folder}"
                 );
+                // The file being read is not in these folders: the line at
+                // the top holds while dozens of files fold above or below.
+                assert_eq!(after, before, "{folder}: the line at the top holds");
+            }
+            Follow::Notice { text, folded } => {
+                let (notice, n) = cx
+                    .update_window(any, |_, _, cx| {
+                        let reader = view.read(cx);
+                        (reader.shots_notice(), reader.shots_folded(cx).len())
+                    })
+                    .expect("notice");
+                println!("follow {name} notice: {notice:?}, {n} folded");
+                assert_eq!(notice, Some((text.to_owned(), true)));
+                assert_eq!(n, folded, "files folded");
+            }
+            Follow::Undo { viewed, folded } => {
+                let top = |cx: &mut HeadlessAppContext| {
+                    cx.update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
+                        .expect("top line")
+                };
+                let before = top(cx);
+                cx.update_window(any, |_, _, cx| {
+                    view.update(cx, |reader, cx| reader.shots_undo_marks(cx))
+                })
+                .expect("undo");
+                cx.run_until_parked();
+                draw(cx, any);
+                let (v, f, notice) = cx
+                    .update_window(any, |_, _, cx| {
+                        let reader = view.read(cx);
+                        (
+                            reader.shots_viewed().len(),
+                            reader.shots_folded(cx).len(),
+                            reader.shots_notice(),
+                        )
+                    })
+                    .expect("after undo");
+                shoot(cx, any, &format!("{name}-undo"));
+                assert_eq!((v, f), (viewed, folded), "after Undo: viewed, folded");
+                assert_eq!(notice, None, "the notice goes with its Undo");
+                assert_eq!(top(cx), before, "the line at the top holds");
             }
             Follow::Finish => {
                 cx.update_window(any, |_, _, cx| {
@@ -494,9 +551,12 @@ fn tree_follow_folded_and_held_back_probe() {
     follow_scene("light", STEPS, "folded-probe");
 }
 
-/// A folder marked in one step: its 40 files viewed and folded, one save
-/// of the place; a second folder past the bound is refused file by file
-/// and counted, never dropped; unmarking the first frees its room.
+/// A folder marked in one step: its 40 files viewed and folded in one
+/// batch, one save of the place, the line at the top held, and a notice
+/// with Undo; marking it again changes nothing (the lock file held back
+/// behind Load file is folded from the start). A 100-file folder marks
+/// whole. Unmarking clears the ticks without unfolding, and Undo puts
+/// back exactly that step's ticks and folds.
 #[test]
 fn folder_marked_viewed_in_one_step() {
     const STEPS: &[Follow] = &[
@@ -507,6 +567,10 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        Follow::Notice {
+            text: "40 files marked viewed",
+            folded: 41,
+        },
         Follow::MarkFolder {
             folder: "lib/atlas/board",
             on: true,
@@ -514,22 +578,77 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        // Reading below the folder: 100 files fold above the line at the
+        // top, which holds.
+        Follow::Do(TreeOp::CodeTo("web/src/w010.ts", 3)),
         Follow::MarkFolder {
             folder: "src",
             on: true,
-            changed: 60,
-            refused: 40,
-            viewed: 100,
+            changed: 100,
+            refused: 0,
+            viewed: 140,
+        },
+        Follow::Notice {
+            text: "100 files marked viewed",
+            folded: 141,
+        },
+        Follow::Undo {
+            viewed: 40,
+            folded: 41,
         },
         Follow::MarkFolder {
             folder: "lib",
             on: false,
             changed: 40,
             refused: 0,
-            viewed: 60,
+            viewed: 0,
+        },
+        Follow::Notice {
+            text: "40 files marked unviewed",
+            folded: 41,
+        },
+        Follow::Undo {
+            viewed: 40,
+            folded: 41,
         },
     ];
     follow_scene("light", STEPS, "mark-folder");
+}
+
+/// Under Find file by path the command covers only the matching files;
+/// under Unviewed only, the files it keeps, taken before any of them
+/// leaves the list.
+#[test]
+fn folder_mark_under_a_filter_covers_the_matching_files() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::View("web/src/w001.ts")),
+        Follow::Do(TreeOp::View("web/src/w002.ts")),
+        Follow::Do(TreeOp::Filter("w01")),
+        Follow::MarkFolder {
+            folder: "web",
+            on: true,
+            changed: 10,
+            refused: 0,
+            viewed: 12,
+        },
+        Follow::Do(TreeOp::Filter("")),
+        Follow::Do(TreeOp::UnviewedOnly),
+        Follow::MarkFolder {
+            folder: "web",
+            on: false,
+            changed: 0,
+            refused: 0,
+            viewed: 12,
+        },
+        Follow::MarkFolder {
+            folder: "web/src",
+            on: true,
+            changed: 43,
+            refused: 0,
+            viewed: 55,
+        },
+    ];
+    follow_scene("light", STEPS, "mark-filtered");
 }
 
 /// Finishing saves nothing more in this visit; moving the code reads the

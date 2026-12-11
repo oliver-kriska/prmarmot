@@ -221,6 +221,15 @@ enum NoticeAction {
     TryAgainPage,
     LoadLatest,
     OpenInBrowser,
+    /// Undo the last folder mark.
+    UndoMarks,
+}
+
+/// How the files of a folder mark were before it: their marks (core's
+/// point) and whether each was folded.
+struct MarkUndo {
+    point: marks::Undo,
+    folded: Vec<(SharedString, bool)>,
 }
 
 /// What each visit starts with, from Settings → Reading changes (hub 1160).
@@ -271,6 +280,9 @@ pub struct ReaderView {
     tree_focus: FocusHandle,
     /// A pointer over the list: passive follow leaves its scroll alone.
     rail_hovered: bool,
+    /// The last folder mark, for its notice's Undo; dropped by the next
+    /// tick or mark and when the marks are settled again.
+    mark_undo: Option<MarkUndo>,
     /// The tree's one cached projection (hub 1245 #4): rebuilt when what it
     /// shows changes, never for a scroll.
     tree_cache: RefCell<tree_rail::TreeCache>,
@@ -673,6 +685,37 @@ impl ReaderView {
         }
     }
 
+    /// The files folded in the code now, sorted.
+    pub(crate) fn shots_folded(&self, cx: &App) -> Vec<String> {
+        let Body::Ready(ready) = &self.body else {
+            return Vec::new();
+        };
+        let state = ready.state.read(cx);
+        let mut folded: Vec<String> = ready
+            .entries
+            .iter()
+            .filter(|e| state.is_file_collapsed(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        folded.sort();
+        folded
+    }
+
+    /// The notice's words and whether it offers Undo.
+    pub(crate) fn shots_notice(&self) -> Option<(String, bool)> {
+        self.notice.as_ref().map(|n| {
+            (
+                n.text.to_string(),
+                n.action == Some(NoticeAction::UndoMarks),
+            )
+        })
+    }
+
+    /// The Undo of the notice, as its button does.
+    pub(crate) fn shots_undo_marks(&mut self, cx: &mut Context<Self>) {
+        self.undo_marks(cx);
+    }
+
     pub(crate) fn shots_viewed(&self) -> Vec<String> {
         let mut viewed: Vec<String> = self.viewed.iter().cloned().collect();
         viewed.sort();
@@ -923,6 +966,7 @@ impl ReaderView {
             tree_cursor: None,
             tree_focus: cx.focus_handle().tab_stop(true),
             rail_hovered: false,
+            mark_undo: None,
             tree_cache: RefCell::default(),
             viewed_gen: 0,
             rail_seen: None,
@@ -1341,6 +1385,9 @@ impl ReaderView {
     /// and its header says so. `fresh`: the diff was just built, every file
     /// open (open, Reload changes, Load latest).
     fn apply_viewed(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        // The ticks are settled again: an older folder mark's Undo would
+        // put back what no longer holds.
+        self.mark_undo = None;
         let Body::Ready(ready) = &self.body else {
             return;
         };
@@ -1498,6 +1545,7 @@ impl ReaderView {
         // An actual toggle makes this a visit, saved at that file (1169 #1).
         if toggled {
             self.finished = false;
+            self.mark_undo = None;
             self.visit.toggled_viewed(&entry.path);
         }
         self.schedule_checkpoint(cx);
@@ -1505,10 +1553,11 @@ impl ReaderView {
     }
 
     /// Mark (`on`) or unmark every listed file below the real folder
-    /// `folder`, as a tick on each would, in list order, with one save of
-    /// the place. Files over the bound are refused and counted in the
-    /// result, for the caller to say; nothing is dropped. `None` before
-    /// the code is in.
+    /// `folder` (only those the Files filter keeps, under one), as a tick
+    /// on each would, in list order, with one save of the place. Newly
+    /// viewed files fold in one batch; unmarking unfolds nothing. Files
+    /// over the bound are refused and counted; the notice says what was
+    /// done and offers Undo. `None` before the code is in.
     #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
     pub(crate) fn mark_folder(
         &mut self,
@@ -1516,21 +1565,45 @@ impl ReaderView {
         on: bool,
         cx: &mut Context<Self>,
     ) -> Option<(marks::Batch, marks::Cover)> {
+        self.mark_undo = None;
         let Body::Ready(ready) = &self.body else {
             return None;
         };
         let complete = every_file_listed(ready);
         let kept = self.tree_kept(ready);
+        // The set is taken before anything changes (Unviewed only would
+        // otherwise shrink it as it goes).
         let cover = marks::cover(&ready.entries, folder, complete, kept.as_deref());
-        let Body::Ready(ready) = &mut self.body else {
-            return None;
-        };
         let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
+        let point = marks::undo_point(
+            &self.viewed,
+            &self.viewed_changed,
+            &self.marks,
+            &self.unviewed,
+            &ready.entries,
+            &files,
+        );
+        let folded: Vec<(SharedString, bool)> = {
+            let state = ready.state.read(cx);
+            files
+                .iter()
+                .map(|&at| {
+                    let path = &ready.entries[at].path;
+                    (
+                        SharedString::from(path.clone()),
+                        state.is_file_collapsed(path),
+                    )
+                })
+                .collect()
+        };
         let before: HashSet<String> = files
             .iter()
             .map(|&at| ready.entries[at].path.clone())
             .filter(|path| self.viewed.contains(path))
             .collect();
+        let Body::Ready(ready) = &mut self.body else {
+            return None;
+        };
         let batch = marks::mark_many(
             Rc::make_mut(&mut self.viewed),
             &mut self.marks,
@@ -1541,13 +1614,19 @@ impl ReaderView {
             on,
         );
         if batch.changed == 0 {
+            if batch.refused > 0 {
+                self.notice = Some(Notice {
+                    text: copy::folder_marked(0, on, batch.refused, 0).into(),
+                    action: None,
+                });
+                cx.notify();
+            }
             return Some((batch, cover));
         }
         self.viewed_gen += 1;
         let current = ready.current;
         let mut first = None;
         let mut fold = Vec::new();
-        let mut unfold = Vec::new();
         for &at in &files {
             let entry = &ready.entries[at];
             let now = self.viewed.contains(&entry.path);
@@ -1558,27 +1637,20 @@ impl ReaderView {
             if now {
                 Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
                 fold.push(SharedString::from(entry.path.clone()));
-            } else if entry.note().is_none() {
-                unfold.push(SharedString::from(entry.path.clone()));
             }
         }
-        let keep: Option<SharedString> = current
-            .filter(|at| files.contains(at))
+        // Folding the file being read holds its header; folding others
+        // holds the line at the top.
+        let reading: Option<SharedString> = current
             .and_then(|at| ready.entries.get(at))
-            .map(|e| e.path.clone().into());
-        ready.state.update(cx, |state, cx| {
-            for path in &fold {
-                state.set_file_collapsed(path, true, cx);
-            }
-            for path in &unfold {
-                state.set_file_collapsed(path, false, cx);
-            }
-            // Folding the file being read keeps its header in view.
-            if let Some(path) = keep.filter(|path| fold.contains(path)) {
-                state.scroll_to_file(&path, cx);
-            }
+            .map(|e| e.path.clone().into())
+            .filter(|path| fold.contains(path));
+        refold(ready, &fold, true, reading, cx);
+        self.mark_undo = Some(MarkUndo { point, folded });
+        self.notice = Some(Notice {
+            text: copy::folder_marked(batch.changed, on, batch.refused, batch.not_kept).into(),
+            action: Some(NoticeAction::UndoMarks),
         });
-        own_scroll(ready);
         // A visit, saved at the current file or the folder's first changed.
         if let Some(at) = current.or(first) {
             if let Some(entry) = ready.entries.get(at) {
@@ -1589,6 +1661,42 @@ impl ReaderView {
         self.schedule_checkpoint(cx);
         cx.notify();
         Some((batch, cover))
+    }
+
+    /// Undo the last folder mark: its files' ticks, saved marks, notes and
+    /// folds as they were; every other file as it is. One save.
+    fn undo_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.mark_undo.take() else {
+            return;
+        };
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        marks::undo(
+            Rc::make_mut(&mut self.viewed),
+            Rc::make_mut(&mut self.viewed_changed),
+            &mut self.marks,
+            &mut self.unviewed,
+            &undo.point,
+        );
+        self.viewed_gen += 1;
+        let (close, open): (Vec<_>, Vec<_>) = undo.folded.into_iter().partition(|(_, f)| *f);
+        let close: Vec<SharedString> = close.into_iter().map(|(p, _)| p).collect();
+        let open: Vec<SharedString> = open.into_iter().map(|(p, _)| p).collect();
+        let reading: Option<SharedString> = ready
+            .current
+            .and_then(|at| ready.entries.get(at))
+            .map(|e| e.path.clone().into())
+            .filter(|path| close.contains(path) || open.contains(path));
+        refold(ready, &close, true, reading.clone(), cx);
+        refold(ready, &open, false, reading, cx);
+        self.notice = None;
+        if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
+            self.visit.toggled_viewed(&entry.path);
+        }
+        self.finished = false;
+        self.schedule_checkpoint(cx);
+        cx.notify();
     }
 
     fn ready(
@@ -3636,6 +3744,7 @@ impl ReaderView {
                 NoticeAction::TryAgainPage => copy::TRY_AGAIN,
                 NoticeAction::LoadLatest => "Load latest changes",
                 NoticeAction::OpenInBrowser => copy::OPEN_IN_BROWSER,
+                NoticeAction::UndoMarks => copy::UNDO,
             };
             Button::new("reader-notice-action")
                 .small()
@@ -3648,6 +3757,7 @@ impl ReaderView {
                         let url = format!("{}/files", this.target.url);
                         crate::open::open_web_url(cx, &url);
                     }
+                    NoticeAction::UndoMarks => this.undo_marks(cx),
                 }))
         });
         Some(
@@ -4395,6 +4505,31 @@ fn loaded_paths(
                 .is_some_and(|entry| entry.note().is_some())
         })
         .collect()
+}
+
+/// Fold (`collapsed`) or unfold `paths` in one update of the code, the
+/// reader's own scroll: when `reading` (the file being read) is among
+/// them its header holds; otherwise the line at the top does, as every
+/// fold keeps the row at the top where it was.
+fn refold(
+    ready: &mut Ready,
+    paths: &[SharedString],
+    collapsed: bool,
+    reading: Option<SharedString>,
+    cx: &mut Context<ReaderView>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    ready.state.update(cx, |state, cx| {
+        for path in paths {
+            state.set_file_collapsed(path, collapsed, cx);
+        }
+        if let Some(path) = reading.filter(|path| paths.contains(path)) {
+            state.scroll_to_file(&path, cx);
+        }
+    });
+    own_scroll(ready);
 }
 
 /// The file the rail marks once the view settles on `top`'s file (R13):
