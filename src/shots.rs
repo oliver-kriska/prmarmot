@@ -92,7 +92,9 @@ fn isolate(config_toml: &str) -> PathBuf {
 }
 
 /// The demo board's config, as `scripts/demo.sh` writes it (update
-/// checks off: no network).
+/// checks off: no network), with its token store in the scene's temporary
+/// home rather than this machine's. `[auth]` is the last table, so a scene
+/// adds its own sign-in lines by appending them.
 fn demo_config(theme: &str) -> String {
     format!(
         r#"repo = "demo-labs/atlas"
@@ -110,8 +112,26 @@ automatic_update_checks = false
 [issue_link]
 pattern = "DEMO-[0-9]+"
 url_template = "https://example.com/issues/{{id}}"
+
+[auth]
+store = "file"
 "#
     )
+}
+
+/// The demo config resolves its token store to the file under the scene's
+/// temporary home, so no scene reads a token stored on this machine. Only
+/// parses the config: it opens no window and reads no store.
+#[test]
+fn demo_scenes_keep_their_token_store_in_the_temp_home() {
+    for theme in ["light", "dark"] {
+        let home = isolate(&demo_config(theme));
+        let (file, warnings) = crate::config::ConfigWarnings::load();
+        assert!(warnings.values.is_empty(), "{:?}", warnings.values);
+        let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+        assert_eq!(settings.store, prmarmot_local::auth::StoreKind::File);
+        let _ = std::fs::remove_dir_all(home);
+    }
 }
 
 /// A headless app: CoreText shaping, the offscreen Metal renderer, our

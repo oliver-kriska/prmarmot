@@ -273,7 +273,7 @@ fn gitlab_all_projects() {
 /// and once emptied suggests gitlab.com.
 fn sign_in(theme: &str, token: bool) -> PathBuf {
     let config = format!(
-        "{}\n[auth]\nprovider = \"gitlab\"\nhost = \"gitlab.example\"\n",
+        "{}provider = \"gitlab\"\nhost = \"gitlab.example\"\n",
         demo_config(theme)
     );
     let home = isolate(&config);
@@ -283,6 +283,7 @@ fn sign_in(theme: &str, token: bool) -> PathBuf {
         settings.provider,
         prmarmot_local::config::ProviderKind::Gitlab
     );
+    assert_eq!(settings.store, prmarmot_local::auth::StoreKind::File);
     let look = crate::skin::Look::from_file(&file);
     let mut cx = headless();
     cx.update(|cx| {
