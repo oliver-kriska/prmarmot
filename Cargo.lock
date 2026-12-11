@@ -5639,6 +5639,7 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-apple",
  "gpui-fast-platform",
+ "image",
  "mac-usernotifications",
  "notify-rust",
  "objc2 0.6.5",
