@@ -255,6 +255,26 @@ fn all_projects(theme: &str) -> PathBuf {
         !names.iter().any(|name| name == "Repo" || name == "PR"),
         "{names:?}"
     );
+    // A row's menu reads its changes here; GitLab descriptions are not read,
+    // so there is no overview.
+    let menu: Vec<String> = cx.update(|cx| {
+        let delegate = table.read(cx).delegate();
+        let ix = delegate.shots_pr_rows()[0];
+        let row = delegate.row(ix).expect("a merge request").clone();
+        delegate
+            .row_actions(&row)
+            .0
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    assert!(menu.iter().any(|l| l == "Read changes"), "{menu:?}");
+    assert!(
+        !menu
+            .iter()
+            .any(|l| l == prmarmot_core::reader::description::READ_OVERVIEW),
+        "{menu:?}"
+    );
     let path = shoot(&mut cx, any, &format!("gitlab-all-projects-{theme}"));
     let _ = std::fs::remove_dir_all(home);
     path
