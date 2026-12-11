@@ -1029,8 +1029,11 @@ values in the code. New features get the next free number in their area.
   pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
   changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
   660-pixel column. Images are not loaded; each says "Image not loaded:" with its description in a dashed box.
-  **Conversation** links to GitHub. **Back to board** (or Esc) returns to the same row, filters and scroll.
-  GitHub only. _unreleased_
+  **Jump to conversation** beside the actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to
+  the same row, filters and scroll. When a refresh shows the pull request changed, the description on screen is
+  asked for again; while that answer is slow the line says "Updating description…" after a second, and if it
+  fails the last loaded version stays under "Couldn’t refresh the description. Showing the last loaded version."
+  with **Try again**. Details' preview keeps the same line. GitHub only. _unreleased_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
   Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
   what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
@@ -1042,24 +1045,52 @@ values in the code. New features get the next free number in their area.
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
   cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images are still
   never loaded. _unreleased_
-- **F-reader-22** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
+- **F-reader-22** The overview shows the pull request's conversation under its description: comments and review
+  summaries, oldest to newest, as cards with the time, the author, a review's decision ("approved", "changes
+  requested", "commented", "dismissed") with its coloured dot, "edited" when the text was changed, and the text as
+  rich Markdown (F-reader-21). Pending reviews and reviews with neither a decision nor words are left out. A bot's
+  post, a post by a login `agent_authors` in config.toml names (F-search-9), and a comment hidden on GitHub start
+  folded as one line: who, "bot" or why it was hidden, and the first words. A click or Enter opens it, and nothing
+  in it is loaded until it opens. A review's decision and a person's reply are never folded. The newest 30 entries
+  come first; **Load earlier**, at the right of the heading, reads the 30 before them. While it reads it says
+  "Loading earlier…", and the heading stays where it was on screen. A review with comments on lines offers **View
+  inline thread**, which opens Read changes at that review's thread. When that thread isn't among the threads
+  read, it opens where Read threads would and says "That review’s thread isn’t among the threads loaded here."
+  The conversation says "Loading conversation…", "No comments yet.", "Couldn’t load the conversation." or
+  "Couldn’t load earlier comments." (each failure with **Try again**, keeping what was read). It says "Earlier
+  entries aren’t shown here." when the bound stops Load earlier, and "Conversation history may be incomplete."
+  when GitHub didn't say. **Open conversation on GitHub** sits under the list, and "Deleted user" or "Author
+  unavailable" stands for a missing author. It costs one request when the overview opens and one per **Load
+  earlier** or **Try again**. After a refresh that changed the pull request, the conversation on screen is asked
+  for once more: that request counts toward the description's 20 a minute and waits out the same rate-limit pause.
+  Nothing is asked for a row that is only selected. Kept in memory: 4 conversations, 10 pages each, 8 MB in all,
+  a post cut at 256 KB. A page GitHub finds too large is asked again as 10 entries. Nothing in it can be acted on;
+  it is read-only like the rest. GitHub only. _unreleased_
+  - When **Load earlier** or **Try again** brings entries in, VoiceOver isn't told; the keyboard moves to the first
+    new entry (or to **Try again** when a page fails), but nothing is announced.
+  - At most the newest 300 entries (30 a page, 10 pages), fewer once 8 MB is held; past that, "Earlier entries
+    aren’t shown here." and GitHub has the rest.
+  - On a page too short to scroll it to the top, **Jump to conversation** leaves the conversation in view lower
+    down.
+  - **View inline thread** finds the thread only among the threads Read changes has read.
+- **F-reader-23** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
   `Shift+F10`, and choose "Mark 2 files as viewed" or "Mark 1 file as unviewed"; `v` on a folder marks the rest
   viewed, or all unviewed when every file is. Under a filter only the files it shows are marked, and the command
   says so ("Mark 3 matching files as viewed"). What changed is said once in the footer, beside the progress, with
   **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
   "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
   computer, for up to 1,000 files per PR. _unreleased_
-- **F-reader-23** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
+- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
   viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
   no longer counts; filters and loading files don't change the numbers. While the file list is still loading
   there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
   goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _unreleased_
-- **F-reader-24** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
+- **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
-  key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the file being read, Files says "Current file hidden by filter"
-  with **Clear filters**. _unreleased_
-- **F-reader-25** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
+  key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
+  file being read, Files says "Current file hidden by filter" with **Clear filters**. _unreleased_
+- **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
   the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
