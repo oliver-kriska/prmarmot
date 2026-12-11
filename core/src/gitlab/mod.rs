@@ -92,14 +92,74 @@ pub fn sign_in_glab(host: &str) -> String {
     )
 }
 
-/// The sign-in screen's sentence when automatic mode could not start glab
-/// and found no token for `host`. It names no install command.
+/// How long the sign-in check waits for `glab auth status` before it gives
+/// up and says glab did not answer.
+pub const GLAB_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The sign-in screen's sentence when automatic mode found no token and no
+/// `glab` to run: not on PATH, not at a standard install location. It names
+/// no package manager and no PATH step.
 #[cfg(feature = "providers")]
 pub fn sign_in_glab_missing(host: &str) -> String {
     format!(
-        "PR Marmot couldn't find the GitLab CLI (glab). Once glab is on the app's PATH, run \
-         glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
+        "PR Marmot couldn't find glab, the GitLab CLI. If you don't have it, install it, then \
+         run glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
          prmarmot-cli auth login --with-token on standard input. Then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when automatic mode found no token and
+/// found `glab`, but it could not be started (not runnable here: a broken
+/// install, an interpreter it names that is missing).
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_could_not_start() -> String {
+    "PR Marmot couldn't start glab, the GitLab CLI. Check that glab runs in Terminal, or pass \
+     a read_api token to prmarmot-cli auth login --with-token on standard input. Then choose \
+     Retry."
+        .to_owned()
+}
+
+/// The sign-in screen's sentence when automatic mode found no token and
+/// `glab auth status` gave no answer within [`GLAB_CHECK_TIMEOUT`]: whether
+/// glab is signed in is not known, so it names no login and no token.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_no_answer(host: &str) -> String {
+    format!(
+        "glab didn't respond within {} seconds while checking your sign-in to {host}. Choose \
+         Retry.",
+        GLAB_CHECK_TIMEOUT.as_secs()
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token PR
+/// Marmot saved, the one `prmarmot-cli auth login --with-token` or the sign-in
+/// field stores. Retry reads the saved token again.
+#[cfg(feature = "providers")]
+pub fn sign_in_saved_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected your saved token. Pass a new read_api token to prmarmot-cli auth \
+         login --with-token on standard input, then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token from
+/// `PRMARMOT_GITLAB_TOKEN`. The app reads that variable once, at launch, so
+/// Retry cannot pick up a new one: no Retry step.
+#[cfg(feature = "providers")]
+pub fn sign_in_environment_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected the token in PRMARMOT_GITLAB_TOKEN. Relaunch PR Marmot with that \
+         variable set to a new read_api token."
+    )
+}
+
+/// The sign-in screen's sentence when `[auth] mode = "token"` is set and
+/// no token was found for `host`. That mode never uses glab.
+#[cfg(feature = "providers")]
+pub fn sign_in_no_token(host: &str) -> String {
+    format!(
+        "To sign in to {host}, pass a read_api token to prmarmot-cli auth login --with-token \
+         on standard input, then choose Retry."
     )
 }
 

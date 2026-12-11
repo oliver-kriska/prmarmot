@@ -864,6 +864,9 @@ enum Glab {
     /// A `glab` first on PATH that never answers, with the sign-in check's
     /// wait cut to half a second.
     Silent,
+    /// A `glab` first on PATH that cannot start: the interpreter it names
+    /// is not there.
+    Broken,
 }
 
 pub(super) fn boot(theme: &str, fixture: &Fixture) -> Board {
@@ -874,6 +877,24 @@ pub(super) fn boot(theme: &str, fixture: &Fixture) -> Board {
 /// PATH is the stand-in's directory (or an empty one) and the system's own
 /// directories, none of which holds a `glab`: a slip cannot reach a real one.
 fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab) -> Board {
+    boot_token(theme, fixture, repo, auth, glab, false)
+}
+
+/// [`boot_with`] for a token fixture whose made-up token is saved in this
+/// scene's own file store instead of set in the environment.
+fn boot_saved_token(theme: &str, fixture: &Fixture, auth: &str) -> Board {
+    assert_eq!(fixture.via, Via::Token);
+    boot_token(theme, fixture, ATLAS, auth, Glab::Missing, true)
+}
+
+fn boot_token(
+    theme: &str,
+    fixture: &Fixture,
+    repo: &str,
+    auth: &str,
+    glab: Glab,
+    saved: bool,
+) -> Board {
     let home = isolate(&config(theme, &fixture.host(), repo, auth));
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
@@ -899,6 +920,10 @@ fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab)
             write(&bin.join("glab"), "#!/bin/sh\nexec sleep 30\n");
             set_glab_lookup_for_scenes(Some(Vec::new()), Some(Duration::from_millis(500)));
         }
+        Glab::Broken => write(
+            &bin.join("glab"),
+            "#!/nonexistent/scene-interpreter\nexit 0\n",
+        ),
     }
     let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     for dir in system {
@@ -918,8 +943,21 @@ fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab)
     }
     match fixture.via {
         // Made up, set only in this process; never a real token.
-        Via::Token => std::env::set_var("PRMARMOT_GITLAB_TOKEN", TOKEN),
-        Via::Glab => std::env::remove_var("PRMARMOT_GITLAB_TOKEN"),
+        Via::Token if !saved => std::env::set_var("PRMARMOT_GITLAB_TOKEN", TOKEN),
+        Via::Token | Via::Glab => std::env::remove_var("PRMARMOT_GITLAB_TOKEN"),
+    }
+    if saved {
+        // The same made-up token, saved in this scene's file store (isolate
+        // proved the store is the file under this home).
+        let (file, _) = crate::config::ConfigWarnings::load();
+        let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+        assert_eq!(settings.inline_token, None);
+        prmarmot_local::auth::token_store(settings.store)
+            .save(&prmarmot_local::auth::StoredAuth::pat(
+                &settings.token_namespace(),
+                TOKEN,
+            ))
+            .expect("saved token");
     }
     let host = fixture.host();
     open_board(home, |settings| {
@@ -1616,9 +1654,37 @@ fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
     );
 }
 
+/// The sign-in screen as drawn: its title, and its sentence word by word.
+fn assert_screen(board: &mut Board, title: &str, sentence: &str, case: &str) {
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    crate::app::SHOTS_TITLE.with(|title| title.borrow_mut().clear());
+    board.draw();
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    let shown: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+    let expected: Vec<&str> = sentence.split_whitespace().collect();
+    assert_eq!(shown, expected, "{case}");
+    let drawn = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
+    assert_eq!(drawn, title, "{case}");
+}
+
+/// One refused sign-in, drawn: the status, the title and sentence on the
+/// screen, then the picture.
+fn assert_refused(board: &mut Board, title: &str, sentence: &str, picture: &str) {
+    let setup = board.connected();
+    println!("shots: {picture} {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::NotAuthenticated(sentence.to_owned()),
+        "{picture}"
+    );
+    assert_screen(board, title, sentence, picture);
+    shoot(&mut board.cx, board.any, picture);
+}
+
 fn glab_refusals(theme: &str) {
     let gitlab = |s: &str| s.to_owned();
     use prmarmot_core::gitlab::{sign_in_glab, sign_in_glab_missing, sign_in_glab_signed_out};
+    const REQUIRED: &str = "Sign-in required";
     // Not signed in: `glab auth status` fails, so auto mode has no way in
     // and nothing else is asked. The screen names glab's step for this host
     // and the token.
@@ -1630,6 +1696,12 @@ fn glab_refusals(theme: &str) {
     assert_eq!(
         setup,
         SetupStatus::NotAuthenticated(sign_in_glab_signed_out(&fixture.host()))
+    );
+    assert_screen(
+        &mut board,
+        REQUIRED,
+        &sign_in_glab_signed_out(&fixture.host()),
+        "signed out",
     );
     assert_sent(&fixture, 0, 1);
     shoot(
@@ -1650,12 +1722,33 @@ fn glab_refusals(theme: &str) {
         setup,
         SetupStatus::NotAuthenticated(sign_in_glab_missing(&fixture.host()))
     );
+    assert_screen(
+        &mut board,
+        REQUIRED,
+        &sign_in_glab_missing(&fixture.host()),
+        "missing",
+    );
     assert_sent(&fixture, 0, 0);
     shoot(
         &mut board.cx,
         board.any,
         &format!("gitlab-glab-missing-auto-{theme}"),
     );
+    board.finish();
+    fixture.stop();
+
+    // A glab on PATH that cannot start, auto mode: found, so not "couldn't
+    // find"; nothing is sent.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Broken);
+    let sentence = prmarmot_core::gitlab::sign_in_glab_could_not_start();
+    assert_refused(
+        &mut board,
+        REQUIRED,
+        &sentence,
+        &format!("gitlab-glab-could-not-start-{theme}"),
+    );
+    assert_sent(&fixture, 0, 0);
     board.finish();
     fixture.stop();
 
@@ -1680,28 +1773,92 @@ fn glab_refusals(theme: &str) {
     fixture.stop();
 
     // A glab on PATH that does not answer in time, auto mode: it may well
-    // be signed in, so the screen keeps the general sentence, never "isn't
-    // signed in", and nothing is sent.
+    // be signed in, so the screen claims no sign-in is required, names no
+    // step but Retry, and nothing is sent. The wait is cut for the scene;
+    // the sentence still names the check's own ten seconds.
     let fixture = Fixture::start(Via::Glab);
     let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Silent);
-    let setup = board.connected();
-    println!("shots: gitlab glab no answer (auto) {setup:?}");
-    let general = gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED);
-    assert_eq!(setup, SetupStatus::NotAuthenticated(general));
+    let sentence = prmarmot_core::gitlab::sign_in_glab_no_answer(&fixture.host());
+    assert!(sentence.contains(" 10 seconds "), "{sentence}");
+    assert_refused(
+        &mut board,
+        "Couldn't check sign-in",
+        &sentence,
+        &format!("gitlab-glab-no-answer-{theme}"),
+    );
     let glab = board
         .cx
-        .update(|cx| board.state.read(cx).glab_sign_in.clone());
+        .update(|cx| board.state.read(cx).gitlab_sign_in.clone());
     assert_eq!(
         glab.check,
         Some(prmarmot_core::gitlab::http::GlabLogin::NoAnswer)
     );
     assert_sent(&fixture, 0, 0);
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-glab-no-answer-{theme}"),
-    );
     prmarmot_core::gitlab::http::set_glab_lookup_for_scenes(Some(Vec::new()), None);
+    board.finish();
+    fixture.stop();
+
+    // GitLab refuses (401) the token the first request sends: saved in
+    // this scene's store, or set in the environment. Each sentence names
+    // that token's own remedy and never glab; one request, refused.
+    use prmarmot_local::session::TokenOrigin;
+    for (saved, origin, name) in [
+        (true, TokenOrigin::Saved, "gitlab-token-saved-rejected"),
+        (
+            false,
+            TokenOrigin::Environment,
+            "gitlab-token-environment-rejected",
+        ),
+    ] {
+        let fixture = Fixture::start(Via::Token);
+        fixture.control().refuse_next = true;
+        let mut board = if saved {
+            boot_saved_token(theme, &fixture, "")
+        } else {
+            boot_with(theme, &fixture, ATLAS, "", Glab::Missing)
+        };
+        let host = fixture.host();
+        let sentence = if saved {
+            prmarmot_core::gitlab::sign_in_saved_token_rejected(&host)
+        } else {
+            prmarmot_core::gitlab::sign_in_environment_token_rejected(&host)
+        };
+        assert_refused(&mut board, REQUIRED, &sentence, &format!("{name}-{theme}"));
+        let sign_in = board
+            .cx
+            .update(|cx| board.state.read(cx).gitlab_sign_in.clone());
+        assert_eq!(
+            (sign_in.token, sign_in.check),
+            (Some(origin), None),
+            "{name}"
+        );
+        let api = fixture.api();
+        assert_eq!(
+            api.iter().map(|s| s.status).collect::<Vec<_>>(),
+            [401],
+            "{name}: {api:#?}"
+        );
+        assert!(fixture
+            .seen()
+            .iter()
+            .all(|s| s.fault.is_none() && !s.marked));
+        board.finish();
+        fixture.stop();
+    }
+    std::env::remove_var("PRMARMOT_GITLAB_TOKEN");
+
+    // `mode = "token"` with no token anywhere: it asks for one, never glab,
+    // and nothing is sent.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, r#"mode = "token""#, Glab::Missing);
+    let sentence = prmarmot_core::gitlab::sign_in_no_token(&fixture.host());
+    assert_refused(
+        &mut board,
+        REQUIRED,
+        &sentence,
+        &format!("gitlab-token-mode-no-token-{theme}"),
+    );
+    assert_sent(&fixture, 0, 0);
     board.finish();
     fixture.stop();
 
