@@ -68,7 +68,8 @@ pub enum ReaderBlock {
     QuoteStart,
     QuoteEnd,
     ListStart,
-    /// `marker`: "3." or a bullet.
+    /// `marker`: "3.", a bullet, or an unordered task's box ("\u{2610}"
+    /// open, "\u{2611}" done) in the bullet's place.
     ItemStart {
         marker: String,
     },
@@ -129,10 +130,10 @@ fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
             Block::List { start, items } => {
                 out.push(ReaderBlock::ListStart);
                 for (n, item) in items.iter().enumerate() {
-                    out.push(ReaderBlock::ItemStart {
-                        marker: comment_view::list_marker(*start, n),
-                    });
-                    self::blocks(item, out);
+                    // An unordered task's box is its marker (core's rule).
+                    let (marker, item) = comment_view::list_item(*start, n, item);
+                    out.push(ReaderBlock::ItemStart { marker });
+                    self::blocks(&item, out);
                     out.push(ReaderBlock::ItemEnd);
                 }
                 out.push(ReaderBlock::ListEnd);
@@ -267,6 +268,58 @@ mod tests {
         assert_eq!(got[5], ReaderBlock::ListEnd);
         assert!(matches!(&got[6], ReaderBlock::Paragraph { text } if text.text == "after"));
         assert_eq!(got.len(), 7);
+    }
+
+    /// An unordered task reaches the iPad with its box as the marker and
+    /// its words after it; an ordered one keeps its number, the box before
+    /// its words. Sub- and superscripts read as `_x` and `^x`.
+    #[test]
+    fn task_boxes_arrive_as_markers_and_exponents_keep_their_place() {
+        let got = reader_comment_blocks("- [ ] tests\n- [x] docs\n\n3. [ ] Docs".into(), false);
+        let items: Vec<(String, String)> = got
+            .windows(2)
+            .filter_map(|pair| match pair {
+                [ReaderBlock::ItemStart { marker }, ReaderBlock::Paragraph { text }] => {
+                    Some((marker.clone(), text.text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("\u{2610}".into(), "tests".into()),
+                ("\u{2611}".into(), "docs".into()),
+                ("3.".into(), "\u{2610} Docs".into()),
+            ]
+        );
+        let got = reader_comment_blocks("2<sup>n+1</sup> and H<sub>2</sub>O".into(), false);
+        assert!(
+            matches!(&got[..], [ReaderBlock::Paragraph { text }] if text.text == "2^(n+1) and H_2O"),
+            "{got:?}"
+        );
+    }
+
+    /// A nested list reaches the iPad inside its item, between the item's
+    /// words and its end; a task nested under a plain item keeps its box.
+    #[test]
+    fn nested_lists_arrive_inside_their_item() {
+        let got = reader_comment_blocks("- a\n  - [ ] b\n- c".into(), false);
+        let shape: Vec<String> = got
+            .iter()
+            .map(|block| match block {
+                ReaderBlock::ListStart => "[".to_owned(),
+                ReaderBlock::ListEnd => "]".to_owned(),
+                ReaderBlock::ItemStart { marker } => marker.clone(),
+                ReaderBlock::ItemEnd => ";".to_owned(),
+                ReaderBlock::Paragraph { text } => text.text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape.join(" "),
+            "[ \u{2022} a [ \u{2610} b ; ] ; \u{2022} c ; ]"
+        );
     }
 
     /// A table reaches the iPad as code lines, padded and aligned, cells
