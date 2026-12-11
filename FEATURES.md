@@ -1016,6 +1016,19 @@ values in the code. New features get the next free number in their area.
   link**, **Check sign-in**, **Open in browser** (and **Try again** after a timeout); nothing else changes. A
   closed or merged PR says **Closed** or **Merged** beside its name, and **Back to board** returns where the first
   reader came from. Nothing reads the clipboard. GitHub only. _since v0.23.0_
+- **F-reader-20** Details shows the pull request's title exactly as written and, under the Note, the start of its
+  description: the first paragraph, list or code block (a leading heading skipped), up to 4 lines beside the
+  table and 2 below it, with **Read overview**. The description is asked for when the selection rests for 400 ms
+  with Details open and one row selected, or at once when Details or the overview opens: one request at a time,
+  at most 20 a minute, nothing while arrowing through rows or with Details closed. Each answer is kept in memory
+  (64 descriptions, 8 MB, a body cut at 256 KB with a note) until the pull request is edited. Until it comes the
+  line says "Loading description…"; a failure says "Couldn't load description." with **Try again** and **Open on
+  GitHub**, is never kept as an empty description, and is not asked again by itself. **Read overview** opens the
+  pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
+  changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
+  660-pixel column. Images are not loaded; each says "Image not loaded:" with its description in a dashed box.
+  **Conversation** links to GitHub. **Back to board** (or Esc) returns to the same row, filters and scroll.
+  GitHub only. _unreleased_
 
 ## Platform notes
 
