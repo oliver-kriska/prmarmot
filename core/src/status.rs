@@ -413,6 +413,21 @@ impl RequestNoun {
         })
     }
 
+    /// The Agents toggle's tooltip where only `agent_authors` names agents
+    /// (the provider cannot tell a bot): what the setting matches, whether
+    /// or not a loaded row does.
+    pub fn agent_authors_toggle_tooltip(self, on: bool) -> String {
+        self.quick_filter_tooltip(if on {
+            QUICK_FILTER_OFF
+        } else {
+            request_text!(
+                self,
+                "Show ",
+                "s whose author matches your agent_authors setting."
+            )
+        })
+    }
+
     pub fn agent_toggle_tooltip(self, on: bool, count: usize) -> String {
         self.quick_filter_tooltip(match (on, count) {
             (true, _) => QUICK_FILTER_OFF,
@@ -1283,6 +1298,22 @@ pub fn stale_board_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agents_toggle_names_the_setting_where_only_it_names_agents() {
+        let pull = RequestNoun::Pull;
+        assert_eq!(
+            pull.agent_authors_toggle_tooltip(false),
+            format!(
+                "Show PRs whose author matches your agent_authors setting. {}",
+                pull.quick_filter_count_note()
+            )
+        );
+        assert_eq!(
+            pull.agent_authors_toggle_tooltip(true),
+            pull.agent_toggle_tooltip(true, 0)
+        );
+    }
     use crate::provider::{Capabilities, GITLAB_NAME, PUSHIN_NAME};
 
     #[test]

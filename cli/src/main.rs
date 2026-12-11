@@ -231,6 +231,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
         stale: args.stale,
         agent: args.agent,
         stale_after_days: setup.board.stale_after_days,
+        agent_patterns: !setup.board.agent_authors.is_empty(),
         query: args.filter.clone(),
     };
     // A view GitHub could not answer at full pages in the last hour starts at

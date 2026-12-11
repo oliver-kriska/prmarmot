@@ -596,6 +596,21 @@ impl Search {
         }
     }
 
+    /// [`Search::unavailable_terms`] where `agent_patterns` says whether
+    /// `agent_authors` names anyone: then `is:agent` is served by those
+    /// patterns alone, even where the provider cannot tell a bot.
+    pub fn unavailable_terms_for(
+        &self,
+        capabilities: Capabilities,
+        agent_patterns: bool,
+    ) -> Vec<&'static str> {
+        let mut terms = self.unavailable_terms(capabilities);
+        if agent_patterns {
+            terms.retain(|term| *term != "is:agent");
+        }
+        terms
+    }
+
     /// Active predicates whose facts the provider cannot supply. Separate
     /// detail requests still supply submitted reviews and CI on Pushin.
     pub fn unavailable_terms(&self, capabilities: Capabilities) -> Vec<&'static str> {
@@ -743,6 +758,27 @@ pub fn query_board<'r>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_authors_serve_is_agent_where_the_provider_cannot_tell_a_bot() {
+        let both = Search::new("is:agent is:human", &[]);
+        let pushin = Capabilities::PUSHIN;
+        assert_eq!(
+            both.unavailable_terms_for(pushin, false),
+            ["is:agent", "is:human"]
+        );
+        // Patterns name agents; nobody is a confirmed person.
+        assert_eq!(both.unavailable_terms_for(pushin, true), ["is:human"]);
+        for patterns in [false, true] {
+            assert!(both
+                .unavailable_terms_for(Capabilities::GITHUB, patterns)
+                .is_empty());
+        }
+        assert_eq!(
+            both.unavailable_terms_for(pushin, false),
+            both.unavailable_terms(pushin)
+        );
+    }
 
     #[test]
     fn search_help_is_the_desktop_shortcut_list() {
