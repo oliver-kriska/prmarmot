@@ -29,17 +29,17 @@ impl GithubTransport for Offline {
 }
 
 const HEAD_CARDS: [&str; 6] = [
-    "card: Dec 11, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
+    "card: Dec 10, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
     "folded: atlas-build · bot · Offline fixture passed on iOS 18 and Android 15.",
     "folded: ivo-lane · hidden as outdated · The first run above was flaky; ignore it.",
-    "card: Dec 11, 09:26 · mira-vale · edited | Yes. I tested a cold launch with the network disabled.",
-    "card: Dec 11, 09:40 · sol-reed · changes requested | Please cover an interrupted download too. | View inline thread",
+    "card: Dec 10, 09:26 · mira-vale · edited | Yes. I tested a cold launch with the network disabled.",
+    "card: Dec 10, 09:40 · sol-reed · changes requested | Please cover an interrupted download too. | View inline thread",
     "footer: Open conversation on GitHub",
 ];
 
 const EARLIER_CARDS: [&str; 2] = [
-    "card: Dec 10, 16:02 · mira-vale | Opened for the restore bug in MAP-42. The trail cache is the only change.",
-    "card: Dec 10, 17:30 · ivo-lane · commented | Reading it now; the cache change looks small.",
+    "card: Dec 9, 16:02 · mira-vale | Opened for the restore bug in MAP-42. The trail cache is the only change.",
+    "card: Dec 9, 17:30 · ivo-lane · commented | Reading it now; the cache change looks small.",
 ];
 
 impl Board {
@@ -200,7 +200,7 @@ fn a_folded_entry_unfolds_on_a_click() {
         .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_3", cx)));
     let mut expected = with_earlier(&HEAD_CARDS);
     expected[2] =
-        "card: Dec 11, 09:15 · atlas-build | Offline fixture passed on iOS 18 and Android 15."
+        "card: Dec 10, 09:15 · atlas-build | Offline fixture passed on iOS 18 and Android 15."
             .into();
     assert_eq!(board.conversation(), expected);
     assert_eq!(board.conversation_requests(), vec!["conversation 284 -"]);
@@ -435,7 +435,7 @@ fn a_refresh_joins_the_newest_page_to_the_cards_shown() {
     };
     let mut expected = with_earlier(&HEAD_CARDS[..5]);
     expected
-        .push("card: Dec 11, 10:02 · mira-vale | Added a test for an interrupted download.".into());
+        .push("card: Dec 10, 10:02 · mira-vale | Added a test for an interrupted download.".into());
     expected.push(HEAD_CARDS[5].into());
     assert_eq!(lines, expected, "the first card kept, the tail replaced");
     assert_eq!(
@@ -475,7 +475,7 @@ fn a_refresh_that_cannot_join_starts_at_the_first_card() {
     assert_eq!(
         lines,
         with_earlier(&[
-            "card: Dec 11, 11:05 · mira-vale | Rebased on main; the earlier discussion is on the old branch.",
+            "card: Dec 10, 11:05 · mira-vale | Rebased on main; the earlier discussion is on the old branch.",
             "footer: Open conversation on GitHub",
         ])
     );
@@ -622,4 +622,31 @@ fn the_keyboard_stays_on_load_earlier_while_it_is_offered() {
         ]
     );
     board.finish();
+}
+
+/// Every conversation entry the demo serves is dated before the scenes'
+/// pinned now, so no picture shows a comment from the future.
+#[test]
+fn the_demo_conversation_is_dated_before_the_pinned_now() {
+    let now = chrono::DateTime::parse_from_rfc3339(crate::shots::SHOTS_NOW).expect("now");
+    let gh = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/gh"),
+    )
+    .expect("demo gh");
+    let mut seen = 0;
+    let mut entry = false;
+    for line in gh.lines() {
+        // An entry's call names its id, and its time is on that line or
+        // the next (an edited time follows its body).
+        entry = line.contains("_284_") || (entry && !line.contains(')'));
+        if !(entry || line.contains("edited=")) {
+            continue;
+        }
+        for part in line.split('"').filter(|part| part.starts_with("2026-")) {
+            let at = chrono::DateTime::parse_from_rfc3339(part).expect("a time");
+            assert!(at < now, "{part} is after {}", crate::shots::SHOTS_NOW);
+            seen += 1;
+        }
+    }
+    assert!(seen >= 11, "the conversation's times were found: {seen}");
 }
