@@ -6,6 +6,8 @@
 use prmarmot_core::reader::comment::{self, Block};
 use prmarmot_core::reader::comment_view::{self, Flat, Marks, HEADING};
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::fetch;
+use prmarmot_core::reader::media::header::{self, ImageKind, Sniffed};
 use prmarmot_core::reader::media::{
     self, Access, Decision, MediaKind, MediaOrigin, Refusal, SignedKey,
 };
@@ -150,6 +152,98 @@ pub enum ReaderMediaRefusal {
     Insecure,
     /// Not an address a link may have.
     NotALink,
+}
+
+/// An image kind the readers decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderImageKind {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+}
+
+/// What a fetched body's first bytes say it is ([`reader_media_header`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaHeader {
+    /// A picture of a kind the readers decode, `width` × `height` pixels;
+    /// `too_large` when past the pixel bounds ([`ReaderMediaLimits`]): do
+    /// not decode it.
+    Image {
+        kind: ReaderImageKind,
+        width: u32,
+        height: u32,
+        too_large: bool,
+    },
+    /// An HTML page (an error page), never a picture.
+    Html,
+    /// An SVG drawing, kept as words in this version.
+    Svg,
+    /// A video.
+    Video,
+    /// Anything else, or a header that does not read.
+    Other,
+    /// Read more bytes (up to `max_header_bytes`) and ask again.
+    NeedMore,
+}
+
+/// The bounds every reader applies to a fetched picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderMediaLimits {
+    /// The most of a body's start read to find its kind and size.
+    pub max_header_bytes: u64,
+    /// The most pixels a picture may have to be decoded.
+    pub max_source_pixels: u64,
+    /// The widest or tallest picture decoded.
+    pub max_source_side: u32,
+    /// The most bytes read for one picture, counted as they arrive.
+    pub max_image_wire_bytes: u64,
+    /// Redirects followed for one picture.
+    pub max_redirects: u32,
+    /// Pictures fetched at once.
+    pub max_concurrent_fetches: u32,
+}
+
+/// What `prefix`, the first bytes of a fetched body, is: the same rule the
+/// desktop applies before decoding anything.
+#[uniffi::export]
+pub fn reader_media_header(prefix: Vec<u8>) -> ReaderMediaHeader {
+    let found = header::sniff(&prefix);
+    match found {
+        Sniffed::Image {
+            kind,
+            width,
+            height,
+        } => ReaderMediaHeader::Image {
+            kind: match kind {
+                ImageKind::Png => ReaderImageKind::Png,
+                ImageKind::Jpeg => ReaderImageKind::Jpeg,
+                ImageKind::Gif => ReaderImageKind::Gif,
+                ImageKind::WebP => ReaderImageKind::WebP,
+            },
+            width,
+            height,
+            too_large: found.too_large(),
+        },
+        Sniffed::Html => ReaderMediaHeader::Html,
+        Sniffed::Svg => ReaderMediaHeader::Svg,
+        Sniffed::Video => ReaderMediaHeader::Video,
+        Sniffed::Other => ReaderMediaHeader::Other,
+        Sniffed::NeedMore => ReaderMediaHeader::NeedMore,
+    }
+}
+
+/// The bounds for a fetched picture, as the desktop applies them.
+#[uniffi::export]
+pub fn reader_media_limits() -> ReaderMediaLimits {
+    ReaderMediaLimits {
+        max_header_bytes: header::MAX_HEADER_BYTES as u64,
+        max_source_pixels: header::MAX_SOURCE_PIXELS,
+        max_source_side: header::MAX_SOURCE_SIDE,
+        max_image_wire_bytes: fetch::MAX_IMAGE_WIRE_BYTES,
+        max_redirects: fetch::MAX_REDIRECTS as u32,
+        max_concurrent_fetches: fetch::MAX_CONCURRENT_FETCHES as u32,
+    }
 }
 
 fn origin(origin: &MediaOrigin) -> ReaderMediaOrigin {
@@ -739,6 +833,61 @@ mod tests {
             texts[3].media[0].access,
             ReaderMediaAccess::Signed {
                 expires_at: 1_765_000_300
+            }
+        );
+    }
+
+    /// A fetched body's first bytes and the bounds cross as the desktop
+    /// applies them, so the iPad refuses the same pictures.
+    #[test]
+    fn the_header_rule_crosses_as_the_desktop_applies_it() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(1600u32.to_be_bytes());
+        png.extend(556u32.to_be_bytes());
+        assert_eq!(
+            reader_media_header(png.clone()),
+            ReaderMediaHeader::Image {
+                kind: ReaderImageKind::Png,
+                width: 1600,
+                height: 556,
+                too_large: false
+            }
+        );
+        png[16..24].copy_from_slice(&[0, 0, 0x17, 0x70, 0, 0, 0x0f, 0xa1]);
+        assert_eq!(
+            reader_media_header(png.clone()),
+            ReaderMediaHeader::Image {
+                kind: ReaderImageKind::Png,
+                width: 6000,
+                height: 4001,
+                too_large: true
+            }
+        );
+        assert_eq!(
+            reader_media_header(png[..20].to_vec()),
+            ReaderMediaHeader::NeedMore
+        );
+        assert_eq!(
+            reader_media_header(b"<!DOCTYPE html><title>404</title>".to_vec()),
+            ReaderMediaHeader::Html
+        );
+        assert_eq!(
+            reader_media_header(b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec()),
+            ReaderMediaHeader::Svg
+        );
+        assert_eq!(
+            reader_media_header(b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2".to_vec()),
+            ReaderMediaHeader::Video
+        );
+        assert_eq!(
+            reader_media_limits(),
+            ReaderMediaLimits {
+                max_header_bytes: 256 * 1024,
+                max_source_pixels: 24_000_000,
+                max_source_side: 12_000,
+                max_image_wire_bytes: 10 * 1024 * 1024,
+                max_redirects: 3,
+                max_concurrent_fetches: 4,
             }
         );
     }

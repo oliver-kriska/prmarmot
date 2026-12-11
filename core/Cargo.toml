@@ -48,6 +48,10 @@ chrono = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
 
 [[example]]
+name = "media_probe"
+required-features = ["http"]
+
+[[example]]
 name = "reader_probe"
 required-features = ["http"]
 
