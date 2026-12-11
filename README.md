@@ -766,9 +766,13 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
   itself as you near it. One kept on another site shows **Load image from
   HOST** and "Loading this image shares your IP address with that site."; it
   loads only when you click it, and the click isn't kept once the overview
-  closes. A private repository's upload says "Couldn’t load image" with **Open
-  on GitHub**. A video reads as a video, with **Open on GitHub**. Pictures in
-  comments and in Details read as their words.
+  closes. A picture uploaded to a pull request loads in a private repository
+  too: its own address answers 404 there, so the overview asks GitHub for the
+  description as GitHub draws it and loads the upload through the short-lived
+  address named there, kept in memory only. Other files in a private
+  repository say "Couldn’t load image" with **Open on GitHub**. A video reads
+  as a video, with **Open on GitHub**. Pictures in comments and in Details
+  read as their words.
 - **The conversation:** comments and review summaries, oldest to newest, as
   cards with the time, the author, a review's decision with its coloured dot,
   and "edited" when the text was changed. A bot's post shows one line with its
@@ -1151,7 +1155,12 @@ page opens and one per **Load earlier** or **Try again**, and is asked for
 once more after a refresh that changed the pull request, within the
 description's budget. A picture on GitHub's own servers is fetched 4 at a
 time, up to 10 MB each, without your token; a picture on another site is
-fetched only when you click **Load image from HOST**.
+fetched only when you click **Load image from HOST**. An upload whose own
+address answers 404, as in a private repository, costs one more request
+(1 point) for the description as GitHub draws it. It is sent again only when
+a picture must be fetched after the address it named has run out or was
+refused, at most 12 times while the overview is open, never on a timer or by
+a refresh.
 Reviewer, label, thread, and stack information is subject to the GraphQL
 query's per-PR limits. The newest 60 reviews and newest 100 review threads are
 read, and a PR with more threads shows its unresolved count as a minimum
