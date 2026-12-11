@@ -259,7 +259,7 @@ impl RequestNoun {
                     SectionKind::Category(Category::Todo)
                         if !rows[order[start]].capabilities.reviewer_requests =>
                     {
-                        "Review-request notifications"
+                        NOTIFIED_SECTION
                     }
                     // One name for this section in every view (design
                     // ruling, 2026-12-11); without reviewer requests nothing
@@ -508,6 +508,25 @@ pub fn section_name(kind: SectionKind) -> &'static str {
         SectionKind::Snoozed => "Snoozed",
     }
 }
+
+/// [`section_name`] as a provider names it: one without reviewer requests
+/// calls the requested section what the board does, since it can only see
+/// that a notification asked you.
+pub fn section_name_for(
+    kind: SectionKind,
+    capabilities: crate::provider::Capabilities,
+) -> &'static str {
+    match kind {
+        SectionKind::Category(Category::Todo) if !capabilities.reviewer_requests => {
+            NOTIFIED_SECTION
+        }
+        _ => section_name(kind),
+    }
+}
+
+/// The requested section's name where the provider shows only that a
+/// notification asked you, not that the request still stands.
+const NOTIFIED_SECTION: &str = "Review-request notifications";
 
 /// Which views show a section, for the line under its name in the Settings
 /// order list: one order covers them all, so the list says where each goes.
@@ -792,6 +811,24 @@ mod tests {
     /// everywhere else, "Available to review", with no "no reviewer
     /// requested" added, and its help says what the provider cannot show.
     /// The notification section keeps its name. GitHub is unchanged.
+    #[test]
+    fn settings_name_the_requested_section_as_the_board_does() {
+        let pushin = crate::provider::Capabilities::PUSHIN;
+        let github = crate::provider::Capabilities::GITHUB;
+        let todo = SectionKind::Category(Category::Todo);
+        assert_eq!(
+            section_name_for(todo, pushin),
+            "Review-request notifications"
+        );
+        assert_eq!(section_name_for(todo, github), "Requested from you");
+        for kind in SectionOrder::default().kinds() {
+            assert_eq!(section_name_for(*kind, github), section_name(*kind));
+            if *kind != todo {
+                assert_eq!(section_name_for(*kind, pushin), section_name(*kind));
+            }
+        }
+    }
+
     #[test]
     fn without_reviewer_requests_the_available_section_keeps_its_name() {
         let blind = crate::provider::Capabilities {

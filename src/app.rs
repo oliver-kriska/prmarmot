@@ -534,6 +534,11 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// The open Settings dialog's view.
+    pub(crate) fn shots_settings_view(&self) -> Option<Entity<crate::settings::SettingsView>> {
+        self.settings.as_ref().map(|session| session.view.clone())
+    }
+
     /// The value the header's repository picker holds.
     pub(crate) fn shots_picker_value(&self, cx: &App) -> Option<String> {
         self.repo_select.read(cx).selected_value().cloned()
@@ -1473,8 +1478,10 @@ impl RootView {
 
     fn show_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &self.settings {
+            let capabilities = self.state.read(cx).transport.capabilities();
             session.view.update(cx, |settings, cx| {
                 settings.previewing = false;
+                settings.capabilities = capabilities;
                 cx.notify();
             });
             self.open_settings_dialog(window, cx);
@@ -1485,9 +1492,11 @@ impl RootView {
             state.signed_in_via.zip(state.me.clone())
         };
         let can_preview = self.reader.is_none();
+        let capabilities = self.state.read(cx).transport.capabilities();
         let settings = cx.new(|cx| {
             let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
             view.can_preview = can_preview;
+            view.capabilities = capabilities;
             view
         });
         self.settings = Some(SettingsSession {

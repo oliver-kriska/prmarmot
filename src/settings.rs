@@ -10,7 +10,8 @@ use gpui_component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, Sizable};
 use prmarmot_core::board::{issue_link_problem, IssueLinkField};
-use prmarmot_core::layout::{section_name, SectionOrder};
+use prmarmot_core::layout::{section_name_for, SectionOrder};
+use prmarmot_core::provider::Capabilities;
 use prmarmot_core::reader::copy as reader_copy;
 
 use prmarmot_local::auth::{token_store, TokenKind};
@@ -365,6 +366,9 @@ pub struct SettingsView {
     pub previewing: bool,
     /// Only over the board: a reader has no board to preview on.
     pub can_preview: bool,
+    /// What the board's provider can serve: Settings offers nothing it
+    /// cannot, and names sections as the board does.
+    pub capabilities: Capabilities,
     advanced: bool,
     error: Option<String>,
     error_field: Option<&'static str>,
@@ -525,6 +529,7 @@ impl SettingsView {
             look,
             previewing: false,
             can_preview: true,
+            capabilities: Capabilities::GITHUB,
             advanced: false,
             error: None,
             error_field: None,
@@ -1037,7 +1042,8 @@ impl SettingsView {
                     .copied()
                     .enumerate()
                     .map(|(ix, kind)| {
-                        let name = section_name(kind);
+                        let name = section_name_for(kind, self.capabilities);
+                        crate::app::shots_drawn(name);
                         self.follow_slot(
                             FOLLOW_SECTION_ROWS + ix,
                             h_flex()
@@ -1325,8 +1331,13 @@ impl Render for SettingsView {
                                     .child(warning)
                             })),
                     )
-                    .when(!self.previewing, |form| form.child(
-                        self.field(
+                    .when(!self.previewing, |form| form
+                    // Suggestions only ever name reviewers for a PR nobody
+                    // was asked to review, which a provider without
+                    // reviewer requests never says; the saved value stays.
+                    .when(self.capabilities.reviewer_requests, |form| {
+                        crate::app::shots_drawn("reviewer-suggestions");
+                        form.child(self.field(
                             "Reviewer suggestions",
                             &self.reviewers,
                             self.env
@@ -1334,10 +1345,10 @@ impl Render for SettingsView {
                                 .as_ref()
                                 .map(|_| "PRMARMOT_DEFAULT_REVIEWERS"),
                             cx,
-                        ),
-                    )
-                    .child(div().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
-                        .child(default_reviewers_help(self.auth.provider)))
+                        ))
+                        .child(div().text_size(type_size::SMALL).text_color(cx.theme().muted_foreground)
+                            .child(default_reviewers_help(self.auth.provider)))
+                    })
                     .child(self.field(
                         "Refresh interval",
                         &self.refresh,
@@ -1863,6 +1874,18 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.reader_first.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Scrolls past the section order list (`sections`) or to the Refresh
+    /// interval field (`refresh`), as Tab arriving there would.
+    pub(crate) fn shots_focus(&mut self, row: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let row = match row {
+            "sections" => Row::Notifications,
+            "refresh" => Row::Refresh,
+            other => panic!("no Settings row {other:?}"),
+        };
+        self.follow[row as usize].focus(window, cx);
         cx.notify();
     }
 
