@@ -607,10 +607,37 @@ impl RootView {
             scroll: ScrollHandle::new(),
             focus,
         });
+        let asker = self.rendered_body_asker(cx);
+        self.media.update(cx, |media, _| media.open_body(asker));
         self.refresh_description(true, cx);
         self.open_conversation(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    /// Where the overview's rendered body is read from, for a private
+    /// repository's uploads: the provider's reader request (GitHub only;
+    /// another provider answers without sending anything).
+    fn rendered_body_asker(&self, cx: &App) -> Option<crate::reader::media::Asker> {
+        let page = self.overview.as_ref()?;
+        let (repo, number) = (page.row.repo.clone(), page.row.number);
+        #[cfg(all(test, feature = "shots"))]
+        let asker = {
+            let _ = cx;
+            crate::reader::media::shots_asker(repo, number)
+        };
+        #[cfg(not(all(test, feature = "shots")))]
+        let asker: crate::reader::media::Asker = {
+            use prmarmot_core::reader::media::rendered;
+            let transport = self.state.read(cx).transport.clone();
+            std::sync::Arc::new(move || {
+                let graphql = |query: &str, vars: &[(&str, &str)]| {
+                    transport.reader_graphql(query, vars, rendered::MAX_RESPONSE_BYTES)
+                };
+                rendered::fetch(&graphql, &repo, number)
+            })
+        };
+        Some(asker)
     }
 
     /// Back to the board as it was: selection, filters, scroll and Details

@@ -54,6 +54,13 @@
 //! within its time and is thrown away), and forgets every host the reader
 //! accepted: accepting is per picture, in memory only, never written down.
 //!
+//! A private repository's uploads ([`prmarmot_core::reader::media::rendered`]):
+//! an upload refused by its own address makes the window read the
+//! Overview's rendered body once, through the [`Asker`] the Overview gives
+//! it, and the uploads load by the signed addresses it names. Those live
+//! in the cache's [`Rendered`] and the fetch tickets only, and go with the
+//! Overview like everything else here.
+//!
 //! No credential reaches this module: core's fetcher holds none and is
 //! given none, and the ticket it is handed carries an address only.
 
@@ -72,7 +79,8 @@ use prmarmot_core::reader::media::fetch::{
     client::MediaFetch, decided_slot, fetched_slot, Fetched, LoadTicket, Slot, SlotAction, TooLarge,
 };
 use prmarmot_core::reader::media::header::ImageKind;
-use prmarmot_core::reader::media::{decide, Decision, MediaRef};
+use prmarmot_core::reader::media::rendered::{After, Rendered, Rendering, Unread};
+use prmarmot_core::reader::media::{decide, Decision, MediaRef, SignedMedia};
 
 pub(crate) mod demo;
 mod draw;
@@ -111,6 +119,45 @@ pub const LOADING_HEIGHT: f32 = 96.;
 /// The height of a slot that shows words in place of a picture, two lines
 /// of them; longer words wrap and the slot grows.
 pub const WORDS_HEIGHT: f32 = 60.;
+
+/// Reads the open Overview's rendered body for its uploads' signed
+/// addresses (a private repository's pictures): one GraphQL request,
+/// blocking, sent off the UI thread. It carries no answer text back.
+pub type Asker = Arc<dyn Fn() -> Result<Vec<SignedMedia>, Unread> + Send + Sync>;
+
+/// A scene's stand-in for the provider's reader request, answering the
+/// rendered-body query with hand-written GraphQL.
+#[cfg(all(test, feature = "shots"))]
+pub type ShotsGraphql = Arc<
+    dyn Fn(
+            &str,
+            &[(&str, &str)],
+        ) -> Result<Option<serde_json::Value>, prmarmot_core::github::GhError>
+        + Send
+        + Sync,
+>;
+
+#[cfg(all(test, feature = "shots"))]
+static SHOTS_RENDERED: std::sync::Mutex<Option<ShotsGraphql>> = std::sync::Mutex::new(None);
+
+/// Install (or with `None` remove) a scene's rendered-body answers.
+#[cfg(all(test, feature = "shots"))]
+pub fn set_shots_rendered(graphql: Option<ShotsGraphql>) {
+    *SHOTS_RENDERED.lock().unwrap() = graphql;
+}
+
+/// A scene's rendered body: its own GraphQL through the real query and
+/// reading, or one that draws nothing. A scene never reaches a provider.
+#[cfg(all(test, feature = "shots"))]
+pub(crate) fn shots_asker(repo: String, number: u64) -> Asker {
+    let graphql = SHOTS_RENDERED.lock().unwrap().clone();
+    Arc::new(move || match &graphql {
+        Some(graphql) => {
+            prmarmot_core::reader::media::rendered::fetch(&|q, v| graphql(q, v), &repo, number)
+        }
+        None => Ok(Vec::new()),
+    })
+}
 
 /// The fetcher every window's pictures go through.
 #[derive(Clone)]
@@ -173,12 +220,15 @@ pub struct Stats {
     pub peak_decode_bytes: u64,
     /// Decoded pixels kept now.
     pub drawn_bytes: u64,
+    /// Requests for the rendered body (a private repository's uploads).
+    pub rendered_asks: u64,
 }
 
 enum State {
     /// Waiting for a fetch.
     Queued(LoadTicket),
-    Fetching,
+    /// `signed`: by a signed address from the rendered body.
+    Fetching { signed: bool },
     /// Fetched; waiting for or in a decode.
     Decoding,
     Ready {
@@ -236,6 +286,29 @@ pub struct MediaCache {
     generation: u64,
     tasks: HashMap<String, Task<()>>,
     stats: Stats,
+    /// What the open Overview's rendered body said about its uploads: its
+    /// signed addresses live here only, and go with the Overview.
+    rendered: Rendered,
+    asker: Option<Asker>,
+    ask: Option<Task<()>>,
+}
+
+/// What a picture with no fetch under way needs.
+enum Plan {
+    Fetch(LoadTicket),
+    /// The rendered body must be read first.
+    Ask,
+    /// It is being read.
+    Wait,
+    /// Words, decided from the address alone (`None`: loading).
+    Decided(Option<Slot>),
+    /// Ends without a fetch.
+    Ended(Fetched),
+}
+
+/// Seconds since the Unix epoch: the wall clock, pinned in scenes.
+fn now() -> u64 {
+    u64::try_from(crate::table::board_now().timestamp()).unwrap_or(0)
 }
 
 impl MediaCache {
@@ -270,6 +343,9 @@ impl MediaCache {
             generation: 0,
             tasks: HashMap::new(),
             stats: Stats::default(),
+            rendered: Rendered::default(),
+            asker: None,
+            ask: None,
         }
     }
 
@@ -281,37 +357,45 @@ impl MediaCache {
         }
     }
 
-    /// The decision for a picture, the reader's acceptance included.
-    fn ticket(&self, media: &MediaRef) -> Result<LoadTicket, Option<Slot>> {
+    /// What a picture needs, the reader's acceptance and the rendered
+    /// body included.
+    fn plan(&self, media: &MediaRef) -> Plan {
         if let Some(ticket) = self.accepted.get(&media.url) {
-            return Ok(ticket.clone());
+            return Plan::Fetch(ticket.clone());
         }
-        let decision = decide(&media.url, &[], None);
-        match decision.ticket() {
-            Some(ticket) => Ok(ticket),
-            None => Err(decided_slot(&decision).or_else(|| {
-                // A signed address due for renewal: not read here yet.
-                matches!(decision, Decision::Renew).then(|| Slot {
-                    words: copy::IMAGE_FAILED.to_owned(),
-                    action: SlotAction::OpenOnProvider,
-                })
-            })),
+        match self.rendered.decide(&media.url, now()) {
+            Rendering::Decided(decision) => match decision.ticket() {
+                Some(ticket) => Plan::Fetch(ticket),
+                None => Plan::Decided(decided_slot(&decision).or_else(|| {
+                    // Renewal is the rendered body's; never reached.
+                    matches!(decision, Decision::Renew).then(|| Slot {
+                        words: copy::IMAGE_FAILED.to_owned(),
+                        action: SlotAction::OpenOnProvider,
+                    })
+                })),
+            },
+            Rendering::Ask => Plan::Ask,
+            Rendering::Wait => Plan::Wait,
+            Rendering::Ended(result) => Plan::Ended(result),
         }
     }
 
     fn look(&self, media: &MediaRef) -> Look {
-        if let Err(slot) = self.ticket(media) {
-            return match slot {
-                Some(slot) => Look::Decided(slot),
-                None => Look::Loading,
-            };
-        }
         match self.states.get(&media.url) {
-            Some(State::Ready { image, .. }) => Look::Picture(image.clone()),
-            Some(State::Ended(result)) => match fetched_slot(result, &media.alt) {
-                Some(slot) => Look::Ended(slot),
-                None => Look::Loading,
-            },
+            Some(State::Ready { image, .. }) => return Look::Picture(image.clone()),
+            Some(State::Ended(result)) => {
+                return match fetched_slot(result, &media.alt) {
+                    Some(slot) => Look::Ended(slot),
+                    None => Look::Loading,
+                }
+            }
+            Some(_) => return Look::Loading,
+            None => {}
+        }
+        match self.plan(media) {
+            Plan::Decided(Some(slot)) => Look::Decided(slot),
+            // An ending without a fetch is shown once the picture is near
+            // the reader and recorded ([`Self::want`]), so its place is kept.
             _ => Look::Loading,
         }
     }
@@ -360,7 +444,11 @@ impl MediaCache {
             self.near.clear();
         }
         self.near.insert(media.url.clone(), self.tick);
-        !self.states.contains_key(&media.url) && self.ticket(media).is_ok()
+        !self.states.contains_key(&media.url)
+            && matches!(
+                self.plan(media),
+                Plan::Fetch(_) | Plan::Ask | Plan::Ended(_)
+            )
     }
 
     /// Ask for a picture near the reader.
@@ -368,13 +456,45 @@ impl MediaCache {
         if self.states.contains_key(&media.url) || self.queue.len() >= MAX_QUEUE {
             return;
         }
-        let Ok(ticket) = self.ticket(media) else {
-            return;
+        let ticket = match self.plan(media) {
+            Plan::Fetch(ticket) => ticket,
+            Plan::Ask => return self.ask(window, cx),
+            Plan::Ended(result) => {
+                self.end(media.url.clone(), result);
+                return cx.notify();
+            }
+            Plan::Wait | Plan::Decided(_) => return,
         };
         self.states
             .insert(media.url.clone(), State::Queued(ticket.clone()));
         self.queue.push_back(media.url.clone());
         self.pump(window, cx);
+        cx.notify();
+    }
+
+    /// Read the rendered body, once at a time: the uploads waiting on it
+    /// are decided again when it is in.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rendered.asking() {
+            return;
+        }
+        self.stats.rendered_asks += 1;
+        let Some(asker) = self.asker.clone() else {
+            self.rendered.answered(Err(Unread));
+            return cx.notify();
+        };
+        let generation = self.generation;
+        self.ask = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = cx.background_spawn(async move { asker() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.ask = None;
+                this.rendered.answered(answer);
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -397,6 +517,14 @@ impl MediaCache {
             let Some(State::Queued(ticket)) = self.states.get(&url) else {
                 continue;
             };
+            // A signed address that ran out while it waited is never sent:
+            // the picture is decided again when it is drawn.
+            if ticket.expires_at().is_some_and(|at| {
+                now().saturating_add(prmarmot_core::reader::media::RENEW_MARGIN) >= at
+            }) {
+                self.states.remove(&url);
+                continue;
+            }
             let ticket = ticket.clone();
             self.start_fetch(url, ticket, window, cx);
         }
@@ -409,7 +537,12 @@ impl MediaCache {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.states.insert(url.clone(), State::Fetching);
+        self.states.insert(
+            url.clone(),
+            State::Fetching {
+                signed: ticket.expires_at().is_some(),
+            },
+        );
         self.fetching += 1;
         self.stats.fetches += 1;
         if self.decoded_once.contains(&url) {
@@ -458,6 +591,16 @@ impl MediaCache {
         }
         self.tasks.remove(&url);
         self.fetching = self.fetching.saturating_sub(1);
+        let signed = matches!(
+            self.states.get(&url),
+            Some(State::Fetching { signed: true })
+        );
+        if self.rendered.ended(&url, signed, &result) == After::Again {
+            // Decided again once the rendered body is read.
+            self.states.remove(&url);
+            self.pump(window, cx);
+            return cx.notify();
+        }
         match result {
             Fetched::Loaded {
                 bytes,
@@ -637,17 +780,49 @@ impl MediaCache {
         cx.notify();
     }
 
-    /// "Try again": the picture is asked for again when it is drawn.
+    /// "Try again": the picture is asked for again when it is drawn. After
+    /// a failed read of the rendered body, every upload waiting on it is.
     pub fn try_again(&mut self, url: &str, cx: &mut Context<Self>) {
-        if matches!(self.states.get(url), Some(State::Ended(_))) {
+        let rendered = self.rendered.failed();
+        if rendered {
+            self.rendered.try_again();
+            self.forget_rendered_failures();
+        }
+        let ended = matches!(self.states.get(url), Some(State::Ended(_)));
+        if ended {
             self.states.remove(url);
+        }
+        if rendered || ended {
             cx.notify();
         }
+    }
+
+    /// The uploads that ended because the rendered body could not be read.
+    fn forget_rendered_failures(&mut self) {
+        self.states.retain(|url, state| {
+            !(matches!(
+                state,
+                State::Ended(Fetched::Failed {
+                    status: None,
+                    retry: true
+                })
+            ) && prmarmot_core::reader::media::attachment_uuid(url).is_some())
+        });
+    }
+
+    /// The Overview opened on a pull request: where its rendered body is
+    /// read from (`None`: it is not, and uploads that need it fail).
+    pub fn open_body(&mut self, asker: Option<Asker>) {
+        self.rendered = Rendered::default();
+        self.asker = asker;
+        self.ask = None;
     }
 
     /// The board refreshed: failed pictures may load now.
     pub fn clear_failures(&mut self, cx: &mut Context<Self>) {
         let before = self.states.len();
+        // The rendered body is not asked again here: a refresh is the
+        // board's request, and an open Overview adds none by itself.
         self.states
             .retain(|_, state| !matches!(state, State::Ended(_)));
         self.ended.clear();
@@ -680,6 +855,10 @@ impl MediaCache {
         self.anchor = 0.;
         self.scrolled = false;
         self.pressed = false;
+        // The signed addresses go with the Overview.
+        self.rendered = Rendered::default();
+        self.asker = None;
+        self.ask = None;
     }
 
     /// Called as the Overview is drawn: how far to move the page so the
@@ -715,6 +894,7 @@ impl MediaCache {
     /// Whether anything is under way.
     pub fn shots_busy(&self) -> bool {
         self.fetching + self.decoding + self.queue.len() + self.decode_queue.len() > 0
+            || self.ask.is_some()
     }
 
     pub fn shots_pictures(&self) -> usize {
