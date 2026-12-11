@@ -503,6 +503,19 @@ pub fn viewed_count(viewed: usize, total: usize) -> String {
     format!("{viewed} of {total} viewed")
 }
 
+/// Every file of a complete list viewed: "All 6 files viewed".
+pub fn all_viewed(total: usize) -> String {
+    match total {
+        1 => "The file is viewed".to_owned(),
+        n => format!("All {n} files viewed"),
+    }
+}
+
+/// The footer's progress where room is short: "2/6 viewed".
+pub fn viewed_count_short(viewed: usize, total: usize) -> String {
+    format!("{viewed}/{total} viewed")
+}
+
 /// The same while the file list is still coming: "2 viewed among 40 loaded".
 pub fn viewed_among(viewed: usize, loaded: usize) -> String {
     format!("{viewed} viewed among {loaded} loaded")
@@ -826,6 +839,17 @@ pub fn syntax_note(colouring: crate::reader::syntax::Colouring) -> String {
 /// a line of its own.
 pub fn header_description(path: &str, colouring: crate::reader::syntax::Colouring) -> String {
     format!("{path}\n{}", syntax_note(colouring))
+}
+
+#[cfg(test)]
+mod review_progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_words() {
+        assert_eq!(all_viewed(6), "All 6 files viewed");
+        assert_eq!(viewed_count_short(2, 6), "2/6 viewed");
+    }
 }
 
 #[cfg(test)]

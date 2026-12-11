@@ -68,23 +68,36 @@ impl Progress {
     /// The footer's words: "2 of 93 viewed", or "2 viewed among 40 loaded"
     /// while the list is still coming (F-reader-5).
     pub fn viewed_text(&self) -> String {
-        if self.complete() {
-            super::copy::viewed_count(self.viewed, self.total)
-        } else {
+        if !self.complete() {
             super::copy::viewed_among(self.viewed, self.listed)
+        } else if self.all_viewed() {
+            super::copy::all_viewed(self.total)
+        } else {
+            super::copy::viewed_count(self.viewed, self.total)
         }
     }
 
-    /// The viewed share of the files known so far, from 0 to 1: of the
-    /// whole pull request once it is listed, else of those listed. `None`
-    /// with no files.
-    pub fn fraction(&self) -> Option<f32> {
-        let of = if self.complete() {
-            self.total
+    /// The same where room is short: "2/6 viewed"; the partial sentence
+    /// keeps its qualifier.
+    pub fn short_text(&self) -> String {
+        if self.complete() {
+            super::copy::viewed_count_short(self.viewed, self.total)
         } else {
-            self.listed
-        };
-        (of > 0).then(|| (self.viewed.min(of)) as f32 / of as f32)
+            self.viewed_text()
+        }
+    }
+
+    /// A complete, nonempty list, every file viewed.
+    pub fn all_viewed(&self) -> bool {
+        self.complete() && self.total > 0 && self.viewed >= self.total
+    }
+
+    /// The bar's fill, from 0 to 1, once every file is listed; `None` while
+    /// pages are still to come (the share of an unknown whole is not drawn)
+    /// and with no files.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.complete() && self.total > 0)
+            .then(|| self.viewed.min(self.total) as f32 / self.total as f32)
     }
 }
 
@@ -145,10 +158,22 @@ mod tests {
         let p = Progress::of(&entries, 93, true, &set(&["a.rs"]), &set(&[]));
         assert_eq!((p.listed, p.complete()), (5, false));
         assert_eq!(p.viewed_text(), "1 viewed among 5 loaded");
-        assert_eq!(p.fraction(), Some(0.2));
+        assert_eq!(p.short_text(), "1 viewed among 5 loaded");
+        assert_eq!(p.fraction(), None, "no bar for an unknown whole");
         // No count from the provider: the listed files are the total.
         let p = Progress::of(&entries, 0, false, &set(&["a.rs"]), &set(&[]));
         assert_eq!((p.total, p.viewed_text()), (5, "1 of 5 viewed".to_owned()));
+        assert_eq!(
+            (p.short_text(), p.fraction()),
+            ("1/5 viewed".to_owned(), Some(0.2))
+        );
+        let all = set(&["a.rs", "b.rs", "yarn.lock", "big.bin", "odd.rs"]);
+        let p = Progress::of(&entries, 0, false, &all, &set(&[]));
+        assert!(p.all_viewed());
+        assert_eq!(
+            (p.viewed_text(), p.fraction()),
+            ("All 5 files viewed".to_owned(), Some(1.0))
+        );
         assert_eq!(
             Progress::of(&[], 0, false, &set(&[]), &set(&[])).fraction(),
             None
