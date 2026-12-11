@@ -8,8 +8,10 @@ changing a text, then redraw (see README.md, "Reproduce the screenshots"):
 
     python3 scripts/demo/reader/make-atlas.py
 
-It writes atlas-128/ (six files) and atlas-128-kept/ (the same plus two
-lock files the reader holds back), each with pull.json, compare.diff,
+It writes atlas-128/ (six files), atlas-128-kept/ (the same plus two
+lock files the reader holds back) and atlas-128-markdown/ (the same
+files, its thread written in the Markdown and HTML comments use, for the
+comment renderer's scenes), each with pull.json, compare.diff,
 threads.json and viewed.json, which scripts/demo/gh answers from. The
 scenes are src/shots/reader_scenes.rs. Comment times show in the local
 zone; the README's pictures are drawn with TZ=UTC.
@@ -205,11 +207,31 @@ threads = [{
          "body": "Good point. Failed checks go to Action in the next commit; running ones stay here.",
          "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
     ]}]
+# The same thread, its comments written in what comment bodies use beyond
+# plain words: a template's HTML comment, raw HTML, bare addresses and a
+# task list.
+markdown_threads = copy.deepcopy(threads)
+markdown_threads[0]["comments"] = [
+    {"id": "PRRC_md_1", "author": "alex", "createdAt": "2026-12-09T10:12:00Z",
+     "body": "<!-- Review template: say what you checked. -->\n"
+             "Could the board read checks once? Press <kbd>Cmd</kbd>+<kbd>R</kbd> to "
+             "refresh, and see <b>Turns</b> in https://docs.example/atlas/turns.<br>"
+             "A running check is <i>still</i> the reviewer's wait.\n\n"
+             "<p align=\"center\">\n<sub>Measured on 1,024 rows<sup>*</sup>, "
+             "<a href=\"https://bench.example/run/7\">run 7</a>.</sub>\n</p>",
+     "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r1"},
+    {"id": "PRRC_md_2", "author": "sam", "createdAt": "2026-12-09T10:40:00Z",
+     "body": "Plan for the next commit:\n\n"
+             "- [x] Failed checks go to Action\n"
+             "- [ ] Running checks stay here\n"
+             "- [ ] Note it in the guide (https://docs.example/atlas/turns#running)",
+     "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
+]
 # Files GitHub reports as viewed by the reader's account.
 viewed = ["docs/turns.md"]
 
 
-def write(name, diff, nfiles):
+def write(name, diff, nfiles, threads=threads):
     d = os.path.join(OUT, name)
     os.makedirs(d, exist_ok=True)
     p = copy.deepcopy(pull)
@@ -232,3 +254,4 @@ def write(name, diff, nfiles):
 write("atlas-128", diff, len(fs))
 kept = diff + lockfile("Cargo.lock", 60, 0x2220000) + lockfile("web/yarn.lock", 90, 0x2230000)
 write("atlas-128-kept", kept, len(fs) + 2)
+write("atlas-128-markdown", diff, len(fs), markdown_threads)
