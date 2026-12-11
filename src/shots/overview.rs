@@ -1616,3 +1616,119 @@ fn the_kept_line_fits_the_details_side_pane() {
         board.finish();
     }
 }
+
+/// `i` opens the selected row's overview, Details open or not, and Back
+/// leaves the board as it was: the same row, Details closed, the keyboard
+/// on the table. View → Read Selected PR's Overview is enabled exactly
+/// then. Nothing opens for a section header, several rows, the search
+/// field's typing, or under a dialog.
+#[test]
+fn i_opens_the_selected_rows_overview_and_only_then() {
+    let mut board = open(Setup::default());
+    let root = board.root.clone();
+    let overview = |board: &mut Board| board.cx.update(|cx| root.read(cx).shots_overview_open());
+    let menu = |board: &mut Board| {
+        board
+            .cx
+            .update(|cx| root.read(cx).shots_menu_offers_overview())
+    };
+    let details = |board: &mut Board| board.cx.update(|cx| root.read(cx).shots_details_open());
+    let selected = |board: &mut Board| board.cx.update(|cx| root.read(cx).shots_selected_id(cx));
+    let focus_board = |board: &mut Board| {
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_focus_board(window, cx))
+            })
+            .expect("focus");
+        board.cx.run_until_parked();
+    };
+
+    // Details closed: `i` opens the page, which reads the description.
+    board.select(284);
+    focus_board(&mut board);
+    let id = board.id_of(284);
+    assert!(!details(&mut board), "Details starts closed");
+    assert_eq!(
+        menu(&mut board),
+        Some(true),
+        "the menu offers one selected row"
+    );
+    board.press("i");
+    assert_eq!(overview(&mut board).as_deref(), Some(id.as_str()));
+    assert_eq!(board.focused(), "overview");
+    assert!(
+        matches!(board.wait_for(284), Shown::Ready(_)),
+        "the page asked for it"
+    );
+    assert_eq!(menu(&mut board), Some(false), "not over an open overview");
+    // Back, as Esc: the same row, Details still closed, the table focused.
+    board.press("escape");
+    assert_eq!(overview(&mut board), None);
+    assert!(!details(&mut board), "Back leaves Details closed");
+    assert_eq!(selected(&mut board).as_deref(), Some(id.as_str()));
+    assert_eq!(board.focused(), "table");
+    assert_eq!(menu(&mut board), Some(true));
+
+    // Two rows: nothing, and the menu is off.
+    board.press("shift-down");
+    assert_eq!(menu(&mut board), Some(false), "several rows");
+    board.press("i");
+    assert_eq!(overview(&mut board), None, "several rows open no overview");
+    // Esc over several rows clears the selection: nothing is selected.
+    board.press("escape");
+    assert_eq!(selected(&mut board), None);
+    assert_eq!(menu(&mut board), Some(false), "nothing selected");
+    board.press("i");
+    assert_eq!(overview(&mut board), None, "nothing selected opens nothing");
+    board.select(284);
+    focus_board(&mut board);
+    assert_eq!(menu(&mut board), Some(true), "one row again");
+
+    // Under a dialog (the snooze menu): nothing.
+    board.press("s");
+    let dialog = board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            use gpui_component::WindowExt as _;
+            window.has_active_dialog(cx)
+        })
+        .expect("dialog");
+    assert!(dialog, "the snooze choices are a dialog");
+    board.press("i");
+    assert_eq!(overview(&mut board), None, "a dialog keeps the key");
+    // The menu's action, sent to the window while the dialog is up.
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ReadOverview), cx)
+        })
+        .expect("dispatch");
+    board.cx.run_until_parked();
+    assert_eq!(overview(&mut board), None, "nor the menu under a dialog");
+    board.press("escape");
+    focus_board(&mut board);
+
+    // Typing in search: the letter is typed, nothing opens.
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_search("", window, cx))
+        })
+        .expect("search");
+    board.cx.run_until_parked();
+    board.press("i");
+    assert_eq!(overview(&mut board), None, "search owns its letters");
+    board.press("escape");
+    board.press("escape");
+    board.select(284);
+    focus_board(&mut board);
+
+    // A section header: fold the row's section, which selects its header.
+    board.press("c");
+    assert_eq!(selected(&mut board), None, "the folded header is selected");
+    assert_eq!(menu(&mut board), Some(false), "a header is no row");
+    board.press("i");
+    assert_eq!(overview(&mut board), None, "a header opens no overview");
+    board.finish();
+}

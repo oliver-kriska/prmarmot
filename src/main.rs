@@ -133,7 +133,7 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
         noun.view_title(Mode::Authored, true, noun == RequestNoun::Merge),
         None,
         &[],
-        (false, false),
+        (false, false, false),
         noun,
     );
 }
@@ -142,26 +142,34 @@ fn install_app_menu(cx: &mut App, noun: RequestNoun) {
 /// ("Involving me" across all repositories, "My PRs" for one), ticks the open
 /// view, and greys All open where it cannot load; the window calls this again
 /// when either changes.
-/// View → Open PR… and Read Selected PR's Changes: offered only where the
-/// provider reads changes; reading the selected PR not while a reader is
-/// open (Open PR… is). The name says the selected PR, against Continue Last
-/// Read across PRs (Amp, hub 1562 6a).
+/// View → Open PR…, Read Selected PR's Changes and Read Selected PR's
+/// Overview: Open PR… and the changes only where the provider reads changes,
+/// the changes not while a reader is open (Open PR… is). The overview is
+/// offered as the window decides (`overview`: one row selected, on the board,
+/// a provider that reads descriptions). The names say the selected PR,
+/// against Continue Last Read across PRs (Amp, hub 1562 6a).
 fn reader_menu_items(
     reading: bool,
-    (reads_changes, opens_links): (bool, bool),
+    (reads_changes, opens_links, overview): (bool, bool, bool),
     noun: RequestNoun,
-) -> [MenuItem; 2] {
+) -> [MenuItem; 3] {
     [
         MenuItem::action(prmarmot_core::reader::copy::open_request(noun), app::OpenPr)
             .disabled(!opens_links),
         MenuItem::action(read_selected_label(noun), app::ReadChanges)
             .disabled(reading || !reads_changes),
+        MenuItem::action(read_overview_label(noun), app::ReadOverview).disabled(!overview),
     ]
 }
 
 /// View → Read Selected PR's Changes, in the provider's noun.
 fn read_selected_label(noun: RequestNoun) -> String {
     format!("Read Selected {}'s Changes", noun.short())
+}
+
+/// View → Read Selected PR's Overview, in the provider's noun (`i`).
+fn read_overview_label(noun: RequestNoun) -> String {
+    format!("Read Selected {}'s Overview", noun.short())
 }
 
 /// View → Continue Last Read: the last place across PRs (`Shift+D`).
@@ -179,9 +187,9 @@ pub(crate) fn set_app_menus(
     // its comments are drawn.
     reading: Option<(bool, reader::Comments)>,
     recent: &[String],
-    // Whether this provider has a reader at all, and whether Open PR… opens
-    // its links.
-    reads_changes: (bool, bool),
+    // Whether this provider has a reader at all, whether Open PR… opens
+    // its links, and whether the selected row's overview can open.
+    reads_changes: (bool, bool, bool),
     noun: RequestNoun,
 ) {
     use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -542,10 +550,11 @@ fn view_menu_items(
     first_view: &'static str,
     reading: Option<(bool, reader::Comments)>,
     recent: &[String],
-    reads_changes: (bool, bool),
+    reads_changes: (bool, bool, bool),
     noun: RequestNoun,
 ) -> Vec<MenuItem> {
-    let [open_pr, read_changes] = reader_menu_items(reading.is_some(), reads_changes, noun);
+    let [open_pr, read_changes, read_overview] =
+        reader_menu_items(reading.is_some(), reads_changes, noun);
     let mut items = vec![
         MenuItem::action(first_view, app::ShowFirstView).checked(mode == Mode::Authored),
         MenuItem::action("Review queue", app::ShowReviewQueue).checked(mode == Mode::Review),
@@ -559,6 +568,7 @@ fn view_menu_items(
         MenuItem::separator(),
         open_pr,
         read_changes,
+        read_overview,
         MenuItem::action(CONTINUE_LAST_READ, app::ContinueReading).disabled(recent.is_empty()),
         MenuItem::submenu(Menu {
             name: prmarmot_core::reader::copy::RECENT_READS.into(),
@@ -666,7 +676,7 @@ mod cli_tests {
             "My PRs",
             None,
             &recent,
-            (true, true),
+            (true, true, true),
             RequestNoun::Pull,
         );
         let refresh = app::RootView::refresh_menu_label(false);
@@ -680,6 +690,7 @@ mod cli_tests {
                 "--",
                 "Open PR\u{2026}",
                 "Read Selected PR's Changes",
+                "Read Selected PR's Overview",
                 "Continue Last Read",
                 "Recent reads >",
             ]
@@ -690,10 +701,10 @@ mod cli_tests {
             "My PRs",
             Some((false, reader::Comments::Expanded)),
             &recent,
-            (true, true),
+            (true, true, false),
             RequestNoun::Pull,
         );
-        let tail: Vec<String> = names(&reading).split_off(9);
+        let tail: Vec<String> = names(&reading).split_off(10);
         assert_eq!(
             tail,
             [
@@ -715,17 +726,17 @@ mod cli_tests {
             _ => panic!("not an action"),
         };
         for reading in [false, true] {
-            let [open_pr, read_changes] =
-                reader_menu_items(reading, (true, true), RequestNoun::Pull);
+            let [open_pr, read_changes, _] =
+                reader_menu_items(reading, (true, true, false), RequestNoun::Pull);
             assert!(!disabled(&open_pr), "reading: {reading}");
             assert_eq!(disabled(&read_changes), reading);
-            let [open_pr, read_changes] =
-                reader_menu_items(reading, (false, false), RequestNoun::Pull);
+            let [open_pr, read_changes, _] =
+                reader_menu_items(reading, (false, false, false), RequestNoun::Pull);
             assert!(disabled(&open_pr) && disabled(&read_changes));
             // A provider that reads changes but whose links Open PR… cannot
             // read keeps Read changes and loses Open PR….
-            let [open_pr, read_changes] =
-                reader_menu_items(reading, (true, false), RequestNoun::Merge);
+            let [open_pr, read_changes, _] =
+                reader_menu_items(reading, (true, false, false), RequestNoun::Merge);
             assert!(disabled(&open_pr), "reading: {reading}");
             assert_eq!(disabled(&read_changes), reading);
         }
@@ -734,7 +745,7 @@ mod cli_tests {
             MenuItem::Action { name, .. } => name.to_string(),
             _ => panic!("not an action"),
         };
-        let [open_mr, _] = reader_menu_items(false, (true, true), RequestNoun::Merge);
+        let [open_mr, _, _] = reader_menu_items(false, (true, true, false), RequestNoun::Merge);
         assert_eq!(name(&open_mr), "Open MR\u{2026}");
         assert!(!disabled(&open_mr));
         for noun in [RequestNoun::Pull, RequestNoun::Merge] {
@@ -804,6 +815,38 @@ mod key_tests {
     /// for its action, and fires the item wherever focus is. So View > Read
     /// Changes has no binding, and Mod-Enter is its own action, bound in the
     /// board's table only.
+    /// View → Read Selected PR's Overview: enabled exactly when the window
+    /// offers the selected row's overview (`overview_opens`), whatever the
+    /// changes entry says, in the provider's noun; and no key binding, so
+    /// the menu never fires it from a text field (`i` is the board's).
+    #[test]
+    fn read_selected_overview_follows_the_window_and_has_no_binding() {
+        let state = |item: &MenuItem| match item {
+            MenuItem::Action { name, disabled, .. } => (name.to_string(), *disabled),
+            _ => panic!("not an action"),
+        };
+        for reads_changes in [false, true] {
+            for reading in [false, true] {
+                let [_, _, offered] =
+                    reader_menu_items(reading, (reads_changes, true, true), RequestNoun::Pull);
+                assert_eq!(
+                    state(&offered),
+                    ("Read Selected PR's Overview".into(), false)
+                );
+                let [_, _, not] =
+                    reader_menu_items(reading, (reads_changes, true, false), RequestNoun::Pull);
+                assert_eq!(state(&not), ("Read Selected PR's Overview".into(), true));
+            }
+        }
+        let [_, _, merge] = reader_menu_items(false, (true, true, true), RequestNoun::Merge);
+        assert_eq!(state(&merge).0, "Read Selected MR's Overview");
+        for macos in [true, false] {
+            assert!(!app_key_bindings(macos)
+                .iter()
+                .any(|b| b.action().partial_eq(&app::ReadOverview)));
+        }
+    }
+
     #[test]
     fn mod_enter_is_its_own_action_bound_in_the_table_and_the_menu_has_none() {
         for macos in [true, false] {

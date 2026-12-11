@@ -80,6 +80,7 @@ gpui::actions!(
         OpenPr,
         ReadChanges,
         ReadChangesKey,
+        ReadOverview,
         ClearReadingHistory,
         ToggleIncludeResolved,
         ExpandAllComments,
@@ -647,6 +648,22 @@ impl RootView {
         self.menus_for.as_ref().map(|menus| menus.4 .1)
     }
 
+    /// Whether the menu bar was last built with Read Selected PR's Overview
+    /// enabled.
+    pub(crate) fn shots_menu_offers_overview(&self) -> Option<bool> {
+        self.menus_for.as_ref().map(|menus| menus.4 .2)
+    }
+
+    /// Whether Details is open.
+    pub(crate) fn shots_details_open(&self) -> bool {
+        self.details_open
+    }
+
+    /// The selected real row's id; none for a header or nothing.
+    pub(crate) fn shots_selected_id(&self, cx: &App) -> Option<String> {
+        self.selected_row(cx).map(|row| row.id)
+    }
+
     /// Whether Open PR… is offered now, at every entry point.
     pub(crate) fn shots_opens_links(&self, cx: &App) -> bool {
         self.opens_links(cx)
@@ -1028,12 +1045,15 @@ impl RootView {
             TableEvent::SelectRow(row_ix) => {
                 this.table
                     .update(cx, |table, _| table.delegate_mut().set_caret(Some(*row_ix)));
-                this.on_select_row(*row_ix, cx)
+                this.on_select_row(*row_ix, cx);
+                // View → Read Selected PR's Overview follows the selection.
+                this.sync_menus(cx);
             }
             TableEvent::ClearSelection => {
                 this.table
                     .update(cx, |table, _| table.delegate_mut().set_caret(None));
                 this.clear_multi_selection(cx);
+                this.sync_menus(cx);
             }
             TableEvent::ColumnWidthsChanged(widths) => {
                 this.on_column_widths_changed(widths.clone(), cx)
@@ -2487,6 +2507,7 @@ impl RootView {
                 }
             }
         });
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -2497,6 +2518,7 @@ impl RootView {
             .table
             .update(cx, |table, _| table.delegate_mut().clear_multi());
         if cleared {
+            self.sync_menus(cx);
             cx.notify();
         }
         cleared
@@ -2847,6 +2869,12 @@ impl RootView {
             "c" if !platform && table_focused => self.toggle_selected_section(cx),
             "d" if !platform && table_focused && !multi && !modifiers.shift => {
                 self.open_reader(window, cx);
+                cx.stop_propagation();
+            }
+            // The selected row's overview (design, 2026-12-11), Details
+            // open or not; Back returns to the board as it was.
+            "i" if !platform && table_focused && !modifiers.shift => {
+                self.read_overview(window, cx);
                 cx.stop_propagation();
             }
             // Continue: the last deliberately visited place of this account,
@@ -3384,12 +3412,13 @@ impl RootView {
         });
         let reads_changes = state.transport.reads_changes();
         let opens_links = self.opens_links(cx);
+        let overview = self.overview_offered(cx);
         let menus = (
             state.mode,
             state.scope.is_all(),
             reading,
             recent,
-            (reads_changes, opens_links),
+            (reads_changes, opens_links, overview),
             self.noun(cx),
         );
         if self.menus_for.as_ref() != Some(&menus) {
@@ -4264,6 +4293,9 @@ impl RootView {
                     this.read_changes_key(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &ReadOverview, window, cx| this.read_overview(window, cx)),
+            )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
             }))
@@ -4454,6 +4486,9 @@ impl Render for RootView {
                     this.read_changes_key(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &ReadOverview, window, cx| this.read_overview(window, cx)),
+            )
             .on_action(cx.listener(|this, action: &OpenRecentRead, window, cx| {
                 this.continue_reading(Some(action.index), window, cx)
             }))
@@ -4557,7 +4592,8 @@ type MenuKey = (
     bool,
     Option<(bool, crate::reader::Comments)>,
     Vec<String>,
-    (bool, bool),
+    // Reads changes, opens links, offers the selected row's overview.
+    (bool, bool, bool),
     RequestNoun,
 );
 
@@ -4572,6 +4608,19 @@ pub(crate) const READ_CHANGES_KEY_CONTEXT: &str = "DataTable";
 
 pub(crate) fn mod_enter_reads_changes(on_board: bool, typing: bool, multi: bool) -> bool {
     on_board && !typing && !multi
+}
+
+/// Whether `i` and View → Read Selected PR's Overview open an overview: on
+/// the board (no reader, no overview already), exactly one real row (a
+/// section header is none, several rows are not one), and a provider that
+/// reads descriptions.
+pub(crate) fn overview_opens(
+    on_board: bool,
+    one_row: bool,
+    multi: bool,
+    reads_descriptions: bool,
+) -> bool {
+    on_board && one_row && !multi && reads_descriptions
 }
 
 /// What "Read changes" (the Details button or `d`) opens: the selected row,
@@ -4656,8 +4705,8 @@ pub(crate) fn threads_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        chrome, layer_address, layer_url, mod_enter_reads_changes, reader_target, threads_target,
-        PickerWords,
+        chrome, layer_address, layer_url, mod_enter_reads_changes, overview_opens, reader_target,
+        threads_target, PickerWords,
     };
 
     #[test]
@@ -4763,6 +4812,48 @@ mod tests {
     }
 
     #[test]
+    fn the_overview_opens_on_the_board_for_one_row_where_descriptions_are_read() {
+        assert!(overview_opens(true, true, false, true));
+        assert!(
+            !overview_opens(false, true, false, true),
+            "a reader or overview open"
+        );
+        assert!(
+            !overview_opens(true, false, false, true),
+            "a header or nothing"
+        );
+        assert!(!overview_opens(true, true, true, true), "several rows");
+        assert!(!overview_opens(true, true, false, false), "no descriptions");
+    }
+
+    /// The sheet's `i` line follows the descriptions capability, not the
+    /// changes one, and sits right after the reader's entry lines.
+    #[test]
+    fn the_sheet_teaches_i_where_descriptions_are_read() {
+        use prmarmot_core::provider::RequestNoun;
+        let line = ("Read the selected PR's overview", "i");
+        for reads_changes in [false, true] {
+            let with =
+                chrome::board_sheet_lines(RequestNoun::Pull, true, "views", reads_changes, true);
+            assert!(with.contains(&line), "reads_changes {reads_changes}");
+            let without =
+                chrome::board_sheet_lines(RequestNoun::Pull, true, "views", reads_changes, false);
+            assert!(!without.iter().any(|(what, _)| what.contains("overview")));
+        }
+        let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true, true);
+        let at = board.iter().position(|l| *l == line).expect("the line");
+        assert_eq!(
+            board[at - 1].0,
+            "Open PR\u{2026}",
+            "after the reader's entries"
+        );
+        assert!(
+            chrome::board_sheet_lines(RequestNoun::Merge, false, "views", true, true)
+                .contains(&("Read the selected MR's overview", "i"))
+        );
+    }
+
+    #[test]
     fn the_footer_and_the_sheet_teach_the_readers_keys() {
         use prmarmot_core::provider::RequestNoun;
         let hints = chrome::single_row_hints();
@@ -4843,7 +4934,7 @@ mod tests {
         }
         for mac in [true, false] {
             for noun in [RequestNoun::Pull, RequestNoun::Merge] {
-                for (what, keys) in chrome::board_sheet_lines(noun, mac, "views", true) {
+                for (what, keys) in chrome::board_sheet_lines(noun, mac, "views", true, true) {
                     check(what, keys, mac);
                 }
             }
@@ -4860,17 +4951,17 @@ mod tests {
         {
             check(&what, &keys, true);
         }
-        let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true);
+        let board = chrome::board_sheet_lines(RequestNoun::Pull, true, "views", true, true);
         assert!(board.contains(&("Continue last read", "Shift+D")));
         assert!(board.contains(&("Open PR\u{2026}", "⌘O")));
         assert!(
-            !chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)
+            !chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false, false)
                 .iter()
                 .any(|(what, _)| what.starts_with("Open PR"))
         );
         assert!(board.contains(&("Copy selected PRs as a list (one PR: its group)", "Shift+Y")));
         assert!(board.contains(&("Copy selected PR URLs", "y")));
-        let other = chrome::board_sheet_lines(RequestNoun::Pull, false, "views", true);
+        let other = chrome::board_sheet_lines(RequestNoun::Pull, false, "views", true, true);
         assert!(other.contains(&("Search loaded PRs", "/ or Ctrl+F")));
         assert!(chrome::multi_select_hints(2).contains(&("Shift+Y".into(), "copy list".into())));
         let reader =
@@ -4966,12 +5057,13 @@ mod tests {
                 true,
                 "views",
                 false,
+                false,
             ))
         };
         let all = sheet(Offers::ALL);
         assert_eq!(
             all,
-            chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)
+            chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false, false)
         );
         let served = sheet(pushin);
         for gone in ["is:stale", "is:agent", "is:human", "is:conflict"] {
@@ -5016,6 +5108,7 @@ mod tests {
                 prmarmot_core::provider::RequestNoun::Pull,
                 true,
                 "views",
+                false,
                 false,
             )
         };

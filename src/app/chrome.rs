@@ -1962,6 +1962,7 @@ impl RootView {
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
         let reads_changes = self.state.read(cx).transport.reads_changes();
+        let reads_descriptions = self.state.read(cx).transport.reads_descriptions();
         let opens_links = self.opens_links(cx);
         let offers = self.offers(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -1979,6 +1980,7 @@ impl RootView {
                 cfg!(target_os = "macos"),
                 &views,
                 reads_changes,
+                reads_descriptions,
             ));
             // The reader's keys have their own section, first while reading
             // (spec §4: the sheet takes focus ahead of the reader).
@@ -3139,6 +3141,7 @@ pub(crate) fn board_sheet_lines(
     mac: bool,
     views: &str,
     reads_changes: bool,
+    reads_descriptions: bool,
 ) -> Vec<(&str, &str)> {
     let mut lines: Vec<(&str, &str)> = vec![
         (noun.choose("Select a PR", "Select an MR"), "↑ / ↓"),
@@ -3187,6 +3190,7 @@ pub(crate) fn board_sheet_lines(
         ),
     ];
     lines.extend(reader_entry_lines(noun, mac, reads_changes));
+    lines.extend(overview_entry_lines(noun, reads_descriptions));
     // The grammar's lines are core's, so the iPad teaches the same.
     lines.extend(noun.search_help());
     lines.extend([
@@ -3229,6 +3233,24 @@ pub(crate) fn reader_entry_lines(
             if mac { "⌘O" } else { "Ctrl+O" },
         ),
     ]
+}
+
+/// The board sheet's overview entry, where the provider reads descriptions
+/// (not where it reads changes): `i` opens the selected row's overview.
+pub(crate) fn overview_entry_lines(
+    noun: prmarmot_core::provider::RequestNoun,
+    reads_descriptions: bool,
+) -> Vec<(&'static str, &'static str)> {
+    if !reads_descriptions {
+        return Vec::new();
+    }
+    vec![(
+        noun.choose(
+            "Read the selected PR's overview",
+            "Read the selected MR's overview",
+        ),
+        "i",
+    )]
 }
 
 /// The Search button's tooltip. GitLab's unit is a project; the grammar

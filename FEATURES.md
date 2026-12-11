@@ -1031,11 +1031,12 @@ values in the code. New features get the next free number in their area.
   the same window: **Back to board**, its title, state and author, the Note, **Read changes** / **Continue reading**
   and **Read threads**, a folded **PR facts**, and the whole description in a 660-pixel column. Images are not
   loaded; each says "Image not loaded:" with its description in a dashed box. **Jump to conversation** beside the
-  actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll.
-  When a refresh shows the pull request changed, the description on screen is asked for again; while that answer is
-  slow the line says "Updating description…" after a second, and if it fails the last loaded version stays under
-  "Couldn’t refresh the description. Showing the last loaded version." with **Try again**. Details' preview keeps
-  the same line. GitHub only. _unreleased_
+  actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll. On
+  the board, `i` or View → **Read Selected PR's Overview** opens it for the one selected row, Details open or not,
+  and Back leaves Details as it was. When a refresh shows the pull request changed, the description on screen is
+  asked for again; while that answer is slow the line says "Updating description…" after a second, and if it fails
+  the last loaded version stays under "Couldn’t refresh the description. Showing the last loaded version." with
+  **Try again**. Details' preview keeps the same line. GitHub only. _unreleased_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
   Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
   what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
