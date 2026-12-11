@@ -376,6 +376,7 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
         &watch_session.until,
         session.provider().capabilities(),
         provider,
+        session.provider().noun(),
     ) {
         eprintln!("prmarmot-cli: {refused}\nRun `prmarmot-cli --help` for usage.");
         return ExitCode::from(EXIT_USAGE);
