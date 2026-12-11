@@ -302,6 +302,21 @@ impl Places {
         }
     }
 
+    /// Undo [`Places::finish`]: the place is back in Continue and Recent
+    /// reads where it was, nothing else changed. False when there is no
+    /// unexpired finished place of `pr_id`.
+    pub fn unfinish(&mut self, pr_id: &str, now: DateTime<Utc>) -> bool {
+        match self.places.iter_mut().find(|place| {
+            place.pr_id == pr_id && !place.expired(now) && place.finished_at.is_some()
+        }) {
+            Some(place) => {
+                place.finished_at = None;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Forget this place, or a pull request confirmed closed or merged.
     pub fn forget(&mut self, pr_id: &str) -> Option<Place> {
         let index = self.places.iter().position(|place| place.pr_id == pr_id)?;
@@ -749,6 +764,34 @@ mod tests {
         assert_eq!(places.evict_oldest().unwrap().pr_id, "PR_9");
         assert_eq!(places.evict_oldest().unwrap().pr_id, "PR_1", "then FIFO");
         assert_eq!(places.len(), MAX_READING_PLACES - 2);
+    }
+
+    /// Undo of Done reading: back in Continue, Recent reads and the board's
+    /// marks, where it was; nothing to undo for an active or missing place.
+    #[test]
+    fn a_finish_can_be_undone() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(1));
+        assert!(!places.unfinish("PR_2", at(2)), "not finished");
+        places.finish("PR_2", at(2));
+        assert!(places.unfinish("PR_2", at(2)));
+        assert_eq!(places.last(at(2)).unwrap().pr_id, "PR_2");
+        assert_eq!(places.marked(at(2)), ["PR_1", "PR_2"]);
+        let back = places.get("PR_2", at(2)).unwrap();
+        assert_eq!((back.visited_at, back.inserted), (at(1), 1));
+        assert!(!places.unfinish("PR_3", at(2)));
+    }
+
+    /// Clear reading history leaves no finished record behind either.
+    #[test]
+    fn clear_takes_finished_places_too() {
+        let mut places = Places::default();
+        places.save(place(1), at(0));
+        places.save(place(2), at(0));
+        places.finish("PR_1", at(1));
+        places.clear();
+        assert!(places.is_empty() && places.get("PR_1", at(1)).is_none());
     }
 
     /// The reading file stays readable both ways. A file written before
