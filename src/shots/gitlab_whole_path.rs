@@ -1688,6 +1688,13 @@ fn glab_refusals(theme: &str) {
     println!("shots: gitlab glab no answer (auto) {setup:?}");
     let general = gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED);
     assert_eq!(setup, SetupStatus::NotAuthenticated(general));
+    let glab = board
+        .cx
+        .update(|cx| board.state.read(cx).glab_sign_in.clone());
+    assert_eq!(
+        glab.check,
+        Some(prmarmot_core::gitlab::http::GlabLogin::NoAnswer)
+    );
     assert_sent(&fixture, 0, 0);
     shoot(
         &mut board.cx,

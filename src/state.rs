@@ -106,7 +106,7 @@ pub enum SetupStatus {
 
 /// What a GitLab CLI refusal is worded by: the configured host, whether
 /// `[auth] mode = "glab"` is set, and what automatic mode's glab check found
-/// on the last connect (`None` when nothing asked glab).
+/// on the sign-in attempt it came with (`None` when nothing asked glab).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GlabSignIn {
     pub host: String,
@@ -134,16 +134,17 @@ pub struct Connection {
 /// How the app opens that connection. Swappable so tests need no network and
 /// no `gh`.
 pub trait Connector: Send + Sync {
-    fn connect(&self) -> Result<Connection, GhError>;
+    /// One sign-in attempt: the connection or why it failed, together with
+    /// what the sign-in screen words a GitLab CLI refusal by, both from this
+    /// attempt, so an older attempt that finishes later cannot word a newer
+    /// one's refusal. Every connector but the configured one has nothing to
+    /// say about glab: [`GlabSignIn::default`].
+    fn connect(&self) -> (Result<Connection, GhError>, GlabSignIn);
     /// Every repository this account can see, for the repo picker.
     fn list_repos(&self) -> Result<RepoDiscovery, GhError>;
     /// The signed-in account as GitHub answers now, over the connection
     /// `connect` opened.
     fn verify_login(&self) -> Result<String, GhError>;
-    /// What the sign-in screen words a GitLab CLI refusal by.
-    fn glab_sign_in(&self) -> GlabSignIn {
-        GlabSignIn::default()
-    }
     /// Connect to `host` from now on (the sign-in screen's Enterprise field).
     /// True when that changed the host.
     fn use_host(&self, host: &str) -> bool {
@@ -163,8 +164,6 @@ pub struct ConfiguredConnector {
     /// reuse it rather than resolving the sign-in again (a keychain read or a
     /// `gh` probe); a new `connect` or host replaces it.
     session: Mutex<Option<Arc<session::Session>>>,
-    /// What the last `connect` learnt from glab, for the sign-in screen.
-    glab: Mutex<Option<prmarmot_core::gitlab::http::GlabLogin>>,
 }
 
 impl ConfiguredConnector {
@@ -173,7 +172,6 @@ impl ConfiguredConnector {
             settings: Mutex::new(settings),
             user_agent: session::user_agent("prmarmot", env!("CARGO_PKG_VERSION")),
             session: Mutex::new(None),
-            glab: Mutex::new(None),
         }
     }
 
@@ -201,15 +199,14 @@ impl ConfiguredConnector {
         *self.remembered_session() = Some(session.clone());
         Ok(session)
     }
-}
 
-impl Connector for ConfiguredConnector {
-    fn connect(&self) -> Result<Connection, GhError> {
-        *self.remembered_session() = None;
-        let settings = self.settings();
-        let mut glab = None;
-        let opened = session::connect_noting_glab(&settings, &self.user_agent, &mut glab);
-        *self.glab.lock().unwrap_or_else(PoisonError::into_inner) = glab;
+    /// The connection `opened` gives, remembered for discovery and the
+    /// login check.
+    fn finish_connect(
+        &self,
+        settings: &AuthSettings,
+        opened: Result<session::Session, GhError>,
+    ) -> Result<Connection, GhError> {
         let session = Arc::new(opened?);
         // The login remembered at sign-in, or `gh`'s ten-minute cache of it,
         // so the first board need not wait for a request. A token that
@@ -231,14 +228,20 @@ impl Connector for ConfiguredConnector {
         *self.remembered_session() = Some(session);
         Ok(connection)
     }
+}
 
-    fn glab_sign_in(&self) -> GlabSignIn {
+impl Connector for ConfiguredConnector {
+    fn connect(&self) -> (Result<Connection, GhError>, GlabSignIn) {
+        *self.remembered_session() = None;
         let settings = self.settings();
-        GlabSignIn {
+        let mut check = None;
+        let opened = session::connect_noting_glab(&settings, &self.user_agent, &mut check);
+        let glab = GlabSignIn {
             explicit: settings.mode == prmarmot_local::config::AuthMode::Glab,
-            host: settings.host,
-            check: *self.glab.lock().unwrap_or_else(PoisonError::into_inner),
-        }
+            host: settings.host.clone(),
+            check,
+        };
+        (self.finish_connect(&settings, opened), glab)
     }
 
     fn list_repos(&self) -> Result<RepoDiscovery, GhError> {
@@ -270,6 +273,10 @@ pub struct AppState {
     /// for the same host, so the board may be missing an organization's
     /// private repositories. Drives one notice under the header.
     pub token_reach_hint: bool,
+    /// What the sign-in attempt this state applied found about glab, for
+    /// wording a GitLab CLI refusal (at sign-in, or a 401 while the board is
+    /// up). Only the attempt whose result is applied sets it.
+    pub glab_sign_in: GlabSignIn,
     pub setup: SetupStatus,
     pub mode: Mode,
     pub config: BoardConfig,
@@ -551,6 +558,7 @@ impl AppState {
             me: None,
             signed_in_via: None,
             token_reach_hint: false,
+            glab_sign_in: GlabSignIn::default(),
             setup: SetupStatus::Checking,
             mode,
             config,
@@ -785,7 +793,8 @@ impl AppState {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    connector.connect().map(|connection| {
+                    let (result, glab) = connector.connect();
+                    let result = result.map(|connection| {
                         let namespace = SnapshotNamespace::new(
                             connection.host.clone(),
                             connection.login.clone(),
@@ -799,13 +808,21 @@ impl AppState {
                         // frame has rows while the refresh runs.
                         let board = board_cache::load(&namespace);
                         (connection, (attention, reading), board)
-                    })
+                    });
+                    (result, glab)
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
                 if state.setup_epoch != setup_epoch {
                     return;
                 }
+                let (result, glab) = result;
+                // Worded by this attempt's own glab answer, never another's.
+                let refused = result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| signed_out(error, &glab));
+                state.glab_sign_in = glab;
                 match result {
                     Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
@@ -822,11 +839,8 @@ impl AppState {
                         }
                     }
                     Err(GhError::NotInstalled) => state.setup = SetupStatus::MissingGh,
-                    Err(error) if signed_out(&error, &state.connector.glab_sign_in()).is_some() => {
-                        let glab = state.connector.glab_sign_in();
-                        state.setup = SetupStatus::NotAuthenticated(
-                            signed_out(&error, &glab).unwrap_or_default(),
-                        )
+                    Err(_) if refused.is_some() => {
+                        state.setup = SetupStatus::NotAuthenticated(refused.unwrap_or_default())
                     }
                     Err(
                         GhError::Network(message)
@@ -985,12 +999,11 @@ impl AppState {
                         state.cache.clear();
                         state.reset_and_refetch(cx);
                     }
-                    Err(error) if signed_out(&error, &state.connector.glab_sign_in()).is_some() => {
-                        let glab = state.connector.glab_sign_in();
-                        state.setup = SetupStatus::NotAuthenticated(
-                            signed_out(&error, &glab).unwrap_or_default(),
-                        );
-                        cx.notify();
+                    Err(error) => {
+                        if let Some(refused) = signed_out(&error, &state.glab_sign_in) {
+                            state.setup = SetupStatus::NotAuthenticated(refused);
+                            cx.notify();
+                        }
                     }
                     _ => {}
                 }
@@ -1630,10 +1643,10 @@ impl AppState {
                         PauseReason::ProviderRateLimited { provider }
                     });
             }
-            ref error if signed_out(error, &self.connector.glab_sign_in()).is_some() => {
-                let glab = self.connector.glab_sign_in();
-                self.setup =
-                    SetupStatus::NotAuthenticated(signed_out(error, &glab).unwrap_or_default())
+            ref error if signed_out(error, &self.glab_sign_in).is_some() => {
+                self.setup = SetupStatus::NotAuthenticated(
+                    signed_out(error, &self.glab_sign_in).unwrap_or_default(),
+                )
             }
             error => {
                 if self.transport.gave_up(&error) {
