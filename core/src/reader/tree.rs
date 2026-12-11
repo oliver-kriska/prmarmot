@@ -668,6 +668,82 @@ pub fn leaf_name(
     parts.join(", ")
 }
 
+/// A folder's Viewed tally: every listed file below it, nested included,
+/// whatever the Files filter shows, and how many of them are viewed or
+/// were viewed and changed since.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub files: usize,
+    pub viewed: usize,
+    /// Marked viewed once, changed since: not viewed now.
+    pub changed: usize,
+}
+
+impl Tally {
+    /// Every listed file below is viewed.
+    pub fn all_viewed(&self) -> bool {
+        self.files > 0 && self.viewed == self.files
+    }
+
+    fn count(&mut self, path: &str, viewed: &HashSet<String>, changed: &HashSet<String>) {
+        self.files += 1;
+        if viewed.contains(path) {
+            self.viewed += 1;
+        } else if changed.contains(path) {
+            self.changed += 1;
+        }
+    }
+}
+
+/// Whether `path` lies below the real folder `folder`.
+fn below(path: &str, folder: &str) -> bool {
+    path.len() > folder.len() && path.starts_with(folder) && path.as_bytes()[folder.len()] == b'/'
+}
+
+/// The tally of the real folder `folder` (a row's key or its path: a
+/// joined chain holds the same files under either) over the listed paths.
+pub fn tally<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    folder: &str,
+    viewed: &HashSet<String>,
+    changed: &HashSet<String>,
+) -> Tally {
+    let mut tally = Tally::default();
+    for path in paths.into_iter().filter(|path| below(path, folder)) {
+        tally.count(path, viewed, changed);
+    }
+    tally
+}
+
+/// Every folder row's tally, beside `rows` (`None` for a file), open and
+/// closed alike, in one pass over the listed paths: each path counts
+/// toward the folder rows on its way.
+pub fn tallies(
+    rows: &[Row],
+    paths: &[&str],
+    viewed: &HashSet<String>,
+    changed: &HashSet<String>,
+) -> Vec<Option<Tally>> {
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (ix, row) in rows.iter().enumerate() {
+        if let Row::Folder(folder) = row {
+            at.insert(folder.path.as_str(), ix);
+        }
+    }
+    let mut out: Vec<Option<Tally>> = rows
+        .iter()
+        .map(|row| matches!(row, Row::Folder(_)).then(Tally::default))
+        .collect();
+    for path in paths {
+        for (slash, _) in path.match_indices('/') {
+            if let Some(tally) = at.get(&path[..slash]).and_then(|&ix| out[ix].as_mut()) {
+                tally.count(path, viewed, changed);
+            }
+        }
+    }
+    out
+}
+
 /// What a folder says: full path, folder, open or closed, its count when
 /// closed, and whether the file being read is inside.
 pub fn folder_name(folder: &Folder, filtered: bool, partial: bool) -> String {
@@ -1304,5 +1380,80 @@ mod tests {
         assert_eq!(folds.generation(), start + 2);
         folds.end_search();
         assert_eq!(folds.generation(), start + 3);
+    }
+
+    /// A folder's tally counts every listed file below it, nested
+    /// included, open or closed, whatever the filter shows; a joined chain
+    /// holds the same files under its outer and inner folder.
+    #[test]
+    fn a_folder_tallies_every_listed_file_below_it() {
+        let paths = [
+            "lib/atlas/board/a.ex",
+            "lib/atlas/board/b.ex",
+            "lib/atlas/turns/c.ex",
+            "src/x.rs",
+            "src/deep/y.rs",
+            "src2/z.rs",
+            "top.md",
+        ];
+        let viewed: HashSet<String> = ["lib/atlas/board/a.ex", "src/deep/y.rs"]
+            .map(String::from)
+            .into();
+        let changed: HashSet<String> = ["lib/atlas/turns/c.ex".to_owned()].into();
+        let t = |folder| tally(paths, folder, &viewed, &changed);
+        assert_eq!(t("lib"), t("lib/atlas"), "a joined chain, either end");
+        assert_eq!(
+            t("lib/atlas"),
+            Tally {
+                files: 3,
+                viewed: 1,
+                changed: 1
+            }
+        );
+        assert_eq!(t("src").files, 2, "src2 is not below src");
+        assert_eq!(
+            t("src/deep"),
+            Tally {
+                files: 1,
+                viewed: 1,
+                changed: 0
+            }
+        );
+        assert!(t("src/deep").all_viewed() && !t("src").all_viewed());
+        assert!(
+            !t("nowhere").all_viewed(),
+            "an empty folder is not all viewed"
+        );
+        // The rows' tallies: the same numbers, folder rows only, whether
+        // the folder is open or closed and whatever the filter keeps.
+        let only: Vec<Item> = paths
+            .iter()
+            .map(|path| Item {
+                path,
+                shown: path.starts_with("src/x") || path.ends_with("c.ex"),
+            })
+            .collect();
+        let mut folds = Folds::new(Shape::Open, None);
+        folds.set("src", false, false);
+        let rows = rows(&only, &folds, false, None);
+        let got = tallies(&rows, &paths, &viewed, &changed);
+        assert_eq!(got.len(), rows.len());
+        for (row, tally) in rows.iter().zip(&got) {
+            match row {
+                Row::Folder(folder) => {
+                    assert_eq!(*tally, Some(t(&folder.path)), "{}", folder.path);
+                    assert_eq!(*tally, Some(t(&folder.key)), "{}", folder.key);
+                }
+                Row::Leaf(_) => assert_eq!(*tally, None),
+            }
+        }
+        let labels: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Folder(f) => Some(format!("{}:{}", f.label, f.open)),
+                Row::Leaf(_) => None,
+            })
+            .collect();
+        assert_eq!(labels, ["lib/atlas:true", "turns:true", "src:false"]);
     }
 }
