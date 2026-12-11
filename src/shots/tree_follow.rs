@@ -37,6 +37,10 @@ pub(crate) enum Follow {
         refused: usize,
         viewed: usize,
     },
+    /// The reader finishes the pull request.
+    Finish,
+    /// Whether the reader has a place to save now.
+    Saves(bool),
     /// Wheel the code down `count` steps of `step` points; at every step
     /// the mark is on the row the tree shows the current file on, and that
     /// row is in view.
@@ -243,6 +247,19 @@ pub(super) fn run(
                     (changed, refused, viewed),
                     "{folder}"
                 );
+            }
+            Follow::Finish => {
+                cx.update_window(any, |_, _, cx| {
+                    view.update(cx, |reader, cx| reader.finish_review(cx))
+                })
+                .expect("finish");
+                cx.run_until_parked();
+            }
+            Follow::Saves(saves) => {
+                let place = cx
+                    .update_window(any, |_, _, cx| view.read(cx).place(cx))
+                    .expect("place");
+                assert_eq!(place.is_some(), saves, "a place to save: {place:?}");
             }
             Follow::Probe { step, count } => {
                 let mut wrong = Vec::new();
@@ -468,4 +485,19 @@ fn folder_marked_viewed_in_one_step() {
         },
     ];
     follow_scene("light", STEPS, "mark-folder");
+}
+
+/// Finishing saves nothing more in this visit; moving the code reads the
+/// pull request again, and a place is saved once more.
+#[test]
+fn finishing_stops_saves_until_the_reader_moves() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Wheel(-300.)),
+        Follow::Saves(true),
+        Follow::Finish,
+        Follow::Saves(false),
+        Follow::Do(TreeOp::Wheel(-300.)),
+        Follow::Saves(true),
+    ];
+    follow_scene("light", STEPS, "finish");
 }

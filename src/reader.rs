@@ -125,6 +125,11 @@ pub enum ReaderEvent {
     /// Deliberate navigation settled: the window saves [`ReaderView::place`]
     /// (R38).
     Checkpoint,
+    /// The reader is done with this pull request (its node ID): the window
+    /// saves the place given, if any, then finishes it, so it leaves
+    /// Continue and Recent reads and keeps its Viewed marks.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    Finished(String, Option<Box<prmarmot_core::reader::place::Place>>),
 }
 
 /// Below this window width the file rail becomes a picker over the code
@@ -305,6 +310,10 @@ pub struct ReaderView {
     /// GitHub said this pull request is closed or merged: its place is
     /// forgotten and none is saved on exit; the code stays (R44).
     closed: bool,
+    /// The reader finished this pull request in this visit: no place is
+    /// saved, on exit or at a checkpoint, until it moves or ticks a file
+    /// again, which reads it again.
+    finished: bool,
     /// The file a resumed place points into, held on reopen: its Load file
     /// returns to the saved line (R41).
     held_return: Option<String>,
@@ -943,6 +952,7 @@ impl ReaderView {
             _load: None,
             reloading: false,
             closed: false,
+            finished: false,
             held_return: None,
             viewed: Rc::default(),
             seeded: HashSet::new(),
@@ -1460,6 +1470,7 @@ impl ReaderView {
         }
         // An actual toggle makes this a visit, saved at that file (1169 #1).
         if toggled {
+            self.finished = false;
             self.visit.toggled_viewed(&entry.path);
         }
         self.schedule_checkpoint(cx);
@@ -1543,6 +1554,7 @@ impl ReaderView {
                 self.visit.toggled_viewed(&entry.path);
             }
         }
+        self.finished = false;
         self.schedule_checkpoint(cx);
         cx.notify();
         Some((batch, cover))
@@ -1706,8 +1718,31 @@ impl ReaderView {
     /// A deliberate move in the code: it replaces a thread target, and the
     /// place is saved once it settles (R38, R39).
     fn moved_to_code(&mut self, cx: &mut Context<Self>) {
+        self.finished = false;
         self.visit.moved_in_code();
         self.schedule_checkpoint(cx);
+    }
+
+    /// The reader is done with this pull request: its place, as it stands
+    /// now (marks included), is saved and finished by the window, and no
+    /// later save in this visit undoes that unless the reader moves or
+    /// ticks a file again. Nothing is sent to GitHub.
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    pub fn finish_review(&mut self, cx: &mut Context<Self>) {
+        let pr_id = match &self.body {
+            Body::Ready(ready) => Some(ready.pull.node_id.clone()),
+            Body::Empty(pull) => Some(pull.node_id.clone()),
+            _ => None,
+        }
+        .filter(|id| !id.is_empty())
+        .or_else(|| self.target.resume.as_ref().map(|p| p.pr_id.clone()));
+        let Some(pr_id) = pr_id else {
+            return;
+        };
+        let place = self.place(cx);
+        self.finished = true;
+        self._checkpoint = None;
+        cx.emit(ReaderEvent::Finished(pr_id, place.map(Box::new)));
     }
 
     /// Save the place shortly after deliberate navigation stops, not on
@@ -1929,7 +1964,7 @@ impl ReaderView {
     /// changes) and a fresh open saves the first file; moved, the line at
     /// the top, or the thread opened last with that line as its fallback.
     pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
-        if self.closed {
+        if self.closed || self.finished {
             return None;
         }
         let Body::Ready(ready) = &self.body else {

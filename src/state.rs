@@ -2312,6 +2312,34 @@ impl AppState {
         }
     }
 
+    /// The reader is done with `pr_id`: its place as read (if any) is
+    /// saved under the account it was read in, then finished, so it leaves
+    /// Continue and Recent reads and keeps its Viewed marks.
+    pub fn finish_place(
+        &mut self,
+        account: Option<&SnapshotNamespace>,
+        pr_id: &str,
+        place: Option<prmarmot_core::reader::place::Place>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let before = marked(reading);
+        let now = chrono::Utc::now();
+        let saved = match (account, place) {
+            (Some(account), Some(place)) => reading.save_for(account, place, now),
+            _ => false,
+        };
+        // A read under another account never finishes this one's (R46).
+        let finished = account.is_some_and(|account| account == reading.namespace())
+            && reading.places.finish(pr_id, now);
+        if saved || finished {
+            self.remark(before);
+            self.write_places(cx);
+        }
+    }
+
     /// Forget this place: exactly one record (R45).
     pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {

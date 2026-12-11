@@ -3293,6 +3293,13 @@ impl RootView {
                     this.state
                         .update(cx, |state, cx| state.forget_place(&pr_id, cx));
                 }
+                crate::reader::ReaderEvent::Finished(pr_id, place) => {
+                    let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
+                    let account = this.reader_account.clone();
+                    this.state.update(cx, |state, cx| {
+                        state.finish_place(account.as_ref(), &pr_id, place, cx)
+                    });
+                }
                 crate::reader::ReaderEvent::OpenLayer(number) => {
                     this.open_layer(*number, window, cx)
                 }
