@@ -412,6 +412,107 @@ fn paging_stops_at_cap_keeps_detail_gaps_and_deduplicates_moving_rows() {
     assert_eq!(fake.count(PULLS), 3);
 }
 
+/// A PR on `head`, based on `base`.
+fn on_branch(fixture: &Value, number: u64, base: &str, head: &str) -> Value {
+    let mut pr = fixture["pull"].clone();
+    pr["number"] = json!(number);
+    pr["base"]["ref"] = json!(base);
+    pr["head"]["ref"] = json!(head);
+    pr
+}
+
+/// A tree layer: (stack number, parent PR, depth).
+type Layer = (u64, Option<u64>, u64);
+
+/// Each row's number with the loaded PR its base branch belongs to, and its
+/// tree layer: (number, base PR, layer).
+fn tree(board: &BoardFetch) -> Vec<(u64, Option<u64>, Option<Layer>)> {
+    let mut rows: Vec<_> = board
+        .rows
+        .iter()
+        .map(|row| {
+            let layer = row.stack.as_ref().and_then(|stack| {
+                let branch = stack.branch?;
+                Some((stack.number, branch.parent, branch.depth))
+            });
+            (row.number, row.base_pr, layer)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn a_pr_based_on_another_prs_branch_forms_a_tree() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        let pages = vec![
+            on_branch(&d.fixture, 1, "main", "keep-board"),
+            on_branch(&d.fixture, 2, "keep-board", "keep-board-tests"),
+            on_branch(&d.fixture, 3, "main", "unrelated"),
+        ];
+        d.pages.insert(1, pages);
+    });
+    let board = fetch(&PushinProvider::new(fake), Mode::Authored).unwrap();
+    // Pushin resolves every head branch in the base repository.
+    assert!(board
+        .rows
+        .iter()
+        .all(|row| row.head_repo.as_deref() == Some(REPO)));
+    assert_eq!(
+        tree(&board),
+        [
+            (1, None, Some((1, None, 0))),
+            (2, Some(1), Some((1, Some(1), 1))),
+            (3, None, None),
+        ]
+    );
+}
+
+#[test]
+fn a_tree_whose_root_is_on_a_later_page_forms_when_that_page_loads() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        let child = on_branch(&d.fixture, 2, "keep-board", "keep-board-tests");
+        let root = on_branch(&d.fixture, 1, "main", "keep-board");
+        d.pages.insert(1, vec![child]);
+        d.pages.insert(2, vec![root]);
+    });
+    let provider = PushinProvider::new(fake.clone());
+    // The command-line tool's first page: the root is not loaded yet.
+    let first = fetch(&provider, Mode::Authored).unwrap();
+    assert_eq!(tree(&first), [(2, None, None)]);
+    // Load more brings the root in, and the tree with it.
+    let more = provider
+        .fetch_more(
+            Mode::Authored,
+            &BoardScope::Repository(REPO.into()),
+            "morgan",
+            &BoardConfig::default(),
+            &first,
+        )
+        .unwrap();
+    let linked = [
+        (1, None, Some((1, None, 0))),
+        (2, Some(1), Some((1, Some(1), 1))),
+    ];
+    assert_eq!(tree(&more), linked);
+    // The app's refresh loads every page by itself and links them too.
+    let all = provider
+        .fetch_view_with_progress(
+            Mode::Authored,
+            &BoardScope::Repository(REPO.into()),
+            "morgan",
+            &BoardConfig::default(),
+            &RemoteFilter::default(),
+            Tracked::default(),
+            prmarmot_core::board::PageSize::Full,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(tree(&all), linked);
+}
+
 #[test]
 fn detail_fanout_returns_a_truncated_board_before_the_request_budget_is_exhausted() {
     let fake = Fake::new();
@@ -519,6 +620,129 @@ fn board_404_surfaces_while_tracked_404_is_inaccessible() {
             prmarmot_core::board::PageSize::Full
         )
         .is_err());
+}
+
+/// Watched PRs 1 to 4 on a My PRs refresh: 1 and 2 as rows, 3 and 4 as
+/// states, each its own PR in the fixture's shape.
+fn watching(fake: &Arc<Fake>) -> Result<BoardFetch, GhError> {
+    fake.edit(|d| {
+        for number in 2..=4 {
+            let mut pr = d.fixture["pull"].clone();
+            pr["number"] = json!(number);
+            d.responses.insert(format!("{PULLS}/{number}"), pr);
+            for detail in ["reviews", "comments"] {
+                d.responses
+                    .insert(format!("{PULLS}/{number}/{detail}"), json!([]));
+            }
+        }
+    });
+    let id = |n: u64| format!("pushin:{REPO}#{n}");
+    PushinProvider::new(fake.clone()).fetch_view(
+        Mode::Authored,
+        &BoardScope::Repository(REPO.into()),
+        "morgan",
+        &BoardConfig::default(),
+        &RemoteFilter::default(),
+        Tracked {
+            rows: &[id(1), id(2)],
+            status: &[id(3), id(4)],
+        },
+        prmarmot_core::board::PageSize::Full,
+    )
+}
+
+fn left(board: &BoardFetch) -> Vec<(String, TrackedPrStatus, bool)> {
+    board
+        .tracked
+        .iter()
+        .map(|t| {
+            let number = t.pr_id.rsplit('#').next().unwrap().to_owned();
+            (number, t.status, t.row.is_some())
+        })
+        .collect()
+}
+
+/// A watched PR whose read, or one of its detail reads, fails (not with a
+/// 404) no longer fails the refresh: that PR is left out of the results
+/// and the next one is read. Before, the refresh failed after its board
+/// pages had been read.
+#[test]
+fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
+    let refused = |status| GhError::Http {
+        status,
+        message: "fixture".into(),
+    };
+    let fake = Fake::new();
+    fake.edit(|d| {
+        d.refused.insert(format!("{PULLS}/2/reviews"), refused(403));
+        d.refused.insert(format!("{PULLS}/3"), refused(500));
+        d.refused
+            .insert(format!("{PULLS}/4"), GhError::Timeout("fixture".into()));
+    });
+    let board = watching(&fake).unwrap();
+    assert_eq!(board.rows.len(), 1);
+    assert_eq!(left(&board), [("1".into(), TrackedPrStatus::Open, true)]);
+    // A missing PR is still "unavailable", in the same refresh.
+    fake.edit(|d| {
+        d.refused.insert(format!("{PULLS}/3"), refused(404));
+    });
+    let board = watching(&fake).unwrap();
+    assert_eq!(
+        left(&board),
+        [
+            ("1".into(), TrackedPrStatus::Open, true),
+            ("3".into(), TrackedPrStatus::Inaccessible, false),
+        ]
+    );
+}
+
+/// A refused token or a rate limit on a watched PR's read, or on one of its
+/// detail reads, still ends the refresh.
+#[test]
+fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
+    let limited = GhError::ProviderRateLimited {
+        provider: "Pushin",
+        reset_epoch: None,
+        retry_after_secs: Some(60),
+    };
+    for (path, error) in [
+        (format!("{PULLS}/2"), GhError::PushinTokenRejected),
+        (format!("{PULLS}/2/comments"), GhError::PushinTokenRejected),
+        (format!("{PULLS}/3"), limited.clone()),
+        (format!("{PULLS}/2/reviews"), limited.clone()),
+    ] {
+        let fake = Fake::new();
+        fake.edit(|d| {
+            d.refused.insert(path.clone(), error.clone());
+        });
+        assert_eq!(watching(&fake).unwrap_err(), error, "{path}");
+    }
+}
+
+/// Read alone (`pr`, each `watch --pr` poll), a watched PR's failed read is
+/// still the answer, as before.
+#[test]
+fn a_watched_pr_read_alone_still_returns_its_error() {
+    let fake = Fake::new();
+    fake.edit(|d| {
+        d.refused.insert(
+            format!("{PULLS}/1"),
+            GhError::Http {
+                status: 500,
+                message: "fixture".into(),
+            },
+        );
+    });
+    let provider = PushinProvider::new(fake);
+    let ids = [format!("pushin:{REPO}#1")];
+    assert!(matches!(
+        provider.fetch_tracked(&ids, "morgan", &BoardConfig::default()),
+        Err(GhError::Http { status: 500, .. })
+    ));
+    assert!(matches!(
+        provider.fetch_tracked_status(&ids),
+        Err(GhError::Http { status: 500, .. })
+    ));
 }
 
 /// One whole HTTP request off `socket`: the request line and headers up to

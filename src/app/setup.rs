@@ -149,7 +149,9 @@ const WHOLE_WORD: usize = 40;
 /// Commands a step names, kept on one line when the line has room for the
 /// whole command; on a narrower screen they break between arguments. Each
 /// with the number of words after it that belong to it (glab's host).
-const COMMANDS: [(&str, usize); 3] = [
+const COMMANDS: [(&str, usize); 4] = [
+    // With the host its token is saved for; checked before the bare form.
+    ("prmarmot-cli auth login --with-token --host", 1),
     ("prmarmot-cli auth login --with-token", 0),
     ("glab auth login --hostname", 1),
     ("glab --version", 0),
@@ -274,7 +276,9 @@ mod tests {
 
     #[test]
     fn a_named_command_is_one_unit_and_every_other_word_its_own() {
-        let detail = prmarmot_core::pushin::SIGN_IN_TOKEN_REJECTED;
+        // Without --host the bare command is still one unit.
+        let detail = "Pass a read_api token to prmarmot-cli auth login --with-token on standard \
+                      input, then choose Retry.";
         let split = units(detail);
         assert!(split.contains(&vec!["prmarmot-cli", "auth", "login", "--with-token"]));
         assert!(split.iter().all(|unit| unit.len() == 1 || unit.len() == 4));
@@ -313,6 +317,51 @@ mod tests {
             );
         }
         assert_eq!(units("glab --help"), [["glab"], ["--help"]]);
+    }
+
+    /// The token-saving command is kept whole with `--host` and the host it
+    /// names (port included), in every Pushin sentence that names it; at
+    /// the very end, without its host, the words stay apart.
+    #[test]
+    fn the_token_command_is_one_unit_with_its_host() {
+        use prmarmot_core::pushin;
+        let host = "pushin.example:8443";
+        let command = vec![
+            "prmarmot-cli",
+            "auth",
+            "login",
+            "--with-token",
+            "--host",
+            host,
+        ];
+        for detail in [
+            pushin::sign_in_no_token(host),
+            pushin::sign_in_token_rejected(host),
+            pushin::sign_in_saved_token_rejected(host),
+        ] {
+            let split = units(&detail);
+            assert!(split.contains(&command), "{split:?}");
+            assert!(
+                split.iter().all(|unit| unit.len() == 1 || unit.len() == 6),
+                "{split:?}"
+            );
+            assert_eq!(
+                split.concat(),
+                detail.split_whitespace().collect::<Vec<_>>(),
+                "every word once, in order"
+            );
+        }
+        // The environment sentence names no command.
+        let environment = pushin::sign_in_environment_token_rejected(host);
+        assert!(units(&environment).iter().all(|unit| unit.len() == 1));
+        assert_eq!(
+            units("run prmarmot-cli auth login --with-token --host"),
+            [
+                vec!["run"],
+                vec!["prmarmot-cli", "auth", "login", "--with-token"],
+                vec!["--host"],
+            ]
+        );
     }
 
     /// glab's login for a host is kept whole with the host it names, in

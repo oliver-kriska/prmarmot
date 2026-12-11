@@ -214,6 +214,8 @@ struct Pull {
     author: &'static str,
     draft: bool,
     branch: &'static str,
+    /// The branch it targets: `main`, or another PR's branch (a tree).
+    base: &'static str,
     labels: &'static [&'static str],
     /// "success", "failure" or "" for no CI.
     ci: &'static str,
@@ -231,6 +233,7 @@ const PULLS: [Pull; 7] = [
         author: ME,
         draft: false,
         branch: "keep-board",
+        base: "main",
         labels: &["bug"],
         ci: "failure",
         reviews: &[],
@@ -243,6 +246,7 @@ const PULLS: [Pull; 7] = [
         author: ME,
         draft: false,
         branch: "sync-age",
+        base: "keep-board",
         labels: &[],
         ci: "success",
         reviews: &[],
@@ -255,6 +259,7 @@ const PULLS: [Pull; 7] = [
         author: ME,
         draft: true,
         branch: "compact-header",
+        base: "main",
         labels: &[],
         ci: "",
         reviews: &[],
@@ -267,6 +272,7 @@ const PULLS: [Pull; 7] = [
         author: ME,
         draft: false,
         branch: "slovak-greeting",
+        base: "main",
         labels: &[],
         ci: "success",
         reviews: &[("sam", "APPROVED")],
@@ -279,6 +285,7 @@ const PULLS: [Pull; 7] = [
         author: "sam",
         draft: false,
         branch: "keychain-token",
+        base: "main",
         labels: &[],
         ci: "success",
         reviews: &[],
@@ -291,6 +298,7 @@ const PULLS: [Pull; 7] = [
         author: "alex",
         draft: false,
         branch: "chart-colours",
+        base: "main",
         labels: &[],
         ci: "success",
         reviews: &[],
@@ -303,6 +311,7 @@ const PULLS: [Pull; 7] = [
         author: "alex",
         draft: true,
         branch: "settings-sketch",
+        base: "main",
         labels: &[],
         ci: "",
         reviews: &[],
@@ -323,7 +332,7 @@ fn pull_json(pull: &Pull) -> Value {
         "html_url": format!("{WEB}/{REPO}/pulls/{n}"),
         "user": user(pull.author),
         "labels": pull.labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
-        "base": { "ref": "main" },
+        "base": { "ref": pull.base },
         "head": { "ref": pull.branch, "sha": null },
     })
 }
@@ -763,6 +772,14 @@ fn pushin_board(theme: &str) {
     numbers.sort_unstable();
     assert_eq!(numbers, [9, 10, 11, 12]);
     assert_pushin_links(&rows);
+    // #11 targets #12's branch, so the two draw as a branch tree.
+    let headers = board.headers();
+    assert!(
+        headers
+            .iter()
+            .any(|label| label.starts_with("Branch tree #12")),
+        "{headers:?}"
+    );
     let columns = board
         .cx
         .update(|cx| board.table.read(cx).delegate().shots_column_names(cx));

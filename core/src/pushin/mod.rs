@@ -32,21 +32,72 @@ use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
 use model::{Comment, Details, PullRequest, Review, Status};
 
-/// The sign-in screen's sentence when no Pushin token is set or saved.
-/// `auth login --with-token` reads standard input and never prompts.
-#[cfg(feature = "providers")]
-pub const SIGN_IN_NO_TOKEN: &str = "Pass your Pushin token to prmarmot-cli auth login \
-     --with-token on standard input, then choose Retry. Or launch PR Marmot with \
-     PRMARMOT_PUSHIN_TOKEN set.";
+// Every step that saves a token names `--host` with the host the run or the
+// app used (its port included), so the token lands under the key that host
+// is read from, whatever the other environment's PRMARMOT_HOST says.
 
-/// The sign-in screen's sentence when Pushin refused the token (HTTP 401):
-/// the token there is replaced, not supplied. Retry reads a newly saved
-/// token, but the variable is read from the app's own environment at
-/// launch, so a changed value needs a relaunch.
+/// The sign-in screen's sentence when no Pushin token is set or saved for
+/// `host`. `auth login --with-token` reads standard input and never prompts.
 #[cfg(feature = "providers")]
-pub const SIGN_IN_TOKEN_REJECTED: &str = "Pushin rejected your token (HTTP 401). If \
-     PRMARMOT_PUSHIN_TOKEN is set, relaunch PR Marmot with the new value. Otherwise, pass a new \
-     token to prmarmot-cli auth login --with-token on standard input, then choose Retry.";
+pub fn sign_in_no_token(host: &str) -> String {
+    format!(
+        "Pass your Pushin token to prmarmot-cli auth login --with-token --host {host} on \
+         standard input, then choose Retry. Or launch PR Marmot with PRMARMOT_PUSHIN_TOKEN set."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) a token whose
+/// origin the sign-in did not note: the token there is replaced, not
+/// supplied. Retry reads a newly saved token, but the variable is read from
+/// the app's own environment at launch, so a changed value needs a relaunch.
+#[cfg(feature = "providers")]
+pub fn sign_in_token_rejected(host: &str) -> String {
+    format!(
+        "Pushin rejected your token (HTTP 401). If PRMARMOT_PUSHIN_TOKEN is set, relaunch PR \
+         Marmot with the new value. Otherwise, pass a new token to prmarmot-cli auth login \
+         --with-token --host {host} on standard input, then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token from
+/// `PRMARMOT_PUSHIN_TOKEN`. The app reads that variable once, at launch, so
+/// Retry cannot pick up a new one: no Retry step.
+#[cfg(feature = "providers")]
+pub fn sign_in_environment_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected the token in PRMARMOT_PUSHIN_TOKEN. Relaunch PR Marmot with that \
+         variable set to a new Pushin token for {host}."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token PR
+/// Marmot saved for it. Retry reads the saved token again.
+#[cfg(feature = "providers")]
+pub fn sign_in_saved_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected your saved Pushin token. Pass a new token to prmarmot-cli auth login \
+         --with-token --host {host} on standard input, then choose Retry."
+    )
+}
+
+/// The command-line tool's line when no Pushin token is set or saved for
+/// `host`. The variable is read for whichever host a run names.
+#[cfg(feature = "providers")]
+pub fn terminal_no_token(host: &str) -> String {
+    format!(
+        "No Pushin token found for {host}. Set PRMARMOT_PUSHIN_TOKEN to a token for {host}, or \
+         pass one to `prmarmot-cli auth login --with-token --host {host}` on standard input."
+    )
+}
+
+/// The command-line tool's line for `auth login` without `--with-token`.
+#[cfg(feature = "providers")]
+pub fn terminal_no_device_flow(host: &str) -> String {
+    format!(
+        "Pushin doesn't support device sign-in. Pass a Pushin token to `prmarmot-cli auth login \
+         --with-token --host {host}` on standard input."
+    )
+}
 
 pub const PAGE_SIZE: usize = 30;
 pub const MAX_BOARD_PAGES: u8 = 3;
@@ -432,6 +483,7 @@ impl PushinProvider {
             details_truncated: false,
         };
         let mut board = self.page(&mut state, mode, repo, me, cfg, cursor)?;
+        crate::board::infer_branch_stacks(&mut board.rows);
         while progress.is_some() && board.pagination.can_load_more(mode) {
             if let Some(progress) = progress.as_mut() {
                 progress(FetchProgress::Rows(Box::new(board.clone())));
@@ -453,9 +505,14 @@ impl PushinProvider {
                 board.truncated = true;
                 break;
             }
-            board
-                .tracked
-                .push(self.tracked_one(&mut state, id, me, cfg, full)?);
+            // One PR whose read or detail read fails is left out of this
+            // refresh, and the next one is read: the front end keeps its
+            // last state. A missing PR (404) is still "unavailable".
+            match self.tracked_one(&mut state, id, me, cfg, full) {
+                Ok(tracked) => board.tracked.push(tracked),
+                Err(e) if ends_refresh(&e) => return Err(e),
+                Err(_) => {}
+            }
         }
         board.rate = state.rate.clone();
         Ok(board)
@@ -508,6 +565,17 @@ impl PushinProvider {
             row,
         })
     }
+}
+
+/// A refused token (401) or a rate limit (429, or 403 with Pushin's limit
+/// headers): every later read would meet it too, so it ends a refresh.
+fn ends_refresh(error: &GhError) -> bool {
+    matches!(
+        error,
+        GhError::PushinTokenRejected
+            | GhError::ProviderRateLimited { .. }
+            | GhError::RateLimited { .. }
+    )
 }
 
 impl Provider for PushinProvider {
@@ -681,6 +749,8 @@ fn merge(current: &mut BoardFetch, next: BoardFetch) {
     current.rate = next.rate;
     current.truncated = next.truncated;
     current.pagination = next.pagination;
+    // A later page can hold the PR an earlier row's base branch belongs to.
+    crate::board::infer_branch_stacks(&mut current.rows);
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, GhError> {

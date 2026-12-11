@@ -415,6 +415,37 @@ impl ConflictStatus {
     }
 }
 
+/// A watched merge request's state, or why its answer is rejected.
+fn tracked_status(mr: &Value, id: &str) -> Result<TrackedPrStatus, GhError> {
+    match mr["state"].as_str() {
+        _ if mr.is_null() => Ok(TrackedPrStatus::Inaccessible),
+        _ if mr["id"].as_str() != Some(id) => Err(invalid(TRACKED_ID)),
+        // `locked` is a merge in progress: still open until GitLab says
+        // merged (it never means closed or merged).
+        Some("opened" | "locked") => Ok(TrackedPrStatus::Open),
+        Some("closed") => Ok(TrackedPrStatus::Closed),
+        Some("merged") => Ok(TrackedPrStatus::Merged),
+        // `all` (a filter, not a state) or one GitLab adds later.
+        _ => Err(invalid(TRACKED_STATE)),
+    }
+}
+
+/// An error no watched row causes on its own: a refused sign-in or a rate
+/// limit, which every later read would meet too.
+fn ends_refresh(error: &GhError) -> bool {
+    matches!(
+        error,
+        GhError::NotInstalled
+            | GhError::NotAuthenticated
+            | GhError::GitlabNotAuthenticated
+            | GhError::GlabNotAuthenticated(_)
+            | GhError::PushinTokenRejected
+            | GhError::RateLimited { .. }
+            | GhError::ProviderRateLimited { .. }
+            | GhError::Storage(_)
+    )
+}
+
 fn checked(body: Value) -> Result<Value, GhError> {
     if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
         // A 200 with partial data and even one Timeout error is a failed
@@ -697,12 +728,19 @@ impl GitlabProvider {
         Ok(())
     }
 
+    /// Watched merge requests by id: rows (`full`) or states only. In a
+    /// refresh (`in_refresh`), a batch GitLab fails or an alias the code
+    /// rejects is left out of the results, and the refresh goes on: the
+    /// front end keeps that id's last state. Sign-in and rate-limit errors
+    /// still end it. Read alone (`pr`, `watch --pr`), every error is the
+    /// answer, as before.
     fn tracked(
         &self,
         ids: &[String],
         full: bool,
         me: &str,
         cfg: &BoardConfig,
+        in_refresh: bool,
     ) -> Result<TrackedFetch, GhError> {
         let mut tracked = Vec::new();
         if ids.len() > if full { MAX_TRACKED_ROWS } else { MAX_TRACKED }
@@ -714,28 +752,40 @@ impl GitlabProvider {
         let mut sources = Vec::new();
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
-            let (mut body, fields) = if full {
-                self.facts(|f| query::by_id("Tracked", &ids, "...Facts", &f.fragment()))?
+            let read = if full {
+                self.facts(|f| query::by_id("Tracked", &ids, "...Facts", &f.fragment()))
             } else {
-                let body =
-                    query::by_id("Tracked", &ids, "id state", "").send(self.transport.as_ref())?;
-                (checked(body)?, Fields::for_metadata(&Value::Null))
+                query::by_id("Tracked", &ids, "id state", "")
+                    .send(self.transport.as_ref())
+                    .and_then(checked)
+                    .map(|body| (body, Fields::for_metadata(&Value::Null)))
+            };
+            let (mut body, fields) = match read {
+                Ok(read) => read,
+                Err(e) if in_refresh && !ends_refresh(&e) => continue,
+                Err(e) => return Err(e),
             };
             for (i, id) in ids.iter().enumerate() {
-                let mr = body["data"]
+                let read = body["data"]
                     .get_mut(format!("mr{i}"))
-                    .ok_or_else(|| invalid(TRACKED_ALIAS))?;
-                let status = match mr["state"].as_str() {
-                    _ if mr.is_null() => TrackedPrStatus::Inaccessible,
-                    _ if mr["id"].as_str() != Some(*id) => return Err(invalid(TRACKED_ID)),
-                    Some("opened") => TrackedPrStatus::Open,
-                    Some("closed") => TrackedPrStatus::Closed,
-                    Some("merged") => TrackedPrStatus::Merged,
-                    _ => return Err(invalid(TRACKED_STATE)),
+                    .ok_or_else(|| invalid(TRACKED_ALIAS))
+                    .and_then(|mr| {
+                        let status = tracked_status(mr, id)?;
+                        let row = if full && status == TrackedPrStatus::Open {
+                            Some((model::row(mr, Search::AllOpen, me, cfg, fields)?, mr.take()))
+                        } else {
+                            None
+                        };
+                        Ok((status, row))
+                    });
+                let (status, row) = match read {
+                    Ok(read) => read,
+                    Err(e) if in_refresh && !ends_refresh(&e) => continue,
+                    Err(e) => return Err(e),
                 };
-                if full && status == TrackedPrStatus::Open {
-                    rows.push(model::row(mr, Search::AllOpen, me, cfg, fields)?);
-                    sources.push((tracked.len(), mr.take()));
+                if let Some((row, mr)) = row {
+                    rows.push(row);
+                    sources.push((tracked.len(), mr));
                 }
                 tracked.push(TrackedPr {
                     pr_id: (*id).to_owned(),
@@ -943,16 +993,19 @@ impl Provider for GitlabProvider {
         };
         self.advance(mode, scope, me, cfg, &mut board)?;
         let n = tracked.rows.len().min(MAX_TRACKED_ROWS);
-        board.tracked = self.fetch_tracked(&tracked.rows[..n], me, cfg)?.tracked;
+        board.tracked = self
+            .tracked(&tracked.rows[..n], true, me, cfg, true)?
+            .tracked;
         let other: Vec<_> = tracked.rows[n..]
             .iter()
             .chain(tracked.status)
             .take(MAX_TRACKED - n)
             .cloned()
             .collect();
-        board
-            .tracked
-            .extend(self.fetch_tracked_status(&other)?.tracked);
+        board.tracked.extend(
+            self.tracked(&other, false, "", &BoardConfig::default(), true)?
+                .tracked,
+        );
         board.rate = self.transport.request_budget();
         Ok(board)
     }
@@ -1000,10 +1053,10 @@ impl Provider for GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
     ) -> Result<TrackedFetch, GhError> {
-        self.tracked(ids, true, me, cfg)
+        self.tracked(ids, true, me, cfg, false)
     }
     fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError> {
-        self.tracked(ids, false, "", &BoardConfig::default())
+        self.tracked(ids, false, "", &BoardConfig::default(), false)
     }
 
     fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError> {
