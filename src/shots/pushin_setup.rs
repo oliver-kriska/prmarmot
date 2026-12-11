@@ -21,8 +21,19 @@ fn signed_out(
 ) -> PathBuf {
     let detail = crate::state::signed_out(&error, &Default::default()).expect("a sign-in problem");
     assert!(!detail.contains('`'), "{detail}");
-    let setup = crate::state::SetupStatus::NotAuthenticated(detail);
-    drawn(theme, provider, setup, name, 1100.).0
+    let setup = crate::state::SetupStatus::NotAuthenticated(detail.clone());
+    let (path, words) = drawn(theme, provider, setup, name, 1100.);
+    // The title and sentence as drawn: what they were before GitLab's
+    // no-answer title, which no attempt here learnt.
+    let title = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
+    assert_eq!(title, "Sign-in required", "{name}");
+    let shown: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+    assert_eq!(
+        shown.join(" "),
+        detail.split_whitespace().collect::<Vec<_>>().join(" "),
+        "{name}"
+    );
+    path
 }
 
 /// A word of the detail and its laid-out box.
@@ -74,6 +85,7 @@ fn drawn(
     .expect("sign out");
     settle(&mut cx, Duration::from_secs(5), |_| true);
     crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    crate::app::SHOTS_TITLE.with(|title| title.borrow_mut().clear());
     cx.update_window(any, |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
@@ -228,5 +240,10 @@ fn the_sign_in_command_is_not_split_inside_its_flag() {
             1100.,
         );
         assert!(words.is_empty(), "GitHub's detail is untouched: {words:?}");
+        let title = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
+        assert_eq!(
+            title, "GitHub could not be reached",
+            "GitHub's title is untouched"
+        );
     }
 }

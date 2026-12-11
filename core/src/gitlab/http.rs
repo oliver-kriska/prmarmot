@@ -239,9 +239,11 @@ impl GithubTransport for HttpTransport {
 /// What `glab auth status` says about the configured host at sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlabLogin {
-    /// glab could not be started: not on the PATH or in a standard install
-    /// location, or not runnable.
+    /// No glab to run: none on the PATH or at a standard install location.
     Missing,
+    /// glab was found but could not be started (a broken install, an
+    /// interpreter it names that is missing).
+    CouldNotStart,
     /// glab ran and reported no login for the host.
     SignedOut,
     /// glab gave no answer within [`CHECK_TIMEOUT`] and was stopped, so
@@ -251,7 +253,7 @@ pub enum GlabLogin {
 }
 
 /// How long the sign-in check waits for `glab auth status`.
-pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+pub use super::GLAB_CHECK_TIMEOUT as CHECK_TIMEOUT;
 
 /// Where `glab` is looked for when PATH has none. An app opened from the
 /// Dock, Spotlight or Finder inherits a minimal PATH (`/usr/bin:/bin`) that
@@ -385,7 +387,10 @@ impl GlabTransport {
         };
         cmd.args(["auth", "status", "--hostname", &self.host]);
         match crate::process::run_bounded(&mut cmd, self.check_timeout, 0, false) {
-            Err(_) => GlabLogin::Missing,
+            // Gone since it was found (or a test's stand-in that is not
+            // there): not found. Still there: found, but it would not start.
+            Err(_) if !self.program.as_deref().is_some_and(Path::exists) => GlabLogin::Missing,
+            Err(_) => GlabLogin::CouldNotStart,
             Ok(None) => GlabLogin::NoAnswer,
             Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
             Ok(Some(_)) => GlabLogin::SignedOut,
@@ -901,8 +906,9 @@ mod tests {
         (transport, dir)
     }
 
-    /// The sign-in check tells three cases apart: glab cannot be started,
-    /// it runs and reports no login for the host, or it reports one.
+    /// The sign-in check tells four cases apart: no glab, a glab that cannot
+    /// be started, one that reports no login for the host, or one that
+    /// reports a login.
     #[cfg(unix)]
     #[test]
     fn the_glab_check_tells_a_missing_glab_from_a_signed_out_one() {
@@ -914,6 +920,14 @@ mod tests {
             .unwrap()
             .with_program(absent);
         assert_eq!(missing.login(), GlabLogin::Missing);
+        // Found, runnable by its mode, but it cannot start: the interpreter
+        // it names is not there.
+        let (broken, dir) = fake_glab("broken", b"");
+        let script = dir.join("glab");
+        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(broken.login(), GlabLogin::CouldNotStart);
+        let _ = std::fs::remove_dir_all(dir);
         for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
             let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
             let script = dir.join("glab");

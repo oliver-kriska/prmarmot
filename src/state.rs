@@ -24,7 +24,7 @@ use prmarmot_core::provider::{Provider, RequestNoun};
 use prmarmot_core::search::RemoteFilter;
 use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::board_cache::{self, CachedBoard};
-use prmarmot_local::config::{AuthSettings, MAX_PINNED_REPOS};
+use prmarmot_local::config::{AuthMode, AuthSettings, MAX_PINNED_REPOS};
 use prmarmot_local::session;
 
 use crate::attention_state::{
@@ -57,26 +57,44 @@ impl AttentionPreferences {
 /// token (401) are sign-in problems too, each with its own step: supply a
 /// token, or replace the refused one. A network failure, a 403 or a rate
 /// limit is not.
-pub(crate) fn signed_out(error: &GhError, glab: &GlabSignIn) -> Option<String> {
+pub(crate) fn signed_out(error: &GhError, gitlab: &GitlabSignIn) -> Option<String> {
     use prmarmot_core::gitlab::http::GlabLogin;
+    use prmarmot_local::session::TokenOrigin;
+    let host = gitlab.host.as_str();
     match error {
         GhError::NotAuthenticated => Some(error.to_string()),
-        // Automatic mode refused because glab could not start or is not
-        // signed in, and no token was found: say which step is missing.
-        // Otherwise (a token refused, token mode with none, or a glab that
-        // did not answer in time, so nobody knows whether it is signed in)
-        // the CLI's sentence, less the literal backticks plain text does not
-        // show.
-        GhError::GitlabNotAuthenticated => Some(match glab.check {
-            Some(GlabLogin::Missing) => prmarmot_core::gitlab::sign_in_glab_missing(&glab.host),
-            Some(GlabLogin::SignedOut) => {
-                prmarmot_core::gitlab::sign_in_glab_signed_out(&glab.host)
+        // GitLab refused the token every request sent: name where it came
+        // from, and never offer glab, which a token always wins over. With
+        // no token: token mode asks for one; automatic mode says what its
+        // glab check found. A glab that did not answer may be signed in, so
+        // that sentence names no step but Retry.
+        GhError::GitlabNotAuthenticated => Some(match (gitlab.token, gitlab.check) {
+            (Some(TokenOrigin::Saved), _) => {
+                prmarmot_core::gitlab::sign_in_saved_token_rejected(host)
             }
-            Some(GlabLogin::NoAnswer | GlabLogin::SignedIn) | None => {
+            (Some(TokenOrigin::Environment), _) => {
+                prmarmot_core::gitlab::sign_in_environment_token_rejected(host)
+            }
+            (None, _) if gitlab.mode == AuthMode::Token => {
+                prmarmot_core::gitlab::sign_in_no_token(host)
+            }
+            (None, Some(GlabLogin::Missing)) => prmarmot_core::gitlab::sign_in_glab_missing(host),
+            (None, Some(GlabLogin::CouldNotStart)) => {
+                prmarmot_core::gitlab::sign_in_glab_could_not_start()
+            }
+            (None, Some(GlabLogin::SignedOut)) => {
+                prmarmot_core::gitlab::sign_in_glab_signed_out(host)
+            }
+            (None, Some(GlabLogin::NoAnswer)) => {
+                prmarmot_core::gitlab::sign_in_glab_no_answer(host)
+            }
+            // Nothing this attempt learnt says more: the CLI's sentence, less
+            // the literal backticks plain text does not show.
+            (None, Some(GlabLogin::SignedIn) | None) => {
                 prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned()
             }
         }),
-        GhError::GlabNotAuthenticated(host) if glab.explicit => {
+        GhError::GlabNotAuthenticated(host) if gitlab.mode == AuthMode::Glab => {
             Some(prmarmot_core::gitlab::sign_in_glab(host))
         }
         GhError::GlabNotAuthenticated(host) => {
@@ -92,6 +110,21 @@ pub(crate) fn signed_out(error: &GhError, glab: &GlabSignIn) -> Option<String> {
     }
 }
 
+/// The sign-in screen's title for the refusal `gitlab` words: "Couldn't
+/// check sign-in" when automatic mode's glab check gave no answer (the
+/// screen cannot claim a sign-in is required), else "Sign-in required" as
+/// for every other provider.
+pub(crate) fn sign_in_title(gitlab: &GitlabSignIn) -> &'static str {
+    let unanswered = gitlab.token.is_none()
+        && gitlab.mode != AuthMode::Token
+        && gitlab.check == Some(prmarmot_core::gitlab::http::GlabLogin::NoAnswer);
+    if unanswered {
+        "Couldn't check sign-in"
+    } else {
+        "Sign-in required"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupStatus {
     Checking,
@@ -104,14 +137,16 @@ pub enum SetupStatus {
     Failed(GhError),
 }
 
-/// What a GitLab CLI refusal is worded by: the configured host, whether
-/// `[auth] mode = "glab"` is set, and what automatic mode's glab check found
-/// on the sign-in attempt it came with (`None` when nothing asked glab).
+/// What a GitLab refusal is worded by, all from the sign-in attempt it came
+/// with: the configured host and `[auth] mode`, what automatic mode's glab
+/// check found (`None` when nothing asked glab), and where the token every
+/// request sent came from (`None` when none was sent).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct GlabSignIn {
+pub struct GitlabSignIn {
     pub host: String,
-    pub explicit: bool,
+    pub mode: AuthMode,
     pub check: Option<prmarmot_core::gitlab::http::GlabLogin>,
+    pub token: Option<prmarmot_local::session::TokenOrigin>,
 }
 
 /// One opened GitHub connection: which account, over which transport.
@@ -138,8 +173,8 @@ pub trait Connector: Send + Sync {
     /// what the sign-in screen words a GitLab CLI refusal by, both from this
     /// attempt, so an older attempt that finishes later cannot word a newer
     /// one's refusal. Every connector but the configured one has nothing to
-    /// say about glab: [`GlabSignIn::default`].
-    fn connect(&self) -> (Result<Connection, GhError>, GlabSignIn);
+    /// say about glab: [`GitlabSignIn::default`].
+    fn connect(&self) -> (Result<Connection, GhError>, GitlabSignIn);
     /// Every repository this account can see, for the repo picker.
     fn list_repos(&self) -> Result<RepoDiscovery, GhError>;
     /// The signed-in account as GitHub answers now, over the connection
@@ -231,15 +266,16 @@ impl ConfiguredConnector {
 }
 
 impl Connector for ConfiguredConnector {
-    fn connect(&self) -> (Result<Connection, GhError>, GlabSignIn) {
+    fn connect(&self) -> (Result<Connection, GhError>, GitlabSignIn) {
         *self.remembered_session() = None;
         let settings = self.settings();
-        let mut check = None;
-        let opened = session::connect_noting_glab(&settings, &self.user_agent, &mut check);
-        let glab = GlabSignIn {
-            explicit: settings.mode == prmarmot_local::config::AuthMode::Glab,
+        let mut notes = session::SignInNotes::default();
+        let opened = session::connect_noting(&settings, &self.user_agent, &mut notes);
+        let glab = GitlabSignIn {
             host: settings.host.clone(),
-            check,
+            mode: settings.mode,
+            check: notes.glab,
+            token: notes.token,
         };
         (self.finish_connect(&settings, opened), glab)
     }
@@ -276,7 +312,7 @@ pub struct AppState {
     /// What the sign-in attempt this state applied found about glab, for
     /// wording a GitLab CLI refusal (at sign-in, or a 401 while the board is
     /// up). Only the attempt whose result is applied sets it.
-    pub glab_sign_in: GlabSignIn,
+    pub gitlab_sign_in: GitlabSignIn,
     pub setup: SetupStatus,
     pub mode: Mode,
     pub config: BoardConfig,
@@ -558,7 +594,7 @@ impl AppState {
             me: None,
             signed_in_via: None,
             token_reach_hint: false,
-            glab_sign_in: GlabSignIn::default(),
+            gitlab_sign_in: GitlabSignIn::default(),
             setup: SetupStatus::Checking,
             mode,
             config,
@@ -822,7 +858,7 @@ impl AppState {
                     .as_ref()
                     .err()
                     .and_then(|error| signed_out(error, &glab));
-                state.glab_sign_in = glab;
+                state.gitlab_sign_in = glab;
                 match result {
                     Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
@@ -1000,7 +1036,7 @@ impl AppState {
                         state.reset_and_refetch(cx);
                     }
                     Err(error) => {
-                        if let Some(refused) = signed_out(&error, &state.glab_sign_in) {
+                        if let Some(refused) = signed_out(&error, &state.gitlab_sign_in) {
                             state.setup = SetupStatus::NotAuthenticated(refused);
                             cx.notify();
                         }
@@ -1643,9 +1679,9 @@ impl AppState {
                         PauseReason::ProviderRateLimited { provider }
                     });
             }
-            ref error if signed_out(error, &self.glab_sign_in).is_some() => {
+            ref error if signed_out(error, &self.gitlab_sign_in).is_some() => {
                 self.setup = SetupStatus::NotAuthenticated(
-                    signed_out(error, &self.glab_sign_in).unwrap_or_default(),
+                    signed_out(error, &self.gitlab_sign_in).unwrap_or_default(),
                 )
             }
             error => {
@@ -2368,70 +2404,174 @@ mod tests {
     /// own step. The CLI keeps its own text.
     #[test]
     fn gitlab_sign_in_names_the_missing_step() {
-        use prmarmot_core::gitlab::http::GlabLogin;
-        let glab = |explicit, check| super::GlabSignIn {
-            host: "gitlab.example".into(),
-            explicit,
-            check,
-        };
-        let shown = |error: &GhError, sign_in: &super::GlabSignIn| {
-            let shown = super::signed_out(error, sign_in).unwrap();
-            assert!(!shown.contains('`'), "{shown}");
-            assert!(shown.is_ascii(), "{shown}");
-            shown
-        };
+        use prmarmot_core::gitlab::http::GlabLogin::{self, *};
+        use prmarmot_local::session::TokenOrigin::{self, Environment, Saved};
+        let sign_in =
+            |mode, check: Option<GlabLogin>, token: Option<TokenOrigin>| super::GitlabSignIn {
+                host: "gitlab.example".into(),
+                mode,
+                check,
+                token,
+            };
         let refused = GhError::GitlabNotAuthenticated;
-        for sign_in in [
-            super::GlabSignIn::default(),
-            glab(false, None),
-            glab(true, None),
-        ] {
-            assert_eq!(
-                shown(&refused, &sign_in),
-                refused.to_string().replace('`', "")
-            );
-        }
-        assert_eq!(
-            shown(&refused, &glab(false, None)),
-            "Not signed in to GitLab. Use a read_api token (set PRMARMOT_GITLAB_TOKEN or run \
-             prmarmot-cli auth login --with-token). In auto mode, you can also sign in to this \
-             host with glab auth login."
-        );
-        let missing = "PR Marmot couldn't find the GitLab CLI (glab). Once glab is on the app's \
-                       PATH, run glab auth login --hostname gitlab.example in Terminal. Or pass \
-                       a read_api token to prmarmot-cli auth login --with-token on standard \
-                       input. Then choose Retry.";
+        let cli = GhError::GlabNotAuthenticated("gitlab.example".into());
+        let general = "Not signed in to GitLab. Use a read_api token (set PRMARMOT_GITLAB_TOKEN \
+                       or run prmarmot-cli auth login --with-token). In auto mode, you can also \
+                       sign in to this host with glab auth login.";
+        let required = "Sign-in required";
         let signed_out = "glab isn't signed in to gitlab.example. Run glab auth login --hostname \
                           gitlab.example in Terminal. Or pass a read_api token to prmarmot-cli \
                           auth login --with-token on standard input. Then choose Retry.";
-        let explicit = "glab isn't signed in to gitlab.example. Run glab auth login --hostname \
-                        gitlab.example in Terminal. Then choose Retry.";
+        let auto = AuthMode::Auto;
+        // Each case: what failed, what the attempt learnt, the title and
+        // the sentence the screen shows. Every mismatch is listed at once.
+        let cases: Vec<(&str, &GhError, super::GitlabSignIn, &str, &str)> = vec![
+            (
+                "nothing learnt",
+                &refused,
+                super::GitlabSignIn::default(),
+                required,
+                general,
+            ),
+            (
+                "glab connected",
+                &refused,
+                sign_in(auto, Some(SignedIn), None),
+                required,
+                general,
+            ),
+            (
+                "glab not found",
+                &refused,
+                sign_in(auto, Some(Missing), None),
+                required,
+                "PR Marmot couldn't find glab, the GitLab CLI. If you don't have it, install it, \
+                 then run glab auth login --hostname gitlab.example in Terminal. Or pass a \
+                 read_api token to prmarmot-cli auth login --with-token on standard input. Then \
+                 choose Retry.",
+            ),
+            (
+                "glab could not start",
+                &refused,
+                sign_in(auto, Some(CouldNotStart), None),
+                required,
+                "PR Marmot couldn't start glab, the GitLab CLI. Check that glab runs in Terminal, \
+                 or pass a read_api token to prmarmot-cli auth login --with-token on standard \
+                 input. Then choose Retry.",
+            ),
+            (
+                "glab signed out",
+                &refused,
+                sign_in(auto, Some(SignedOut), None),
+                required,
+                signed_out,
+            ),
+            (
+                "glab gave no answer",
+                &refused,
+                sign_in(auto, Some(NoAnswer), None),
+                "Couldn't check sign-in",
+                "glab didn't respond within 10 seconds while checking your sign-in to \
+                 gitlab.example. Choose Retry.",
+            ),
+            (
+                "saved token rejected",
+                &refused,
+                sign_in(auto, None, Some(Saved)),
+                required,
+                "gitlab.example rejected your saved token. Pass a new read_api token to \
+                 prmarmot-cli auth login --with-token on standard input, then choose Retry.",
+            ),
+            (
+                "saved token rejected, token mode",
+                &refused,
+                sign_in(AuthMode::Token, None, Some(Saved)),
+                required,
+                "gitlab.example rejected your saved token. Pass a new read_api token to \
+                 prmarmot-cli auth login --with-token on standard input, then choose Retry.",
+            ),
+            (
+                "environment token rejected",
+                &refused,
+                sign_in(auto, None, Some(Environment)),
+                required,
+                "gitlab.example rejected the token in PRMARMOT_GITLAB_TOKEN. Relaunch PR Marmot \
+                 with that variable set to a new read_api token.",
+            ),
+            (
+                "token mode, no token",
+                &refused,
+                sign_in(AuthMode::Token, None, None),
+                required,
+                "To sign in to gitlab.example, pass a read_api token to prmarmot-cli auth login \
+                 --with-token on standard input, then choose Retry.",
+            ),
+            // A 401 from glab while the board is up: automatic mode offers
+            // the token as well; `mode = "glab"` never uses one.
+            (
+                "glab 401, auto",
+                &cli,
+                sign_in(auto, Some(SignedIn), None),
+                required,
+                signed_out,
+            ),
+            (
+                "glab 401, nothing learnt",
+                &cli,
+                sign_in(auto, None, None),
+                required,
+                signed_out,
+            ),
+            (
+                "glab 401, glab mode",
+                &cli,
+                sign_in(AuthMode::Glab, None, None),
+                required,
+                "glab isn't signed in to gitlab.example. Run glab auth login --hostname \
+                 gitlab.example in Terminal. Then choose Retry.",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, error, sign_in, title, sentence) in &cases {
+            let shown = super::signed_out(error, sign_in).unwrap_or_default();
+            let headed = super::sign_in_title(sign_in);
+            if (headed, shown.as_str()) != (*title, *sentence) {
+                wrong.push(format!("{case}: {headed:?} / {shown:?}"));
+            }
+            assert!(
+                !shown.contains('`') && !shown.contains('"'),
+                "{case}: {shown}"
+            );
+            assert!(shown.is_ascii(), "{case}: {shown}");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // "Rejected" only for a token that was sent; glab's login is never
+        // offered for a rejected token.
+        for (case, _, sign_in, _, sentence) in &cases {
+            assert_eq!(
+                sentence.contains("rejected"),
+                sign_in.token.is_some(),
+                "{case}"
+            );
+            if sign_in.token.is_some() {
+                assert!(!sentence.contains("glab"), "{case}");
+            }
+        }
+        // The number is the check's own wait, not a second copy of it.
         assert_eq!(
-            shown(&refused, &glab(false, Some(GlabLogin::Missing))),
-            missing
+            prmarmot_core::gitlab::GLAB_CHECK_TIMEOUT,
+            std::time::Duration::from_secs(10)
         );
+        // The CLI prints the errors' own text, unchanged.
         assert_eq!(
-            shown(&refused, &glab(false, Some(GlabLogin::SignedOut))),
-            signed_out
+            refused.to_string(),
+            general
+                .replace(
+                    "prmarmot-cli auth login --with-token",
+                    "`prmarmot-cli auth login --with-token`"
+                )
+                .replace("glab auth login.", "`glab auth login`.")
         );
-        // A glab that did not answer in time may well be signed in: the
-        // general sentence, never "isn't signed in".
-        let silent = shown(&refused, &glab(false, Some(GlabLogin::NoAnswer)));
-        assert_eq!(silent, refused.to_string().replace('`', ""));
-        assert!(!silent.contains("isn't signed in"), "{silent}");
-        // A 401 from glab while the board is up: automatic mode offers the
-        // token as well; `mode = "glab"` never uses one.
-        let cli = GhError::GlabNotAuthenticated("gitlab.example".into());
-        assert_eq!(
-            shown(&cli, &glab(false, Some(GlabLogin::SignedIn))),
-            signed_out
-        );
-        assert_eq!(shown(&cli, &glab(false, None)), signed_out);
-        assert_eq!(shown(&cli, &glab(true, None)), explicit);
-        // The CLI prints the error's own text, unchanged.
-        assert!(refused
-            .to_string()
-            .contains("`prmarmot-cli auth login --with-token`"));
         assert_eq!(
             cli.to_string(),
             "glab is not signed in to gitlab.example \u{2014} run `glab auth login --hostname gitlab.example`"
@@ -2446,12 +2586,15 @@ mod tests {
         use prmarmot_core::pushin::{SIGN_IN_NO_TOKEN, SIGN_IN_TOKEN_REJECTED};
         let missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
         assert_eq!(
-            super::signed_out(&missing, &super::GlabSignIn::default()).as_deref(),
+            super::signed_out(&missing, &super::GitlabSignIn::default()).as_deref(),
             Some(SIGN_IN_NO_TOKEN)
         );
         assert_eq!(
-            super::signed_out(&GhError::PushinTokenRejected, &super::GlabSignIn::default())
-                .as_deref(),
+            super::signed_out(
+                &GhError::PushinTokenRejected,
+                &super::GitlabSignIn::default()
+            )
+            .as_deref(),
             Some(SIGN_IN_TOKEN_REJECTED)
         );
         assert_eq!(
@@ -2472,7 +2615,7 @@ mod tests {
             );
         }
         assert_eq!(
-            super::signed_out(&GhError::NotAuthenticated, &super::GlabSignIn::default()),
+            super::signed_out(&GhError::NotAuthenticated, &super::GitlabSignIn::default()),
             Some(GhError::NotAuthenticated.to_string())
         );
         for not_a_sign_in in [
@@ -2494,7 +2637,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                super::signed_out(&not_a_sign_in, &super::GlabSignIn::default()),
+                super::signed_out(&not_a_sign_in, &super::GitlabSignIn::default()),
                 None,
                 "{not_a_sign_in:?}"
             );

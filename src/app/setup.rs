@@ -74,9 +74,10 @@ impl RootView {
             SetupStatus::Network(message) if !github => {
                 ("Could not open the board".into(), message.clone())
             }
-            SetupStatus::NotAuthenticated(message) if !github => {
-                ("Sign-in required".into(), message.clone())
-            }
+            SetupStatus::NotAuthenticated(message) if !github => (
+                crate::state::sign_in_title(&self.state.read(cx).gitlab_sign_in).into(),
+                message.clone(),
+            ),
             SetupStatus::Checking => (
                 "Checking your GitHub sign-in…".to_owned(),
                 "PR Marmot uses your GitHub CLI login when you have one, or a token you sign in \
@@ -93,6 +94,8 @@ impl RootView {
             SetupStatus::Failed(error) => ("GitHub setup failed".to_owned(), error.to_string()),
             SetupStatus::Ready => (String::new(), String::new()),
         };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_TITLE.with(|drawn| *drawn.borrow_mut() = title.clone());
         v_flex()
             .size_full()
             .items_center()
@@ -200,6 +203,13 @@ thread_local! {
     /// last frame, in order, for the headless shots.
     pub(crate) static SHOTS_WORDS: std::cell::RefCell<Vec<(String, gpui::Bounds<gpui::Pixels>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The title the last frame's setup screen drew, for the headless shots.
+    pub(crate) static SHOTS_TITLE: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
 }
 
 #[cfg(all(test, feature = "shots"))]
