@@ -231,6 +231,17 @@ impl Decision {
         })
     }
 
+    /// The decision's tone, the board's reviewer glyph's: approved is
+    /// good news, changes requested a blocker, the rest quiet.
+    pub fn tone(self) -> crate::cells::Tone {
+        use crate::cells::Tone;
+        match self {
+            Self::Approved => Tone::Success,
+            Self::RequestedChanges => Tone::Danger,
+            Self::Commented | Self::Dismissed => Tone::Muted,
+        }
+    }
+
     /// What VoiceOver reads for a review: "Sol Reed. Review status:
     /// dismissed." Never "Sol Reed dismissed".
     pub fn spoken(self, author: &str) -> String {
@@ -665,6 +676,23 @@ impl Loads {
             }
             Err(why) => self.failed = Some((key.clone(), before.is_some(), why)),
         }
+    }
+
+    /// After an answer: ask for the conversation on screen when it has
+    /// nothing yet and nothing is out (it was opened while another page
+    /// was being read). A failure waits for Try again.
+    pub fn resume(&mut self, pause: &Pause, now: u64) -> Step {
+        let Some(key) = self.current.clone() else {
+            return Step::Nothing;
+        };
+        if self.in_flight.is_some()
+            || self.held.is_some()
+            || self.find(&key).is_some()
+            || self.failed.as_ref().is_some_and(|(k, _, _)| *k == key)
+        {
+            return Step::Nothing;
+        }
+        self.start(key, None, pause, now)
     }
 
     /// What the overview shows for `key` at `now`.

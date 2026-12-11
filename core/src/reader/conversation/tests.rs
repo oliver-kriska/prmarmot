@@ -587,3 +587,58 @@ fn only_github_serves_the_conversation_and_the_board_json_is_unchanged() {
     assert!(json.get("conversation").is_none(), "{json}");
     assert!(json.get("outdated_threads").is_some());
 }
+
+/// A conversation opened while another page is out is asked for once that
+/// answer is in; a failed one waits for Try again.
+#[test]
+fn a_conversation_opened_while_another_is_read_is_asked_for_next() {
+    let pause = description::Pause::default();
+    let mut loads = Loads::default();
+    let a = key("2026-12-11T09:00:00Z");
+    let b = Key {
+        number: 9,
+        ..key("2026-12-11T09:00:00Z")
+    };
+    assert_eq!(
+        loads.open(Some(a.clone()), &pause, 0),
+        Step::Fetch {
+            key: a.clone(),
+            before: None
+        }
+    );
+    assert_eq!(loads.open(Some(b.clone()), &pause, 10), Step::Nothing);
+    assert_eq!(loads.resume(&pause, 20), Step::Nothing, "a is still out");
+    loads.arrived(&a, None, Ok(page(&["IC_1"], None)));
+    assert_eq!(
+        loads.resume(&pause, 30),
+        Step::Fetch {
+            key: b.clone(),
+            before: None
+        }
+    );
+    loads.arrived(&b, None, Err(Failure::GaveUp));
+    assert_eq!(loads.resume(&pause, 40), Step::Nothing);
+    assert_eq!(
+        loads.shown_for_at(&b, &pause, 40),
+        Shown::Failed {
+            why: Failure::GaveUp
+        }
+    );
+}
+
+/// A review's decision carries the board's reviewer tones.
+#[test]
+fn a_decision_has_the_board_reviewer_tone() {
+    use crate::cells::Tone;
+    let tones = [
+        Decision::Approved,
+        Decision::RequestedChanges,
+        Decision::Commented,
+        Decision::Dismissed,
+    ]
+    .map(Decision::tone);
+    assert_eq!(
+        tones,
+        [Tone::Success, Tone::Danger, Tone::Muted, Tone::Muted]
+    );
+}
