@@ -648,6 +648,223 @@ fn an_individual_approval_or_completed_review_is_not_aggregate_approval() {
     assert!(assigned.note.contains("you reviewed") && !assigned.note.contains("commented"));
 }
 
+/// Watched merge requests for a GitLab mock: alias `mr{i}` for each `id{i}`
+/// asked, built by `make` from its iid (the id is 100 + iid, as
+/// [`project_mr`]'s).
+fn tracked_aliases(vars: &[(&str, &str)], make: impl Fn(u64) -> Value) -> Value {
+    let mut data = json!({});
+    for (key, id) in vars {
+        let Some(index) = key.strip_prefix("id") else {
+            continue;
+        };
+        let iid = id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+        data[format!("mr{index}")] = make(iid);
+    }
+    json!({ "data": data })
+}
+
+fn watched_ids(iids: &[u64]) -> Vec<String> {
+    iids.iter()
+        .map(|iid| format!("gid://gitlab/MergeRequest/{}", 100 + iid))
+        .collect()
+}
+
+/// A refresh of `forge/tools/widget`'s My MRs with watched rows (`rows`,
+/// read in full) and watched states (`status`).
+fn watching(p: &GitlabProvider, rows: &[String], status: &[String]) -> Result<BoardFetch, GhError> {
+    p.fetch_view(
+        Mode::Authored,
+        &project(),
+        "robin",
+        &BoardConfig::default(),
+        &Default::default(),
+        Tracked { rows, status },
+        PageSize::Full,
+    )
+}
+
+/// GitLab's `locked` is a merge in progress. It read as no state at all,
+/// so one watched merge request caught mid-merge failed the refresh, a
+/// `pr` and every `watch --pr` poll; it is open until GitLab says merged.
+#[test]
+fn a_watched_merge_request_being_merged_reads_as_open() {
+    let p = provider(|q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            tracked_aliases(vars, |iid| {
+                let mut mr = project_mr(iid);
+                mr["state"] = json!("locked");
+                mr
+            })
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let ids = watched_ids(&[7]);
+    let alone = p.fetch_tracked(&ids, "robin", &Default::default()).unwrap();
+    assert_eq!(alone.tracked[0].status, TrackedPrStatus::Open);
+    assert_eq!(alone.tracked[0].row.as_ref().unwrap().number, 7);
+    let state = p.fetch_tracked_status(&ids).unwrap();
+    assert_eq!(state.tracked[0].status, TrackedPrStatus::Open);
+    let b = watching(&p, &ids, &watched_ids(&[8])).unwrap();
+    let statuses: Vec<_> = b.tracked.iter().map(|t| t.status).collect();
+    assert_eq!(statuses, [TrackedPrStatus::Open, TrackedPrStatus::Open]);
+}
+
+/// A mock whose watched-row reads answer `answer(iid, full)` per alias,
+/// or fail the whole batch with `fail(first iid of the batch, full)`.
+fn watched_provider(
+    answer: impl Fn(u64, bool) -> Option<Value> + Send + Sync + 'static,
+    fail: impl Fn(u64, bool) -> Option<GhError> + Send + Sync + 'static,
+) -> GitlabProvider {
+    provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            let full = q.contains("...Facts");
+            let first = vars.iter().find(|(k, _)| *k == "id0").unwrap().1;
+            let first = first.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+            if let Some(error) = fail(first, full) {
+                return Err(error);
+            }
+            let mut body =
+                tracked_aliases(vars, |iid| answer(iid, full).unwrap_or(json!("omitted")));
+            // An alias the answer leaves out is missing, not null.
+            let data = body["data"].as_object_mut().unwrap();
+            data.retain(|_, mr| *mr != json!("omitted"));
+            body
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    })
+}
+
+fn left(b: &BoardFetch) -> Vec<(String, TrackedPrStatus, bool)> {
+    b.tracked
+        .iter()
+        .map(|t| {
+            let iid = t.pr_id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+            (iid.to_string(), t.status, t.row.is_some())
+        })
+        .collect()
+}
+
+/// One watched-row batch GitLab fails (two rows a request; twenty states)
+/// no longer fails the refresh: its ids are left out of the results, and
+/// the board and the other watched rows come back. Before, the refresh
+/// failed after its board pages had been read.
+#[test]
+fn a_watched_batch_gitlab_fails_is_left_out_of_the_refresh() {
+    let p = watched_provider(
+        |iid, _| Some(project_mr(iid)),
+        |first, full| match (first, full) {
+            (13, true) => Some(timed_out()),
+            (14, false) => Some(GhError::Http {
+                status: 500,
+                message: "GitLab answered 500".into(),
+            }),
+            _ => None,
+        },
+    );
+    let b = watching(&p, &watched_ids(&[11, 12, 13]), &watched_ids(&[14])).unwrap();
+    assert_eq!(b.rows.len(), 1);
+    use TrackedPrStatus::Open;
+    assert_eq!(
+        left(&b),
+        [("11".into(), Open, true), ("12".into(), Open, true)]
+    );
+}
+
+/// An alias the code rejects (a state it does not know, another merge
+/// request's id, or no alias at all) is left out of the refresh, and the
+/// other alias of its batch is kept. Never read as closed or merged.
+#[test]
+fn a_watched_alias_the_code_rejects_is_left_out_of_the_refresh() {
+    let p = watched_provider(
+        |iid, _| {
+            let mut mr = project_mr(iid);
+            match iid {
+                21 => mr["state"] = json!("all"),
+                23 => mr["id"] = json!("gid://gitlab/MergeRequest/999"),
+                24 => return None,
+                25 => mr["state"] = json!("archived"),
+                _ => {}
+            }
+            Some(mr)
+        },
+        |_, _| None,
+    );
+    let b = watching(&p, &watched_ids(&[21, 22, 23, 24]), &watched_ids(&[25, 26])).unwrap();
+    use TrackedPrStatus::Open;
+    assert_eq!(
+        left(&b),
+        [("22".into(), Open, true), ("26".into(), Open, false)]
+    );
+}
+
+/// A refused sign-in or a rate limit is not one row's doing: it still ends
+/// the refresh, from a row batch or a state batch.
+#[test]
+fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
+    let limited = || GhError::ProviderRateLimited {
+        provider: "GitLab",
+        reset_epoch: None,
+        retry_after_secs: Some(60),
+    };
+    for (full, error) in [
+        (true, GhError::GitlabNotAuthenticated),
+        (
+            true,
+            GhError::GlabNotAuthenticated("gitlab.example.test".into()),
+        ),
+        (true, limited()),
+        (false, GhError::GitlabNotAuthenticated),
+        (false, limited()),
+    ] {
+        let expected = error.clone();
+        let p = watched_provider(
+            |iid, _| Some(project_mr(iid)),
+            move |_, asked_full| (asked_full == full).then(|| error.clone()),
+        );
+        let refreshed = watching(&p, &watched_ids(&[31]), &watched_ids(&[32]));
+        assert_eq!(refreshed.unwrap_err(), expected, "full {full}");
+    }
+}
+
+/// Read alone (`pr`, each `watch --pr` poll), a failed or rejected watched
+/// read is still the answer, as before: there is no board to keep.
+#[test]
+fn a_watched_merge_request_read_alone_still_returns_its_error() {
+    let p = watched_provider(
+        |iid, _| {
+            let mut mr = project_mr(iid);
+            if iid == 41 {
+                mr["state"] = json!("all");
+            }
+            Some(mr)
+        },
+        |first, _| (first == 43).then(timed_out),
+    );
+    assert!(p
+        .fetch_tracked(&watched_ids(&[41]), "robin", &Default::default())
+        .is_err());
+    assert!(p.fetch_tracked_status(&watched_ids(&[41])).is_err());
+    assert_eq!(
+        p.fetch_tracked(&watched_ids(&[43]), "robin", &Default::default())
+            .unwrap_err(),
+        timed_out()
+    );
+    assert_eq!(
+        p.fetch_tracked_status(&watched_ids(&[43])).unwrap_err(),
+        timed_out()
+    );
+}
+
 #[test]
 fn only_an_explicit_null_identifies_an_inaccessible_scope() {
     for (data, inaccessible) in [(json!({"scope": null}), true), (json!({}), false)] {

@@ -93,6 +93,8 @@ pub(super) struct Control {
     time_limit_at_60: bool,
     /// The next My MRs search fails with a server error (500), once.
     pub(super) fail_authored: bool,
+    /// The next watched-row read fails with a server error (500), once.
+    pub(super) fail_tracked: bool,
 }
 
 pub(super) struct Fixture {
@@ -341,7 +343,9 @@ fn serve(
             Some(401)
         } else if control.time_limit_at_60 && what == "query GitlabAuthored" && first == Some(60) {
             Some(504)
-        } else if what == "query GitlabAuthored" && std::mem::take(&mut control.fail_authored) {
+        } else if (what == "query GitlabAuthored" && std::mem::take(&mut control.fail_authored))
+            || (what == "query GitlabTracked" && std::mem::take(&mut control.fail_tracked))
+        {
             Some(500)
         } else {
             None
