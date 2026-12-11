@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use prmarmot_core::board::BoardScope;
@@ -640,18 +640,55 @@ fn persist(
     writer().submit(key, edit);
 }
 
-/// The app's one config writer, started on first use, writing to
-/// [`config_path`].
-static WRITER: OnceLock<ConfigWriter> = OnceLock::new();
+/// The config writer for [`config_path`], started on first use. The app's
+/// path never changes, so it has one writer and one thread; a process whose
+/// path does change (the windowless scenes, each with a home of its own)
+/// gets a writer for the new file, and the old one finishes its queue first.
+static WRITER: Mutex<Option<Arc<ConfigWriter>>> = Mutex::new(None);
 
-fn writer() -> &'static ConfigWriter {
-    WRITER.get_or_init(|| ConfigWriter::new(config_path()))
+fn writer() -> Arc<ConfigWriter> {
+    writer_in(&WRITER, config_path())
+}
+
+/// The writer `slot` holds for `path`: the same one while the path stays,
+/// otherwise a new one, after the old one has written what was queued (a
+/// bounded wait, [`FLUSH_TIMEOUT`]). A lock poisoned by a panic elsewhere is
+/// taken as it is, so a save or a quit never panics on it.
+fn writer_in(slot: &Mutex<Option<Arc<ConfigWriter>>>, path: PathBuf) -> Arc<ConfigWriter> {
+    let mut current = lock(slot);
+    if let Some(writer) = current.as_ref().filter(|w| w.shared.path == path) {
+        return Arc::clone(writer);
+    }
+    let writer = Arc::new(ConfigWriter::new(path));
+    let old = current.replace(Arc::clone(&writer));
+    drop(current);
+    if let Some(old) = old {
+        retire(old);
+    }
+    writer
+}
+
+/// Let a writer go: its queue is written first, within [`FLUSH_TIMEOUT`];
+/// one that could not finish in time (a hung home directory) is left to
+/// finish on its own thread rather than be waited for.
+fn retire(old: Arc<ConfigWriter>) {
+    let flushed = old.flush();
+    if let Ok(mut writer) = Arc::try_unwrap(old) {
+        if !flushed {
+            writer.detach();
+        }
+    }
+}
+
+/// The writer now in use, if any value was queued yet.
+fn current_writer() -> Option<Arc<ConfigWriter>> {
+    lock(&WRITER).clone()
 }
 
 /// Wait until every remembered value queued so far is on disk. Quitting
 /// calls it; a process that never queued one returns at once.
 pub fn flush_config_writes() {
-    if let Some(writer) = WRITER.get() {
+    if let Some(writer) = current_writer() {
         writer.flush();
     }
 }
@@ -661,9 +698,7 @@ pub fn flush_config_writes() {
 /// directory) never freezes the window. False when it gave up; the file then
 /// may not have the latest queued value yet.
 pub fn flush_config_writes_within(timeout: Duration) -> bool {
-    WRITER
-        .get()
-        .is_none_or(|writer| writer.flush_within(timeout))
+    current_writer().is_none_or(|writer| writer.flush_within(timeout))
 }
 
 /// One queued edit of the config document.
@@ -788,6 +823,14 @@ impl ConfigWriter {
         self.flush();
         let _file = lock(&self.shared.file);
         f(&self.shared.path)
+    }
+
+    /// Stop taking edits and let the thread write what is left without
+    /// being waited for: dropped after this, the writer does not join it.
+    fn detach(&mut self) {
+        lock(&self.shared.queue).shutdown = true;
+        self.shared.changed.notify_all();
+        self.thread.take();
     }
 }
 
@@ -1473,6 +1516,72 @@ theme = \"dark\"\n",
             .ok()?
             .get("x")?
             .as_integer()
+    }
+
+    /// A new config path gets a writer of its own: the next save lands in
+    /// the new file, and the old file keeps what was queued for it, written
+    /// before the change and nothing after.
+    #[test]
+    fn the_writer_follows_the_config_path() {
+        let slot = Mutex::new(None);
+        let (old_dir, old) = writer_dir("follow-old");
+        let (new_dir, new) = writer_dir("follow-new");
+        writer_in(&slot, old.clone()).submit("x", set_x(1));
+        let writer = writer_in(&slot, new.clone());
+        // Queued before the change: on disk in the old file now.
+        assert_eq!(read_x(&old), Some(1));
+        writer.submit("x", set_x(2));
+        assert!(writer.flush());
+        assert_eq!(read_x(&new), Some(2), "the next save lands in the new file");
+        assert_eq!(read_x(&old), Some(1), "the old file is left as it was");
+        drop(writer);
+        drop(slot);
+        std::fs::remove_dir_all(old_dir).unwrap();
+        std::fs::remove_dir_all(new_dir).unwrap();
+    }
+
+    /// While the path stays the same, every call gets the one writer (one
+    /// thread), as in the app.
+    #[test]
+    fn the_same_path_keeps_its_writer() {
+        let slot = Mutex::new(None);
+        let (dir, path) = writer_dir("same");
+        let first = writer_in(&slot, path.clone());
+        let again = writer_in(&slot, path.clone());
+        assert!(Arc::ptr_eq(&first, &again), "one writer for one path");
+        drop((first, again, slot));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A value queued just before the path changes is written to the file it
+    /// was queued for, even while that file is busy when the change comes.
+    #[test]
+    fn a_value_queued_before_the_change_lands_in_the_old_file() {
+        let slot = Arc::new(Mutex::new(None));
+        let (old_dir, old) = writer_dir("queued-old");
+        let (new_dir, new) = writer_dir("queued-new");
+        let first = writer_in(&slot, old.clone());
+        // The old file is busy while the change comes.
+        let shared = Arc::clone(&first.shared);
+        let file = shared.file.lock().unwrap();
+        first.submit("x", set_x(7));
+        drop(first);
+        let change = {
+            let (slot, new) = (Arc::clone(&slot), new.clone());
+            std::thread::spawn(move || drop(writer_in(&slot, new)))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        drop(file);
+        change.join().unwrap();
+        assert_eq!(
+            read_x(&old),
+            Some(7),
+            "written to the file it was queued for"
+        );
+        assert_eq!(read_x(&new), None);
+        drop(slot);
+        std::fs::remove_dir_all(old_dir).unwrap();
+        std::fs::remove_dir_all(new_dir).unwrap();
     }
 
     #[test]
