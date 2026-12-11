@@ -774,6 +774,9 @@ fn the_overview_works_from_the_keyboard() {
         "Enter on Read overview opens it"
     );
     board.rest(Duration::from_millis(300));
+    // #284's map in, so the picture and the Tab path below are the same
+    // every run.
+    board.settle_pictures();
     board.shoot("overview-keys-open");
     let drawn = crate::app::SHOTS_BOUNDS.with(|map| map.borrow().clone());
     // #5: Open on GitHub ends with the external-link mark, inside the button
