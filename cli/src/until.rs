@@ -307,6 +307,31 @@ mod tests {
         row(1, category)
     }
 
+    /// A list is any of (`settle`): on a provider without mergeability,
+    /// `ci-pass,mergeable` would end on green CI while mergeable stays
+    /// pending for good, which is why the watch refuses the whole list
+    /// before it starts ([`refusal`]).
+    #[test]
+    fn a_list_is_any_of_even_where_mergeable_can_never_hold() {
+        let mut pr = open(Category::Await);
+        pr.capabilities = prmarmot_core::provider::Capabilities::PUSHIN;
+        let list = [Condition::CiPass, Condition::Mergeable];
+        assert_eq!(judge_open(Condition::Mergeable, &pr), Verdict::Pending);
+        assert_eq!(
+            settle(&list, |c| judge_open(c, &pr)),
+            Some(Outcome::Met(Condition::CiPass))
+        );
+        pr.ci = Ci::Running;
+        assert_eq!(settle(&list, |c| judge_open(c, &pr)), None);
+        assert!(refusal(
+            &list,
+            pr.capabilities,
+            "Pushin",
+            prmarmot_core::provider::RequestNoun::Pull
+        )
+        .is_some());
+    }
+
     #[test]
     fn conditions_parse_by_key_and_reject_the_rest() {
         assert_eq!(Condition::parse("ci-pass"), Ok(Condition::CiPass));
