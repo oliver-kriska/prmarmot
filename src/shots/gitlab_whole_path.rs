@@ -1612,6 +1612,24 @@ fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
     );
 }
 
+/// The sign-in detail as drawn: glab's login for `host` on one line.
+fn assert_glab_login_whole(board: &mut Board, host: &str, case: &str) {
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    board.draw();
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    let command = ["glab", "auth", "login", "--hostname", host];
+    let at = words
+        .windows(command.len())
+        .position(|run| run.iter().map(|(word, _)| word.as_str()).eq(command))
+        .unwrap_or_else(|| panic!("{case}: {words:?}"));
+    let line = &words[at..at + command.len()];
+    assert!(
+        line.iter()
+            .all(|(_, bounds)| bounds.origin.y == line[0].1.origin.y),
+        "{case}: {line:?}"
+    );
+}
+
 /// Before any connection, a GitLab board offers what GitLab serves: no
 /// Stale pill (no review-request times), Agents still drawn.
 fn assert_gitlab_offers_before_connecting(board: &mut Board, case: &str) {
@@ -1646,6 +1664,7 @@ fn glab_refusals(theme: &str) {
         SetupStatus::NotAuthenticated(sign_in_glab_signed_out(&fixture.host()))
     );
     assert_gitlab_offers_before_connecting(&mut board, "signed out");
+    assert_glab_login_whole(&mut board, &fixture.host(), "signed out");
     assert_sent(&fixture, 0, 1);
     shoot(
         &mut board.cx,
@@ -1666,6 +1685,7 @@ fn glab_refusals(theme: &str) {
         SetupStatus::NotAuthenticated(sign_in_glab_missing(&fixture.host()))
     );
     assert_gitlab_offers_before_connecting(&mut board, "missing (auto)");
+    assert_glab_login_whole(&mut board, &fixture.host(), "missing (auto)");
     assert_sent(&fixture, 0, 0);
     shoot(
         &mut board.cx,
@@ -1712,6 +1732,7 @@ fn glab_refusals(theme: &str) {
         let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
         println!("shots: gitlab glab 401 while up ({auth:?}) {setup:?}");
         let host = fixture.host();
+        assert_glab_login_whole(&mut board, &host, auth);
         assert_eq!(
             setup,
             SetupStatus::NotAuthenticated(if explicit {

@@ -212,6 +212,11 @@ fn github_failures(theme: &str) {
     assert_eq!(me, None);
     assert_ne!(setup, SetupStatus::Ready);
     assert_eq!(board.offers(), crate::app::chrome::Offers::ALL);
+    // Its sign-in detail is one text, never laid out word by word.
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    board.draw();
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    assert!(words.is_empty(), "{words:?}");
     shoot(
         &mut board.cx,
         board.any,
