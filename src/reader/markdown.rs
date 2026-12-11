@@ -16,7 +16,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
-use prmarmot_core::reader::comment::{Block, Inline};
+use prmarmot_core::reader::comment::{Align, Block, Inline};
 use prmarmot_core::reader::copy;
 
 /// How one stretch of a paragraph is drawn.
@@ -272,7 +272,99 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
         }
         Block::Rule => div().h(px(1.)).w_full().bg(theme.border).into_any_element(),
         Block::Details { summary, blocks } => details(id, summary, blocks, cx),
+        Block::Table {
+            align,
+            header,
+            rows,
+            more_rows,
+            more_columns,
+        } => table(id, align, header, rows, (*more_rows, *more_columns), cx),
     }
+}
+
+/// A table as a grid that wraps: each column's share of the width follows
+/// its widest cell (3 to 40 characters' worth), and a cell too long for its
+/// share wraps inside it, so nothing is cut off or scrolled. The header is
+/// bold; cells sit as the delimiter row says. What it has past its bounds
+/// is said below it.
+fn table(
+    id: &str,
+    align: &[Align],
+    header: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    (more_rows, more_columns): (usize, usize),
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let all = || std::iter::once(header).chain(rows.iter().map(Vec::as_slice));
+    let shares: Vec<f32> = (0..header.len())
+        .map(|c| {
+            all()
+                .map(|row| {
+                    row.get(c).map_or(0, |cell| {
+                        flatten(cell, Marks::default()).text.chars().count()
+                    })
+                })
+                .max()
+                .unwrap_or(0)
+                .clamp(3, 40) as f32
+        })
+        .collect();
+    let grid = v_flex()
+        .id(SharedString::from(format!("mdt-{id}")))
+        .role(gpui::Role::Table)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(theme.radius)
+        .children(all().enumerate().map(|(r, cells)| {
+            let head = r == 0;
+            h_flex()
+                .id(SharedString::from(format!("mdt-{id}-{r}")))
+                .role(gpui::Role::Row)
+                .items_start()
+                .when(!head, |row| row.border_t_1().border_color(theme.border))
+                .children(cells.iter().enumerate().map(|(c, cell)| {
+                    let mut slot = div()
+                        .id(SharedString::from(format!("mdt-{id}-{r}-{c}")))
+                        .role(if head {
+                            gpui::Role::ColumnHeader
+                        } else {
+                            gpui::Role::Cell
+                        })
+                        .min_w_0()
+                        .px_2()
+                        .py_1();
+                    slot.style().flex_grow = Some(shares.get(c).copied().unwrap_or(3.));
+                    slot.style().flex_shrink = Some(1.);
+                    slot.style().flex_basis = Some(px(0.).into());
+                    let slot = match align.get(c) {
+                        Some(Align::Right) => slot.text_right(),
+                        Some(Align::Center) => slot.text_center(),
+                        _ => slot,
+                    };
+                    slot.child(paragraph(
+                        &format!("{id}-{r}-{c}"),
+                        cell,
+                        Marks {
+                            strong: head,
+                            ..Marks::default()
+                        },
+                        cx,
+                    ))
+                }))
+        }));
+    v_flex()
+        .gap_0p5()
+        .child(grid)
+        .when_some(copy::table_more(more_rows, more_columns), |column, more| {
+            column.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(more),
+            )
+        })
+        .into_any_element()
 }
 
 /// The most details blocks kept open at once; opening one more closes the

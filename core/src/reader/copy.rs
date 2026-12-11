@@ -218,6 +218,22 @@ pub const REMOVE_THESE_LINES: &str = "Remove these lines";
 pub const DETAILS: &str = "Details";
 pub const SHOW_DETAILS: &str = "Show details";
 pub const HIDE_DETAILS: &str = "Hide details";
+/// Under a table cut at its bounds: how much more it has.
+pub fn table_more(rows: usize, columns: usize) -> Option<String> {
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} more {}", if n == 1 { one } else { many });
+    match (rows, columns) {
+        (0, 0) => None,
+        (r, 0) => Some(format!("{} not shown", count(r, "row", "rows"))),
+        (0, c) => Some(format!("{} not shown", count(c, "column", "columns"))),
+        (r, c) => Some(format!(
+            "{} and {} not shown",
+            count(r, "row", "rows"),
+            count(c, "column", "columns")
+        )),
+    }
+}
+
 /// An alert's kind, drawn in bold over its quote (`> [!NOTE]`).
 pub const ALERT_NOTE: &str = "Note";
 pub const ALERT_TIP: &str = "Tip";

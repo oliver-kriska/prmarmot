@@ -35,6 +35,11 @@ pub const MAX_LINK_BYTES: usize = 2_048;
 pub const TASK_OPEN: char = '\u{2610}';
 pub const TASK_DONE: char = '\u{2611}';
 
+/// A table's rows and columns past these are counted, not kept: the front
+/// ends say how many more there are.
+pub const MAX_TABLE_ROWS: usize = 50;
+pub const MAX_TABLE_COLUMNS: usize = 12;
+
 /// The longest HTML tag looked for (an image's, or any other).
 pub const MAX_HTML_TAG_BYTES: usize = 2_048;
 
@@ -138,6 +143,16 @@ pub enum Inline {
     Break,
 }
 
+/// How a table column's cells sit, from its delimiter row's colons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    Default,
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Paragraph(Vec<Inline>),
@@ -165,6 +180,17 @@ pub enum Block {
     Details {
         summary: Vec<Inline>,
         blocks: Vec<Block>,
+    },
+    /// A table: one alignment and one header cell per column kept, and its
+    /// rows, each with exactly that many cells. Rows past
+    /// [`MAX_TABLE_ROWS`] and columns past [`MAX_TABLE_COLUMNS`] are only
+    /// counted (`more_rows`, `more_columns`).
+    Table {
+        align: Vec<Align>,
+        header: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+        more_rows: usize,
+        more_columns: usize,
     },
 }
 
@@ -600,12 +626,37 @@ impl Parser<'_> {
                     continue;
                 }
             }
+            if let Some(align) = table_at(&lines, i) {
+                let columns = align.len().min(MAX_TABLE_COLUMNS);
+                let more_columns = align.len() - columns;
+                let header = self.cells(lines[i], columns);
+                let mut rows = Vec::new();
+                let mut more_rows = 0;
+                i += 2;
+                // Rows run to a blank line or another block.
+                while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines[i]) {
+                    if rows.len() < MAX_TABLE_ROWS {
+                        rows.push(self.cells(lines[i], columns));
+                    } else {
+                        more_rows += 1;
+                    }
+                    i += 1;
+                }
+                out.push(Block::Table {
+                    align: align.into_iter().take(columns).collect(),
+                    header,
+                    rows,
+                    more_rows,
+                    more_columns,
+                });
+                continue;
+            }
             // A paragraph: lines up to a blank line or another block.
             let mut text = vec![line.trim_start()];
             i += 1;
             while i < lines.len() {
                 let next = lines[i];
-                if next.trim().is_empty() || starts_block(next) {
+                if next.trim().is_empty() || starts_block(next) || table_at(&lines, i).is_some() {
                     break;
                 }
                 text.push(next.trim_start());
@@ -808,6 +859,17 @@ impl Parser<'_> {
             summary
         };
         (summary, held)
+    }
+
+    /// A table row's first `columns` cells as inlines, empty ones added
+    /// where the row has fewer (as GitHub draws it).
+    fn cells(&mut self, line: &str, columns: usize) -> Vec<Vec<Inline>> {
+        let mut cells: Vec<Vec<Inline>> = row_cells(line)
+            .take(columns)
+            .map(|cell| self.inlines(&cell.replace("\\|", "|"), 0))
+            .collect();
+        cells.resize(columns, Vec::new());
+        cells
     }
 
     fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
@@ -1369,6 +1431,70 @@ fn comment_opener(line: &str) -> Option<&str> {
     trimmed.strip_prefix("<!--")
 }
 
+/// A table row's cells as typed: without the outer pipes, split at each
+/// pipe not escaped with a backslash, trimmed. Lazy, so a row of a million
+/// pipes costs only the cells taken.
+fn row_cells(line: &str) -> impl Iterator<Item = &str> {
+    let mut row = line.trim();
+    row = row.strip_prefix('|').unwrap_or(row);
+    if row.ends_with('|') && !row.ends_with("\\|") {
+        row = &row[..row.len() - 1];
+    }
+    let bytes = row.as_bytes();
+    let mut start = 0;
+    let mut at = 0;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => at += 2,
+                b'|' => {
+                    let cell = &row[start..at];
+                    at += 1;
+                    start = at;
+                    return Some(cell.trim());
+                }
+                _ => at += 1,
+            }
+        }
+        done = true;
+        Some(row[start.min(row.len())..].trim())
+    })
+}
+
+/// A table starting at line `at`: a row holding a pipe, then a delimiter
+/// row (`---`, `:--`, `--:`, `:-:` cells, with a pipe) with as many cells.
+/// Its columns' alignments.
+fn table_at(lines: &[&str], at: usize) -> Option<Vec<Align>> {
+    let head = lines.get(at)?;
+    let delimiter = lines.get(at + 1)?;
+    let indented = |line: &str| line.len() - line.trim_start_matches(' ').len() > 3;
+    if !head.contains('|') || !delimiter.contains('|') || indented(head) || indented(delimiter) {
+        return None;
+    }
+    let mut align = Vec::new();
+    for cell in row_cells(delimiter) {
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':') && cell.len() > 1;
+        let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        align.push(match (left, right) {
+            (true, true) => Align::Center,
+            (true, false) => Align::Left,
+            (false, true) => Align::Right,
+            (false, false) => Align::Default,
+        });
+    }
+    // The header has as many cells, counted no further than one more.
+    let head_cells = row_cells(head).take(align.len() + 1).count();
+    (head_cells == align.len()).then_some(align)
+}
+
 /// A `<details>` tag opening a line (up to three spaces in): what follows
 /// its `>` on the line.
 fn details_opener(line: &str) -> Option<&str> {
@@ -1486,6 +1612,25 @@ fn block_text(block: &Block, out: &mut String) {
                 out.push_str(&plain_text(blocks));
             }
         }
+        Block::Table {
+            header,
+            rows,
+            more_rows,
+            more_columns,
+            ..
+        } => {
+            for (n, row) in std::iter::once(header).chain(rows).enumerate() {
+                if n > 0 {
+                    out.push('\n');
+                }
+                let cells: Vec<String> = row.iter().map(|cell| plain_inlines(cell)).collect();
+                out.push_str(&cells.join(" | "));
+            }
+            if let Some(more) = crate::reader::copy::table_more(*more_rows, *more_columns) {
+                out.push('\n');
+                out.push_str(&more);
+            }
+        }
     }
 }
 
@@ -1539,6 +1684,11 @@ pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef
                 } => {
                     inlines(summary, out);
                     blocks(held, out);
+                }
+                Block::Table { header, rows, .. } => {
+                    for cell in std::iter::once(header).chain(rows).flatten() {
+                        inlines(cell, out);
+                    }
                 }
                 _ => {}
             }
@@ -1882,6 +2032,117 @@ mod tests {
             let plain = plain_text(&parse(&hostile, false));
             assert!(plain.ends_with("tail"), "{}", &hostile[..12]);
         }
+    }
+
+    /// Tables: header, alignment from the delimiter row, cells through the
+    /// inline reader; short rows filled, long ones cut to the header.
+    #[test]
+    fn tables_keep_their_header_alignment_and_cells() {
+        let cell = |s: &str| vec![text(s)];
+        assert_eq!(
+            parse(
+                "Before\n| Name | Count | Note |\n|:-----|------:|:----:|\n| `a\\|b` | 3 | **ok** |\n| c | 4 |\nd | 5 | x | extra\n\nAfter",
+                false
+            ),
+            vec![
+                Block::Paragraph(vec![text("Before")]),
+                Block::Table {
+                    align: vec![Align::Left, Align::Right, Align::Center],
+                    header: vec![cell("Name"), cell("Count"), cell("Note")],
+                    rows: vec![
+                        vec![
+                            vec![Inline::Code("a|b".into())],
+                            cell("3"),
+                            vec![Inline::Strong(vec![text("ok")])]
+                        ],
+                        vec![cell("c"), cell("4"), vec![]],
+                        vec![cell("d"), cell("5"), cell("x")],
+                    ],
+                    more_rows: 0,
+                    more_columns: 0,
+                },
+                Block::Paragraph(vec![text("After")]),
+            ]
+        );
+        // Not a table: no delimiter row, a count that differs, no pipe.
+        for typed in [
+            "| a | b |\n| c | d |",
+            "| a | b |\n|---|",
+            "a\n---",
+            "| a |\n| -x- |",
+        ] {
+            assert!(
+                !parse(typed, false)
+                    .iter()
+                    .any(|b| matches!(b, Block::Table { .. })),
+                "{typed:?}"
+            );
+        }
+        // Plain text and links reach the cells.
+        let blocks = parse(
+            "| a | b |\n|---|---|\n| [x](https://a.example) | y |",
+            false,
+        );
+        assert_eq!(plain_text(&blocks), "a | b\nx | y");
+        let found: Vec<String> = links([blocks.as_slice()])
+            .into_iter()
+            .map(|l| l.url)
+            .collect();
+        assert_eq!(found, ["https://a.example"]);
+    }
+
+    /// Past MAX_TABLE_ROWS and MAX_TABLE_COLUMNS a table is counted, not
+    /// kept, and says how much more it has; a row of a million pipes
+    /// costs only the cells kept.
+    #[test]
+    fn tables_past_their_bounds_say_how_much_more() {
+        let columns = MAX_TABLE_COLUMNS + 3;
+        let row = |n: usize| {
+            format!(
+                "|{}",
+                (0..columns)
+                    .map(|c| format!(" r{n}c{c} |"))
+                    .collect::<String>()
+            )
+        };
+        let mut body = format!("{}\n|{}", row(0), " --- |".repeat(columns));
+        for n in 1..=MAX_TABLE_ROWS + 7 {
+            body.push('\n');
+            body.push_str(&row(n));
+        }
+        let blocks = parse(&body, false);
+        let [Block::Table {
+            align,
+            header,
+            rows,
+            more_rows,
+            more_columns,
+        }] = blocks.as_slice()
+        else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(
+            (align.len(), header.len()),
+            (MAX_TABLE_COLUMNS, MAX_TABLE_COLUMNS)
+        );
+        assert_eq!(rows.len(), MAX_TABLE_ROWS);
+        assert!(rows.iter().all(|r| r.len() == MAX_TABLE_COLUMNS));
+        assert_eq!((*more_rows, *more_columns), (7, 3));
+        assert!(plain_text(&blocks).ends_with("7 more rows and 3 more columns not shown"));
+        assert_eq!(
+            crate::reader::copy::table_more(1, 0).as_deref(),
+            Some("1 more row not shown")
+        );
+        assert_eq!(
+            crate::reader::copy::table_more(0, 1).as_deref(),
+            Some("1 more column not shown")
+        );
+        assert_eq!(crate::reader::copy::table_more(0, 0), None);
+        let wide = format!("| a |\n| - |\n| x {}", "|".repeat(1_000_000));
+        let blocks = parse(&wide, false);
+        assert!(
+            matches!(&blocks[0], Block::Table { rows, .. } if rows[0] == vec![vec![text("x")]])
+        );
     }
 
     /// Alerts: the kind in words, bold, over the body as a quote; a marker

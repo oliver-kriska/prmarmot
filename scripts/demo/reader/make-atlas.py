@@ -209,7 +209,7 @@ threads = [{
     ]}]
 # The same thread, its comments written in what comment bodies use beyond
 # plain words: a template's HTML comment, raw HTML, bare addresses, a
-# task list, an alert and a details block.
+# task list, an alert, a table and a details block.
 markdown_threads = copy.deepcopy(threads)
 markdown_threads[0]["comments"] = [
     {"id": "PRRC_md_1", "author": "alex", "createdAt": "2026-12-09T10:12:00Z",
@@ -229,6 +229,10 @@ markdown_threads[0]["comments"] = [
      "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"},
     {"id": "PRRC_md_3", "author": "alex", "createdAt": "2026-12-09T11:05:00Z",
      "body": "Thanks, that settles it.\n\n"
+             "| Check | State | Whose turn |\n|:--|:-:|--:|\n"
+             "| `lint` | running | reviewer |\n| build | failed | **author** |\n"
+             "| docs, built from the guide at https://docs.example/atlas/checks with "
+             "every page checked for broken links | passed | nobody |\n\n"
              "<details>\n<summary>Why <b>running</b> checks wait</summary>\n\n"
              "A check that is still running has not failed yet, so the next move "
              "stays with the reviewer.\n\n- queued\n- in progress\n</details>",
