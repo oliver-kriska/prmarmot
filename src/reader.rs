@@ -294,8 +294,10 @@ pub struct ReaderView {
     tree_focus: FocusHandle,
     /// A pointer over the list: passive follow leaves the tree alone.
     rail_hovered: bool,
-    /// Keyboard focus in the tree: the same.
-    tree_has_focus: bool,
+    /// The last deliberate input went to the tree, a click or a key: the
+    /// same, until a wheel or a scroll key in the code (or focus leaving
+    /// the tree) releases it. Not the focus bit a click leaves behind.
+    tree_owns_input: bool,
     /// The reading moved while the tree was in use: it follows once when
     /// released.
     follow_pending: bool,
@@ -452,13 +454,13 @@ impl ReaderView {
             // events to it: these do what the tree's focus listeners do.
             TreeOp::Focus => {
                 self.tree_focus.focus(window, cx);
-                self.tree_has_focus = true;
+                self.tree_owns_input = true;
             }
             TreeOp::FocusCode => {
                 if let Body::Ready(ready) = &self.body {
                     ready.state.focus_handle(cx).focus(window, cx);
                 }
-                self.tree_has_focus = false;
+                self.tree_owns_input = false;
                 self.tree_released(cx);
             }
             TreeOp::Picker => self.picker_open = true,
@@ -499,6 +501,7 @@ impl ReaderView {
             | TreeOp::RightClick(..)
             | TreeOp::HoverRow(..)
             | TreeOp::ClickMore(..)
+            | TreeOp::ClickRow(..)
             | TreeOp::Press(..) => {}
             TreeOp::CursorTo(path) => self.tree_cursor = Some(path.to_owned()),
             TreeOp::Changed(path) => {
@@ -570,7 +573,7 @@ impl ReaderView {
                     (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
                 }),
             hovered: self.rail_hovered,
-            focused: self.tree_has_focus,
+            focused: self.tree_owns_input,
             opened: {
                 let mut v: Vec<String> = self
                     .tree_folds
@@ -1106,19 +1109,20 @@ impl ReaderView {
         // The tree in use by the keyboard: a passive follow waits for it.
         let tree_focus = cx.focus_handle().tab_stop(true);
         let tree_focus_in = cx.on_focus_in(&tree_focus, window, |this, _, _| {
-            this.tree_has_focus = true;
+            this.tree_owns_input = true;
         });
         let tree_focus_out = cx.on_focus_out(&tree_focus, window, |this, _, _, cx| {
-            this.tree_has_focus = false;
+            this.tree_owns_input = false;
             this.tree_released(cx);
         });
-        let keys = cx.observe_keystrokes(|this, event, _, _| {
+        let keys = cx.observe_keystrokes(|this, event, _, cx| {
             if event
                 .action
                 .as_ref()
                 .is_some_and(|action| code_key_action(action.name()))
             {
                 this.reader_input();
+                this.code_took_input(cx);
             }
         });
         let mut this = Self {
@@ -1138,7 +1142,7 @@ impl ReaderView {
             tree_cursor: None,
             tree_focus,
             rail_hovered: false,
-            tree_has_focus: false,
+            tree_owns_input: false,
             follow_pending: false,
             tree_menu: None,
             tree_hover: None,
@@ -1952,6 +1956,7 @@ impl ReaderView {
                 // top line is (Q3).
                 DiffEvent::Scrolled => {
                     this.reader_input();
+                    this.code_took_input(cx);
                     this.held_input(cx);
                     this.follow_viewport(cx);
                 }
@@ -2708,10 +2713,10 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// The pointer, keyboard focus or a menu is on the tree: a passive
-    /// follow leaves its folds and scroll alone until released.
+    /// The pointer, the last deliberate input or a menu is on the tree: a
+    /// passive follow leaves its folds and scroll alone until released.
     fn tree_in_use(&self) -> bool {
-        self.rail_hovered || self.tree_has_focus || self.tree_menu.is_some()
+        self.rail_hovered || self.tree_owns_input || self.tree_menu.is_some()
     }
 
     /// Open the Viewed menu of the real folder `folder` at `at` (window
@@ -2896,6 +2901,15 @@ impl ReaderView {
         }
         self.reveal_in_rail(at);
         cx.notify();
+    }
+
+    /// A wheel, a scroll key or a press in the code: the last deliberate
+    /// input is the code's, so the tree no longer holds the follow back,
+    /// wherever keyboard focus was left.
+    fn code_took_input(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tree_owns_input) {
+            self.tree_released(cx);
+        }
     }
 
     /// The tree is no longer in use: catch up with the reading once.
@@ -3873,6 +3887,8 @@ impl ReaderView {
         }
         // The Files tree's own keys while it has focus (hub 1238).
         if self.tree_focus.is_focused(window) {
+            // A key in the tree is deliberate input to it.
+            self.tree_owns_input = true;
             let key = match keystroke.key.as_str() {
                 "up" => Some(tree::Key::Up),
                 "down" => Some(tree::Key::Down),
@@ -4537,6 +4553,13 @@ impl ReaderView {
             .min_h_0()
             .flex()
             .flex_col()
+            // A click in the tree is deliberate input to it, like a key; a
+            // right-click opens a menu, which holds the follow on its own.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    this.tree_owns_input = true;
+                }
+            }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.rail_hovered = *hovered;
                 if !*hovered {
@@ -5534,6 +5557,7 @@ impl Render for ReaderView {
                                 |this, event: &MouseDownEvent, _, cx| {
                                     if event.button == MouseButton::Left {
                                         this.reader_input();
+                                        this.code_took_input(cx);
                                         this.press_began(cx);
                                     }
                                 },

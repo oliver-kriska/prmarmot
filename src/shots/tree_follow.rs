@@ -326,6 +326,11 @@ pub(super) fn run(
                 cx.run_until_parked();
                 draw(cx, any);
             }
+            Follow::Do(TreeOp::ClickRow(path)) => {
+                let at = row_center(cx, any, view, path);
+                click(cx, any, at);
+                draw(cx, any);
+            }
             Follow::Do(TreeOp::ClickMore(path)) => {
                 let center = row_center(cx, any, view, path);
                 let width = cx
@@ -894,6 +899,34 @@ fn tree_follow_waits_for_keyboard_focus() {
         },
     ];
     follow_scene("light", STEPS, "focus");
+}
+
+/// A click in the tree is deliberate input to it: a passive follow waits,
+/// with the pointer gone from the list and keyboard focus still on the
+/// tree. A wheel over the code is the next deliberate input: the tree
+/// follows at once, focus left where it was.
+#[test]
+fn tree_follow_resumes_when_the_code_is_wheeled_after_a_click() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::ClickRow("docs")),
+        Follow::TreeFocused(true),
+        Follow::Do(TreeOp::Hover(800., 300.)),
+        Follow::Snapshot,
+        Follow::Do(TreeOp::CodeTo("src/turns/r020.rs", 1)),
+        Follow::Since {
+            folds: 0,
+            list_moved: false,
+        },
+        Follow::Do(TreeOp::Wheel(-300.)),
+        Follow::Expect {
+            label: "wheeled",
+            current: "src/turns/r0",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::TreeFocused(true),
+    ];
+    follow_scene("light", STEPS, "click-then-wheel");
 }
 
 /// A folder's menu open on the tree: the same wait, with the pointer gone

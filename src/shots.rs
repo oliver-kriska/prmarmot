@@ -777,6 +777,8 @@ pub(crate) enum TreeOp {
     HoverRow(&'static str),
     /// Click this real path's row's More button (at the row's end).
     ClickMore(&'static str),
+    /// A left click on the middle of this real path's tree row.
+    ClickRow(&'static str),
 }
 
 thread_local! {
