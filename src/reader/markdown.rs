@@ -132,6 +132,16 @@ pub fn render_blocks(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
 /// `prose`: the overview's description, whose text keeps the size its
 /// column sets; a comment's text is small (design review, hub 1800 #6).
 fn blocks_at(id: &str, blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
+    if prose {
+        return v_flex()
+            .gap_1p5()
+            .children(super::media::runs(blocks).into_iter().map(|(n, run)| {
+                let id = format!("{id}-{n}");
+                super::media::picture_run(&id, run, cx)
+                    .unwrap_or_else(|| render_block(&id, &run[0], prose, cx))
+            }))
+            .into_any_element();
+    }
     v_flex()
         .gap_1p5()
         .children(
@@ -149,8 +159,12 @@ fn blocks_at(id: &str, blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
 pub fn render_description(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
     v_flex()
         .gap(px(10.))
-        .children(blocks.iter().enumerate().map(|(n, block)| {
+        .children(super::media::runs(blocks).into_iter().map(|(n, run)| {
             let id = format!("{id}-{n}");
+            if let Some(pictures) = super::media::picture_run(&id, run, cx) {
+                return pictures;
+            }
+            let block = &run[0];
             match image_alts(block) {
                 Some(alts) => v_flex()
                     .gap(px(6.))
@@ -216,6 +230,11 @@ fn image_placeholder(id: &str, alt: &str, cx: &App) -> AnyElement {
 }
 
 fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
+    if prose {
+        if let Some(pictures) = super::media::picture_run(id, std::slice::from_ref(block), cx) {
+            return pictures;
+        }
+    }
     let theme = cx.theme();
     match block {
         Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), prose, cx),

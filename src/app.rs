@@ -336,6 +336,8 @@ pub struct RootView {
     overview: Option<overview::OverviewPage>,
     /// Descriptions read for Details and the overview, and their load rule.
     descriptions: overview::Descriptions,
+    /// The Overview's pictures, for this window.
+    media: Entity<crate::reader::media::MediaCache>,
     /// The description's and the overview's own controls, for the keyboard
     /// (each a tab stop) and for the scenes that drive it.
     overview_keys: overview::Keys,
@@ -707,6 +709,11 @@ impl RootView {
     }
 
     /// Whether the overview's facts are open.
+    /// This window's pictures.
+    pub(crate) fn shots_media(&self) -> Entity<crate::reader::media::MediaCache> {
+        self.media.clone()
+    }
+
     /// How far down the overview page is scrolled, in points.
     pub(crate) fn shots_overview_scroll(&self) -> Option<f32> {
         self.overview
@@ -1159,6 +1166,7 @@ impl RootView {
             reader_row: None,
             overview: None,
             descriptions: overview::Descriptions::default(),
+            media: cx.new(|cx| crate::reader::media::MediaCache::new(cx)),
             overview_keys: overview::Keys::new(cx),
             reader_account: None,
             reader_syntax: launch.reader_syntax,
@@ -1177,6 +1185,8 @@ impl RootView {
         this.start_refresh_loop(cx);
         this.check_for_updates(cx);
         this.start_update_check_loop(cx);
+        // The Overview draws the pictures this window's cache holds.
+        cx.observe(&this.media, |_, _, cx| cx.notify()).detach();
         this
     }
 
@@ -1588,6 +1598,7 @@ impl RootView {
             self.set_details_open(false, cx);
         }
         self.update_overview_row(cx);
+        self.media.update(cx, |media, cx| media.clear_failures(cx));
         self.refresh_description(false, cx);
         cx.notify();
     }
