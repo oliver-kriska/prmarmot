@@ -508,7 +508,17 @@ mod tests {
             }
         }
         for text in &texts {
-            for address in ["p.png", "q.gif", "s.svg", "t.png", "u.png"] {
+            // The one exception is words the author typed: the reference
+            // definition, which is text, not an image.
+            let text = text.replace("[ref]: https://img.tracker.example/r.svg", "");
+            for address in [
+                "img.tracker.example",
+                "p.png",
+                "q.gif",
+                "s.svg",
+                "t.png",
+                "u.png",
+            ] {
                 assert!(!text.contains(address), "{text}");
             }
         }

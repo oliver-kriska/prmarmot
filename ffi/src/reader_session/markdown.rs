@@ -80,6 +80,9 @@ pub enum ReaderMediaOrigin {
     GithubRaw,
     /// GitHub's image proxy.
     Camo,
+    /// Anything else GitHub serves (github.com, *.githubusercontent.com,
+    /// *.githubassets.com).
+    GithubOther,
     /// Anyone else: loading it shows the reader's address to `host`.
     External { host: String },
 }
@@ -132,6 +135,7 @@ fn origin(origin: &MediaOrigin) -> ReaderMediaOrigin {
         MediaOrigin::GithubLegacy => ReaderMediaOrigin::GithubLegacy,
         MediaOrigin::GithubRaw => ReaderMediaOrigin::GithubRaw,
         MediaOrigin::Camo => ReaderMediaOrigin::Camo,
+        MediaOrigin::GithubOther => ReaderMediaOrigin::GithubOther,
         MediaOrigin::External { host } => ReaderMediaOrigin::External { host: host.clone() },
     }
 }

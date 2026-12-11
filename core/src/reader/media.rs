@@ -48,7 +48,13 @@ pub enum MediaOrigin {
     GithubRaw,
     /// GitHub's image proxy (`camo.githubusercontent.com`).
     Camo,
-    /// Anyone else: loading it shows the reader's address to `host`.
+    /// Anything else GitHub serves: `github.com`, or a host ending in
+    /// `.githubusercontent.com` or `.githubassets.com` (avatars, objects,
+    /// emoji, a signed upload without a uuid).
+    GithubOther,
+    /// Anyone else: loading it shows the reader's address to `host`. A
+    /// GitHub Enterprise host's own addresses are here too in this version,
+    /// so the reader is asked before they load.
     External { host: String },
 }
 
@@ -136,8 +142,27 @@ pub fn classify(url: &str) -> MediaOrigin {
         "raw.githubusercontent.com" => MediaOrigin::GithubRaw,
         "camo.githubusercontent.com" => MediaOrigin::Camo,
         "github.com" if path.split('/').nth(3) == Some("raw") => MediaOrigin::GithubRaw,
+        _ if github_host(&host) => MediaOrigin::GithubOther,
         _ => MediaOrigin::External { host },
     }
+}
+
+/// Whether `host` (lowercase, as [`host_and_path`] gives it) is GitHub's
+/// own: exactly `github.com`, or a name ending in `.githubusercontent.com`
+/// or `.githubassets.com`. A port, a trailing dot or anything around the
+/// name makes it another host.
+fn github_host(host: &str) -> bool {
+    host == "github.com"
+        || [".githubusercontent.com", ".githubassets.com"]
+            .iter()
+            .any(|suffix| {
+                host.strip_suffix(suffix).is_some_and(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                })
+            })
 }
 
 fn is_uuid(text: &str) -> bool {
@@ -513,29 +538,69 @@ mod tests {
                     host: "tracker.example:8080".into(),
                 },
             ),
-            // Not an upload: a page on github.com, a malformed uuid.
+            // Not an upload, still GitHub's: a page on github.com, a
+            // malformed uuid, a file, an avatar, emoji, a signed address
+            // without a uuid.
             (
                 "https://github.com/o/r/blob/main/a.png".into(),
-                MediaOrigin::External {
-                    host: "github.com".into(),
-                },
+                MediaOrigin::GithubOther,
             ),
             (
                 "https://github.com/user-attachments/assets/not-a-uuid".into(),
-                MediaOrigin::External {
-                    host: "github.com".into(),
-                },
+                MediaOrigin::GithubOther,
             ),
             (
                 "https://github.com/user-attachments/files/1/report.pdf".into(),
-                MediaOrigin::External {
-                    host: "github.com".into(),
-                },
+                MediaOrigin::GithubOther,
+            ),
+            (
+                "https://avatars.githubusercontent.com/u/1?v=4".into(),
+                MediaOrigin::GithubOther,
+            ),
+            (
+                "https://Objects.GitHubUserContent.com/github-production/x".into(),
+                MediaOrigin::GithubOther,
+            ),
+            (
+                "https://github.githubassets.com/images/icons/emoji/unicode/1f680.png".into(),
+                MediaOrigin::GithubOther,
+            ),
+            (
+                "https://private-user-images.githubusercontent.com/1/9-shot.png?jwt=x".into(),
+                MediaOrigin::GithubOther,
             ),
         ] {
             assert_eq!(classify(&url), origin, "{url}");
         }
+        // Look-alikes are other hosts, whatever their case: around the
+        // name, before it, after it, a trailing dot, a port, the bare
+        // domain, an Enterprise host.
+        for host in [
+            "githubusercontent.com.example",
+            "xgithubusercontent.com",
+            "avatars.githubusercontent.com.",
+            "GITHUBUSERCONTENT.COM.EXAMPLE",
+            "XGITHUBASSETS.COM",
+            "github.com.example",
+            "notgithub.com",
+            "github.com.",
+            "github.com:8443",
+            "githubusercontent.com",
+            "githubassets.com",
+            "ghe.example.com",
+        ] {
+            let origin = classify(&format!("https://{host}/a.png"));
+            assert!(!origin.github_served(), "{host}: {origin:?}");
+            assert!(
+                !matches!(
+                    policy(&format!("https://{host}/a.png"), None),
+                    Decision::Load { .. }
+                ),
+                "{host}"
+            );
+        }
         assert!(MediaOrigin::Camo.github_served());
+        assert!(MediaOrigin::GithubOther.github_served());
         assert!(!MediaOrigin::External { host: "a".into() }.github_served());
     }
 
