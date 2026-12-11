@@ -424,14 +424,18 @@ mod tests {
 
     /// Image privacy, counted (R32): a page whose comments carry images in
     /// every form GitHub accepts costs exactly the one threads request, and
-    /// what the reader keeps to draw names no image address at all.
+    /// drawn text never contains an address: the parsed image carries it,
+    /// checked, and a refused one is not kept at all.
     #[test]
-    fn images_in_comments_cost_no_request_and_leave_no_address() {
+    fn images_in_comments_cost_no_request_and_keep_only_checked_addresses() {
         let mut body = page();
         let images = "![chart](https://img.tracker.example/p.png) \
             <img src=\"https://img.tracker.example/q.gif\"> \
             ![logo][ref]\n\n[ref]: https://img.tracker.example/r.svg \
-            [![badge](https://img.tracker.example/s.svg)](https://ci.example/run)";
+            [![badge](https://img.tracker.example/s.svg)](https://ci.example/run)\n\n\
+            Refused: ![js](javascript:alert(1)) ![data](data:image/png;base64,AAAA) \
+            <img alt=user src=\"https://u:p@img.tracker.example/t.png\"> \
+            ![idn](https://ímg.tracker.example/u.png)";
         body["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["root"]["nodes"]
             [0]["body"] = json!(images);
         let calls = RefCell::new(0usize);
@@ -442,19 +446,92 @@ mod tests {
         let page = fetch_threads(&graphql, "o/r", 7, None).unwrap();
         assert_eq!(*calls.borrow(), 1);
         let root = page.threads[0].root.as_ref().unwrap();
+        use crate::reader::comment::{Block, Inline};
+        use crate::reader::media::MediaOrigin;
         let blocks = crate::reader::comment::parse(&root.body, root.body_truncated);
+        fn image_refs(inlines: &[Inline], out: &mut Vec<(String, Option<String>)>) {
+            for inline in inlines {
+                match inline {
+                    Inline::Image { alt, src } => {
+                        if let Some(src) = src {
+                            // Checked: https, and named for the host it is
+                            // served from, so a front end can ask first.
+                            assert!(src.url.starts_with("https://"), "{src:?}");
+                            assert_eq!(
+                                src.origin,
+                                MediaOrigin::External {
+                                    host: "img.tracker.example".into()
+                                }
+                            );
+                        }
+                        out.push((alt.clone(), src.as_ref().map(|s| s.url.clone())));
+                    }
+                    Inline::Link { label, .. } => image_refs(label, out),
+                    Inline::Strong(inner) | Inline::Emphasis(inner) => image_refs(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for block in &blocks {
+            if let Block::Paragraph(inlines) = block {
+                image_refs(inlines, &mut found);
+            }
+        }
+        let kept = |url: &str| Some(format!("https://img.tracker.example/{url}"));
+        // Inline, linked and HTML images keep their words and a checked
+        // address; `javascript:`, `data:`, userinfo and a host outside
+        // ASCII keep only their words.
+        assert_eq!(
+            found,
+            [
+                ("chart".to_owned(), kept("p.png")),
+                (String::new(), kept("q.gif")),
+                ("badge".to_owned(), kept("s.svg")),
+                ("js".to_owned(), None),
+                ("data".to_owned(), None),
+                ("user".to_owned(), None),
+                ("idn".to_owned(), None),
+            ]
+        );
+        // What is drawn and read aloud names no image address.
+        let mut texts = vec![crate::reader::comment::plain_text(&blocks)];
+        for block in &blocks {
+            if let Block::Paragraph(inlines) = block {
+                texts.push(
+                    crate::reader::comment_view::flatten(
+                        inlines,
+                        crate::reader::comment_view::Marks::default(),
+                    )
+                    .text,
+                );
+            }
+        }
+        for text in &texts {
+            // The one exception is words the author typed: the reference
+            // definition, which is text, not an image.
+            let text = text.replace("[ref]: https://img.tracker.example/r.svg", "");
+            for address in [
+                "img.tracker.example",
+                "p.png",
+                "q.gif",
+                "s.svg",
+                "t.png",
+                "u.png",
+            ] {
+                assert!(!text.contains(address), "{text}");
+            }
+        }
         let drawn = format!("{blocks:?}");
-        // Inline, linked and HTML images keep only their words. The
-        // reference definition is literal text, drawn, never followed.
-        assert!(!drawn.contains("p.png"), "{drawn}");
-        assert!(!drawn.contains("s.svg"), "{drawn}");
-        assert!(!drawn.contains("q.gif"), "{drawn}");
-        assert!(drawn.contains("Image { alt: \"chart\" }"));
-        assert!(drawn.contains("Image { alt: \"badge\" }"));
-        // The only link left is the explicit one around the badge.
-        let links: Vec<&str> = drawn.matches("url: ").collect();
-        assert_eq!(links.len(), 1, "{drawn}");
-        assert!(drawn.contains("url: \"https://ci.example/run\""));
+        for refused in ["javascript", "data:image", "u:p@", "ímg"] {
+            assert!(!drawn.contains(refused), "{drawn}");
+        }
+        // The reference definition is literal text, drawn, never followed,
+        // and the only link left is the explicit one around the badge.
+        assert!(drawn.contains("r.svg"));
+        let links = crate::reader::comment::links([blocks.as_slice()]);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].url, "https://ci.example/run");
     }
 
     #[test]
