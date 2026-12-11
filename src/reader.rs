@@ -3287,19 +3287,24 @@ impl ReaderView {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                // The way out reads as a button in every look: the kit's
-                // bordered default style with a leading chevron, never ghost
-                // text that sinks into the toolbar.
-                Button::new("reader-back")
-                    .small()
-                    .icon(gpui_component::IconName::ChevronLeft)
-                    // 3:1 against the toolbar in every look.
-                    .border_color(crate::design::way_out_border(&cx.theme().colors))
-                    .label("Back to board")
-                    // Esc gets there too, after closing a menu, Find or a
-                    // dialog first (Amp, hub 1169 #2).
-                    .tooltip(copy::BACK_TOOLTIP)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
+                div()
+                    .relative()
+                    .children(crate::app::shots_probe("reader-back"))
+                    .child(
+                        // The way out reads as a button in every look: the kit's
+                        // bordered default style with a leading chevron, never ghost
+                        // text that sinks into the toolbar.
+                        Button::new("reader-back")
+                            .small()
+                            .icon(gpui_component::IconName::ChevronLeft)
+                            // 3:1 against the toolbar in every look.
+                            .border_color(crate::design::way_out_border(&cx.theme().colors))
+                            .label("Back to board")
+                            // Esc gets there too, after closing a menu, Find or a
+                            // dialog first (Amp, hub 1169 #2).
+                            .tooltip(copy::BACK_TOOLTIP)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
+                    ),
             )
             .child(div().text_color(theme.muted_foreground).child(reference))
             .children(state.map(|label| {

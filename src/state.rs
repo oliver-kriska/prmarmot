@@ -416,6 +416,11 @@ pub struct AppState {
     board_save_revision: u64,
     board_save_task: Option<gpui::Task<()>>,
     setup_epoch: u64,
+    /// Which connection the board is on: a new one on every sign-in, on
+    /// every transport it installs and when the account turns out to be
+    /// another. What was read for one connection is never shown on another
+    /// (descriptions are dropped when it changes).
+    pub connection: u64,
     /// Last-seen rows per queue — a view in a scope — so switching views or
     /// repositories restores the previous rows instantly and refreshes them
     /// in the background instead of flashing empty (critique #1). Bounded by
@@ -659,6 +664,7 @@ impl AppState {
             board_save_revision: 0,
             board_save_task: None,
             setup_epoch: 0,
+            connection: 0,
             cache: QueueCache::default(),
             attention: None,
             reading: None,
@@ -851,6 +857,7 @@ impl AppState {
 
     pub fn validate_setup(&mut self, cx: &mut Context<Self>) {
         self.setup_epoch += 1;
+        self.connection += 1;
         let setup_epoch = self.setup_epoch;
         self.setup = SetupStatus::Checking;
         self.error = None;
@@ -898,6 +905,7 @@ impl AppState {
                         state.attention = Some(Arc::new(attention));
                         state.install_reading(Some(reading));
                         state.transport = connection.transport;
+                        state.connection += 1;
                         state.me = Some(connection.login);
                         state.signed_in_via = Some(connection.via);
                         state.token_reach_hint = connection.token_reach_hint;
@@ -1066,6 +1074,7 @@ impl AppState {
                             state.install_reading(Some(reading));
                         }
                         state.me = Some(login);
+                        state.connection += 1;
                         state.cache.clear();
                         state.reset_and_refetch(cx);
                     }
