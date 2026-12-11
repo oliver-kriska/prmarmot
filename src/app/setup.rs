@@ -149,18 +149,17 @@ const WHOLE_WORD: usize = 40;
 /// Commands a step names, kept on one line when the line has room for the
 /// whole command; on a narrower screen they break between arguments. Each
 /// with the number of words after it that belong to it (glab's host).
-const COMMANDS: [(&str, usize); 4] = [
-    // With the host its token is saved for; checked before the bare form.
-    ("prmarmot-cli auth login --with-token --host", 1),
+const COMMANDS: [(&str, usize); 3] = [
     ("prmarmot-cli auth login --with-token", 0),
     ("glab auth login --hostname", 1),
     ("glab --version", 0),
 ];
 
 /// Flags that may follow a command with one value each (glab's API host for
-/// a host on a port). Each belongs to the command, and a command too wide
-/// for its line breaks before such a flag first, keeping it with its value.
-const FLAGS: [&str; 1] = ["--api-host"];
+/// a host on a port, the host a token is saved for). Each belongs to the
+/// command, and a command too wide for its line breaks before such a flag
+/// first, keeping it with its value.
+const FLAGS: [&str; 2] = ["--api-host", "--host"];
 
 /// `detail` laid out word by word, so a line only breaks between words.
 /// The text wrapper also breaks after a hyphen, which split a command's
@@ -362,6 +361,144 @@ mod tests {
                 vec!["--host"],
             ]
         );
+    }
+
+    /// `detail`'s units: each word alone except the runs in `commands`,
+    /// each one unit (closing punctuation on a run's last word ignored).
+    fn expected_units<'a>(detail: &'a str, commands: &[&[&str]]) -> Vec<Vec<&'a str>> {
+        let words: Vec<&str> = detail.split_whitespace().collect();
+        let bare = |word: &str| word.trim_end_matches([')', '.', ',', ';', ':']).to_owned();
+        let mut units = Vec::new();
+        let mut ix = 0;
+        while ix < words.len() {
+            let run = commands.iter().find(|command| {
+                words[ix..].len() >= command.len()
+                    && words[ix..]
+                        .iter()
+                        .zip(command.iter())
+                        .all(|(word, part)| bare(word) == *part)
+            });
+            let end = ix + run.map_or(1, |command| command.len());
+            units.push(words[ix..end].to_vec());
+            ix = end;
+        }
+        units
+    }
+
+    /// `detail`'s units, each as its groups, owned.
+    fn split(detail: &str) -> Vec<Vec<Vec<String>>> {
+        units(detail)
+            .iter()
+            .map(|unit| {
+                groups(unit)
+                    .into_iter()
+                    .map(|group| group.into_iter().map(str::to_owned).collect())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn owned(groups: &[&[&str]]) -> Vec<Vec<String>> {
+        groups
+            .iter()
+            .map(|group| group.iter().map(|word| (*word).to_owned()).collect())
+            .collect()
+    }
+
+    const TOKEN: [&str; 4] = ["prmarmot-cli", "auth", "login", "--with-token"];
+
+    /// `--host` is one of the commands' flags: a column too narrow for the
+    /// whole token command breaks before `--host` first, keeping it with
+    /// its host, in every Pushin sentence that names it.
+    #[test]
+    fn the_token_command_breaks_first_before_its_host() {
+        use prmarmot_core::pushin;
+        let token: &[&str] = &TOKEN;
+        assert_eq!(
+            split("to prmarmot-cli auth login --with-token --host pushin.example:8443 on"),
+            [
+                owned(&[&["to"]]),
+                owned(&[token, &["--host", "pushin.example:8443"]]),
+                owned(&[&["on"]]),
+            ]
+        );
+        assert_eq!(
+            split("to prmarmot-cli auth login --with-token on"),
+            [owned(&[&["to"]]), owned(&[token]), owned(&[&["on"]])]
+        );
+        for host in ["pushin.example:8443", "pushin.eu"] {
+            for detail in [
+                pushin::sign_in_no_token(host),
+                pushin::sign_in_token_rejected(host),
+                pushin::sign_in_saved_token_rejected(host),
+            ] {
+                let command = [token, &["--host", host][..]].concat();
+                assert_eq!(units(&detail), expected_units(&detail, &[&command]));
+                let at = units(&detail)
+                    .iter()
+                    .position(|unit| *unit == command)
+                    .expect("the token command");
+                assert_eq!(
+                    split(&detail)[at],
+                    owned(&[token, &["--host", host]]),
+                    "{detail}"
+                );
+            }
+        }
+    }
+
+    /// Beside `--host`, glab's login keeps the units and groups it had: one
+    /// group without a port, a break before `--api-host` with one, the
+    /// token command whole, and no GitLab sentence names `--host`.
+    #[test]
+    fn glab_keeps_its_units_and_groups_beside_the_host_flag() {
+        use prmarmot_core::gitlab;
+        let token: &[&str] = &TOKEN;
+        for (host, name) in [
+            ("gitlab.example.com:8443", "gitlab.example.com"),
+            ("gitlab.example.com", "gitlab.example.com"),
+        ] {
+            let login: &[&str] = &["glab", "auth", "login", "--hostname", name];
+            let glab = if host.contains(':') {
+                [login, &["--api-host", host][..]].concat()
+            } else {
+                login.to_vec()
+            };
+            let glab_groups = if host.contains(':') {
+                owned(&[login, &["--api-host", host]])
+            } else {
+                owned(&[login])
+            };
+            for detail in [
+                gitlab::sign_in_glab(host),
+                gitlab::sign_in_glab_missing(host),
+                gitlab::sign_in_glab_signed_out(host),
+                gitlab::sign_in_glab_no_answer(host),
+                gitlab::sign_in_glab_could_not_start(),
+                gitlab::sign_in_saved_token_rejected(host),
+                gitlab::sign_in_environment_token_rejected(host),
+                gitlab::sign_in_no_token(host),
+                gitlab::SIGN_IN_NOT_AUTHENTICATED.to_owned(),
+            ] {
+                let version: &[&str] = &["glab", "--version"];
+                assert_eq!(
+                    units(&detail),
+                    expected_units(&detail, &[&glab, token, version]),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.split_whitespace().any(|w| w == "--host"),
+                    "{detail}"
+                );
+                for (unit, groups) in units(&detail).iter().zip(split(&detail)) {
+                    if *unit == glab {
+                        assert_eq!(groups, glab_groups, "{detail}");
+                    } else {
+                        assert_eq!(groups.len(), 1, "{unit:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// glab's login for a host is kept whole with the host it names, in
