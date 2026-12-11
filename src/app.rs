@@ -51,6 +51,7 @@ pub(crate) mod open_pr;
 pub(crate) mod overview;
 mod pump;
 pub(crate) mod repo_list;
+pub(crate) mod saved_filters;
 mod setup;
 #[cfg(all(test, feature = "shots"))]
 pub(crate) use setup::{between_words, SHOTS_RETRY, SHOTS_TITLE, SHOTS_WORDS};
@@ -157,6 +158,8 @@ pub struct Launch {
     pub config_warnings: crate::config::ConfigWarnings,
     /// `section_order` from the file.
     pub section_order: SectionOrder,
+    /// `[[saved_filters]]` from the file, in order.
+    pub saved_filters: Vec<prmarmot_core::saved_filter::SavedFilter>,
     /// `[collapsed_sections]` from the file, per view.
     pub collapsed: CollapsedSections,
     /// `[sort]` from the file, per view.
@@ -459,6 +462,13 @@ pub struct RootView {
     /// Whether the filter row was compact when last drawn (it comes back
     /// wide only with room to spare).
     tools_compact: Cell<bool>,
+    /// The saved filters' labels as the wide filter row last fitted them,
+    /// shortened to fit (`saved_filters::fit_labels`); `None` when the row
+    /// went compact.
+    saved_labels: std::cell::RefCell<Option<Vec<String>>>,
+    /// Whether the wide row's Save filter… shows its text; it gives it up
+    /// before a saved name is shortened.
+    save_labelled: Cell<bool>,
     /// The bottom Details bar's title slot, as the last layout found it.
     detail_bar_room: Rc<Cell<Option<f32>>>,
     /// Whether the bottom Details bar has room for the heading and its label
@@ -493,6 +503,8 @@ pub struct RootView {
     sorts: ViewSorts,
     /// The order sections come in, in every view (`section_order`, Settings).
     section_order: SectionOrder,
+    /// Saved filters, as the file holds them: buttons after Approved.
+    saved_filters: Vec<prmarmot_core::saved_filter::SavedFilter>,
     /// The quick filters' and the header's numbers over the loaded rows,
     /// counted in `sync_table`, not per frame.
     counts: QuickCounts,
@@ -943,6 +955,53 @@ impl RootView {
         cx.notify();
     }
 
+    /// Whether the filter row was compact when last drawn.
+    pub(crate) fn shots_tools_compact(&self) -> bool {
+        self.tools_compact.get()
+    }
+
+    /// Whether the wide row's Save filter… showed its text when last drawn.
+    pub(crate) fn shots_save_labelled(&self) -> bool {
+        self.save_labelled.get()
+    }
+
+    /// The compact Filters menu's quick and saved entries, as written, and
+    /// whether each is checked.
+    pub(crate) fn shots_filters_menu(&self, cx: &App) -> Vec<(String, bool)> {
+        self.filters_menu_entries(cx)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                chrome::FiltersEntry::Quick { text, checked, .. }
+                | chrome::FiltersEntry::Saved { text, checked, .. } => Some((text, checked)),
+                chrome::FiltersEntry::Group(_) => None,
+            })
+            .collect()
+    }
+
+    /// The compact Filters menu's saved-filter entries, as written.
+    pub(crate) fn shots_saved_menu(&self, cx: &App) -> Vec<String> {
+        self.filters_menu_entries(cx)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                chrome::FiltersEntry::Saved { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The row's quick filters as they stand: Stale, Agents, Approved,
+    /// Snoozed shown, Recent first.
+    pub(crate) fn shots_quick_state(&self, cx: &App) -> [bool; 5] {
+        let state = self.state.read(cx);
+        [
+            self.stale_filtering(),
+            self.agent_filtering(),
+            self.approved_filtering(),
+            !self.collapsed_here(state).contains(&SectionKind::Snoozed),
+            self.sort_here(state) == Sort::Updated,
+        ]
+    }
+
     /// Lay the window out `width` pt wide, as a resize would: a headless
     /// window cannot be resized, so the width the app fits to is set.
     pub(crate) fn shots_fit_width(&mut self, width: f32, cx: &mut Context<Self>) {
@@ -1228,6 +1287,8 @@ impl RootView {
             viewport_width: initial_width,
             header_room: Default::default(),
             tools_compact: Cell::new(false),
+            saved_labels: Default::default(),
+            save_labelled: Cell::new(true),
             detail_bar_room: Default::default(),
             detail_chips_in_bar: true,
             detail_title_whole: true,
@@ -1240,6 +1301,7 @@ impl RootView {
             details_position: launch.details_position,
             sorts: launch.sorts,
             section_order: launch.section_order,
+            saved_filters: launch.saved_filters,
             counts: QuickCounts::default(),
             suppress_ack_for: None,
             updates: updates::Updates {
@@ -1847,6 +1909,9 @@ impl RootView {
                     this.sorts = sorts;
                     this.sync_table(cx);
                 }
+                // Renamed, moved or removed in Settings. A search the board
+                // holds stays as it is, even when its button went.
+                this.saved_filters = prmarmot_local::config::saved_filters(&file);
                 // Reading changes: the next reader starts from these; the
                 // open one takes the colouring now.
                 this.reader_mode = if prmarmot_local::config::reader_split(&file) {
@@ -3951,17 +4016,17 @@ pub(crate) fn quick_filters_on(chips: &[FilterChip]) -> usize {
         .count()
 }
 
-fn stale_chip() -> FilterChip {
+pub(crate) fn stale_chip() -> FilterChip {
     FilterChip::new(Qualifier::Is, "stale")
 }
 
 /// The `is:agent` chip the Agents quick filter adds and removes.
-fn agent_chip() -> FilterChip {
+pub(crate) fn agent_chip() -> FilterChip {
     FilterChip::new(Qualifier::Is, "agent")
 }
 
 /// The `state:approved` chip the Approved quick filter adds and removes.
-fn approved_chip() -> FilterChip {
+pub(crate) fn approved_chip() -> FilterChip {
     FilterChip::new(Qualifier::State, "approved")
 }
 

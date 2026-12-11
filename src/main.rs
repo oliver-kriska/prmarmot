@@ -449,6 +449,7 @@ impl Boot {
             config_warnings,
             update_paths,
             section_order: prmarmot_local::config::section_order(file),
+            saved_filters: prmarmot_local::config::saved_filters(file),
             collapsed: app::collapsed_from(file),
             sorts: app::sorts_from(file),
             details_position: prmarmot_local::config::details_position(file),

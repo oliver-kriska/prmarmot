@@ -129,6 +129,11 @@ impl RootView {
             .when(self.search_open, |bar| {
                 bar.child(self.render_search_box(fit.search, cx))
             })
+            // Save filter… at the search's trailing edge, while it filters
+            // by something; the bookmark alone where the row is tight.
+            .when(self.search_can_be_saved(), |bar| {
+                bar.child(save_filter_button(compact || !self.save_labelled.get(), cx))
+            })
             // Open PR…'s pointer route, beside Search and apart from what it
             // filters (hub 1411, Task 4). Typing here never fetches; the
             // text only prefills the sheet when it already names a PR.
@@ -248,6 +253,14 @@ impl RootView {
                     this.toggle_approved_filter(window, cx);
                 }))
             }))
+            // Saved filters, in saved order: the whole search, not one chip.
+            .when(!compact, |bar| {
+                bar.children(
+                    self.saved_buttons(cx)
+                        .into_iter()
+                        .map(|button| saved_filter_button(button, cx)),
+                )
+            })
             .when(!compact, |bar| bar.child(
                 view_toggle(
                     "snoozed-toggle",
@@ -1734,50 +1747,116 @@ impl RootView {
         // it widens up to its full width, so a chip added while typing
         // scrolls inside the box rather than switch the row.
         let box_floor = SEARCH_FLOOR.min(box_wide);
-        let open = box_floor + gap + open_pr + loaded_w;
+        // Save filter… beside the open box, kept whether or not the search
+        // filters yet, so typing the first term never switches the row:
+        // labelled in the wide row, the bookmark alone in the compact one.
+        let bookmark_w = 11. + 4.;
+        let save_wide = bookmark_w
+            + measure(prmarmot_core::saved_filter::SAVE_BUTTON, text_xs, normal)
+            + 10.
+            + gap;
+        let save_compact = bookmark_w + 10. + gap;
+        let open = box_floor + gap + save_wide + open_pr + loaded_w;
         let sort = self.sort_here(state);
         let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
         let changed = pill("Changed", self.counts.changed, self.changed_only, true) + gap;
         let mut wide = sep + sep + paging + details + 8. + changed;
         let offers = self.offers(cx);
-        for (label, count, on, offered) in [
-            (
-                STALE_TOGGLE_LABEL,
-                self.counts.stale,
-                self.stale_filtering(),
-                offers.stale,
-            ),
-            (
-                AGENT_TOGGLE_LABEL,
-                self.counts.agent,
-                self.agent_filtering(),
-                offers.agents,
-            ),
-            (
-                APPROVED_TOGGLE_LABEL,
-                self.counts.approved,
-                self.approved_filtering(),
-                true,
-            ),
-            ("Snoozed", self.counts.snoozed, snoozed_shown, true),
+        // Stale, Agents and Approved count here without their check marks;
+        // the marks are added below, as many as the most any state of the
+        // search would show.
+        for (label, count, offered) in [
+            (STALE_TOGGLE_LABEL, self.counts.stale, offers.stale),
+            (AGENT_TOGGLE_LABEL, self.counts.agent, offers.agents),
+            (APPROVED_TOGGLE_LABEL, self.counts.approved, true),
         ] {
             if offered {
-                wide += pill(label, count, on, false) + gap;
+                wide += pill(label, count, false, false) + gap;
             }
         }
+        wide += pill("Snoozed", self.counts.snoozed, snoozed_shown, false) + gap;
+        // The built-ins `chips` turn on, of those the row offers.
+        let marks = |chips: &[prmarmot_core::search::FilterChip]| {
+            [
+                (crate::app::stale_chip(), offers.stale),
+                (crate::app::agent_chip(), offers.agents),
+                (crate::app::approved_chip(), true),
+            ]
+            .into_iter()
+            .filter(|(chip, offered)| *offered && chips.iter().any(|held| held.same_as(chip)))
+            .count() as f32
+        };
+        // Check marks reserved for the widest state (design, hub 2003): the
+        // search as it is, or any saved filter applied, its own mark and the
+        // built-ins its search turns on (a saved `state:approved` is two). A
+        // click on a saved button never switches the row between its forms.
+        let mut reserved = marks(&self.filter_chips) * check;
+        // Saved filters after Approved: a bookmark beside each name. The
+        // names are fitted last, to the room the rest leaves them.
+        let capabilities = self.capabilities(cx);
+        let agent_patterns = !state.config.agent_authors.is_empty();
+        for filter in &self.saved_filters {
+            wide += pad + bookmark_w + 2. + gap;
+            if filter
+                .unavailable_terms(capabilities, agent_patterns)
+                .is_empty()
+            {
+                reserved = reserved.max((1. + marks(&filter.search().0)) * check);
+            }
+        }
+        wide += reserved;
         wide += pill(RECENT_FIRST_TOGGLE_LABEL, 0, sort == Sort::Updated, false) + gap;
         if state.mode == Mode::Review && offers.smallest {
             wide += pill(SMALLEST_FIRST, 0, sort == Sort::Smallest, false) + gap;
         }
         // The row's controls without the first group, then with it: Search
         // closed (Pin, Search, the loaded count) or open at its floor.
+        // The saved names take what is left (design, hubs 2000 and 2003):
+        // first Save filter… gives up its text (its bookmark, tooltip and
+        // name stay), then the widest name is shortened, down to ten
+        // characters; past that, or if two would read alike, the row goes
+        // compact and the menu names them in full. Without saved filters
+        // the row is as it was.
+        let room = self.viewport_width - 32.;
+        let names: Vec<&str> = self.saved_filters.iter().map(|f| f.name.as_str()).collect();
+        let margin = if self.tools_compact.get() {
+            TOOLS_HYSTERESIS
+        } else {
+            0.
+        };
+        let measured = |label: &str| measure(label, text_sm, normal);
+        let whole: f32 = names
+            .iter()
+            .map(|name| measured(&super::saved_filters::button_label(name)))
+            .sum();
+        let save_labelled = names.is_empty() || wide + closed.max(open) + whole + margin <= room;
+        self.save_labelled.set(save_labelled);
+        let open = if save_labelled {
+            open
+        } else {
+            open - save_wide + save_compact
+        };
         let wide_open = wide + open;
         let wide = wide + closed.max(open);
+        let labels = if names.is_empty() {
+            Some(Vec::new())
+        } else {
+            super::saved_filters::fit_labels(&names, room - margin - wide, measured)
+        };
+        let named: f32 = labels.as_ref().map_or(f32::INFINITY, |labels| {
+            labels
+                .iter()
+                .map(|label| measure(label, text_sm, normal))
+                .sum()
+        });
+        *self.saved_labels.borrow_mut() = labels;
+        let wide_open = wide_open + named;
+        let wide = wide + named;
         // The compact row: Search (its box apart), Changed, Filters, Sort,
         // the spacer, paging and Details.
         let sort_w = |label: &str| button(&format!("{label}{caret}"));
         let compact = if self.search_open {
-            open_pr + loaded_w
+            save_compact + open_pr + loaded_w
         } else {
             search_button + loaded
         } + sep
@@ -1796,7 +1875,7 @@ impl RootView {
             .find(|(choice, _)| *choice == sort && sort != Sort::Wait)
             .map_or(0., |(_, name)| sort_w(name) - sort_w(SORT));
         let fit = fit_tools(
-            self.viewport_width - 32.,
+            room,
             &ToolsParts {
                 wide,
                 wide_open,
@@ -1814,8 +1893,25 @@ impl RootView {
     /// trigger that counts those on (Amp, hub 1562 3b). The search's chips
     /// stay the one place they are removed from the row.
     fn render_filters_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let on = crate::app::quick_filters_on(&self.filter_chips);
+        let label = filters_label(on);
+        let entries = self.filters_menu_entries(cx);
+        let view = cx.entity().downgrade();
+        Button::new("filters-menu")
+            .small()
+            .toggled(on > 0)
+            .map(|button| crate::skin::on_control(button, on > 0, cx))
+            .label(format!("{label}\u{2009}\u{25be}"))
+            .accessibility_label(label)
+            .dropdown_menu(move |menu, _, _| fill_filters_menu(menu, &entries, Some(view.clone())))
+    }
+
+    /// What Filters lists: the quick filters this view offers, then, when
+    /// any are saved, the saved filters as their own group with the exact
+    /// match checked. Only the quick filters count in "Filters N".
+    pub(crate) fn filters_menu_entries(&self, cx: &App) -> Vec<FiltersEntry> {
         let offered = self.offers(cx).quick_filters();
-        let choices: Vec<_> = [
+        let mut entries: Vec<FiltersEntry> = [
             (
                 STALE_TOGGLE_LABEL,
                 self.counts.stale,
@@ -1837,37 +1933,31 @@ impl RootView {
         ]
         .into_iter()
         .filter(|(.., filter)| offered.contains(filter))
+        .map(|(name, count, checked, filter)| FiltersEntry::Quick {
+            // As the pill's own accessible name: "Stale (3)".
+            text: if count > 0 {
+                format!("{name} ({count})")
+            } else {
+                name.to_owned()
+            },
+            checked,
+            filter,
+        })
         .collect();
-        let on = crate::app::quick_filters_on(&self.filter_chips);
-        let label = filters_label(on);
-        let view = cx.entity().downgrade();
-        Button::new("filters-menu")
-            .small()
-            .toggled(on > 0)
-            .map(|button| crate::skin::on_control(button, on > 0, cx))
-            .label(format!("{label}\u{2009}\u{25be}"))
-            .accessibility_label(label)
-            .dropdown_menu(move |mut menu, _, _| {
-                for &(name, count, checked, filter) in &choices {
-                    // As the pill's own accessible name: "Stale (3)".
-                    let text = if count > 0 {
-                        format!("{name} ({count})")
-                    } else {
-                        name.to_owned()
-                    };
-                    let view = view.clone();
-                    menu = menu.item(
-                        gpui_component::menu::PopupMenuItem::new(text)
-                            .checked(checked)
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.toggle_quick_filter(filter, window, cx)
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
+        let saved = self.saved_buttons(cx);
+        if !saved.is_empty() {
+            entries.push(FiltersEntry::Group(prmarmot_core::saved_filter::MENU_GROUP));
+            entries.extend(saved.into_iter().map(|button| FiltersEntry::Saved {
+                // The menu has the room: the whole name.
+                text: prmarmot_core::saved_filter::menu_item_text(
+                    &self.saved_filters[button.index].name,
+                    !button.unavailable.is_empty(),
+                ),
+                checked: button.applied,
+                index: button.index,
+            }));
+        }
+        entries
     }
 
     /// Compact: the orders as one choice under Sort (Amp, hub 1562 3c),
@@ -2732,6 +2822,7 @@ pub(super) fn view_toggle(
                     )
                 })
                 .child(label)
+                .children(crate::app::shots_probe(id))
                 .when(count > 0, |row| {
                     row.child(
                         div()
@@ -2741,6 +2832,140 @@ pub(super) fn view_toggle(
                     )
                 }),
         )
+}
+
+/// One line of the compact Filters menu.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FiltersEntry {
+    /// Stale, Agents or Approved, with its count.
+    Quick {
+        text: String,
+        checked: bool,
+        filter: QuickFilter,
+    },
+    /// A group's name, after a separator.
+    Group(&'static str),
+    /// A saved filter, by its place in the list.
+    Saved {
+        text: String,
+        checked: bool,
+        index: usize,
+    },
+}
+
+/// Fill the Filters menu from its entries; a choice acts on `view` (the
+/// scenes draw it with none).
+pub(crate) fn fill_filters_menu(
+    mut menu: gpui_component::menu::PopupMenu,
+    entries: &[FiltersEntry],
+    view: Option<gpui::WeakEntity<RootView>>,
+) -> gpui_component::menu::PopupMenu {
+    use gpui_component::menu::PopupMenuItem;
+    for entry in entries {
+        let view = view.clone();
+        menu = match entry.clone() {
+            FiltersEntry::Group(name) => menu.separator().label(name),
+            FiltersEntry::Quick {
+                text,
+                checked,
+                filter,
+            } => menu.item(PopupMenuItem::new(text).checked(checked).on_click(
+                move |_, window, cx| {
+                    if let Some(view) = &view {
+                        let _ = view
+                            .update(cx, |this, cx| this.toggle_quick_filter(filter, window, cx));
+                    }
+                },
+            )),
+            FiltersEntry::Saved {
+                text,
+                checked,
+                index,
+            } => menu.item(PopupMenuItem::new(text).checked(checked).on_click(
+                move |_, window, cx| {
+                    if let Some(view) = &view {
+                        let _ =
+                            view.update(cx, |this, cx| this.apply_saved_filter(index, window, cx));
+                    }
+                },
+            )),
+        };
+    }
+    menu
+}
+
+/// The bookmark that marks a saved filter and Save filter….
+fn bookmark(size: f32, color: gpui::Hsla) -> impl IntoElement {
+    gpui::svg()
+        .path("icons/bookmark.svg")
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// Save filter…: labelled, or the bookmark alone in the compact row; named
+/// for screen readers either way.
+fn save_filter_button(compact: bool, cx: &Context<RootView>) -> Button {
+    use prmarmot_core::saved_filter as saved;
+    let muted = cx.theme().muted_foreground;
+    Button::new("save-filter")
+        .xsmall()
+        .ghost()
+        .accessibility_label(saved::SAVE_BUTTON_NAME)
+        .tooltip(saved::SAVE_BUTTON_NAME)
+        .tooltip_placement(gpui_component::Placement::Bottom)
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(bookmark(11., muted))
+                .when(!compact, |row| row.child(saved::SAVE_BUTTON)),
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.open_save_filter(window, cx)))
+}
+
+/// A saved filter's button: the quick filters' pressed look, a quiet
+/// bookmark, the name (elided when long), and no count. Its tooltip, also
+/// its accessible description, says the query and what a click does or
+/// why it cannot.
+fn saved_filter_button(
+    button: super::saved_filters::SavedButton,
+    cx: &Context<RootView>,
+) -> Button {
+    let theme = cx.theme();
+    let unavailable = !button.unavailable.is_empty();
+    let ink = if unavailable {
+        theme.muted_foreground
+    } else {
+        theme.foreground
+    };
+    let index = button.index;
+    Button::new(("saved-filter", index))
+        .small()
+        .toggled(button.applied)
+        .tooltip_placement(gpui_component::Placement::Bottom)
+        .map(|b| crate::skin::on_control(b, button.applied, cx))
+        .accessibility_label(button.name)
+        .tooltip(button.description)
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(ink)
+                .when(button.applied, |row| {
+                    row.child(div().text_size(type_size::CAPTION).child("✓"))
+                })
+                .child(bookmark(11., theme.muted_foreground))
+                .child(button.label)
+                .children(crate::app::shots_probe(match index {
+                    0 => "saved-filter-0",
+                    1 => "saved-filter-1",
+                    _ => "saved-filter-2",
+                })),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.apply_saved_filter(index, window, cx);
+        }))
 }
 
 /// The Recent reads menu (R36, R45): every saved place newest first, then
