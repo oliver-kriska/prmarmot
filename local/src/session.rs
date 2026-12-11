@@ -319,10 +319,11 @@ fn gitlab_session(
 ) -> Result<Session, GhError> {
     use prmarmot_core::gitlab::{http, GitlabProvider};
     let (provider, connection) = match settings.mode {
-        AuthMode::Glab => (
-            GlabTransport::new(&settings.host)?.into_provider(),
-            Connection::Glab,
-        ),
+        AuthMode::Glab => {
+            let glab = GlabTransport::new(&settings.host)?;
+            notes.glab_refused = glab.refusals();
+            (glab.into_provider(), Connection::Glab)
+        }
         AuthMode::Auto | AuthMode::Token => {
             let token = match &settings.inline_token {
                 Some(token) => Some((token.clone(), TokenOrigin::Environment)),
@@ -354,6 +355,7 @@ fn gitlab_session(
                     let check = glab_login(&glab);
                     notes.glab = Some(check);
                     if check == GlabLogin::SignedIn {
+                        notes.glab_refused = glab.refusals();
                         (glab.into_provider(), Connection::Glab)
                     } else if public {
                         let transport = http::HttpTransport::new(&settings.host, None, user_agent)?;

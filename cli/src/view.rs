@@ -675,11 +675,12 @@ pub mod tests {
         let supplied = SignInNotes {
             glab: None,
             token: Some(TokenOrigin::Supplied),
+            ..SignInNotes::default()
         };
         for provider in [config::ProviderKind::Github, config::ProviderKind::Pushin] {
             setup.auth.provider = provider;
             assert_eq!(sign_in_facts(&setup.auth, SignInNotes::default()), None);
-            assert_eq!(sign_in_facts(&setup.auth, supplied), None);
+            assert_eq!(sign_in_facts(&setup.auth, supplied.clone()), None);
         }
     }
 

@@ -89,6 +89,9 @@ pub(super) struct Control {
     signed_out: bool,
     /// The next API request is answered 401.
     refuse_next: bool,
+    /// The next GraphQL query is answered as nobody: a null user and a
+    /// null scope, as GitLab answers a request sent with no credential.
+    nobody_next: bool,
     /// My MRs searches of 60 rows get GitLab's time-limit answer (504).
     time_limit_at_60: bool,
     /// The next My MRs search fails with a server error (500), once.
@@ -333,12 +336,16 @@ fn serve(
         .or_else(|| (!credential).then(|| format!("not sent the {via:?} way")))
         .or_else(|| answer.is_none().then(|| format!("unknown request {what}")));
     // Refusals the scene asked for: not faults.
+    let mut nobody = false;
     let refusal = if fault.is_some() {
         None
     } else {
         let mut control = control.lock().unwrap();
         if std::mem::take(&mut control.refuse_next) {
             Some(401)
+        } else if what.starts_with("query ") && std::mem::take(&mut control.nobody_next) {
+            nobody = true;
+            None
         } else if control.time_limit_at_60 && what == "query GitlabAuthored" && first == Some(60) {
             Some(504)
         } else if what == "query GitlabAuthored" && std::mem::take(&mut control.fail_authored) {
@@ -362,6 +369,11 @@ fn serve(
             status,
             "application/json",
             r#"{"message":"the request did not finish in time"}"#.into(),
+        ),
+        (None, None, Some(_)) if nobody => (
+            200,
+            "application/json",
+            json!({ "data": { "currentUser": null, "scope": null } }).to_string(),
         ),
         (None, None, Some(Answer::Json(body))) => (200, "application/json", body.to_string()),
         (None, None, Some(Answer::Text(text))) => (200, "text/plain", text),
@@ -1909,8 +1921,10 @@ fn glab_refusals(theme: &str) {
     }
 
     // A 401 for one request while the board is up, in auto mode and with
-    // `mode = "glab"`: the sign-in screen with glab's own step for this
-    // host; only auto mode offers the token too.
+    // `mode = "glab"`: the host didn't accept glab's sign-in, with glab's
+    // own step for this host; only auto mode offers the token too. Retry
+    // connects again, and GitLab answering that connect as nobody (no 401)
+    // says glab isn't signed in: the new connect does not inherit the 401.
     for (auth, explicit) in [("", false), (r#"mode = "glab""#, true)] {
         let fixture = Fixture::start(Via::Glab);
         let mut board = boot_with(theme, &fixture, ATLAS, auth, Glab::StandIn);
@@ -1929,9 +1943,9 @@ fn glab_refusals(theme: &str) {
         assert_eq!(
             setup,
             SetupStatus::NotAuthenticated(if explicit {
-                sign_in_glab(&host)
+                prmarmot_core::gitlab::sign_in_glab_refused(&host)
             } else {
-                sign_in_glab_signed_out(&host)
+                prmarmot_core::gitlab::sign_in_glab_refused_or_token(&host)
             })
         );
         let refused: Vec<_> = fixture.api()[before..].to_vec();
@@ -1947,6 +1961,30 @@ fn glab_refusals(theme: &str) {
             "gitlab-glab-401"
         };
         shoot(&mut board.cx, board.any, &format!("{name}-{theme}"));
+        // Retry, answered as nobody.
+        let before = fixture.api().len();
+        fixture.control().nobody_next = true;
+        let nobody = SetupStatus::NotAuthenticated(if explicit {
+            sign_in_glab(&host)
+        } else {
+            sign_in_glab_signed_out(&host)
+        });
+        board
+            .cx
+            .update(|cx| state.update(cx, |state, cx| state.validate_setup(cx)));
+        settle(&mut board.cx, Duration::from_secs(20), |cx| {
+            state.read(cx).setup == nobody
+        });
+        board.draw();
+        let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
+        println!("shots: gitlab glab answered as nobody after a 401 ({auth:?}) {setup:?}");
+        assert_eq!(setup, nobody);
+        let retried: Vec<_> = fixture.api()[before..].to_vec();
+        assert!(
+            retried.iter().all(|s| s.status == 200) && !retried.is_empty(),
+            "{retried:#?}"
+        );
+        assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
         board.finish();
         fixture.stop();
     }

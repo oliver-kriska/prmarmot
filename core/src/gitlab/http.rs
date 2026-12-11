@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -252,12 +253,58 @@ pub enum TokenOrigin {
 
 /// What a GitLab sign-in learnt on the way, so a refusal can be worded by
 /// it: what automatic mode's glab check found (`None` when nothing asked
-/// glab), and where the token every request sends came from (`None` when no
-/// token is sent).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// glab), where the token every request sends came from (`None` when no
+/// token is sent), and whether GitLab's last answer to a request through
+/// glab was HTTP 401.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignInNotes {
     pub glab: Option<GlabLogin>,
     pub token: Option<TokenOrigin>,
+    pub glab_refused: GlabRefused,
+}
+
+/// Whether the last answer GitLab gave a request sent through glab was HTTP
+/// 401: glab sent its credential and GitLab refused it. The connect that
+/// makes a [`GlabTransport`] keeps a copy in its [`SignInNotes`], and every
+/// answer through that transport sets it, so a refusal read after the
+/// failure says which answer it was. GitLab answering as nobody (a null
+/// user, which is what glab without a login for the host gets) clears it.
+/// A new connect makes a new transport and starts clear.
+#[derive(Clone, Default)]
+pub struct GlabRefused(Arc<AtomicBool>);
+
+impl GlabRefused {
+    /// True when the last answer through glab was a 401.
+    pub fn seen(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn answered(&self, status: u16) {
+        self.0.store(status == 401, Ordering::Relaxed);
+    }
+}
+
+/// Already settled, for a test or a front end's sample: `true` reads as a
+/// 401.
+impl From<bool> for GlabRefused {
+    fn from(seen: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(seen)))
+    }
+}
+
+/// Equal when both say the same about the last answer.
+impl PartialEq for GlabRefused {
+    fn eq(&self, other: &Self) -> bool {
+        self.seen() == other.seen()
+    }
+}
+
+impl Eq for GlabRefused {}
+
+impl std::fmt::Debug for GlabRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GlabRefused").field(&self.seen()).finish()
+    }
 }
 
 /// What `glab auth status` says about the configured host at sign-in.
@@ -364,6 +411,7 @@ pub struct GlabTransport {
     /// neither has one. A test points it at a stand-in.
     program: Option<PathBuf>,
     check_timeout: Duration,
+    refused: GlabRefused,
 }
 
 impl GlabTransport {
@@ -388,7 +436,14 @@ impl GlabTransport {
             rate: Mutex::default(),
             program,
             check_timeout,
+            refused: GlabRefused::default(),
         })
+    }
+
+    /// The flag this transport sets on every answer, for the connect's
+    /// [`SignInNotes`].
+    pub fn refusals(&self) -> GlabRefused {
+        self.refused.clone()
     }
 
     #[cfg(test)]
@@ -398,7 +453,8 @@ impl GlabTransport {
     }
 
     /// GitLab may return a null currentUser instead of HTTP 401. Both
-    /// must point at the same host-specific glab login.
+    /// must point at the same host-specific glab login; [`GlabRefused`]
+    /// tells the wording which of the two it was.
     pub fn into_provider(self) -> super::GitlabProvider {
         super::GitlabProvider {
             signed_out: GhError::GlabNotAuthenticated(self.host.clone()),
@@ -510,6 +566,7 @@ impl GlabTransport {
             .strip_prefix("HTTP/")
             .and_then(|s| s.lines().next()?.split_whitespace().nth(1)?.parse().ok())
             .ok_or_else(|| GhError::Parse("missing glab response status".into()))?;
+        self.refused.answered(status);
         if status == 401 {
             return Err(GhError::GlabNotAuthenticated(self.host.clone()));
         }
@@ -610,6 +667,7 @@ impl GithubTransport for GlabTransport {
         let (status, headers, body) = split_included(&output.stdout).ok_or_else(|| {
             GhError::Network(format!("glab received no HTTP response from {}", self.host))
         })?;
+        self.refused.answered(status);
         if status == 401 {
             return Err(GhError::GlabNotAuthenticated(self.host.clone()));
         }
@@ -971,6 +1029,188 @@ mod tests {
             GhError::GlabNotAuthenticated("gitlab.example:8443".into())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GitLab host is a DNS name or IPv4 address with an optional port. An
+    /// IPv6 literal is refused before any transport exists, so glab is
+    /// never given the part before its first colon as a name.
+    #[test]
+    fn an_ipv6_host_is_refused_before_glab_sees_it() {
+        for host in ["[::1]:8443", "[::1]", "::1", "fe80::1"] {
+            assert!(check_host(host).is_err(), "{host}");
+            assert!(GlabTransport::new(host).is_err(), "{host}");
+        }
+        for host in ["gitlab.example", "gitlab.example:8443", "127.0.0.1:9"] {
+            assert!(check_host(host).is_ok(), "{host}");
+        }
+    }
+
+    /// A 401 to a request through glab is remembered for the wording, by
+    /// GraphQL and REST alike, and the next answer GitLab gives replaces it:
+    /// a later answer as nobody never inherits it.
+    #[cfg(unix)]
+    #[test]
+    fn a_401_through_glab_is_remembered_until_gitlab_answers_again() {
+        let (transport, dir) = fake_glab("refused", b"HTTP/2.0 401 Unauthorized\r\n\r\n{}");
+        let refused = transport.refusals();
+        let answer = |out: &str| std::fs::write(dir.join("out"), out).unwrap();
+        assert!(!refused.seen(), "a new transport starts clear");
+        assert_eq!(
+            transport.graphql("query { x }", &[]).unwrap_err(),
+            GhError::GlabNotAuthenticated("gitlab.example".into())
+        );
+        assert!(refused.seen(), "GraphQL 401");
+        answer("HTTP/2.0 200 OK\r\n\r\n{\"data\":{\"currentUser\":null}}");
+        transport.graphql("query { x }", &[]).unwrap();
+        assert!(!refused.seen(), "GitLab answered again");
+        answer("HTTP/2.0 401 Unauthorized\r\n\r\n{}");
+        assert_eq!(
+            transport
+                .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+                .unwrap_err(),
+            GhError::GlabNotAuthenticated("gitlab.example".into())
+        );
+        assert!(refused.seen(), "REST 401");
+        answer("HTTP/2.0 200 OK\r\n\r\ntext");
+        transport
+            .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+            .unwrap();
+        assert!(!refused.seen(), "REST answered again");
+        // Another status GitLab refuses with is not glab's sign-in.
+        answer("HTTP/2.0 403 Forbidden\r\n\r\n{}");
+        let _ = transport.graphql("query { x }", &[]);
+        assert!(!refused.seen(), "403");
+        // The provider's copy and the connect's copy are one flag.
+        answer("HTTP/2.0 401 Unauthorized\r\n\r\n{}");
+        let provider = transport.into_provider();
+        use crate::provider::Provider;
+        assert!(provider.viewer_login(false).is_err());
+        assert!(refused.seen(), "through the provider");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every path that reports glab signed out because GitLab answered as
+    /// nobody (a null user or a null personal scope) keeps "glab isn't
+    /// signed in", even right after a 401; only a 401 says the host
+    /// didn't accept glab's sign-in. The empty-login paths send nothing:
+    /// with glab, a login only exists after the viewer read's own answer.
+    #[cfg(all(unix, feature = "providers"))]
+    #[test]
+    fn glab_answered_as_nobody_keeps_glab_isnt_signed_in_on_every_path() {
+        use crate::board::{BoardScope, Mode, PageSize};
+        use crate::gitlab::{terminal_message, SignInFacts, SignInMode};
+        use crate::provider::Provider;
+        let (transport, dir) = fake_glab("nobody", b"");
+        let answer = |out: &str| std::fs::write(dir.join("out"), out).unwrap();
+        let refused = transport.refusals();
+        let provider = transport.into_provider();
+        let worded = |error: &GhError, mode| {
+            let facts = SignInFacts {
+                host: "gitlab.example".into(),
+                mode,
+                notes: SignInNotes {
+                    glab_refused: refused.clone(),
+                    ..SignInNotes::default()
+                },
+            };
+            terminal_message(error, crate::provider::GITLAB_NAME, Some(&facts))
+        };
+        let unauthorized = "HTTP/2.0 401 Unauthorized\r\n\r\n{}";
+        let metadata = "\"metadata\":{\"version\":\"18.0.0\",\"enterprise\":false}";
+        let nobody = |data: &str| format!("HTTP/2.0 200 OK\r\n\r\n{{\"data\":{{{data}}}}}");
+        let all = BoardScope::AllRepositories;
+        let since = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Each path after a 401 to the request before it.
+        type Path<'a> = (&'a str, String, Box<dyn Fn() -> GhError + 'a>);
+        let paths: Vec<Path<'_>> = vec![
+            (
+                "viewer read",
+                nobody(&format!("\"currentUser\":null,{metadata}")),
+                Box::new(|| provider.viewer_login(false).unwrap_err()),
+            ),
+            (
+                "personal-scope page",
+                nobody(&format!("\"scope\":null,{metadata}")),
+                Box::new(|| {
+                    provider
+                        .fetch_view(
+                            Mode::Authored,
+                            &all,
+                            "me",
+                            &Default::default(),
+                            &Default::default(),
+                            Default::default(),
+                            PageSize::Full,
+                        )
+                        .unwrap_err()
+                }),
+            ),
+            (
+                "project discovery",
+                nobody("\"currentUser\":null"),
+                Box::new(|| provider.discover_repos().unwrap_err()),
+            ),
+            (
+                "personal report",
+                nobody("\"scope\":null"),
+                Box::new(|| provider.fetch_report(&all, "me", since).unwrap_err()),
+            ),
+        ];
+        for (path, body, run) in &paths {
+            answer(unauthorized);
+            let _ = provider.viewer_login(false);
+            assert!(refused.seen(), "{path}: the 401 before it");
+            answer(body);
+            let error = run();
+            assert_eq!(
+                error,
+                GhError::GlabNotAuthenticated("gitlab.example".into()),
+                "{path}"
+            );
+            assert!(!refused.seen(), "{path}");
+            for mode in [SignInMode::Glab, SignInMode::Automatic] {
+                let line = worded(&error, mode);
+                assert!(
+                    line.starts_with("glab isn't signed in to gitlab.example."),
+                    "{path}: {line}"
+                );
+            }
+        }
+        // No request at all: a fresh connect's flag is clear.
+        let (fresh, fresh_dir) = fake_glab("nobody-fresh", b"");
+        let fresh_refused = fresh.refusals();
+        let fresh = fresh.into_provider();
+        for (path, error) in [
+            (
+                "empty login, page",
+                fresh
+                    .fetch_view(
+                        Mode::Authored,
+                        &all,
+                        "",
+                        &Default::default(),
+                        &Default::default(),
+                        Default::default(),
+                        PageSize::Full,
+                    )
+                    .unwrap_err(),
+            ),
+            (
+                "empty login, report",
+                fresh.fetch_report(&all, "", since).unwrap_err(),
+            ),
+        ] {
+            assert_eq!(
+                error,
+                GhError::GlabNotAuthenticated("gitlab.example".into()),
+                "{path}"
+            );
+            assert!(!fresh_refused.seen(), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 
     /// A stand-in for glab in its own directory: it writes its arguments
