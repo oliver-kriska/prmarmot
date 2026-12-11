@@ -2115,10 +2115,20 @@ impl RootView {
             let list = div()
                 .relative()
                 .child(rows)
-                .child(
+                .child({
+                    // The standing thumb is the cue, so it stands at 3:1
+                    // against the sheet (design); the app's other
+                    // scrollbars keep the colour set's thumb.
+                    let (rest, hover) = crate::design::sheet_thumb(cx.theme());
                     gpui_component::scroll::Scrollbar::vertical(&scroll)
-                        .mode(gpui_component::scroll::ScrollbarMode::Always),
-                )
+                        .mode(gpui_component::scroll::ScrollbarMode::Always)
+                        .styles(|styles| {
+                            styles
+                                .thumb(|thumb| thumb.bg(rest))
+                                .thumb_hover(|thumb| thumb.bg(hover))
+                                .thumb_active(|thumb| thumb.bg(hover))
+                        })
+                })
                 .children(crate::app::shots_probe("shortcut-list"));
             let keys = scroll.clone();
             // The keys scroll the list wherever focus is in the sheet (Done
