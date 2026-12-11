@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod comment;
 pub mod comment_view;
 pub mod comparison;
+pub mod conversation;
 pub mod copy;
 pub mod description;
 pub mod entry;

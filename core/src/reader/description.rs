@@ -390,7 +390,7 @@ pub struct Key {
 }
 
 impl Key {
-    fn same_pull(&self, other: &Key) -> bool {
+    pub(crate) fn same_pull(&self, other: &Key) -> bool {
         self.account == other.account
             && self.host == other.host
             && self.repo == other.repo
@@ -509,9 +509,24 @@ pub struct Loads {
     budget_at: u64,
 }
 
-const INTERVAL_MS: u64 = 60_000 / PER_MINUTE;
+pub(crate) const INTERVAL_MS: u64 = 60_000 / PER_MINUTE;
 
 impl Loads {
+    /// Spend one request of the budget for another background read (a
+    /// conversation read again after a refresh): `false`, and nothing
+    /// spent, when it has no room now. Never waits.
+    pub fn take_budget(&mut self, now: u64) -> bool {
+        if now < self.budget_at.saturating_sub((BURST - 1) * INTERVAL_MS) {
+            return false;
+        }
+        self.take(now);
+        true
+    }
+
+    fn take(&mut self, now: u64) {
+        self.budget_at = self.budget_at.max(now) + INTERVAL_MS;
+    }
+
     /// The selection changed: `key` is the one pull request Details shows
     /// (`None` with Details closed, nothing or several selected). `explicit`
     /// for opening Details or the overview, which asks at once.
@@ -713,7 +728,7 @@ impl Loads {
                 after_ms: allowed_from - now,
             };
         }
-        self.budget_at = self.budget_at.max(now) + INTERVAL_MS;
+        self.take(now);
         // Asked now: no longer waiting for the budget or the one slot.
         if self.waiting.as_ref() == Some(&key) {
             self.waiting = None;
