@@ -669,14 +669,76 @@ mod tests {
         );
     }
 
-    /// A folder of 300 files under today's bound: the first files that fit
+    /// Near the bound, a folder of 12 with 8 slots left: 8 marked in list
+    /// order, 4 left unchanged and counted, the marks already saved kept.
+    #[test]
+    fn near_the_bound_a_folder_marks_what_fits() {
+        let max = viewed::MAX_VIEWED_FILES;
+        let entries: Vec<FileEntry> = (0..max as u64 + 4)
+            .map(|n| {
+                entry(
+                    &format!("d{}/{n:04}.rs", u64::from(n >= max as u64 - 8)),
+                    Some(blob(n)),
+                )
+            })
+            .collect();
+        let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
+        let earlier: Vec<usize> = (0..max - 8).collect();
+        let none = HashSet::new();
+        mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &none,
+            &entries,
+            &earlier,
+            true,
+        );
+        let kept = marks.clone();
+        let folder: Vec<usize> = cover(&entries, "d1", true)
+            .files
+            .iter()
+            .map(|&(at, _)| at)
+            .collect();
+        assert_eq!(folder.len(), 12);
+        let batch = mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &none,
+            &entries,
+            &folder,
+            true,
+        );
+        assert_eq!(
+            batch,
+            Batch {
+                changed: 8,
+                already: 0,
+                refused: 4,
+                not_kept: 0
+            }
+        );
+        assert_eq!(marks.len(), max);
+        assert_eq!(&marks[..max - 8], &kept[..], "earlier marks kept");
+        let marked: Vec<usize> = folder
+            .iter()
+            .copied()
+            .filter(|&at| viewed.contains(&entries[at].path))
+            .collect();
+        assert_eq!(marked, folder[..8], "in list order");
+    }
+
+    /// A folder 200 files larger than the bound: the first files that fit
     /// are marked, the rest refused and counted, nothing dropped.
     #[test]
     fn a_full_store_refuses_the_rest_and_counts_them() {
-        let entries: Vec<FileEntry> = (0..300)
-            .map(|n| entry(&format!("big/{n:03}.rs"), Some(blob(n))))
+        let max = viewed::MAX_VIEWED_FILES;
+        let total = max + 200;
+        let entries: Vec<FileEntry> = (0..total as u64)
+            .map(|n| entry(&format!("big/{n:04}.rs"), Some(blob(n))))
             .collect();
-        let files: Vec<usize> = (0..300).collect();
+        let files: Vec<usize> = (0..total).collect();
         let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
         let batch = mark_many(
             &mut viewed,
@@ -687,13 +749,12 @@ mod tests {
             &files,
             true,
         );
-        let max = viewed::MAX_VIEWED_FILES;
         assert_eq!(
             batch,
             Batch {
                 changed: max,
                 already: 0,
-                refused: 300 - max,
+                refused: total - max,
                 not_kept: 0,
             }
         );
@@ -709,7 +770,7 @@ mod tests {
             &files,
             false,
         );
-        assert_eq!((batch.changed, batch.already), (max, 300 - max));
+        assert_eq!((batch.changed, batch.already), (max, total - max));
         assert!(viewed.is_empty() && marks.is_empty());
         assert_eq!(unviewed.len(), max);
     }

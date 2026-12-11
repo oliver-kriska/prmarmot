@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_READING_PLACES: usize = 32;
 pub const READING_PLACE_TTL_DAYS: i64 = 30;
-/// One namespace's file, enforced by the store that writes it.
-pub const MAX_READING_BYTES: usize = 512 * 1024;
+/// One namespace's file, enforced by the store that writes it: room for
+/// 32 places at [`super::viewed::MAX_VIEWED_FILES`] each. 512 KiB before
+/// the Viewed bound rose to 1,000 marks; a build from before leaves a
+/// larger file untouched and keeps its session's places only.
+pub const MAX_READING_BYTES: usize = 2 * 1024 * 1024;
 
 /// Field ceilings. A required field over its ceiling rejects the record; an
 /// optional one is dropped, never cut into another valid identity.
@@ -610,7 +613,8 @@ mod tests {
         p.viewed = (0..60)
             .map(|n| mark(&format!("v{n}"), Some(blob)).unwrap())
             .collect();
-        p.unviewed = (0..60)
+        // 20 more than the room the marks leave.
+        p.unviewed = (0..MAX_VIEWED_FILES - 40)
             .map(|n| mark(&format!("u{n}"), Some(blob)).unwrap())
             .chain(["junk".to_owned()])
             .collect();

@@ -463,6 +463,65 @@ mod tests {
         assert!(state.storage_error().unwrap().contains("too large"));
     }
 
+    /// A folder of 300 files marked in one step fits the bound: saved
+    /// with the place, read back from the file as 300 ticks, and the step
+    /// undone in one.
+    #[test]
+    fn a_300_file_folder_marks_survives_the_file_and_undoes_in_one_step() {
+        use prmarmot_core::reader::files::{FileEntry, FileState};
+        use prmarmot_core::reader::marks;
+        use prmarmot_core::reader::patch::ChangeKind;
+        use std::collections::HashSet;
+        let entries: Vec<FileEntry> = (0..300u64)
+            .map(|n| FileEntry {
+                path: format!("lib/atlas/f{n:03}.ex"),
+                former_path: None,
+                kind: ChangeKind::Modified,
+                additions: 1,
+                deletions: 1,
+                state: FileState::Shown,
+                metadata_only: false,
+                mode_changed: false,
+                version: Some(format!("{:016x}", 0xabc0_0000u64 + n)),
+            })
+            .collect();
+        let files: Vec<usize> = marks::cover(&entries, "lib/atlas", true)
+            .files
+            .iter()
+            .map(|&(at, _)| at)
+            .collect();
+        assert_eq!(files.len(), 300);
+        let (mut viewed, mut changed) = (HashSet::new(), HashSet::new());
+        let (mut ticks, mut unviewed) = (Vec::new(), Vec::new());
+        let point = marks::undo_point(&viewed, &changed, &ticks, &unviewed, &entries, &files);
+        let none = HashSet::new();
+        let batch = marks::mark_many(
+            &mut viewed,
+            &mut ticks,
+            &mut unviewed,
+            &none,
+            &entries,
+            &files,
+            true,
+        );
+        assert_eq!((batch.changed, batch.refused), (300, 0));
+
+        let path = scratch().join("reading.json");
+        let mut state = ReadingState::empty(ns("me"));
+        let mut p = place(1, 10);
+        p.viewed = ticks.clone();
+        state.places.save(p, now());
+        state.save_to(&path).unwrap();
+        let back = ReadingState::load_from(&path, ns("me"), now());
+        assert!(back.storage_error().is_none());
+        let mut saved = back.places.get("PR_1", now()).unwrap().viewed.clone();
+        let (ticked, lost) = marks::reconcile_marks(&mut saved, &entries, &none);
+        assert_eq!((ticked.len(), lost.len()), (300, 0), "all 300 back");
+
+        marks::undo(&mut viewed, &mut changed, &mut ticks, &mut unviewed, &point);
+        assert!(viewed.is_empty() && ticks.is_empty() && unviewed.is_empty());
+    }
+
     /// A finished place goes through the reading file as it is, under the
     /// same schema version: written, read back finished, its marks kept;
     /// a v0.24.0 file, which has no such field, reads unfinished.

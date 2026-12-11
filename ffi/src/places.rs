@@ -4,7 +4,7 @@
 //!
 //! The desktop's own code and file format: core's [`Places`] (32 per
 //! account, 30 days since the last visit, insertion-order eviction) inside
-//! local's versioned envelope (`reading_state`, at most 512 KiB). As with
+//! local's versioned envelope (`reading_state`, at most 2 MiB). As with
 //! [`crate::AttentionStore`], bytes cross the boundary and Swift decides
 //! where they live; nothing here touches a path or the clock.
 
@@ -187,7 +187,7 @@ impl ReadingPlaces {
 
     /// Restore what `to_bytes` (or the desktop's `reading-<host>-<account>.json`)
     /// wrote. Throws `invalid` for another account's file, a newer schema, a
-    /// file over 512 KiB or one that does not validate. Expired places are
+    /// file over 2 MiB or one that does not validate. Expired places are
     /// dropped on the way in.
     #[uniffi::constructor]
     pub fn from_bytes(
@@ -207,7 +207,7 @@ impl ReadingPlaces {
         })
     }
 
-    /// The whole account's places, under 512 KiB: the oldest inserted are
+    /// The whole account's places, under 2 MiB: the oldest inserted are
     /// dropped until it fits.
     pub fn to_bytes(&self) -> Result<Vec<u8>, FfiError> {
         self.lock().to_bytes().map_err(FfiError::invalid)
@@ -477,7 +477,7 @@ mod tests {
             ReadingPlaceLimits {
                 max_places: 32,
                 ttl_days: 30,
-                max_bytes: 512 * 1024,
+                max_bytes: 2 * 1024 * 1024,
             }
         );
     }
