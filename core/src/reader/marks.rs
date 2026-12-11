@@ -67,6 +67,138 @@ pub fn toggle_mark(
     Toggle::Marked
 }
 
+/// How a folder's mark covers one of its listed files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Covered {
+    /// Its tick is saved with the place, kept while its version holds.
+    Saved,
+    /// No known version: ticked for this visit only, never saved, as a
+    /// single tick of such a file is ([`toggle_mark`]).
+    VisitOnly,
+}
+
+/// The files a mark on the folder `folder` covers: every listed file below
+/// it, in list order, whatever the Files filter shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cover {
+    pub files: Vec<(usize, Covered)>,
+    /// Pages not fetched yet may hold more files of the folder: those are
+    /// not listed, so not covered.
+    pub unlisted: bool,
+}
+
+/// What a mark on `folder` (a real folder path) covers among `entries`;
+/// `complete` says every file of the pull request is listed
+/// ([`listing_complete`]).
+pub fn cover(entries: &[FileEntry], folder: &str, complete: bool) -> Cover {
+    let below = |path: &str| {
+        path.len() > folder.len()
+            && path.starts_with(folder)
+            && path.as_bytes()[folder.len()] == b'/'
+    };
+    Cover {
+        files: entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| below(&e.path))
+            .map(|(at, e)| {
+                let how = if viewed::mark(&e.path, e.version.as_deref()).is_some() {
+                    Covered::Saved
+                } else {
+                    Covered::VisitOnly
+                };
+                (at, how)
+            })
+            .collect(),
+        unlisted: !complete,
+    }
+}
+
+/// What marking or unmarking many files in one step did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Files whose tick changed.
+    pub changed: usize,
+    /// Files already as asked.
+    pub already: usize,
+    /// Files left unticked: no room under [`viewed::MAX_VIEWED_FILES`].
+    pub refused: usize,
+}
+
+/// Mark (`on`) or unmark the entries `files` in one step: the same ticks,
+/// marks and unchecks as [`toggle_mark`] on each file in turn that is not
+/// already as asked, with the room checked file by file in the order
+/// given, so a full store refuses the rest and says how many. Each mark
+/// list is rewritten once, so the place is saved once.
+pub fn mark_many(
+    viewed: &mut HashSet<String>,
+    marks: &mut Vec<String>,
+    unviewed: &mut Vec<String>,
+    seeded: &HashSet<String>,
+    entries: &[FileEntry],
+    files: &[usize],
+    on: bool,
+) -> Batch {
+    let mut batch = Batch::default();
+    // Saved entries per path digest, marks and unchecks together.
+    let mut held: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in marks.iter().chain(unviewed.iter()) {
+        if let Some(d) = digest_of(m) {
+            *held.entry(d.to_owned()).or_default() += 1;
+        }
+    }
+    let mut saved = marks.len() + unviewed.len();
+    let mut own = viewed.iter().filter(|path| !seeded.contains(*path)).count();
+    let mut gone: HashSet<String> = HashSet::new();
+    let mut new_marks = Vec::new();
+    let mut new_unchecks = Vec::new();
+    let mut done: HashSet<usize> = HashSet::new();
+    for &at in files {
+        let Some(entry) = entries.get(at).filter(|_| done.insert(at)) else {
+            continue;
+        };
+        if viewed.contains(&entry.path) != on {
+            let digest = viewed::digest(&entry.path);
+            let had = held.get(&digest).copied().unwrap_or(0);
+            if on {
+                let adds = usize::from(entry.version.is_some());
+                if own >= viewed::MAX_VIEWED_FILES || saved - had + adds > viewed::MAX_VIEWED_FILES
+                {
+                    batch.refused += 1;
+                    continue;
+                }
+                viewed.insert(entry.path.clone());
+                if !seeded.contains(&entry.path) {
+                    own += 1;
+                }
+                new_marks.extend(viewed::mark(&entry.path, entry.version.as_deref()));
+                saved = saved - had + adds;
+            } else {
+                viewed.remove(&entry.path);
+                if !seeded.contains(&entry.path) {
+                    own -= 1;
+                }
+                let uncheck = viewed::mark(&entry.path, entry.version.as_deref());
+                saved = saved - had + usize::from(uncheck.is_some());
+                new_unchecks.extend(uncheck);
+            }
+            held.insert(digest.clone(), 0);
+            gone.insert(digest);
+            batch.changed += 1;
+        } else {
+            batch.already += 1;
+        }
+    }
+    if !gone.is_empty() {
+        let kept = |m: &String| digest_of(m).is_none_or(|d| !gone.contains(d));
+        marks.retain(kept);
+        unviewed.retain(kept);
+    }
+    marks.extend(new_marks);
+    unviewed.extend(new_unchecks);
+    batch
+}
+
 /// Saved marks against the files now listed: the paths that stay viewed
 /// and the paths whose mark was lost because the file may have changed
 /// (their marks are removed). A visit-only mark on a file still without a
@@ -197,4 +329,162 @@ pub fn forget_unlisted(
 /// list reaches GitHub's count.
 pub fn listing_complete(stopped: bool, listed: usize, counted: usize) -> bool {
     !stopped && listed >= counted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::files::FileState;
+    use crate::reader::patch::ChangeKind;
+
+    fn entry(path: &str, version: Option<String>) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            former_path: None,
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            state: FileState::Shown,
+            metadata_only: false,
+            mode_changed: false,
+            version,
+        }
+    }
+
+    fn blob(n: u64) -> String {
+        format!("{:016x}", 0x1000_0000_0000_0000u64 + n)
+    }
+
+    /// A folder covers its listed files below it, in list order; a file
+    /// without a version is ticked for the visit only; pages still to come
+    /// are said, never guessed.
+    #[test]
+    fn a_folder_covers_its_listed_files() {
+        let entries = [
+            entry("src/a.rs", Some(blob(1))),
+            entry("src2/b.rs", Some(blob(2))),
+            entry("src/deep/c.rs", None),
+            entry("src", Some(blob(3))),
+            entry("src/d.rs", Some(blob(4))),
+        ];
+        assert_eq!(
+            cover(&entries, "src", true),
+            Cover {
+                files: vec![
+                    (0, Covered::Saved),
+                    (2, Covered::VisitOnly),
+                    (4, Covered::Saved)
+                ],
+                unlisted: false,
+            }
+        );
+        assert!(cover(&entries, "src/deep", false).unlisted);
+        assert!(cover(&entries, "lib", true).files.is_empty());
+    }
+
+    /// One step over many files does what a tick on each would, in the
+    /// same order: same ticks, same saved marks and unchecks, the same
+    /// refusals once the store is full.
+    #[test]
+    fn many_at_once_is_each_in_turn() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..300 {
+            let size = 20 + next(160) as usize;
+            let entries: Vec<FileEntry> = (0..size)
+                .map(|n| {
+                    let version = (next(8) != 0).then(|| blob(next(3) * 1000 + n as u64));
+                    entry(&format!("f{}/{n}.rs", next(4)), version)
+                })
+                .collect();
+            let mut viewed = HashSet::new();
+            let mut marks = Vec::new();
+            let mut unviewed = Vec::new();
+            let mut seeded = HashSet::new();
+            // A history of single ticks, some files the forge's.
+            for _ in 0..next(140) {
+                let e = &entries[next(size as u64) as usize];
+                if next(6) == 0 && !viewed.contains(&e.path) {
+                    viewed.insert(e.path.clone());
+                    seeded.insert(e.path.clone());
+                } else {
+                    toggle_mark(&mut viewed, &mut marks, &mut unviewed, &seeded, e);
+                }
+            }
+            let on = next(2) == 0;
+            let files: Vec<usize> = (0..next(size as u64) as usize)
+                .map(|_| next(size as u64) as usize)
+                .collect();
+            let (mut v1, mut m1, mut u1) = (viewed.clone(), marks.clone(), unviewed.clone());
+            let mut want = Batch::default();
+            let mut done = HashSet::new();
+            for &at in &files {
+                if !done.insert(at) {
+                    continue;
+                }
+                let e = &entries[at];
+                if v1.contains(&e.path) == on {
+                    want.already += 1;
+                    continue;
+                }
+                match toggle_mark(&mut v1, &mut m1, &mut u1, &seeded, e) {
+                    Toggle::Refused => want.refused += 1,
+                    _ => want.changed += 1,
+                }
+            }
+            let (mut v2, mut m2, mut u2) = (viewed, marks, unviewed);
+            let got = mark_many(&mut v2, &mut m2, &mut u2, &seeded, &entries, &files, on);
+            assert_eq!(got, want, "round {round}");
+            assert_eq!((v2, m2, u2), (v1, m1, u1), "round {round}");
+        }
+    }
+
+    /// A folder of 300 files under today's bound: the first files that fit
+    /// are marked, the rest refused and counted, nothing dropped.
+    #[test]
+    fn a_full_store_refuses_the_rest_and_counts_them() {
+        let entries: Vec<FileEntry> = (0..300)
+            .map(|n| entry(&format!("big/{n:03}.rs"), Some(blob(n))))
+            .collect();
+        let files: Vec<usize> = (0..300).collect();
+        let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
+        let batch = mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &HashSet::new(),
+            &entries,
+            &files,
+            true,
+        );
+        let max = viewed::MAX_VIEWED_FILES;
+        assert_eq!(
+            batch,
+            Batch {
+                changed: max,
+                already: 0,
+                refused: 300 - max
+            }
+        );
+        assert_eq!((viewed.len(), marks.len()), (max, max));
+        // Unmarking them all leaves unchecks in their place, within the
+        // same room.
+        let batch = mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &HashSet::new(),
+            &entries,
+            &files,
+            false,
+        );
+        assert_eq!((batch.changed, batch.already), (max, 300 - max));
+        assert!(viewed.is_empty() && marks.is_empty());
+        assert_eq!(unviewed.len(), max);
+    }
 }
