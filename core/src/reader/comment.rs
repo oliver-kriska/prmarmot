@@ -2,7 +2,7 @@
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
 //! breaks, emphasis, lists, quotes, headings, inline and fenced code,
-//! explicit HTTP(S) links and suggested changes. HTML comments are not
+//! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
 //! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
 //! `<a href>`), and otherwise its tags are not shown and its text is; a
@@ -171,6 +171,7 @@ pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
         budget: &mut budget,
         blocks: 0,
         truncated,
+        in_link: 0,
     };
     parser.blocks(&lines, 0)
 }
@@ -246,6 +247,9 @@ struct Parser<'b> {
     budget: &'b mut usize,
     blocks: usize,
     truncated: bool,
+    /// How many link labels are being read: an address typed inside one
+    /// is its words, not a second link.
+    in_link: usize,
 }
 
 /// A fence opener: its character, its length and its info word.
@@ -700,7 +704,9 @@ impl Parser<'_> {
             }
             if c == b'[' && depth < MAX_DEPTH {
                 if let Some((label, url, end)) = self.link_parts(text, i) {
+                    self.in_link += 1;
                     let label = self.inlines(label, depth + 1);
+                    self.in_link -= 1;
                     if holds_link(&label) {
                         // A link never holds a link: the inner one wins and
                         // this bracket is text (CommonMark; review nit).
@@ -768,6 +774,23 @@ impl Parser<'_> {
                     }
                 }
             }
+            if (c == b'h' || c == b'H') && self.in_link == 0 && bare_link_starts(text, i) {
+                // A bare address is a link, as GitHub makes it one, through
+                // the same rule as a typed link; its words are the address.
+                let (typed, len) = self.bare_link(&text[i..]);
+                match typed.and_then(|typed| Some((typed, safe_link(typed)?))) {
+                    Some((typed, url)) => {
+                        flush(&mut plain, &mut out);
+                        out.push(Inline::Link {
+                            label: vec![Inline::Text(typed.to_owned())],
+                            url,
+                        });
+                    }
+                    None => plain.push_str(&text[i..i + len]),
+                }
+                i += len;
+                continue;
+            }
             if (c == b'*' || c == b'_') && depth < MAX_DEPTH {
                 let run = bytes[i..].iter().take_while(|&&b| b == c).count();
                 let left_ok = i == 0 || c == b'*' || !bytes[i - 1].is_ascii_alphanumeric();
@@ -796,6 +819,42 @@ impl Parser<'_> {
         }
         flush(&mut plain, &mut out);
         out
+    }
+
+    /// A bare address at the start of `text` (it starts with `http://` or
+    /// `https://`): up to whitespace or `<`, without the punctuation that
+    /// ends a sentence or closes a bracket it did not open, as GitHub
+    /// reads it. `None` past `MAX_LINK_BYTES`; either way, how many bytes
+    /// were read. The bytes looked at are charged to the scan budget.
+    fn bare_link<'t>(&mut self, text: &'t str) -> (Option<&'t str>, usize) {
+        let window = text.len().min(MAX_LINK_BYTES + 1);
+        let run = text.as_bytes()[..window]
+            .iter()
+            .position(|b| b.is_ascii_whitespace() || *b == b'<')
+            .unwrap_or(window);
+        // Never cut a character in half.
+        let run = (0..=run)
+            .rev()
+            .find(|&n| text.is_char_boundary(n))
+            .unwrap_or(0);
+        if !self.spend(run) || run > MAX_LINK_BYTES {
+            return (None, run);
+        }
+        let mut typed = &text[..run];
+        while let Some(last) = typed.chars().last() {
+            let opened = |open: char| typed.matches(open).count();
+            let trim = match last {
+                '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' => true,
+                ')' => opened('(') < opened(')'),
+                ']' => opened('[') < opened(']'),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            typed = &typed[..typed.len() - last.len_utf8()];
+        }
+        (Some(typed), typed.len())
     }
 
     /// `<img ...>` at the start of `text`: its alt text and the tag's
@@ -862,7 +921,10 @@ impl Parser<'_> {
             return None;
         }
         let (end, after) = self.closing_tag(text, from, tag.name)?;
+        let label = tag.name == "a";
+        self.in_link += usize::from(label);
         let inner = self.inlines(&text[from..end], depth + 1);
+        self.in_link -= usize::from(label);
         let read = match tag.name {
             "b" | "strong" => vec![Inline::Strong(inner)],
             "i" | "em" => vec![Inline::Emphasis(inner)],
@@ -1033,6 +1095,18 @@ fn holds_link(inlines: &[Inline]) -> bool {
         Inline::Emphasis(inner) | Inline::Strong(inner) => holds_link(inner),
         _ => false,
     })
+}
+
+/// Whether a bare address starts at `at`: `http://` or `https://`, any
+/// case, at the start of the text or after a space or one of `(*_~"'[`.
+fn bare_link_starts(text: &str, at: usize) -> bool {
+    let rest = &text.as_bytes()[at..];
+    let scheme = |s: &[u8]| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s);
+    let after = at
+        .checked_sub(1)
+        .map(|before| text.as_bytes()[before])
+        .is_none_or(|b| b.is_ascii_whitespace() || b"(*_~\"'[".contains(&b));
+    after && (scheme(b"https://") || scheme(b"http://"))
 }
 
 /// An HTML comment opening a line (up to three spaces in): what follows
@@ -1339,7 +1413,9 @@ mod tests {
     }
 
     /// Review nit: a link never holds a link. The inner one wins and the
-    /// outer brackets read as text, so no two click ranges overlap.
+    /// outer brackets read as text, so no two click ranges overlap; the
+    /// outer address is then a bare one, a link of its own beside it, as
+    /// on GitHub.
     #[test]
     fn a_link_inside_a_link_leaves_the_outer_as_text() {
         assert_eq!(
@@ -1350,7 +1426,12 @@ mod tests {
                     label: vec![text("b")],
                     url: "https://one.example".into(),
                 },
-                text("](https://two.example)"),
+                text("]("),
+                Inline::Link {
+                    label: vec![text("https://two.example")],
+                    url: "https://two.example".into(),
+                },
+                text(")"),
             ])]
         );
     }
@@ -1393,13 +1474,99 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(links, ["https://example.com/a?b#c", "https://e.org"]);
-        // Refused links keep their words; a bare URL is text.
+        assert_eq!(
+            links,
+            [
+                "https://example.com/a?b#c",
+                "https://e.org",
+                "https://bare.example"
+            ]
+        );
+        // Refused links keep their words.
         let plain = plain_text(&blocks);
         assert!(
             plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
         );
         assert!(!plain.contains("javascript"));
+    }
+
+    /// Bare addresses are links, as on GitHub, through the same safe-link
+    /// rule: their words are the address as typed, so the host is the one
+    /// shown. Punctuation ending a sentence and a bracket the address did
+    /// not open stay outside; an address inside a link's words, in code,
+    /// mid-word or refused by the rule stays text.
+    #[test]
+    fn bare_addresses_become_links_to_the_host_they_show() {
+        let bare = |url: &str| Inline::Link {
+            label: vec![text(url)],
+            url: url.into(),
+        };
+        let para = |inlines: Vec<Inline>| vec![Block::Paragraph(inlines)];
+        assert_eq!(
+            parse("See https://docs.example/a?b=1#c.", false),
+            para(vec![
+                text("See "),
+                bare("https://docs.example/a?b=1#c"),
+                text(".")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "(see http://x.example/wiki/A_(b)), and https://y.example/z!",
+                false
+            ),
+            para(vec![
+                text("(see "),
+                bare("http://x.example/wiki/A_(b)"),
+                text("), and "),
+                bare("https://y.example/z"),
+                text("!")
+            ])
+        );
+        assert_eq!(
+            parse("**https://bold.example** [https://in.example/]", false),
+            para(vec![
+                Inline::Strong(vec![bare("https://bold.example")]),
+                text(" ["),
+                bare("https://in.example/"),
+                text("]")
+            ])
+        );
+        // Inside a link's words, the link wins.
+        assert_eq!(
+            parse("[https://a.example](https://a.example)", false),
+            para(vec![bare("https://a.example")])
+        );
+        assert_eq!(
+            parse("<a href=\"https://b.example\">https://b.example</a>", false),
+            para(vec![bare("https://b.example")])
+        );
+        // Code, mid-word, other schemes and refused hosts stay text.
+        assert_eq!(
+            parse(
+                "`https://code.example` xhttps://no.example ftp://f.example",
+                false
+            ),
+            para(vec![
+                Inline::Code("https://code.example".into()),
+                text(" xhttps://no.example ftp://f.example")
+            ])
+        );
+        assert_eq!(
+            parse("https://user@evil.example https:// http://", false),
+            para(vec![text("https://user@evil.example https:// http://")])
+        );
+        // Longer than a link can be: text, as typed.
+        let long = format!("https://x.example/{}", "a".repeat(MAX_LINK_BYTES));
+        assert_eq!(parse(&long, false), para(vec![text(&long)]));
+        // P7: addresses by the hundred thousand, run together or not.
+        for hostile in [
+            "(https://x.example".repeat(100_000),
+            "https://x.example ".repeat(100_000),
+        ] {
+            let plain = plain_text(&parse(&hostile, false));
+            assert!(plain.ends_with("https://x.example"), "{}", &hostile[..10]);
+        }
     }
 
     #[test]
