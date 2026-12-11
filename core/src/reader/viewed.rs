@@ -13,10 +13,18 @@ use std::collections::HashSet;
 
 use super::anchor::{hex, sha256};
 
-/// Marks kept per pull request. Over it, marking is refused with words
-/// rather than silently dropping the oldest mark (which would unfold a
-/// file the reader already put away).
-pub const MAX_VIEWED_FILES: usize = 100;
+/// Marks kept per pull request, marks and unchecks together. Over it,
+/// marking is refused with words rather than silently dropping the oldest
+/// mark (which would unfold a file the reader already put away).
+///
+/// 1,000 since a folder can be marked in one step: 300 files of one folder
+/// must fit. A mark is 44 bytes in the reading file, so 32 places at this
+/// bound stay under [`super::place::MAX_READING_BYTES`]. A build from
+/// before (100 marks, 512 KiB) reading a newer file: over 512 KiB it
+/// leaves the file untouched and keeps this session's places only; under
+/// it, each place keeps its first 100 marks, unchecks only in the room
+/// left, and its next save writes the file back cut to that.
+pub const MAX_VIEWED_FILES: usize = 1000;
 const DIGEST_HEX: usize = 24;
 const VERSION_HEX: usize = 16;
 /// The shortest blob abbreviation git writes.

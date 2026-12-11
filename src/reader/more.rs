@@ -97,6 +97,8 @@ pub enum MoreItem {
     /// Open PR… beside Recent reads (hub 1411, Task 4).
     OpenPr,
     Shortcuts,
+    /// Back to the board, out of Continue and Recent reads.
+    DoneReading,
 }
 
 /// One line of More.
@@ -169,18 +171,148 @@ pub struct Footer {
     /// GitHub's own count of changed files.
     pub of: usize,
     pub lines: usize,
-    /// Files the manifest has listed so far.
-    pub listed: usize,
-    pub viewed: usize,
 }
 
 /// "91 of 93 files shown · 12,006 lines · 2 of 93 viewed" (design 1169 #6);
 /// narrow drops the line count. The footer draws its parts apart.
 #[cfg(test)]
-pub fn footer_text(footer: Footer, narrow: bool) -> String {
+pub fn footer_text(
+    footer: Footer,
+    progress: &prmarmot_core::reader::progress::Progress,
+    narrow: bool,
+) -> String {
     let mut parts = vec![footer_shown(footer)];
     parts.extend(footer_rest(footer, narrow));
+    parts.extend(footer_progress(progress, FooterFit::WHOLE).0);
     parts.join(" \u{b7} ")
+}
+
+/// What a footer fit is decided from: widths in points, measured with the
+/// footer's own font and gaps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FooterWidths {
+    /// The room the footer has, its padding taken off.
+    pub available: f32,
+    /// What never gives way: the shown count (with Load remaining files),
+    /// Comments hidden with Show, the Previous / Next steps, their gaps.
+    pub fixed: f32,
+    /// "· 12,006 lines" with its gap; 0 when there is none.
+    pub lines: f32,
+    /// The 84 × 4 track with its gap; 0 while pages remain.
+    pub bar: f32,
+    /// "2 of 6 viewed" and "2/6 viewed", with their gap.
+    pub count: f32,
+    pub count_short: f32,
+    /// Done reading with its gap.
+    pub done: f32,
+    /// The footer's notice and its Undo, while one is up.
+    pub notice: Option<f32>,
+}
+
+/// What the footer keeps at its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterFit {
+    /// The line count.
+    pub lines: bool,
+    /// The 84 × 4 track.
+    pub bar: bool,
+    /// The count beside it; it gives way only to the footer's notice.
+    pub count: bool,
+    /// "2/6 viewed" for "2 of 6 viewed".
+    pub short: bool,
+    /// Done reading beside the count (it stays in More either way).
+    pub done: bool,
+}
+
+impl FooterFit {
+    /// Everything, at full length.
+    pub const WHOLE: FooterFit = FooterFit {
+        lines: true,
+        bar: true,
+        count: true,
+        short: false,
+        done: true,
+    };
+}
+
+/// The order things give way in (design), measured, never at a fixed
+/// width: the line count, then the track, then the count's long form, then
+/// (only while the footer's notice is up) the count, and Done reading
+/// last. The steps never give way; the notice's words cut at their end
+/// only when nothing else is left to give.
+pub fn footer_fit(widths: FooterWidths) -> FooterFit {
+    let used = |fit: &FooterFit| {
+        let count = if !fit.count {
+            0.
+        } else if fit.short {
+            widths.count_short
+        } else {
+            widths.count
+        };
+        widths.fixed
+            + if fit.lines { widths.lines } else { 0. }
+            + if fit.bar && fit.count { widths.bar } else { 0. }
+            + count
+            + if fit.done { widths.done } else { 0. }
+            + widths.notice.unwrap_or(0.)
+    };
+    let mut fit = FooterFit {
+        lines: widths.lines > 0.,
+        ..FooterFit::WHOLE
+    };
+    let noticed = widths.notice.is_some();
+    let steps: [fn(&mut FooterFit, bool); 5] = [
+        |fit, _| fit.lines = false,
+        |fit, _| fit.bar = false,
+        |fit, _| fit.short = true,
+        |fit, noticed| {
+            if noticed {
+                fit.count = false;
+                fit.bar = false;
+            }
+        },
+        |fit, _| fit.done = false,
+    ];
+    for step in steps {
+        if used(&fit) <= widths.available {
+            break;
+        }
+        step(&mut fit, noticed);
+    }
+    fit
+}
+
+/// The footer's progress: its words while the count is drawn, and the
+/// bar's fill when a bar is drawn (never while pages remain: the share of
+/// an unknown whole is not drawn; core's `Progress::fraction`).
+pub fn footer_progress(
+    progress: &prmarmot_core::reader::progress::Progress,
+    fit: FooterFit,
+) -> (Option<String>, Option<f32>) {
+    if !fit.count {
+        return (None, None);
+    }
+    let text = if fit.short {
+        progress.short_text()
+    } else {
+        progress.viewed_text()
+    };
+    (Some(text), progress.fraction().filter(|_| fit.bar))
+}
+
+/// The progress of `viewed` among `listed` of `total` files (tests).
+#[cfg(test)]
+fn progress_of(
+    viewed: usize,
+    listed: usize,
+    total: usize,
+) -> prmarmot_core::reader::progress::Progress {
+    prmarmot_core::reader::progress::Progress {
+        viewed,
+        total,
+        listed,
+        ..Default::default()
+    }
 }
 
 /// The footer's first part, "91 of 93 files shown": Load remaining files
@@ -189,17 +321,12 @@ pub fn footer_shown(footer: Footer) -> String {
     format!("{} of {} files shown", footer.shown, footer.of)
 }
 
-/// The footer's parts after the shown count.
+/// The footer's parts after the shown count and before its progress
+/// ([`footer_progress`], drawn apart with its bar).
 pub fn footer_rest(footer: Footer, narrow: bool) -> Vec<String> {
     let mut parts = Vec::new();
     if !narrow {
         parts.push(format!("{} lines", grouped(footer.lines)));
-    }
-    if footer.listed < footer.of {
-        // One phrase, one word for the number (N5).
-        parts.push(copy::viewed_among(footer.viewed, footer.listed));
-    } else {
-        parts.push(copy::viewed_count(footer.viewed, footer.of));
     }
     parts
 }
@@ -242,6 +369,9 @@ const MORE: &[MoreEntry] = &[
     // Hub 1411 Task 4: Open PR… beside Recent reads (and, narrow, Reload).
     MoreEntry::Item(MoreItem::OpenPr),
     MoreEntry::Separator,
+    // At any width, beside the footer's progress where it fits too.
+    MoreEntry::Item(MoreItem::DoneReading),
+    MoreEntry::Separator,
     MoreEntry::Item(MoreItem::ReadingSettings),
     MoreEntry::Item(MoreItem::Shortcuts),
 ];
@@ -268,6 +398,7 @@ impl MoreItem {
             Self::ReadingSettings => copy::READING_SETTINGS,
             Self::OpenPr => copy::OPEN_PR,
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::DoneReading => copy::DONE_READING,
         }
     }
 
@@ -351,7 +482,8 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         MoreItem::ReadingSettings
         | MoreItem::Reload
         | MoreItem::OpenInBrowser
-        | MoreItem::Shortcuts => true,
+        | MoreItem::Shortcuts
+        | MoreItem::DoneReading => true,
         MoreItem::OpenPr => bounds.links,
         MoreItem::FindFile
         | MoreItem::FindInChanges
@@ -420,6 +552,7 @@ impl ReaderView {
             }
             MoreItem::OpenPr => cx.emit(ReaderEvent::OpenPr),
             MoreItem::Shortcuts => cx.emit(ReaderEvent::ShowShortcuts),
+            MoreItem::DoneReading => self.finish_review(cx),
         }
     }
 }
@@ -499,6 +632,7 @@ mod tests {
                 "Reload changes",
                 "Open in browser",
                 "Open PR\u{2026}",
+                "Done reading",
                 "Reading settings\u{2026}",
                 "Keyboard shortcuts"
             ]
@@ -548,6 +682,8 @@ mod tests {
         let tail = [
             "Open PR\u{2026}",
             "--",
+            "Done reading",
+            "--",
             "Reading settings\u{2026}",
             "Keyboard shortcuts",
         ];
@@ -595,22 +731,105 @@ mod tests {
             shown: 91,
             of: 93,
             lines: 12_006,
-            listed: 93,
-            viewed: 2,
         };
+        let listed = progress_of(2, 93, 93);
         assert_eq!(
-            footer_text(full, false),
+            footer_text(full, &listed, false),
             "91 of 93 files shown \u{b7} 12,006 lines \u{b7} 2 of 93 viewed"
         );
         assert_eq!(
-            footer_text(full, true),
+            footer_text(full, &listed, true),
             "91 of 93 files shown \u{b7} 2 of 93 viewed"
         );
         // While the list is still coming: counted among the files listed.
-        let partial = Footer { listed: 40, ..full };
         assert_eq!(
-            footer_text(partial, true),
+            footer_text(full, &progress_of(2, 40, 93), true),
             "91 of 93 files shown \u{b7} 2 viewed among 40 loaded"
+        );
+    }
+
+    /// Design: one bar beside the count with Done reading, never for an
+    /// unknown whole; "All 6 files viewed" fills the bar. Measured, the
+    /// line count goes first, then the track, then the count shortens,
+    /// then Done reading leaves; the steps never. The footer's notice may
+    /// take the count's place, never the steps'.
+    #[test]
+    fn the_footer_progress_gives_way_in_order() {
+        let six = |viewed, listed| progress_of(viewed, listed, 6);
+        let widths = FooterWidths {
+            available: 1000.,
+            fixed: 400.,
+            lines: 80.,
+            bar: 92.,
+            count: 90.,
+            count_short: 70.,
+            done: 90.,
+            notice: None,
+        };
+        let at = |available| {
+            footer_fit(FooterWidths {
+                available,
+                ..widths
+            })
+        };
+        let fit = |lines, bar, short, done| FooterFit {
+            lines,
+            bar,
+            count: true,
+            short,
+            done,
+        };
+        assert_eq!(at(1000.), fit(true, true, false, true));
+        assert_eq!(at(751.), fit(false, true, false, true));
+        assert_eq!(at(671.), fit(false, false, false, true));
+        assert_eq!(at(570.), fit(false, false, true, true));
+        assert_eq!(at(559.), fit(false, false, true, false));
+        // Too narrow even then: the steps stay; nothing else is left.
+        assert_eq!(at(300.), fit(false, false, true, false));
+        // The notice up: the count goes before Done reading.
+        let noticed = |available| {
+            footer_fit(FooterWidths {
+                available,
+                notice: Some(150.),
+                ..widths
+            })
+        };
+        assert_eq!(noticed(900.), fit(false, true, false, true));
+        let without_count = FooterFit {
+            lines: false,
+            bar: false,
+            count: false,
+            short: true,
+            done: true,
+        };
+        assert_eq!(noticed(650.), without_count);
+        assert_eq!(
+            noticed(600.),
+            FooterFit {
+                done: false,
+                ..without_count
+            }
+        );
+        let (text, fill) = footer_progress(&six(2, 6), FooterFit::WHOLE);
+        assert_eq!(text.as_deref(), Some("2 of 6 viewed"));
+        assert!((fill.unwrap() - 2. / 6.).abs() < 1e-6);
+        assert_eq!(
+            footer_progress(&six(2, 6), at(570.)),
+            (Some("2/6 viewed".to_owned()), None)
+        );
+        assert_eq!(
+            footer_progress(&six(6, 6), FooterFit::WHOLE),
+            (Some("All 6 files viewed".to_owned()), Some(1.))
+        );
+        assert_eq!(footer_progress(&six(2, 6), without_count), (None, None));
+        // Pages still to come: the sentence as before, no bar.
+        assert_eq!(
+            footer_progress(&six(2, 4), FooterFit::WHOLE),
+            (Some("2 viewed among 4 loaded".to_owned()), None)
+        );
+        assert_eq!(
+            footer_progress(&six(2, 4), at(570.)),
+            (Some("2 viewed among 4 loaded".to_owned()), None)
         );
     }
 

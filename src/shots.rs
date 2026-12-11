@@ -44,6 +44,7 @@ mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
 mod review_host_port;
+mod tree_follow;
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
@@ -275,6 +276,9 @@ enum Then {
     /// The selected PR's changes open, then the sheet: the reader's section
     /// comes first while reading.
     ReaderSheet,
+    /// Done reading from the saved-place row's menu: the board's notice is
+    /// drawn (`{name}-notice`), then its Undo is pressed.
+    DoneReading,
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
@@ -348,6 +352,7 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
                     threads_visit_cutoff: None,
                     viewed: Vec::new(),
                     unviewed: Vec::new(),
+                    finished_at: None,
                 };
                 board.save_place(&account, place, cx);
             })
@@ -408,6 +413,7 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
+        Then::DoneReading => done_reading_on_the_board(&mut cx, any, &state, scene),
         Then::Select(places) => {
             let table = crate::table::SHOTS_TABLE
                 .with(|slot| slot.borrow().clone())
@@ -481,6 +487,281 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     path
 }
 
+/// Then::DoneReading: only the row with a saved place offers Done
+/// reading; choosing it takes the place out of Continue and Recent reads
+/// and says so with Undo; Undo puts it back where it stood without opening
+/// the reader. A row with no place records nothing and says nothing.
+fn done_reading_on_the_board(
+    cx: &mut HeadlessAppContext,
+    any: gpui::AnyWindowHandle,
+    state: &gpui::Entity<crate::state::AppState>,
+    scene: &BoardScene,
+) {
+    let n = scene.reading.expect("a row with a saved place");
+    let table = crate::table::SHOTS_TABLE
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's table");
+    let root = crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("the board's view");
+    let other = if n == 0 { 1 } else { 0 };
+    let (id, other_id, offers, other_offers) = cx.update(|cx| {
+        let delegate = table.read(cx).delegate();
+        let (id, other_id) = (delegate.shots_pr_id(n), delegate.shots_pr_id(other));
+        let offers = |id: &str| {
+            let row = delegate.row_by_id(id).expect("the row").clone();
+            let (actions, done_at) = delegate.row_actions(&row);
+            let done = actions
+                .iter()
+                .position(|(_, action)| matches!(action, crate::table::RowAction::DoneReading));
+            assert_eq!(done, done_at, "Done reading heads its own group");
+            done.map(|at| actions[at].0.clone())
+        };
+        (id.clone(), other_id.clone(), offers(&id), offers(&other_id))
+    });
+    assert_eq!(
+        offers.as_deref(),
+        Some(prmarmot_core::reader::copy::DONE_READING)
+    );
+    assert_eq!(
+        other_offers, None,
+        "a row with no place offers no Done reading"
+    );
+    let recent = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .recent_places()
+                .into_iter()
+                .map(|place| place.pr_id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = recent(cx);
+    assert!(before.contains(&id), "the place is in Recent reads");
+    let choose = |cx: &mut HeadlessAppContext, id: &str| {
+        let id = id.to_owned();
+        cx.update_window(any, |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.shots_row_action(&id, crate::table::RowAction::DoneReading, window, cx)
+            })
+        })
+        .expect("done reading");
+        settle(cx, Duration::from_secs(5), |_| true);
+    };
+    // No place: nothing recorded, nothing said.
+    choose(cx, &other_id);
+    assert_eq!(cx.update(|cx| root.read(cx).shots_done_notice()), None);
+    assert_eq!(recent(cx), before);
+    choose(cx, &id);
+    let place = cx.update(|cx| {
+        state
+            .read(cx)
+            .kept_place(&id)
+            .map(|place| (place.repo.clone(), place.number))
+    });
+    let (repo, number) = place.expect("the place is kept, finished");
+    // The demo board is across repositories: the notice says which one.
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_done_notice()),
+        Some(prmarmot_core::reader::copy::done_reading_removed(
+            Some(&repo),
+            '#',
+            number
+        ))
+    );
+    assert!(!recent(cx).contains(&id), "out of Recent reads");
+    assert_eq!(
+        cx.update(|cx| state.read(cx).place(&id).cloned()),
+        None,
+        "out of Continue"
+    );
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_reader()).map(|_| ()),
+        None,
+        "the reader did not open"
+    );
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    let_time_pass(cx, any, Duration::from_millis(300));
+    // Undo directly after the sentence, not across the band (design).
+    let (text, undo) = crate::app::SHOTS_BOUNDS.with(|map| {
+        let map = map.borrow();
+        (
+            map.get("board-done-text").copied().expect("the sentence"),
+            map.get("board-done-undo").copied().expect("its Undo"),
+        )
+    });
+    println!("done notice: text {text:?}, undo {undo:?}");
+    let gap = f32::from(undo.left() - text.right());
+    assert!(
+        (0. ..=12.).contains(&gap),
+        "Undo right after the sentence: {gap}"
+    );
+    // The sentence takes its own width, not the band's: at this width
+    // Undo sits in the band's first half, far from Dismiss.
+    assert!(
+        f32::from(undo.right()) < scene.width / 2.,
+        "Undo beside the words, not at the far edge: {undo:?}"
+    );
+    shoot(cx, any, &format!("{}-notice", scene.name));
+    cx.update_window(any, |_, _, cx| {
+        root.update(cx, |root, cx| root.shots_undo_done(cx))
+    })
+    .expect("undo");
+    settle(cx, Duration::from_secs(5), |_| true);
+    assert_eq!(recent(cx), before, "back where it stood");
+    assert!(
+        cx.update(|cx| state.read(cx).place(&id).cloned()).is_some(),
+        "back in Continue"
+    );
+    assert_eq!(cx.update(|cx| root.read(cx).shots_done_notice()), None);
+    assert!(
+        cx.update(|cx| root.read(cx).shots_reader()).is_none(),
+        "Undo opens nothing"
+    );
+    let_time_pass(cx, any, Duration::from_millis(300));
+    // On that repository's own board the number alone.
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.shots_select_scope(
+                prmarmot_core::board::BoardScope::Repository(repo.clone()),
+                cx,
+            )
+        })
+    });
+    settle(cx, Duration::from_secs(30), |cx| {
+        table.read(cx).delegate().row_by_id(&id).is_some()
+    });
+    choose(cx, &id);
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_done_notice()),
+        Some(prmarmot_core::reader::copy::done_reading_removed(
+            None, '#', number
+        ))
+    );
+    // Clear reading history takes a finished place too: nothing is left
+    // for Undo to bring back.
+    assert!(cx.update(|cx| state.read(cx).kept_place(&id).is_some()));
+    cx.update(|cx| state.update(cx, |state, cx| state.clear_places(cx)));
+    assert_eq!(
+        cx.update(|cx| state.read(cx).kept_place(&id).map(|place| place.number)),
+        None,
+        "cleared, finished or not"
+    );
+}
+
+/// Done reading from a resumable row's menu: the board's notice with
+/// Undo, in both skins; Undo puts the place back without opening it.
+#[test]
+fn done_reading_from_a_board_row() {
+    // Done reading from a resumable row's menu, its notice and Undo.
+    for (skin, theme) in [("classic", "light"), ("glacier", "dark")] {
+        board_scene(&BoardScene {
+            theme,
+            skin,
+            width: 1200.,
+            select: None,
+            hover: None,
+            reading: Some(1),
+            waiting: false,
+            name: format!("done-reading-{skin}-{theme}"),
+            then: Then::DoneReading,
+        });
+    }
+}
+
+/// Done reading in the reader after a deliberate move (a Viewed mark):
+/// the board comes back saying "Removed #128 from Continue and Recent
+/// reads." with Undo; Undo puts the place back in Recent reads without
+/// opening the reader again. Opened and left with no move, Done reading
+/// records nothing and the board says nothing.
+#[test]
+fn done_reading_in_the_reader_tells_the_board() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    for moved in [true, false] {
+        let mut board = open_pr_board(&fixture, false);
+        let (root, _) = {
+            board.dispatch(Box::new(crate::app::OpenPr));
+            board.sheet()
+        };
+        board.type_and_read("demo-labs/atlas#128");
+        board.press_open();
+        settle(&mut board.cx, Duration::from_secs(30), |cx| {
+            root.read(cx)
+                .shots_reader()
+                .is_some_and(|reader| reader.read(cx).shown())
+        });
+        let reader = board
+            .cx
+            .update(|cx| root.read(cx).shots_reader())
+            .expect("the reader opened");
+        let any = board.window;
+        if moved {
+            board
+                .cx
+                .update_window(any, |_, window, cx| {
+                    reader.update(cx, |reader, cx| {
+                        reader.shots_tree(TreeOp::View("src/lib.rs"), window, cx)
+                    })
+                })
+                .expect("view");
+        }
+        board
+            .cx
+            .update_window(any, |_, _, cx| {
+                reader.update(cx, |reader, cx| reader.finish_review(cx))
+            })
+            .expect("done reading");
+        settle(&mut board.cx, Duration::from_secs(5), |cx| {
+            root.read(cx).shots_reader().is_none()
+        });
+        let notice = board.cx.update(|cx| root.read(cx).shots_done_notice());
+        let recent = |board: &mut OpenPrBoard| {
+            board.cx.update(|cx| {
+                board
+                    .state
+                    .read(cx)
+                    .recent_places()
+                    .iter()
+                    .map(|place| place.number)
+                    .collect::<Vec<_>>()
+            })
+        };
+        if !moved {
+            assert_eq!(notice, None, "nothing recorded, nothing said");
+            assert_eq!(recent(&mut board), Vec::<u64>::new());
+            board.finish();
+            continue;
+        }
+        assert_eq!(
+            notice,
+            Some(prmarmot_core::reader::copy::done_reading_removed(
+                Some("demo-labs/atlas"),
+                '#',
+                128
+            ))
+        );
+        assert_eq!(recent(&mut board), Vec::<u64>::new(), "out of Recent reads");
+        let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+        shoot(&mut board.cx, any, "done-reading-from-the-reader-light");
+        board
+            .cx
+            .update_window(any, |_, _, cx| {
+                root.update(cx, |root, cx| root.shots_undo_done(cx))
+            })
+            .expect("undo");
+        settle(&mut board.cx, Duration::from_secs(5), |_| true);
+        assert_eq!(recent(&mut board), vec![128], "back in Recent reads");
+        assert!(
+            board.cx.update(|cx| root.read(cx).shots_reader()).is_none(),
+            "Undo opens nothing"
+        );
+        board.finish();
+    }
+}
+
 /// The fixture directory for the reader scenes (`pull.json`,
 /// `compare.diff`, `threads.json`, captured from a real pull request);
 /// `PRMARMOT_SHOTS_READER` names it. Unset, the reader scenes are skipped.
@@ -523,6 +804,8 @@ pub(crate) enum TreeOp {
     Fold(&'static str, bool),
     /// Give the tree keyboard focus.
     Focus,
+    /// Give the code keyboard focus, as a click in it does.
+    FocusCode,
     /// Open the narrow picker.
     Picker,
     /// A key in the tree.
@@ -539,6 +822,58 @@ pub(crate) enum TreeOp {
     Changed(&'static str),
     /// Rest the pointer here (window points), as a hover.
     Hover(f32, f32),
+    /// Scroll the code to this new line of this file, as the code's own
+    /// keys do: a passive move, nothing held.
+    CodeTo(&'static str, usize),
+    /// Wheel the code by this many points (down is negative) at a point
+    /// over the code.
+    Wheel(f32),
+    /// A right-click on the middle of this real path's tree row.
+    RightClick(&'static str),
+    /// A key press, as typed (`v`, `shift-f10`), to whatever has focus.
+    Press(&'static str),
+    /// Put the tree's keyboard cursor on this real path's row.
+    CursorTo(&'static str),
+    /// Rest the pointer on this real path's tree row.
+    HoverRow(&'static str),
+    /// Click this real path's row's More button (at the row's end).
+    ClickMore(&'static str),
+    /// A left click on the middle of this real path's tree row.
+    ClickRow(&'static str),
+}
+
+thread_local! {
+    /// The skin the next reader scene draws in (`classic` unless a scene
+    /// sets it around its call).
+    pub(crate) static READER_SKIN: std::cell::Cell<&'static str> =
+        const { std::cell::Cell::new("classic") };
+}
+
+/// Where the Files tree's current mark is (`ReaderView::shots_tree_mark`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TreeMark {
+    /// The current file.
+    pub current: Option<String>,
+    /// The row carrying the mark, by real path, and whether it is a
+    /// (closed) folder.
+    pub marked: Option<(String, bool)>,
+    /// Whether that row's middle is inside the list's view.
+    pub shown: Option<bool>,
+    /// The row the current file is shown on (`tree::locate`): its own, or
+    /// its nearest displayed folder.
+    pub located: Option<(String, bool)>,
+    /// A pointer is over the list.
+    pub hovered: bool,
+    /// The tree holds keyboard focus, as the reader knows it.
+    pub focused: bool,
+    /// The folders the reading opened and holds open, sorted.
+    pub opened: Vec<String>,
+    /// How many changes the folds have seen.
+    pub folds_gen: u64,
+    /// The list says the current file is hidden by its filter.
+    pub hidden: bool,
+    /// The list's scroll offset, in points from its top.
+    pub list_top: f32,
 }
 
 /// What a scene does once the changes are shown.
@@ -568,6 +903,12 @@ enum Act {
     Tree(&'static [TreeOp]),
     /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
     TreeAudit,
+    /// The tree follows a passive scroll of the code: steps, each checked
+    /// against where the tree's current mark must be.
+    Follow(&'static [tree_follow::Follow]),
+    /// The same, opened from a finished place (Done reading) that holds
+    /// these files' Viewed marks.
+    FollowFinished(&'static [tree_follow::Follow], &'static [&'static str]),
     /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
@@ -803,7 +1144,10 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
     let home = isolate(&format!(
         "reader_colors = {:?}\n{}",
         scene.colors,
-        demo_config(scene.theme)
+        demo_config(scene.theme).replace(
+            "skin = \"classic\"",
+            &format!("skin = \"{}\"", READER_SKIN.with(|skin| skin.get()))
+        )
     ));
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
     let diffs = home.join("prmarmot/themes/diffs");
@@ -838,6 +1182,10 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         threads: false,
         resume: match scene.act {
             Act::Resume { path, .. } => Some(saved_place(&pull, path)),
+            Act::FollowFinished(_, viewed) => Some(tree_follow::finished_place(
+                saved_place(&pull, "web/src/w050.ts"),
+                viewed,
+            )),
             _ => None,
         },
         layers: None,
@@ -922,6 +1270,9 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 .update_window(any, |_, _, cx| view.read(cx).shots_viewed_shared())
                 .expect("viewed");
             assert!(shared, "a render copied the Viewed sets");
+        }
+        Act::Follow(steps) | Act::FollowFinished(steps, _) => {
+            tree_follow::run(&mut cx, any, &view, steps, &scene.name)
         }
         Act::TreeAudit => {
             use prmarmot_core::reader::tree::Key;

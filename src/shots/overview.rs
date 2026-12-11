@@ -664,6 +664,7 @@ fn side_details_actions_stay_inside_the_pane() {
                     threads_visit_cutoff: None,
                     viewed: Vec::new(),
                     unviewed: Vec::new(),
+                    finished_at: None,
                 };
                 board.save_place(&account, place, cx);
                 cx.notify();

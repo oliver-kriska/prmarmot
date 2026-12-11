@@ -4,13 +4,14 @@
 //!
 //! The desktop's own code and file format: core's [`Places`] (32 per
 //! account, 30 days since the last visit, insertion-order eviction) inside
-//! local's versioned envelope (`reading_state`, at most 512 KiB). As with
+//! local's versioned envelope (`reading_state`, at most 2 MiB). As with
 //! [`crate::AttentionStore`], bytes cross the boundary and Swift decides
 //! where they live; nothing here touches a path or the clock.
 
 use std::sync::Mutex;
 
 use prmarmot_core::attention::SnapshotNamespace;
+use prmarmot_core::reader::copy;
 use prmarmot_core::reader::place::{
     Anchor, AnchorKind, Place, Side, MAX_READING_BYTES, MAX_READING_PLACES, READING_PLACE_TTL_DAYS,
 };
@@ -74,6 +75,11 @@ pub struct ReadingPlace {
     pub viewed: Vec<String>,
     /// Files unchecked here that GitHub may still call viewed; same form.
     pub unviewed: Vec<String>,
+    /// Unix seconds of Done reading: a finished place keeps its Viewed
+    /// marks but is out of Continue, Recent reads and the board's marks,
+    /// and reopens at the first file. `save` (a deliberate visit) clears it.
+    #[uniffi(default = None)]
+    pub finished_at_epoch: Option<i64>,
 }
 
 /// The bounds the desktop keeps, for the iPad to say the same thing.
@@ -82,6 +88,41 @@ pub struct ReadingPlaceLimits {
     pub max_places: u32,
     pub ttl_days: u32,
     pub max_bytes: u64,
+}
+
+/// Done reading's words, as the desktop shows them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReadingDoneCopy {
+    /// The action: "Done reading".
+    pub done_reading: String,
+    /// The notice's action: "Undo".
+    pub undo: String,
+    /// Puts the notice away: "Dismiss".
+    pub dismiss: String,
+}
+
+#[uniffi::export]
+pub fn reading_done_copy() -> ReadingDoneCopy {
+    ReadingDoneCopy {
+        done_reading: copy::DONE_READING.into(),
+        undo: copy::UNDO.into(),
+        dismiss: copy::DISMISS.into(),
+    }
+}
+
+/// The board's notice after Done reading finished a place: "Removed #128
+/// from Continue and Recent reads."
+#[uniffi::export]
+pub fn reading_done_notice(number: u64) -> String {
+    copy::done_reading_removed(None, '#', number)
+}
+
+/// The same on a board across repositories, which names the repository:
+/// "Removed demo-labs/atlas#128 from Continue and Recent reads."; `None`
+/// on a one-repository board.
+#[uniffi::export]
+pub fn reading_done_notice_in(repo: Option<String>, number: u64) -> String {
+    copy::done_reading_removed(repo.as_deref(), '#', number)
 }
 
 #[uniffi::export]
@@ -124,6 +165,7 @@ impl From<&Place> for ReadingPlace {
             threads_visit_cutoff_epoch: place.threads_visit_cutoff.map(|t| t.timestamp()),
             viewed: place.viewed.clone(),
             unviewed: place.unviewed.clone(),
+            finished_at_epoch: place.finished_at.map(|t| t.timestamp()),
         }
     }
 }
@@ -159,6 +201,7 @@ impl ReadingPlace {
             threads_visit_cutoff: self.threads_visit_cutoff_epoch.map(instant).transpose()?,
             viewed: self.viewed,
             unviewed: self.unviewed,
+            finished_at: self.finished_at_epoch.map(instant).transpose()?,
         })
     }
 }
@@ -186,7 +229,7 @@ impl ReadingPlaces {
 
     /// Restore what `to_bytes` (or the desktop's `reading-<host>-<account>.json`)
     /// wrote. Throws `invalid` for another account's file, a newer schema, a
-    /// file over 512 KiB or one that does not validate. Expired places are
+    /// file over 2 MiB or one that does not validate. Expired places are
     /// dropped on the way in.
     #[uniffi::constructor]
     pub fn from_bytes(
@@ -206,7 +249,7 @@ impl ReadingPlaces {
         })
     }
 
-    /// The whole account's places, under 512 KiB: the oldest inserted are
+    /// The whole account's places, under 2 MiB: the oldest inserted are
     /// dropped until it fits.
     pub fn to_bytes(&self) -> Result<Vec<u8>, FfiError> {
         self.lock().to_bytes().map_err(FfiError::invalid)
@@ -234,7 +277,35 @@ impl ReadingPlaces {
         Ok(state.places.save(place, now).map(ReadingPlace::from))
     }
 
-    /// The unexpired place of one pull request.
+    /// Done reading, read under `host`/`account`: the place leaves
+    /// Continue, Recent reads and the board's marks and keeps its Viewed
+    /// marks. True when a place was finished, the only case the desktop
+    /// says so with Undo ([`reading_done_notice`]). A read under another
+    /// account finishes nothing here.
+    pub fn finish(
+        &self,
+        host: String,
+        account: String,
+        pr_id: String,
+        now_epoch: i64,
+    ) -> Result<bool, FfiError> {
+        let now = instant(now_epoch)?;
+        let mut state = self.lock();
+        if &SnapshotNamespace::new(host, account) != state.namespace() {
+            return Ok(false);
+        }
+        Ok(state.places.finish(&pr_id, now))
+    }
+
+    /// Undo [`Self::finish`]: the place is back in Continue and Recent
+    /// reads where it stood. False when there is no finished place.
+    pub fn unfinish(&self, pr_id: String, now_epoch: i64) -> Result<bool, FfiError> {
+        let now = instant(now_epoch)?;
+        Ok(self.lock().places.unfinish(&pr_id, now))
+    }
+
+    /// The unexpired place of one pull request, finished or not
+    /// (`finished_at_epoch` says which).
     pub fn get(&self, pr_id: String, now_epoch: i64) -> Result<Option<ReadingPlace>, FfiError> {
         let now = instant(now_epoch)?;
         Ok(self.lock().places.get(&pr_id, now).map(ReadingPlace::from))
@@ -338,6 +409,7 @@ mod tests {
             )
             .unwrap()],
             unviewed: Vec::new(),
+            finished_at_epoch: None,
         }
     }
 
@@ -386,6 +458,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back.places.len(), 1);
+    }
+
+    /// Done reading as the desktop does it: the place leaves Continue,
+    /// Recent reads and the marks, keeps its Viewed marks and says when it
+    /// finished; Undo puts it back; another account finishes nothing; a
+    /// finished place travels both ways in the desktop's file.
+    #[test]
+    fn done_reading_finishes_a_place_and_undo_restores_it() {
+        let store = places();
+        save(&store, "PR_a", 128, NOW).unwrap();
+        save(&store, "PR_b", 129, NOW + 1).unwrap();
+        let finish = |account: &str, pr: &str| {
+            store
+                .finish("github.com".into(), account.into(), pr.into(), NOW + 10)
+                .unwrap()
+        };
+        assert!(!finish("ana", "PR_b"), "another account finishes nothing");
+        assert!(finish("sam", "PR_b"));
+        assert!(!finish("sam", "PR_b"), "once");
+        assert!(!finish("sam", "PR_none"), "no place, nothing finished");
+        assert_eq!(store.last(NOW + 10).unwrap().unwrap().pr_id, "PR_a");
+        let recent: Vec<String> = store
+            .recent(NOW + 10)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.pr_id)
+            .collect();
+        assert_eq!(recent, ["PR_a"]);
+        assert_eq!(store.marked(NOW + 10).unwrap(), ["PR_a"]);
+        let kept = store.get("PR_b".into(), NOW + 10).unwrap().unwrap();
+        assert_eq!(kept.finished_at_epoch, Some(NOW + 10));
+        assert_eq!(kept.viewed, place("PR_b", 129).viewed, "marks kept");
+
+        let bytes = store.to_bytes().unwrap();
+        let back =
+            ReadingPlaces::from_bytes("github.com".into(), "sam".into(), bytes, NOW + 20).unwrap();
+        let kept = back.get("PR_b".into(), NOW + 20).unwrap().unwrap();
+        assert_eq!(kept.finished_at_epoch, Some(NOW + 10), "the file keeps it");
+
+        assert!(store.unfinish("PR_b".into(), NOW + 30).unwrap());
+        assert!(!store.unfinish("PR_b".into(), NOW + 30).unwrap());
+        assert_eq!(store.last(NOW + 30).unwrap().unwrap().pr_id, "PR_b");
+        assert_eq!(
+            store
+                .get("PR_b".into(), NOW + 30)
+                .unwrap()
+                .unwrap()
+                .finished_at_epoch,
+            None
+        );
+        assert_eq!(
+            reading_done_notice(128),
+            "Removed #128 from Continue and Recent reads."
+        );
+        assert_eq!(
+            reading_done_notice_in(Some("demo-labs/atlas".into()), 128),
+            "Removed demo-labs/atlas#128 from Continue and Recent reads."
+        );
+        assert_eq!(reading_done_notice_in(None, 128), reading_done_notice(128));
+        assert_eq!(reading_done_copy().done_reading, "Done reading");
     }
 
     #[test]
@@ -476,7 +608,7 @@ mod tests {
             ReadingPlaceLimits {
                 max_places: 32,
                 ttl_days: 30,
-                max_bytes: 512 * 1024,
+                max_bytes: 2 * 1024 * 1024,
             }
         );
     }

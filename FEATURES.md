@@ -958,7 +958,9 @@ values in the code. New features get the next free number in their area.
   unmarking unfolds it. Marks are kept on this computer with the reading place, for up to 100 files per PR, and are
   never sent to GitHub. A file whose content changes loses its mark and says "Changed since viewed.". Files you
   marked Viewed on GitHub are read when the PR opens and ticked here; a file you unticked here stays unticked. When
-  that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_
+  that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_ Marks are kept for up to
+  1,000 files per PR; with that many kept, unticking a file holds for this visit only, and the footer says so.
+  _unreleased_
 - **F-reader-10** Lockfiles, minified and generated files, and any file over 2,000 lines or 256 KB or with a line
   over 1,000 bytes stay closed until you click **Load file**, and so does every file once those shown reach 20,000
   lines or 2 MB. Binary files, files over 4 MB or 50,000 lines or with a line over 64 KB, and files that would take
@@ -1030,7 +1032,7 @@ values in the code. New features get the next free number in their area.
   GitHub**, is never kept as an empty description, and is not asked again by itself. **Read overview** opens the
   pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
   changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
-  660-pixel column, its pictures drawn as F-reader-23 says. **Jump to conversation** beside the actions goes down
+  660-pixel column, its pictures drawn as F-reader-27 says. **Jump to conversation** beside the actions goes down
   to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll. When a refresh
   shows the pull request changed, the description on screen is asked for again; while that answer is slow the line
   says "Updating description…" after a second, and if it fails the last loaded version stays under "Couldn’t
@@ -1046,7 +1048,7 @@ values in the code. New features get the next free number in their area.
   footnote mark stays on its word (rows*), and small print set that way reads as its plain words. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
   cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images load only in
-  the overview's description (F-reader-23); elsewhere they read as their words. _unreleased_
+  the overview's description (F-reader-27); elsewhere they read as their words. _unreleased_
 - **F-reader-22** The overview shows the pull request's conversation under its description: comments and review
   summaries, oldest to newest, as cards with the time, the author, a review's decision ("approved", "changes
   requested", "commented", "dismissed") with its coloured dot, "edited" when the text was changed, and the text as
@@ -1076,7 +1078,30 @@ values in the code. New features get the next free number in their area.
   - On a page too short to scroll it to the top, **Jump to conversation** leaves the conversation in view lower
     down.
   - **View inline thread** finds the thread only among the threads Read changes has read.
-- **F-reader-23** The overview's description shows its pictures: GitHub's own uploads and repository images load by
+- **F-reader-23** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
+  `Shift+F10`, and choose "Mark 2 files as viewed" or "Mark 1 file as unviewed"; `v` on a folder marks the rest
+  viewed, or all unviewed when every file is. Under a filter only the files it shows are marked, and the command
+  says so ("Mark 3 matching files as viewed"). What changed is said once in the footer, beside the progress, with
+  **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
+  "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
+  computer, for up to 1,000 files per PR. _unreleased_
+- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
+  viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
+  no longer counts; filters and loading files don't change the numbers. While the file list is still loading
+  there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
+  goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _unreleased_
+- **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
+  and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
+  closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
+  key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
+  file being read, Files says "Current file hidden by filter" with **Clear filters**. _unreleased_
+- **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
+  the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
+  and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
+  reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
+  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
+  sent to GitHub. _unreleased_
+- **F-reader-27** The overview's description shows its pictures: GitHub's own uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit
   and otherwise wrap in their order; pictures in separate paragraphs stack. A tall, narrow picture has its words and

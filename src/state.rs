@@ -2312,6 +2312,51 @@ impl AppState {
         }
     }
 
+    /// The reader is done with `pr_id`: its place as read (if any) is
+    /// saved under the account it was read in, then finished, so it leaves
+    /// Continue and Recent reads and keeps its Viewed marks.
+    pub fn finish_place(
+        &mut self,
+        account: Option<&SnapshotNamespace>,
+        pr_id: &str,
+        place: Option<prmarmot_core::reader::place::Place>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(reading) = self.reading.as_mut() else {
+            return false;
+        };
+        let before = marked(reading);
+        let now = chrono::Utc::now();
+        let saved = match (account, place) {
+            (Some(account), Some(place)) => reading.save_for(account, place, now),
+            _ => false,
+        };
+        // A read under another account never finishes this one's (R46).
+        let finished = account.is_some_and(|account| account == reading.namespace())
+            && reading.places.finish(pr_id, now);
+        if saved || finished {
+            self.remark(before);
+            self.write_places(cx);
+        }
+        finished
+    }
+
+    /// Undo [`Self::finish_place`]: the place is back in Continue and
+    /// Recent reads where it stood, and nothing opens. False when there is
+    /// no finished place of `pr_id` under this account.
+    pub fn unfinish_place(&mut self, pr_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(reading) = self.reading.as_mut() else {
+            return false;
+        };
+        let before = marked(reading);
+        if !reading.places.unfinish(pr_id, chrono::Utc::now()) {
+            return false;
+        }
+        self.remark(before);
+        self.write_places(cx);
+        true
+    }
+
     /// Forget this place: exactly one record (R45).
     pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {
@@ -2372,7 +2417,16 @@ impl AppState {
     }
 
     /// The place saved for a pull request, by its stable ID.
+    /// The place to resume `pr_id` at: none once it is finished (Done
+    /// reading), so its row reads Read changes, not Resume.
     pub fn place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
+        self.kept_place(pr_id)
+            .filter(|place| place.finished_at.is_none())
+    }
+
+    /// The place kept for `pr_id`, finished or not: what a reader opens
+    /// with, so a finished read still brings its Viewed marks.
+    pub fn kept_place(&self, pr_id: &str) -> Option<&prmarmot_core::reader::place::Place> {
         self.reading.as_ref()?.places.get(pr_id, chrono::Utc::now())
     }
 

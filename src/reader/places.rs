@@ -79,6 +79,9 @@ pub fn header_blobs(file: &DiffFile) -> (Option<String>, Option<String>) {
 pub enum Toggle {
     Marked,
     Unmarked,
+    /// Unticked, but at [`viewed::MAX_VIEWED_FILES`] there is no room to
+    /// remember it: the untick holds for this visit; the reader says so.
+    UnmarkedThisVisit,
     /// Over [`viewed::MAX_VIEWED_FILES`]: nothing changed; the reader says
     /// why.
     Refused,
@@ -101,7 +104,14 @@ pub fn toggle_mark(
         unmark(marks);
         // Remembered at this version, so GitHub's mark never re-checks it.
         unmark(unviewed);
-        unviewed.extend(viewed::mark(&entry.path, entry.version.as_deref()));
+        if let Some(uncheck) = viewed::mark(&entry.path, entry.version.as_deref()) {
+            // Only an untick of the forge's mark adds an entry; at the cap
+            // it is not saved (never dropped later at the save).
+            if marks.len() + unviewed.len() >= viewed::MAX_VIEWED_FILES {
+                return Toggle::UnmarkedThisVisit;
+            }
+            unviewed.push(uncheck);
+        }
         return Toggle::Unmarked;
     }
     // What is saved, marks and unchecks together, stays within the cap:
@@ -373,6 +383,7 @@ pub fn checkpoint(
         threads_visit_cutoff: cutoff,
         viewed: Vec::new(),
         unviewed: Vec::new(),
+        finished_at: None,
     }
 }
 
@@ -1309,8 +1320,8 @@ mod tests {
     #[test]
     fn marking_is_refused_when_the_saved_marks_and_unchecks_are_full() {
         let mut viewed = HashSet::new();
-        // 60 marks for files on pages not loaded, 40 unchecks.
-        let mut marks: Vec<String> = (0..60)
+        // Marks for files on pages not loaded, and 40 unchecks: full.
+        let mut marks: Vec<String> = (0..viewed::MAX_VIEWED_FILES - 40)
             .map(|n| viewed::mark(&format!("away{n}.rs"), Some("1111111")).unwrap())
             .collect();
         let mut unviewed: Vec<String> = (0..40)
@@ -1627,14 +1638,23 @@ mod marks_parity {
         let (mut dv, mut dm, mut du) = (HashSet::new(), Vec::new(), Vec::new());
         let (mut cv, mut cm, mut cu) = (HashSet::new(), Vec::new(), Vec::new());
         let mut refused = 0;
-        for step in 0..1_500 {
-            let at = rng.next(entries.len() as u64) as usize;
+        // Every file in turn first, so the cap is reached, then at random.
+        let steps = entries.len() + 1_500;
+        for step in 0..steps {
+            let at = match step.checked_sub(entries.len()) {
+                None => step,
+                Some(_) => rng.next(entries.len() as u64) as usize,
+            };
             let d = super::toggle_mark(&mut dv, &mut dm, &mut du, &seeded, &entries[at]);
             let c = marks::toggle_mark(&mut cv, &mut cm, &mut cu, &seeded, &entries[at]);
             let same = matches!(
                 (d, c),
                 (super::Toggle::Marked, marks::Toggle::Marked)
                     | (super::Toggle::Unmarked, marks::Toggle::Unmarked)
+                    | (
+                        super::Toggle::UnmarkedThisVisit,
+                        marks::Toggle::UnmarkedThisVisit
+                    )
                     | (super::Toggle::Refused, marks::Toggle::Refused)
             );
             assert!(same, "step {step}: {d:?} / {c:?}");

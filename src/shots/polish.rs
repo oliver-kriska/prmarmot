@@ -323,6 +323,7 @@ pub(super) fn scene(scene: Scene, theme: &str, width: f32) -> (Board, PathBuf) {
                         threads_visit_cutoff: None,
                         viewed: Vec::new(),
                         unviewed: Vec::new(),
+                        finished_at: None,
                     };
                     board.save_place(&account, place, cx);
                     cx.notify();
