@@ -545,6 +545,15 @@ pub const REVIEW_PROGRESS: &str = "Review progress";
 
 /// The action that ends a read: back to the board, out of Continue.
 pub const DONE_READING: &str = "Done reading";
+/// What Done reading does, under it in More and as the footer button's
+/// tooltip and accessible description (design): "Removes this PR from
+/// Continue and Recent reads. Keeps your viewed marks."
+pub fn done_reading_description(noun: crate::provider::RequestNoun) -> String {
+    format!(
+        "Removes this {} from Continue and Recent reads. Keeps your viewed marks.",
+        noun.short()
+    )
+}
 /// The Recent reads submenu that forgets one saved place, in More and in
 /// View > Recent reads; its title says the Viewed marks go too (design).
 pub const FORGET_READING_POSITION: &str = "Forget reading position and viewed marks";
@@ -1053,6 +1062,18 @@ mod review_progress_tests {
         assert_eq!(
             done_reading_removed(Some("demo-labs/atlas"), '#', 128),
             "Removed demo-labs/atlas#128 from Continue and Recent reads."
+        );
+        // Design: what Done reading does and keeps; the provider's noun.
+        assert_eq!(
+            done_reading_description(crate::provider::RequestNoun::Pull),
+            "Removes this PR from Continue and Recent reads. Keeps your viewed marks."
+        );
+        assert_eq!(
+            done_reading_description(crate::provider::RequestNoun::Merge),
+            format!(
+                "Removes this {} from Continue and Recent reads. Keeps your viewed marks.",
+                crate::provider::RequestNoun::Merge.short()
+            )
         );
         assert_eq!(
             FORGET_READING_POSITION,
