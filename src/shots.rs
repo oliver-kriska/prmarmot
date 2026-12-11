@@ -54,6 +54,7 @@ fn out_dir() -> PathBuf {
 
 /// A fresh config and state directory, the demo `gh` first on PATH, and
 /// none of the caller's PR Marmot environment. Returns the directory.
+/// Panics unless the config keeps its token store in that directory.
 fn isolate(config_toml: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!(
         "prmarmot-shots-home-{}-{}",
@@ -88,6 +89,15 @@ fn isolate(config_toml: &str) -> PathBuf {
     ] {
         std::env::remove_var(key);
     }
+    // Every scene's token store is the file under this home, never this
+    // machine's, checked before anything can open it.
+    let (file, _) = crate::config::ConfigWarnings::load();
+    let store = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new()).store;
+    assert_eq!(
+        store,
+        prmarmot_local::auth::StoreKind::File,
+        "a scene config must set [auth] store = \"file\""
+    );
     home
 }
 
