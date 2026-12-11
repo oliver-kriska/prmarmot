@@ -76,6 +76,9 @@ pub struct SettingsUpdate {
     pub reader_comments: Option<crate::config::ReaderComments>,
     /// `reader_colors`: removed for App, the default.
     pub reader_colors: Option<crate::config::ReaderColors>,
+    /// `Some` rewrites `[[saved_filters]]` as this list, in order, and an
+    /// empty list removes it; `None` leaves the file's entries as written.
+    pub saved_filters: Option<Vec<prmarmot_core::saved_filter::SavedFilter>>,
 }
 
 /// Save editable settings while preserving comments and unrelated keys.
@@ -84,6 +87,38 @@ pub struct SettingsUpdate {
 /// calling thread, so the dialog can show an error.
 pub fn save_settings(update: &SettingsUpdate) -> Result<(), String> {
     writer().with_file(|path| save_settings_at(path, update))
+}
+
+/// Save the saved filters alone (the board's Save filter… dialog), as
+/// Settings saves them: on the calling thread, so the dialog can show an
+/// error, and nothing else in the file changes.
+pub fn save_saved_filters(
+    filters: &[prmarmot_core::saved_filter::SavedFilter],
+) -> Result<(), String> {
+    save_settings(&SettingsUpdate {
+        saved_filters: Some(filters.to_vec()),
+        ..SettingsUpdate::default()
+    })
+}
+
+/// `[[saved_filters]]` as `filters`. Only the list is rewritten: comments
+/// and keys elsewhere stay as they were; an empty list removes the key.
+fn write_saved_filters(
+    doc: &mut toml_edit::DocumentMut,
+    filters: &[prmarmot_core::saved_filter::SavedFilter],
+) {
+    doc.remove("saved_filters");
+    if filters.is_empty() {
+        return;
+    }
+    let mut list = toml_edit::ArrayOfTables::new();
+    for filter in filters {
+        let mut table = toml_edit::Table::new();
+        table.insert("name", toml_edit::value(filter.name.as_str()));
+        table.insert("query", toml_edit::value(filter.query.as_str()));
+        list.push(table);
+    }
+    doc.insert("saved_filters", toml_edit::Item::ArrayOfTables(list));
 }
 
 fn save_settings_at(path: &Path, update: &SettingsUpdate) -> Result<(), String> {
@@ -119,6 +154,9 @@ fn apply_settings(doc: &mut toml_edit::DocumentMut, update: &SettingsUpdate) -> 
                 doc.remove("issue_link");
             }
         }
+    }
+    if let Some(filters) = &update.saved_filters {
+        write_saved_filters(doc, filters);
     }
     if let Some(order) = &update.section_order {
         if order.is_default() {
@@ -1194,6 +1232,84 @@ mod tests {
         let parsed: FileConfig = toml::from_str(&saved).unwrap();
         assert_eq!(parsed.default_reviewers, ["alice"]);
         assert_eq!(parsed.repo_reviewers["acme"], ["olga"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Saved filters are written as `[[saved_filters]]` tables; everything
+    /// else in the file, comments and a trailing table included, stays as
+    /// written, and the list reads back the same, quotes and all.
+    #[test]
+    fn saved_filters_round_trip_keeping_hand_edits() {
+        use prmarmot_core::saved_filter::SavedFilter;
+        let path = temp_config("saved-filters");
+        std::fs::write(
+            &path,
+            "# mine\nrepo = 'acme/api' # the main one\n\n\
+             [[saved_filters]]\nname = 'Old'\nquery = 'label:old'\n\n\
+             [repo_reviewers]\n# keep\n\"acme\" = [\"olga\"]\n",
+        )
+        .unwrap();
+        let filters = vec![
+            SavedFilter {
+                name: "Requested".into(),
+                query: "state:requested".into(),
+            },
+            SavedFilter {
+                name: "Needs review".into(),
+                query: "label:\"needs review\" fix".into(),
+            },
+        ];
+        save_settings_at(
+            &path,
+            &SettingsUpdate {
+                saved_filters: Some(filters.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# mine",
+            "repo = 'acme/api' # the main one",
+            "# keep",
+            "\"acme\" = [\"olga\"]",
+        ] {
+            assert!(saved.contains(kept), "{kept:?} in {saved}");
+        }
+        assert!(!saved.contains("label:old"), "{saved}");
+        let parsed: FileConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(crate::config::saved_filters(&parsed), filters);
+        assert_eq!(parsed.repo_reviewers["acme"], ["olga"]);
+        assert!(crate::config::ignored_values(&parsed).is_empty(), "{saved}");
+        // An empty list removes the key; nothing else moves.
+        save_settings_at(
+            &path,
+            &SettingsUpdate {
+                saved_filters: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("saved_filters"), "{saved}");
+        assert!(saved.contains("# keep") && saved.contains("# mine"));
+        // A Settings save that leaves the list alone leaves hand-written
+        // entries, comments inside them included, as written.
+        std::fs::write(
+            &path,
+            "[[saved_filters]]\n# mine\nname = 'Bugs'\nquery = 'label:bug'\n",
+        )
+        .unwrap();
+        save_settings_at(
+            &path,
+            &SettingsUpdate {
+                theme: Some("light".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# mine\nname = 'Bugs'"), "{saved}");
         let _ = std::fs::remove_file(path);
     }
 
