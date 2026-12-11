@@ -6,6 +6,11 @@
 use prmarmot_core::reader::comment::{self, Block};
 use prmarmot_core::reader::comment_view::{self, Flat, Marks, HEADING};
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::fetch;
+use prmarmot_core::reader::media::header::{self, ImageKind, Sniffed};
+use prmarmot_core::reader::media::{
+    self, Access, Decision, MediaKind, MediaOrigin, Refusal, SignedKey,
+};
 
 use super::ReaderTextRange;
 
@@ -38,6 +43,235 @@ pub struct ReaderText {
     pub links: Vec<ReaderLink>,
     /// For accessibility: where the paragraph's links go.
     pub description: Option<String>,
+    /// The images, videos and attachments among `text`, each over the
+    /// words drawn in its place. Empty until media are drawn; an older
+    /// front end ignores it and draws the words.
+    #[uniffi(default = [])]
+    pub media: Vec<ReaderMedia>,
+}
+
+/// An image, a video or a GitHub attachment, by an address core checked
+/// (`https`, or `http` that is never fetched directly). Load it only as
+/// [`reader_media_policy`] says; never send a token with it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderMedia {
+    /// The words drawn in its place, in UTF-8 bytes of the text.
+    pub range: ReaderTextRange,
+    /// The address as the body has it.
+    pub url: String,
+    /// The author's description; empty when none was given.
+    pub alt: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub origin: ReaderMediaOrigin,
+    pub kind: ReaderMediaKind,
+    /// It stands on its own (a paragraph of its own in the body), not
+    /// inside running text: a future media block, drawn today as its
+    /// paragraph.
+    pub block: bool,
+    pub access: ReaderMediaAccess,
+}
+
+/// Who serves an address.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaOrigin {
+    /// An upload to GitHub, by its uuid (the key a signed address is
+    /// matched by).
+    GithubAttachment { uuid: String },
+    /// An upload from before 2023.
+    GithubLegacy,
+    /// A repository file.
+    GithubRaw,
+    /// GitHub's image proxy.
+    Camo,
+    /// Anything else GitHub serves (github.com, *.githubusercontent.com,
+    /// *.githubassets.com).
+    GithubOther,
+    /// Anyone else: loading it shows the reader's address to `host`.
+    External { host: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaKind {
+    Image,
+    Video,
+    /// A GitHub attachment the body does not say the kind of.
+    Attachment,
+}
+
+/// What an address needs to load: nothing, or to be used before
+/// `expires_at` (seconds since the Unix epoch). Never a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaAccess {
+    None,
+    Signed { expires_at: u64 },
+}
+
+/// A signed or proxied address the rendered body (`bodyHTML`) gives for one
+/// of the body's media, matched by [`reader_media_policy`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderSignedMedia {
+    /// The upload it is for, when it is a GitHub upload.
+    pub uuid: Option<String>,
+    /// The address as typed, when it is GitHub's proxy for another host.
+    pub canonical: Option<String>,
+    pub url: String,
+    pub kind: ReaderMediaKind,
+    pub access: ReaderMediaAccess,
+}
+
+/// Whether and from where to load one media item.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaDecision {
+    /// Load from `url`: GitHub-served, signed, or GitHub's proxy. A signed
+    /// address is good until `expires_at` (seconds since the Unix epoch).
+    Load {
+        url: String,
+        expires_at: Option<u64>,
+    },
+    /// Load `url` only when asked; `label` is the button's words.
+    Ask {
+        host: String,
+        url: String,
+        label: String,
+    },
+    /// Not loaded, for `reason`; `label` says why. Open on GitHub stays.
+    Refuse {
+        reason: ReaderMediaRefusal,
+        label: String,
+    },
+    /// The signed address has expired or is about to: read the rendered
+    /// body again ([`reader_signed_media`]) and decide again. Never a token.
+    Renew,
+}
+
+/// Why a media item is not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaRefusal {
+    /// `http://` with no proxy from GitHub.
+    Insecure,
+    /// Not an address a link may have.
+    NotALink,
+}
+
+/// An image kind the readers decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderImageKind {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+}
+
+/// What a fetched body's first bytes say it is ([`reader_media_header`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaHeader {
+    /// A picture of a kind the readers decode, `width` × `height` pixels;
+    /// `too_large` when past the pixel bounds ([`ReaderMediaLimits`]): do
+    /// not decode it.
+    Image {
+        kind: ReaderImageKind,
+        width: u32,
+        height: u32,
+        too_large: bool,
+    },
+    /// An HTML page (an error page), never a picture.
+    Html,
+    /// An SVG drawing, kept as words in this version.
+    Svg,
+    /// A video.
+    Video,
+    /// Anything else, or a header that does not read.
+    Other,
+    /// Read more bytes (up to `max_header_bytes`) and ask again.
+    NeedMore,
+}
+
+/// The bounds every reader applies to a fetched picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderMediaLimits {
+    /// The most of a body's start read to find its kind and size.
+    pub max_header_bytes: u64,
+    /// The most pixels a picture may have to be decoded.
+    pub max_source_pixels: u64,
+    /// The widest or tallest picture decoded.
+    pub max_source_side: u32,
+    /// The most bytes read for one picture, counted as they arrive.
+    pub max_image_wire_bytes: u64,
+    /// Redirects followed for one picture.
+    pub max_redirects: u32,
+    /// Pictures fetched at once.
+    pub max_concurrent_fetches: u32,
+}
+
+/// What `prefix`, the first bytes of a fetched body, is: the same rule the
+/// desktop applies before decoding anything.
+#[uniffi::export]
+pub fn reader_media_header(prefix: Vec<u8>) -> ReaderMediaHeader {
+    let found = header::sniff(&prefix);
+    match found {
+        Sniffed::Image {
+            kind,
+            width,
+            height,
+        } => ReaderMediaHeader::Image {
+            kind: match kind {
+                ImageKind::Png => ReaderImageKind::Png,
+                ImageKind::Jpeg => ReaderImageKind::Jpeg,
+                ImageKind::Gif => ReaderImageKind::Gif,
+                ImageKind::WebP => ReaderImageKind::WebP,
+            },
+            width,
+            height,
+            too_large: found.too_large(),
+        },
+        Sniffed::Html => ReaderMediaHeader::Html,
+        Sniffed::Svg => ReaderMediaHeader::Svg,
+        Sniffed::Video => ReaderMediaHeader::Video,
+        Sniffed::Other => ReaderMediaHeader::Other,
+        Sniffed::NeedMore => ReaderMediaHeader::NeedMore,
+    }
+}
+
+/// The bounds for a fetched picture, as the desktop applies them.
+#[uniffi::export]
+pub fn reader_media_limits() -> ReaderMediaLimits {
+    ReaderMediaLimits {
+        max_header_bytes: header::MAX_HEADER_BYTES as u64,
+        max_source_pixels: header::MAX_SOURCE_PIXELS,
+        max_source_side: header::MAX_SOURCE_SIDE,
+        max_image_wire_bytes: fetch::MAX_IMAGE_WIRE_BYTES,
+        max_redirects: fetch::MAX_REDIRECTS as u32,
+        max_concurrent_fetches: fetch::MAX_CONCURRENT_FETCHES as u32,
+    }
+}
+
+fn origin(origin: &MediaOrigin) -> ReaderMediaOrigin {
+    match origin {
+        MediaOrigin::GithubAttachment { uuid } => {
+            ReaderMediaOrigin::GithubAttachment { uuid: uuid.clone() }
+        }
+        MediaOrigin::GithubLegacy => ReaderMediaOrigin::GithubLegacy,
+        MediaOrigin::GithubRaw => ReaderMediaOrigin::GithubRaw,
+        MediaOrigin::Camo => ReaderMediaOrigin::Camo,
+        MediaOrigin::GithubOther => ReaderMediaOrigin::GithubOther,
+        MediaOrigin::External { host } => ReaderMediaOrigin::External { host: host.clone() },
+    }
+}
+
+fn kind(kind: MediaKind) -> ReaderMediaKind {
+    match kind {
+        MediaKind::Image => ReaderMediaKind::Image,
+        MediaKind::Video => ReaderMediaKind::Video,
+        MediaKind::Attachment => ReaderMediaKind::Attachment,
+    }
+}
+
+fn access(access: Access) -> ReaderMediaAccess {
+    match access {
+        Access::None => ReaderMediaAccess::None,
+        Access::Signed { expires_at } => ReaderMediaAccess::Signed { expires_at },
+    }
 }
 
 /// A comment's blocks in reading order. Containers open and close around
@@ -85,6 +319,10 @@ fn range(r: &std::ops::Range<usize>) -> ReaderTextRange {
 }
 
 fn text(flat: Flat) -> ReaderText {
+    text_of(flat, false)
+}
+
+fn text_of(flat: Flat, block: bool) -> ReaderText {
     let urls: Vec<&str> = flat.links.iter().map(|(_, url)| url.as_str()).collect();
     let description = (!urls.is_empty()).then(|| copy::links_description(&urls));
     ReaderText {
@@ -109,6 +347,21 @@ fn text(flat: Flat) -> ReaderText {
             })
             .collect(),
         description,
+        media: flat
+            .media
+            .iter()
+            .map(|m| ReaderMedia {
+                range: range(&m.range),
+                url: m.media.url.clone(),
+                alt: m.media.alt.clone(),
+                width: m.media.width,
+                height: m.media.height,
+                origin: origin(&m.media.origin),
+                kind: kind(m.kind),
+                block,
+                access: access(media::access(&m.media.url)),
+            })
+            .collect(),
         text: flat.text,
     }
 }
@@ -151,6 +404,11 @@ fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
                 note: (!complete).then(|| copy::PART_OF_COMMENT.to_owned()),
             }),
             Block::Rule => out.push(ReaderBlock::Rule),
+            // No case of its own yet: the paragraph it reads as, with its
+            // one media entry marked as a block.
+            Block::Media { media, kind } => out.push(ReaderBlock::Paragraph {
+                text: text_of(comment_view::flatten_media(media, *kind), true),
+            }),
             // No record of its own: the summary, then what it holds, always
             // open.
             Block::Details { summary, blocks } => {
@@ -194,6 +452,86 @@ pub fn reader_comment_blocks(body: String, truncated: bool) -> Vec<ReaderBlock> 
     out
 }
 
+/// The signed and proxied addresses a rendered body (`bodyHTML`) gives
+/// for its media, for [`reader_media_policy`]. Reads only `<img>` and
+/// `<video>` tags, within core's bounds; never fetches.
+#[uniffi::export]
+pub fn reader_signed_media(body_html: String) -> Vec<ReaderSignedMedia> {
+    media::signed_urls(&body_html)
+        .into_iter()
+        .map(|s| {
+            let (uuid, canonical) = match s.key {
+                SignedKey::Attachment(uuid) => (Some(uuid), None),
+                SignedKey::Canonical(address) => (None, Some(address)),
+            };
+            ReaderSignedMedia {
+                uuid,
+                canonical,
+                url: s.url,
+                kind: kind(s.kind),
+                access: access(s.access),
+            }
+        })
+        .collect()
+}
+
+/// Whether and from where to load the body's `url`, given what
+/// [`reader_signed_media`] read from the rendered body (empty when there
+/// is none): GitHub-served media and GitHub's proxy load, another host
+/// asks first, `http://` is never fetched directly. `now` (seconds since
+/// the Unix epoch, `None` when unknown) turns an expired signed address
+/// into `Renew`.
+#[uniffi::export]
+pub fn reader_media_policy(
+    url: String,
+    signed: Vec<ReaderSignedMedia>,
+    now: Option<u64>,
+) -> ReaderMediaDecision {
+    let signed: Vec<media::SignedMedia> = signed
+        .into_iter()
+        .filter_map(|s| {
+            let key = match (s.uuid, s.canonical) {
+                (Some(uuid), _) => SignedKey::Attachment(uuid),
+                (None, Some(address)) => SignedKey::Canonical(address),
+                (None, None) => return None,
+            };
+            Some(media::SignedMedia {
+                key,
+                url: s.url,
+                kind: match s.kind {
+                    ReaderMediaKind::Image => MediaKind::Image,
+                    ReaderMediaKind::Video => MediaKind::Video,
+                    ReaderMediaKind::Attachment => MediaKind::Attachment,
+                },
+                access: match s.access {
+                    ReaderMediaAccess::None => Access::None,
+                    ReaderMediaAccess::Signed { expires_at } => Access::Signed { expires_at },
+                },
+            })
+        })
+        .collect();
+    match media::decide(&url, &signed, now) {
+        Decision::Load { url, expires_at } => ReaderMediaDecision::Load { url, expires_at },
+        Decision::Ask { host, url } => ReaderMediaDecision::Ask {
+            label: copy::load_image_from(&host),
+            host,
+            url,
+        },
+        Decision::Refuse { reason } => ReaderMediaDecision::Refuse {
+            label: match reason {
+                Refusal::Insecure => copy::MEDIA_INSECURE,
+                Refusal::NotALink => copy::MEDIA_NOT_A_LINK,
+            }
+            .to_owned(),
+            reason: match reason {
+                Refusal::Insecure => ReaderMediaRefusal::Insecure,
+                Refusal::NotALink => ReaderMediaRefusal::NotALink,
+            },
+        },
+        Decision::Renew => ReaderMediaDecision::Renew,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +558,7 @@ mod tests {
             }],
             links: vec![],
             description: None,
+            media: vec![],
         };
         assert_eq!(got[0], ReaderBlock::Heading { text: heading });
         assert_eq!(got[1], ReaderBlock::QuoteStart);
@@ -387,6 +726,244 @@ mod tests {
                 lines: vec!["let x = 1;".into()],
                 note: Some("Only part of this comment is shown.".into())
             }]
+        );
+    }
+
+    const UPLOAD: &str =
+        "https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+
+    /// An image in running text keeps its words, spans and links as before,
+    /// and adds one media entry over exactly those words.
+    #[test]
+    fn inline_images_add_a_media_entry_over_their_words() {
+        let got = reader_comment_blocks(
+            "See ![chart](https://img.example/p.png) and [docs](https://d.example).".into(),
+            false,
+        );
+        let [ReaderBlock::Paragraph { text }] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        // The old fields, unchanged.
+        assert_eq!(text.text, "See Image not loaded: chart and docs.");
+        assert_eq!(text.spans.len(), 2);
+        assert!(text.spans[0].image);
+        assert_eq!(text.links.len(), 1);
+        assert_eq!(text.links[0].url, "https://d.example");
+        let [media] = text.media.as_slice() else {
+            panic!("{:?}", text.media);
+        };
+        assert_eq!(media.range, text.spans[0].range);
+        let words = &text.text[media.range.start as usize..media.range.end as usize];
+        assert_eq!(words, "Image not loaded: chart");
+        assert_eq!(media.url, "https://img.example/p.png");
+        assert_eq!(media.alt, "chart");
+        assert_eq!(
+            media.origin,
+            ReaderMediaOrigin::External {
+                host: "img.example".into()
+            }
+        );
+        assert_eq!(media.kind, ReaderMediaKind::Image);
+        assert!(!media.block);
+        assert_eq!(media.access, ReaderMediaAccess::None);
+        // A refused address has no entry: only its words.
+        let got = reader_comment_blocks("x ![bad](javascript:alert(1))".into(), false);
+        assert!(matches!(&got[..], [ReaderBlock::Paragraph { text }] if text.media.is_empty()));
+    }
+
+    /// A media block arrives as today's paragraph (its words, or its link)
+    /// with one entry over all of it marked `block`; no new block case.
+    #[test]
+    fn media_blocks_arrive_as_paragraphs_with_one_block_entry() {
+        let signed = format!(
+            "https://private-user-images.githubusercontent.com/1/9-786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b.png?jwt=e30.{}.sig",
+            "eyJleHAiOjE3NjUwMDAzMDB9"
+        );
+        let got = reader_comment_blocks(
+            format!(
+                "![shot]({UPLOAD})\n\n[demo.mov]({UPLOAD})\n\n<video src=\"{UPLOAD}\" width=640></video>\n\n![signed]({signed})"
+            ),
+            false,
+        );
+        let texts: Vec<&ReaderText> = got
+            .iter()
+            .map(|b| match b {
+                ReaderBlock::Paragraph { text } => text,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(texts.len(), 4);
+        let words: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "Image not loaded: shot",
+                // Words that read as another host name where it goes (P9),
+                // as a link in a paragraph always has.
+                "demo.mov (github.com)",
+                UPLOAD,
+                "Image not loaded: signed"
+            ]
+        );
+        let kinds: Vec<ReaderMediaKind> = texts.iter().map(|t| t.media[0].kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ReaderMediaKind::Image,
+                ReaderMediaKind::Attachment,
+                ReaderMediaKind::Video,
+                ReaderMediaKind::Image
+            ]
+        );
+        for text in &texts {
+            assert_eq!(text.media.len(), 1);
+            assert!(text.media[0].block);
+            assert_eq!(text.media[0].range, r(0, text.text.len() as u32));
+        }
+        // The attachment and the video stay links to open, as before.
+        assert_eq!(texts[1].links[0].url, UPLOAD);
+        assert_eq!(texts[2].media[0].width, Some(640));
+        assert_eq!(
+            texts[0].media[0].origin,
+            ReaderMediaOrigin::GithubAttachment {
+                uuid: "786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b".into()
+            }
+        );
+        assert_eq!(
+            texts[3].media[0].access,
+            ReaderMediaAccess::Signed {
+                expires_at: 1_765_000_300
+            }
+        );
+    }
+
+    /// A fetched body's first bytes and the bounds cross as the desktop
+    /// applies them, so the iPad refuses the same pictures.
+    #[test]
+    fn the_header_rule_crosses_as_the_desktop_applies_it() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(1600u32.to_be_bytes());
+        png.extend(556u32.to_be_bytes());
+        assert_eq!(
+            reader_media_header(png.clone()),
+            ReaderMediaHeader::Image {
+                kind: ReaderImageKind::Png,
+                width: 1600,
+                height: 556,
+                too_large: false
+            }
+        );
+        png[16..24].copy_from_slice(&[0, 0, 0x17, 0x70, 0, 0, 0x0f, 0xa1]);
+        assert_eq!(
+            reader_media_header(png.clone()),
+            ReaderMediaHeader::Image {
+                kind: ReaderImageKind::Png,
+                width: 6000,
+                height: 4001,
+                too_large: true
+            }
+        );
+        assert_eq!(
+            reader_media_header(png[..20].to_vec()),
+            ReaderMediaHeader::NeedMore
+        );
+        assert_eq!(
+            reader_media_header(b"<!DOCTYPE html><title>404</title>".to_vec()),
+            ReaderMediaHeader::Html
+        );
+        assert_eq!(
+            reader_media_header(b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec()),
+            ReaderMediaHeader::Svg
+        );
+        assert_eq!(
+            reader_media_header(b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2".to_vec()),
+            ReaderMediaHeader::Video
+        );
+        assert_eq!(
+            reader_media_limits(),
+            ReaderMediaLimits {
+                max_header_bytes: 256 * 1024,
+                max_source_pixels: 24_000_000,
+                max_source_side: 12_000,
+                max_image_wire_bytes: 10 * 1024 * 1024,
+                max_redirects: 3,
+                max_concurrent_fetches: 4,
+            }
+        );
+    }
+
+    /// The rendered body's signed and proxied addresses, and the one rule
+    /// for loading: GitHub-served and proxied load, another host asks,
+    /// `http://` is refused, all worded in core.
+    #[test]
+    fn signed_addresses_and_the_policy_cross_with_their_words() {
+        let html = "<img src=\"https://private-user-images.githubusercontent.com/1/9-786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b.png?jwt=e30.eyJleHAiOjE3NjUwMDAzMDB9.sig\" alt=shot>\
+             <img src=\"https://camo.githubusercontent.com/abc/def\" data-canonical-src=\"http://img.example/p.gif\">"
+            .to_owned();
+        let signed = reader_signed_media(html);
+        assert_eq!(signed.len(), 2);
+        assert_eq!(
+            signed[0].uuid.as_deref(),
+            Some("786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b")
+        );
+        assert_eq!(
+            signed[0].access,
+            ReaderMediaAccess::Signed {
+                expires_at: 1_765_000_300
+            }
+        );
+        assert_eq!(
+            signed[1].canonical.as_deref(),
+            Some("http://img.example/p.gif")
+        );
+        assert_eq!(
+            reader_media_policy(UPLOAD.into(), signed.clone(), None),
+            ReaderMediaDecision::Load {
+                url: signed[0].url.clone(),
+                expires_at: Some(1_765_000_300)
+            }
+        );
+        assert_eq!(
+            reader_media_policy("http://img.example/p.gif".into(), signed.clone(), None),
+            ReaderMediaDecision::Load {
+                url: "https://camo.githubusercontent.com/abc/def".into(),
+                expires_at: None
+            }
+        );
+        assert_eq!(
+            reader_media_policy("http://img.example/p.gif".into(), Vec::new(), None),
+            ReaderMediaDecision::Refuse {
+                reason: ReaderMediaRefusal::Insecure,
+                label: "Not loaded: insecure address".into()
+            }
+        );
+        assert_eq!(
+            reader_media_policy("https://img.example/q.png".into(), Vec::new(), None),
+            ReaderMediaDecision::Ask {
+                host: "img.example".into(),
+                url: "https://img.example/q.png".into(),
+                label: "Load image from img.example".into()
+            }
+        );
+        assert_eq!(
+            reader_media_policy(UPLOAD.into(), Vec::new(), None),
+            ReaderMediaDecision::Load {
+                url: UPLOAD.into(),
+                expires_at: None
+            }
+        );
+        // Past its expiry the signed address is renewed, never sent with a
+        // token; a non-link is refused with its own reason.
+        assert_eq!(
+            reader_media_policy(UPLOAD.into(), signed.clone(), Some(1_765_000_400)),
+            ReaderMediaDecision::Renew
+        );
+        assert_eq!(
+            reader_media_policy("javascript:alert(1)".into(), Vec::new(), None),
+            ReaderMediaDecision::Refuse {
+                reason: ReaderMediaRefusal::NotALink,
+                label: "Not loaded: not a web address".into()
+            }
         );
     }
 }

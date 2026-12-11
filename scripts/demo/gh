@@ -692,7 +692,8 @@ DESCRIPTIONS = {
          "- Restore the last download on launch.\n"
          "  - [x] Also after the app was closed offline\n"
          "- [ ] Keep the saved map when a refresh fails.\n\n"
-         "![Offline trail map after restart](https://example.invalid/map.png)\n",
+         "![Offline trail map after restart](https://example.invalid/map.png) "
+         "![Library after restart](https://example.invalid/library.png)\n",
     418: "<!-- Describe the change and link the ticket. -->\n## Summary\n\n"
          "The cache now reconciles after a dropped connection instead of keeping "
          "both copies.\n\n## Testing\n\n- [x] Unit tests\n- [ ] Tried offline\n",
@@ -755,6 +756,96 @@ def description(query):
         "updatedAt": "2026-09-12T09:40:00Z"}}}}
 
 
+# A pull request's conversation (the overview's cards), oldest to newest
+# within a page: #284's newest page, and the page before it. Times are fixed
+# (the scenes pin TZ=UTC), never `ago()`, so a card says the same every day.
+def comment(cid, login, at, body, bot=False, edited=None, hidden=None):
+    return {"__typename": "IssueComment", "id": cid,
+            "author": {"__typename": "Bot" if bot else "User", "login": login},
+            "createdAt": at, "lastEditedAt": edited, "body": body,
+            "isMinimized": hidden is not None, "minimizedReason": hidden,
+            "url": f"https://github.com/demo-labs/atlas/pull/284#issuecomment-{cid}"}
+
+
+def review(rid, login, at, state, body, inline=None):
+    return {"__typename": "PullRequestReview", "id": rid,
+            "author": {"__typename": "User", "login": login},
+            "state": state, "submittedAt": at, "lastEditedAt": None, "body": body,
+            "url": f"https://github.com/demo-labs/atlas/pull/284#pullrequestreview-{rid}",
+            "comments": {"nodes": [{"id": inline}] if inline else []}}
+
+
+CONVERSATION_EARLIER = [
+    comment("IC_284_1", "mira-vale", "2026-12-10T16:02:00Z",
+            "Opened for the restore bug in MAP-42. The trail cache is the only change."),
+    review("PRR_284_1", "ivo-lane", "2026-12-10T17:30:00Z", "COMMENTED",
+           "Reading it now; the cache change looks small."),
+]
+
+CONVERSATION_NEWEST = [
+    comment("IC_284_2", "ivo-lane", "2026-12-11T09:12:00Z",
+            "Does the saved map still open in airplane mode?"),
+    comment("IC_284_3", "atlas-build", "2026-12-11T09:15:00Z",
+            "Offline fixture passed on iOS 18 and Android 15.", bot=True),
+    comment("IC_284_4", "ivo-lane", "2026-12-11T09:18:00Z",
+            "The first run above was flaky; ignore it.", hidden="OUTDATED"),
+    comment("IC_284_5", "mira-vale", "2026-12-11T09:26:00Z",
+            "Yes. I tested a cold launch with the network disabled.",
+            edited="2026-12-11T09:31:00Z"),
+    review("PRR_284_2", "sol-reed", "2026-12-11T09:40:00Z", "CHANGES_REQUESTED",
+           "Please cover an interrupted download too.", inline="PRRC_284_1"),
+]
+
+
+def conversation(query, fields):
+    """PRMARMOT_DEMO_CONVERSATION=fail answers the newest page with GitHub's
+    time-limit error, =ratelimit with RATE_LIMITED, =earlier-fail fails the
+    page before only, =unknown leaves out whether there is an earlier page,
+    =newer adds a reply after the newest (a refresh that joins), =restart
+    answers entries never seen (one that does not), =deeper puts one more
+    page before the earlier one."""
+    number = int(query.split("pullRequest(number:", 1)[1].split(")", 1)[0])
+    before = fields.get("before")
+    log = os.environ.get("PRMARMOT_DEMO_GH_LOG")
+    if log:
+        with open(log, "a") as out:
+            out.write(f"conversation {number} {before or '-'}\n")
+    mode = os.environ.get("PRMARMOT_DEMO_CONVERSATION", "")
+    if mode == "ratelimit":
+        return {"data": None, "errors": [{
+            "type": "RATE_LIMITED",
+            "message": "API rate limit exceeded for user ID 1."}]}
+    if mode == "fail" or (mode == "earlier-fail" and before):
+        return {"data": None, "errors": [{
+            "message": "Something went wrong while executing your query. This may be "
+                       "the result of a timeout, or it could be a GitHub bug."}]}
+    if number != 284:
+        nodes, earlier = [], False
+    elif before == "c-284-0":
+        nodes, earlier = [comment(
+            "IC_284_0", "mira-vale", "2026-12-10T15:40:00Z",
+            "Opening this to keep downloaded maps across a restart.")], False
+    elif before:
+        nodes, earlier = CONVERSATION_EARLIER, mode == "deeper"
+    elif mode == "restart":
+        nodes, earlier = [
+            comment("IC_284_9", "mira-vale", "2026-12-11T11:05:00Z",
+                    "Rebased on main; the earlier discussion is on the old branch."),
+        ], True
+    else:
+        nodes, earlier = list(CONVERSATION_NEWEST), True
+        if mode == "newer":
+            nodes = nodes[1:] + [comment(
+                "IC_284_6", "mira-vale", "2026-12-11T10:02:00Z",
+                "Added a test for an interrupted download.")]
+    start = "c-284-0" if before == "c-284-1" else "c-284-1"
+    info = {"hasPreviousPage": earlier, "startCursor": start if earlier else None}
+    if mode == "unknown":
+        info = {}
+    return {"data": {"rateLimit": rate(1), "repository": {"pullRequest": {
+        "timelineItems": {"pageInfo": info, "nodes": nodes}}}}}
+
+
 def graphql(args):
     fields = dict(arg.split("=", 1) for i, arg in enumerate(args)
                   if i and args[i - 1] == "-f" and "=" in arg)
@@ -773,6 +864,8 @@ def graphql(args):
     # reads in full.
     if "{ body updatedAt }" in query:
         return description(query)
+    if "itemTypes:[ISSUE_COMMENT, PULL_REQUEST_REVIEW]" in query:
+        return conversation(query, fields)
     if os.environ.get("PRMARMOT_DEMO_STACKS"):
         authored = authored + STACKS_AUTHORED
         requested = requested + STACKS_REQUESTED

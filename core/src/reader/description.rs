@@ -52,9 +52,24 @@ pub const MAX_PAUSE_MS: u64 = 900_000;
 pub const LOADING: &str = "Loading description…";
 pub const EMPTY: &str = "No description provided.";
 pub const FAILED: &str = "Couldn't load description.";
-/// Under a description kept while its newer version could not be read.
-pub const OUTDATED: &str = "Couldn't load the latest version. This may be out of date.";
+/// Above a description kept while its newer version could not be read,
+/// with Try again beside it.
+pub const REFRESH_FAILED: &str =
+    "Couldn’t refresh the description. Showing the last loaded version.";
+/// Above a kept description while its newer version is read: at once for
+/// Try again, after [`UPDATING_AFTER_MS`] for a background read.
+pub const UPDATING: &str = "Updating description…";
+/// A background read of a newer version says [`UPDATING`] only once it has
+/// taken this long; a fast answer says nothing.
+pub const UPDATING_AFTER_MS: u64 = 1_000;
 pub const TRY_AGAIN: &str = "Try again";
+/// The preview of a description that opens with nothing but a picture.
+pub fn image_named(alt: &str) -> String {
+    match alt.trim() {
+        "" => "Image attachment".to_owned(),
+        alt => format!("Image: {alt}"),
+    }
+}
 pub const READ_OVERVIEW: &str = "Read overview";
 pub const DESCRIPTION: &str = "Description";
 pub const CONVERSATION: &str = "Conversation";
@@ -97,7 +112,8 @@ pub fn paused_line(provider: &str, left_ms: u64) -> String {
 pub fn standing_line(shown: &Shown, provider: &str) -> Option<String> {
     match shown {
         Shown::Idle | Shown::Ready(_) => None,
-        Shown::Outdated { .. } => Some(OUTDATED.to_owned()),
+        Shown::Outdated { .. } => Some(REFRESH_FAILED.to_owned()),
+        Shown::Updating { .. } => Some(UPDATING.to_owned()),
         Shown::Loading => Some(LOADING.to_owned()),
         Shown::Failed {
             why: Failure::GaveUp,
@@ -171,6 +187,18 @@ fn cells_bytes(cells: &[Vec<comment::Inline>]) -> usize {
         .sum()
 }
 
+/// A media address's heap: its address, words and who serves it.
+fn media_bytes(media: &crate::reader::media::MediaRef) -> usize {
+    use crate::reader::media::MediaOrigin;
+    media.url.len()
+        + media.alt.len()
+        + match &media.origin {
+            MediaOrigin::GithubAttachment { uuid } => uuid.len(),
+            MediaOrigin::External { host } => host.len(),
+            _ => 0,
+        }
+}
+
 fn block_bytes(block: &Block) -> usize {
     std::mem::size_of::<Block>()
         + match block {
@@ -182,6 +210,7 @@ fn block_bytes(block: &Block) -> usize {
                 .sum(),
             Block::Code(text) | Block::Suggestion { text, .. } => text.len(),
             Block::Rule => 0,
+            Block::Media { media, .. } => media_bytes(media),
             Block::Details { summary, blocks } => inlines_bytes(summary) + blocks_bytes(blocks),
             Block::Table {
                 align,
@@ -208,7 +237,7 @@ fn inline_bytes(inline: &comment::Inline) -> usize {
             Inline::Text(text) | Inline::Code(text) => text.len(),
             Inline::Emphasis(inlines) | Inline::Strong(inlines) => inlines_bytes(inlines),
             Inline::Link { label, url } => inlines_bytes(label) + url.len(),
-            Inline::Image { alt } => alt.len(),
+            Inline::Image { alt, src } => alt.len() + src.as_ref().map_or(0, media_bytes),
             Inline::Break | Inline::Task { .. } => 0,
         }
 }
@@ -293,7 +322,8 @@ pub fn preview(blocks: &[Block]) -> Option<&Block> {
 }
 
 /// A paragraph of nothing but images (and the spaces and breaks between
-/// them), linked or not.
+/// them), linked or not, or a media block (an image, a video, an
+/// attachment standing on its own).
 fn only_pictures(block: &Block) -> bool {
     fn pictures(inlines: &[comment::Inline]) -> bool {
         use comment::Inline;
@@ -304,13 +334,40 @@ fn only_pictures(block: &Block) -> bool {
             _ => false,
         })
     }
-    matches!(block, Block::Paragraph(inlines) if pictures(inlines))
+    match block {
+        Block::Paragraph(inlines) => pictures(inlines),
+        Block::Media { .. } => true,
+        _ => false,
+    }
+}
+
+/// The alt text of a paragraph's first picture, linked or not.
+fn first_alt(block: &Block) -> Option<String> {
+    fn find(inlines: &[comment::Inline]) -> Option<String> {
+        use comment::Inline;
+        inlines.iter().find_map(|inline| match inline {
+            Inline::Image { alt, .. } => Some(alt.clone()),
+            Inline::Link { label, .. } => find(label),
+            _ => None,
+        })
+    }
+    match block {
+        Block::Paragraph(inlines) => find(inlines),
+        // An image on its own: its words. A video or an attachment reads
+        // as its link.
+        Block::Media {
+            media,
+            kind: super::media::MediaKind::Image,
+        } => Some(media.alt.clone()),
+        _ => None,
+    }
 }
 
 /// The preview as Details draws it: the [`preview`] block as plain text, a
-/// list's items each on their own line after their marker, an image as
-/// "Image not loaded: ALT". `code` when the block is code, drawn in the
-/// code face. Details clamps it to [`PREVIEW_LINES`] lines.
+/// list's items each on their own line after their marker, a description
+/// that is only pictures as its first one, named ([`image_named`]): the
+/// preview stays text, and never says a picture failed. `code` when the
+/// block is code, drawn in the code face. Details clamps it to [`PREVIEW_LINES`] lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preview {
     pub text: String,
@@ -331,6 +388,9 @@ pub fn preview_text(blocks: &[Block]) -> Option<Preview> {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        _ if only_pictures(block) && first_alt(block).is_some() => {
+            image_named(&first_alt(block).unwrap_or_default())
+        }
         // A folded block previews as it is drawn: its summary only.
         Block::Details { summary, .. } => comment::plain_text(&[Block::Paragraph(summary.clone())]),
         other => comment::plain_text(std::slice::from_ref(other)),
@@ -355,7 +415,7 @@ pub struct Key {
 }
 
 impl Key {
-    fn same_pull(&self, other: &Key) -> bool {
+    pub(crate) fn same_pull(&self, other: &Key) -> bool {
         self.account == other.account
             && self.host == other.host
             && self.repo == other.repo
@@ -407,10 +467,18 @@ pub enum Shown {
     Loading,
     Ready(Arc<Description>),
     /// An older version of this pull request's description, kept while the
-    /// newer one could not be read: drawn as it was, with [`OUTDATED`].
+    /// newer one could not be read: drawn as it was, with [`REFRESH_FAILED`].
     Outdated {
         found: Arc<Description>,
         why: Failure,
+    },
+    /// An older version of this pull request's description, kept while the
+    /// newer one is read and the read is said ([`UPDATING`]): Try again
+    /// asked for it, or it has run [`UPDATING_AFTER_MS`].
+    /// `asked`: Try again asked, so its button stays where focus was.
+    Updating {
+        found: Arc<Description>,
+        asked: bool,
     },
     /// The last request failed, and why.
     Failed {
@@ -453,6 +521,10 @@ pub struct Loads {
     current: Option<Key>,
     generation: u64,
     in_flight: Vec<Key>,
+    /// A newer version read over a kept one: since when, and whether Try
+    /// again asked for it.
+    updating: Option<(Key, u64, bool)>,
+    retrying: bool,
     waiting: Option<Key>,
     failed: VecDeque<(Key, Failure)>,
     /// Shared with the conversation's requests: one rate limit stops both.
@@ -462,9 +534,24 @@ pub struct Loads {
     budget_at: u64,
 }
 
-const INTERVAL_MS: u64 = 60_000 / PER_MINUTE;
+pub(crate) const INTERVAL_MS: u64 = 60_000 / PER_MINUTE;
 
 impl Loads {
+    /// Spend one request of the budget for another background read (a
+    /// conversation read again after a refresh): `false`, and nothing
+    /// spent, when it has no room now. Never waits.
+    pub fn take_budget(&mut self, now: u64) -> bool {
+        if now < self.budget_at.saturating_sub((BURST - 1) * INTERVAL_MS) {
+            return false;
+        }
+        self.take(now);
+        true
+    }
+
+    fn take(&mut self, now: u64) {
+        self.budget_at = self.budget_at.max(now) + INTERVAL_MS;
+    }
+
     /// The selection changed: `key` is the one pull request Details shows
     /// (`None` with Details closed, nothing or several selected). `explicit`
     /// for opening Details or the overview, which asks at once.
@@ -516,7 +603,10 @@ impl Loads {
         match self.current.clone() {
             Some(key) if !self.in_flight.contains(&key) && self.cached(&key).is_none() => {
                 self.failed.retain(|(k, _)| k != &key);
-                self.start(key, now)
+                self.retrying = true;
+                let step = self.start(key, now);
+                self.retrying = false;
+                step
             }
             _ => Step::Nothing,
         }
@@ -528,6 +618,9 @@ impl Loads {
     /// Returns the next request, when the current one was waiting for it.
     pub fn arrived(&mut self, key: &Key, answer: Result<Description, Failure>, now: u64) -> Step {
         self.in_flight.retain(|k| k != key);
+        if self.updating.as_ref().is_some_and(|(k, _, _)| k == key) {
+            self.updating = None;
+        }
         match answer {
             Ok(description) => {
                 self.failed.retain(|(k, _)| k != key);
@@ -605,10 +698,33 @@ impl Loads {
     /// [`Loads::shown_for`] at `now`, the pause said as in [`Loads::shown_at`].
     pub fn shown_for_at(&self, key: &Key, now: u64) -> Shown {
         let shown = self.shown_for(key);
-        match (&shown, self.pause.left(now)) {
+        match (shown, self.pause.left(now)) {
             (Shown::Idle | Shown::Failed { .. }, Some(left_ms)) => Shown::Paused { left_ms },
-            _ => shown,
+            (Shown::Ready(found), _) if self.updating_at(key).is_some_and(|at| now >= at) => {
+                Shown::Updating {
+                    found,
+                    asked: self.updating.as_ref().is_some_and(|(_, _, asked)| *asked),
+                }
+            }
+            (shown, _) => shown,
         }
+    }
+
+    /// When a kept description starts saying [`UPDATING`] while its newer
+    /// version is read, so the front end can draw again then (a view keeps
+    /// its last frame until told): at once for Try again,
+    /// [`UPDATING_AFTER_MS`] after a background read went out. `None` when
+    /// no newer version of `key`'s pull request is being read over a kept
+    /// one.
+    pub fn updating_at(&self, key: &Key) -> Option<u64> {
+        let (k, since, asked) = self.updating.as_ref()?;
+        (k == key && self.in_flight.contains(key) && self.cached(key).is_none()).then_some(
+            if *asked {
+                *since
+            } else {
+                since + UPDATING_AFTER_MS
+            },
+        )
     }
 
     pub fn current(&self) -> Option<&Key> {
@@ -637,12 +753,15 @@ impl Loads {
                 after_ms: allowed_from - now,
             };
         }
-        self.budget_at = self.budget_at.max(now) + INTERVAL_MS;
+        self.take(now);
         // Asked now: no longer waiting for the budget or the one slot.
         if self.waiting.as_ref() == Some(&key) {
             self.waiting = None;
         }
         self.failed.retain(|(k, _)| k != &key);
+        if self.cache.iter().any(|(k, _)| k.same_pull(&key)) {
+            self.updating = Some((key.clone(), now, self.retrying));
+        }
         self.in_flight.push(key.clone());
         Step::Fetch(key)
     }
@@ -677,7 +796,6 @@ impl Loads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader::comment::Inline;
 
     fn key(number: u64) -> Key {
         Key {
@@ -732,13 +850,9 @@ mod tests {
             .blocks()
             .to_vec();
         match preview(&image) {
-            Some(Block::Paragraph(inlines)) => {
-                assert_eq!(
-                    inlines,
-                    &vec![Inline::Image {
-                        alt: "Offline trail map".into()
-                    }]
-                )
+            Some(Block::Media { media, kind }) => {
+                assert_eq!(media.alt, "Offline trail map");
+                assert_eq!(*kind, crate::reader::media::MediaKind::Image);
             }
             other => panic!("{other:?}"),
         }
@@ -769,7 +883,7 @@ mod tests {
         assert_eq!(got("1. [x] Docs").unwrap().text, "1. \u{2611} Docs");
         assert_eq!(
             got("![Offline trail map](x.png)").unwrap().text,
-            "Image not loaded: Offline trail map"
+            "Image: Offline trail map"
         );
         assert_eq!(
             got("Uses **bold** and `code` and [a link](https://example.com).").unwrap(),
@@ -1288,12 +1402,23 @@ mod tests {
             ),
             "Real text"
         );
+        // Only pictures: the first one, named (design answer on media).
+        assert_eq!(previewed("![logo](https://e.org/l.png)"), "Image: logo");
+        assert_eq!(previewed("![](https://e.org/l.png)\n"), "Image attachment");
         assert_eq!(
-            previewed("![logo](https://e.org/l.png)"),
-            crate::reader::copy::image_not_loaded("logo")
+            previewed("[![ci](https://e.org/ci.svg)](https://e.org/ci) ![v](https://e.org/v.svg)"),
+            "Image: ci"
         );
         assert_eq!(previewed("<br>"), EMPTY);
         assert_eq!(previewed("## Only\n\n## Headings"), "Only");
+        // An attachment or a video standing on its own is passed over too.
+        let upload =
+            "https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+        assert_eq!(previewed(&format!("{upload}\n\nReal text")), "Real text");
+        assert_eq!(
+            previewed(&format!("<video src=\"{upload}\"></video>\n\nReal text")),
+            "Real text"
+        );
     }
 
     fn newer(number: u64) -> Key {
@@ -1315,6 +1440,7 @@ mod tests {
         let body = |shown: Shown| match shown {
             Shown::Ready(found) => format!("ready {}", found.body),
             Shown::Outdated { found, .. } => format!("outdated {}", found.body),
+            Shown::Updating { found, asked } => format!("updating {} {asked}", found.body),
             other => format!("{other:?}"),
         };
         // Settling: the old body, no sentence.
@@ -1331,13 +1457,21 @@ mod tests {
         assert_eq!(body(loads.shown_at(700)), "outdated old");
         assert_eq!(
             standing_line(&loads.shown_at(700), "GitHub").as_deref(),
-            Some(OUTDATED)
+            Some(REFRESH_FAILED)
         );
         // Rate limited: the old body stays, the pause does not replace it.
         loads.pause.hit(700, 60_000);
         assert_eq!(body(loads.shown_at(800)), "outdated old");
         assert!(matches!(loads.retry(70_000), Step::Fetch(_)));
-        assert_eq!(body(loads.shown_at(70_000)), "ready old");
+        assert_eq!(
+            body(loads.shown_at(70_000)),
+            "updating old true",
+            "Try again says it at once"
+        );
+        assert_eq!(
+            standing_line(&loads.shown_at(70_000), "GitHub").as_deref(),
+            Some(UPDATING)
+        );
         // Arrived: replaced in place.
         loads.arrived(&newer(1), Ok(described("new")), 70_100);
         assert_eq!(body(loads.shown_at(70_100)), "ready new");
@@ -1348,6 +1482,45 @@ mod tests {
             ..newer(1)
         };
         assert_eq!(loads.shown_for(&other_account), Shown::Idle);
+    }
+
+    /// Design (kept-description line): a background read of a newer version
+    /// says nothing for a fast answer and [`UPDATING`] once it has run a
+    /// second, and the front end learns when to draw that; with no version
+    /// kept it is the ordinary loading line.
+    #[test]
+    fn a_slow_background_read_says_it_is_updating_after_a_second() {
+        let mut loads = Loads::default();
+        loads.select(Some(key(1)), true, 0);
+        loads.arrived(&key(1), Ok(described("old")), 0);
+        assert_eq!(
+            loads.select(Some(newer(1)), true, 10_000),
+            Step::Fetch(newer(1))
+        );
+        assert_eq!(
+            loads.updating_at(&newer(1)),
+            Some(10_000 + UPDATING_AFTER_MS)
+        );
+        for now in [10_000, 10_999] {
+            assert!(matches!(loads.shown_at(now), Shown::Ready(_)), "{now}");
+            assert_eq!(standing_line(&loads.shown_at(now), "GitHub"), None);
+        }
+        assert!(matches!(loads.shown_at(11_000), Shown::Updating { .. }));
+        assert_eq!(
+            standing_line(&loads.shown_at(11_000), "GitHub").as_deref(),
+            Some(UPDATING)
+        );
+        loads.arrived(&newer(1), Ok(described("new")), 11_500);
+        assert_eq!(loads.updating_at(&newer(1)), None);
+        assert!(matches!(loads.shown_at(11_500), Shown::Ready(found) if found.body == "new"));
+
+        // Nothing kept: the ordinary loading line, never "Updating".
+        assert_eq!(
+            loads.select(Some(key(2)), true, 30_000),
+            Step::Fetch(key(2))
+        );
+        assert_eq!(loads.updating_at(&key(2)), None);
+        assert_eq!(loads.shown_at(40_000), Shown::Loading);
     }
 
     /// Second-author read, 3: an explicit open of a pull request whose

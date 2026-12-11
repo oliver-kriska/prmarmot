@@ -20,6 +20,8 @@
 //!
 //! No front-end types: the desktop draws these, and the iPad can too.
 
+use super::media::{self, MediaKind, MediaRef};
+
 /// Blocks kept per comment; the rest of the body is one literal paragraph.
 pub const MAX_BLOCKS: usize = 400;
 /// Inline spans kept per block; the rest is literal text.
@@ -137,9 +139,13 @@ pub enum Inline {
         label: Vec<Inline>,
         url: String,
     },
-    /// Drawn as "Image not loaded: {alt}"; the URL is dropped here.
+    /// An image: its alt text, and its address when it passed
+    /// [`safe_link`] (`None` past [`media::MAX_MEDIA_PER_BODY`] or the
+    /// depth cap). Drawn as "Image not loaded: {alt}" until a front end
+    /// loads it under [`media::policy`]; the parser never fetches it.
     Image {
         alt: String,
+        src: Option<MediaRef>,
     },
     Break,
     /// A task list item's read-only box, open or done: only ever first in
@@ -200,6 +206,39 @@ pub enum Block {
         more_rows: usize,
         more_columns: usize,
     },
+    /// One image, video or GitHub attachment standing on its own: from a
+    /// paragraph that holds only images (one block each, in order), a
+    /// paragraph that is only attachment addresses (bare or linked), or a
+    /// `<video src>` on its own line. An image inside running text stays an
+    /// [`Inline::Image`]. Drawn as [`Block::Media`]'s [`media_inlines`]
+    /// until a front end draws media.
+    Media {
+        media: MediaRef,
+        kind: MediaKind,
+    },
+}
+
+/// What a media block reads as where media is not drawn: an image's
+/// words, or a link to an attachment or a video (its words, else its
+/// address), as the paragraph it came from read.
+pub fn media_inlines(media: &MediaRef, kind: MediaKind) -> Vec<Inline> {
+    match kind {
+        MediaKind::Image => vec![Inline::Image {
+            alt: media.alt.clone(),
+            src: Some(media.clone()),
+        }],
+        MediaKind::Video | MediaKind::Attachment => {
+            let words = if media.alt.trim().is_empty() {
+                media.url.clone()
+            } else {
+                media.alt.clone()
+            };
+            vec![Inline::Link {
+                label: vec![Inline::Text(words)],
+                url: media.url.clone(),
+            }]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +261,7 @@ pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
         blocks: 0,
         truncated,
         in_link: 0,
+        media: 0,
     };
     parser.blocks(&lines, 0)
 }
@@ -300,6 +340,8 @@ struct Parser<'b> {
     /// How many link labels are being read: an address typed inside one
     /// is its words, not a second link.
     in_link: usize,
+    /// Media kept with their addresses so far ([`media::MAX_MEDIA_PER_BODY`]).
+    media: usize,
 }
 
 /// A fence opener: its character, its length and its info word.
@@ -691,6 +733,14 @@ impl Parser<'_> {
                 });
                 continue;
             }
+            if let Some((media, used)) = self.video_line(&lines, i) {
+                out.push(Block::Media {
+                    media,
+                    kind: MediaKind::Video,
+                });
+                i += used;
+                continue;
+            }
             // A paragraph: lines up to a blank line or another block.
             let mut text = vec![line.trim_start()];
             i += 1;
@@ -711,7 +761,7 @@ impl Parser<'_> {
             };
             let inlines = self.paragraph(&text);
             if !inlines.is_empty() {
-                out.push(Block::Paragraph(inlines));
+                out.extend(self.media_blocks(inlines));
             }
         }
         out
@@ -995,16 +1045,18 @@ impl Parser<'_> {
                 continue;
             }
             if c == b'!' && bytes.get(i + 1) == Some(&b'[') {
-                if let Some((label, _url, end)) = self.link_parts(text, i + 1) {
+                if let Some((label, url, end)) = self.link_parts(text, i + 1) {
                     flush(&mut plain, &mut out);
                     // Past the depth cap the alt is the label as typed,
-                    // still never the address (P8).
-                    let alt = if depth < MAX_DEPTH {
-                        plain_inlines(&self.inlines(label, depth + 1))
+                    // and no address is kept (P8).
+                    let (alt, src) = if depth < MAX_DEPTH {
+                        let alt = plain_inlines(&self.inlines(label, depth + 1));
+                        let src = self.media_ref(url, &alt, None, None);
+                        (alt, src)
                     } else {
-                        label.to_owned()
+                        (label.to_owned(), None)
                     };
-                    out.push(Inline::Image { alt });
+                    out.push(Inline::Image { alt, src });
                     i = end;
                     continue;
                 }
@@ -1032,11 +1084,13 @@ impl Parser<'_> {
                 }
             }
             if c == b'<' {
-                // An HTML image is drawn like a Markdown one: its alt text,
-                // never its address (R27).
-                if let Some((alt, len)) = self.html_image(&text[i..]) {
+                // An HTML image reads like a Markdown one: its alt text,
+                // its address only as a checked media address (R27).
+                if let Some((alt, src, len)) = self.html_image(&text[i..]) {
                     flush(&mut plain, &mut out);
-                    out.push(Inline::Image { alt });
+                    let src = src
+                        .and_then(|(url, width, height)| self.media_ref(&url, &alt, width, height));
+                    out.push(Inline::Image { alt, src });
                     i += len;
                     continue;
                 }
@@ -1164,9 +1218,14 @@ impl Parser<'_> {
         (Some(typed), typed.len())
     }
 
-    /// `<img ...>` at the start of `text`: its alt text and the tag's
-    /// length. The tag is looked for no further than `MAX_HTML_TAG_BYTES`.
-    fn html_image(&mut self, text: &str) -> Option<(String, usize)> {
+    /// `<img ...>` at the start of `text`: its alt text, its `src` with
+    /// its `width` and `height` when it has one, and the tag's length. The
+    /// tag is looked for no further than `MAX_HTML_TAG_BYTES`.
+    #[allow(clippy::type_complexity)]
+    fn html_image(
+        &mut self,
+        text: &str,
+    ) -> Option<(String, Option<(String, Option<u32>, Option<u32>)>, usize)> {
         let head = text.get(..4)?;
         let after = text.as_bytes().get(4).copied()?;
         if !head.eq_ignore_ascii_case("<img") || !(after.is_ascii_whitespace() || after == b'/') {
@@ -1174,7 +1233,138 @@ impl Parser<'_> {
         }
         let window = text.len().min(MAX_HTML_TAG_BYTES);
         let close = self.scan_for(&text.as_bytes()[..window], b'>')?;
-        Some((html_attribute(&text[4..close], "alt"), close + 1))
+        let attributes = &text[4..close];
+        let src = html_address(attributes, "src");
+        let src = (!src.is_empty()).then(|| {
+            (
+                src,
+                media::side(&html_attribute(attributes, "width")),
+                media::side(&html_attribute(attributes, "height")),
+            )
+        });
+        Some((html_attribute(attributes, "alt"), src, close + 1))
+    }
+
+    /// A checked media address for `raw`, while fewer than
+    /// [`media::MAX_MEDIA_PER_BODY`] are kept.
+    fn media_ref(
+        &mut self,
+        raw: &str,
+        alt: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Option<MediaRef> {
+        if self.media >= media::MAX_MEDIA_PER_BODY {
+            return None;
+        }
+        let found = media::media_ref(raw, alt.to_owned(), width, height)?;
+        self.media += 1;
+        Some(found)
+    }
+
+    /// A paragraph, or the media blocks it is: when it holds only images
+    /// (and the spaces and breaks between them), or only links to GitHub
+    /// attachments, each becomes a block of its own in order. An image
+    /// whose address was refused stays a paragraph of its words.
+    fn media_blocks(&mut self, inlines: Vec<Inline>) -> Vec<Block> {
+        let items: Vec<&Inline> = inlines
+            .iter()
+            .filter(|inline| match inline {
+                Inline::Break => false,
+                Inline::Text(text) => !text.trim().is_empty(),
+                _ => true,
+            })
+            .collect();
+        let attachment = |inline: &Inline| match inline {
+            Inline::Link { label, url } => {
+                matches!(
+                    media::classify(url),
+                    media::MediaOrigin::GithubAttachment { .. }
+                ) && label.iter().all(|l| !matches!(l, Inline::Image { .. }))
+            }
+            _ => false,
+        };
+        let media_only = !items.is_empty()
+            && items
+                .iter()
+                .all(|inline| matches!(inline, Inline::Image { .. }) || attachment(inline));
+        if !media_only {
+            return vec![Block::Paragraph(inlines)];
+        }
+        // What is not media stays together, in order, as one paragraph
+        // between the media blocks: at most one more block per media item.
+        let mut out = Vec::new();
+        let mut rest: Vec<Inline> = Vec::new();
+        let flush = |rest: &mut Vec<Inline>, out: &mut Vec<Block>| {
+            while matches!(rest.last(), Some(Inline::Break | Inline::Text(_))) {
+                rest.pop();
+            }
+            if !rest.is_empty() {
+                out.push(Block::Paragraph(std::mem::take(rest)));
+            }
+        };
+        for inline in inlines {
+            let media = match inline {
+                Inline::Image {
+                    src: Some(media), ..
+                } => Some((media, MediaKind::Image)),
+                Inline::Link { label, url } => {
+                    let words = plain_inlines(&label);
+                    let alt = if words == url { String::new() } else { words };
+                    match self.media_ref(&url, &alt, None, None) {
+                        Some(media) => Some((media, MediaKind::Attachment)),
+                        None => {
+                            rest.push(Inline::Link { label, url });
+                            None
+                        }
+                    }
+                }
+                Inline::Break | Inline::Text(_) if rest.is_empty() => None,
+                other => {
+                    rest.push(other);
+                    None
+                }
+            };
+            if let Some((media, kind)) = media {
+                flush(&mut rest, &mut out);
+                out.push(Block::Media { media, kind });
+            }
+        }
+        flush(&mut rest, &mut out);
+        out
+    }
+
+    /// A `<video>` on a line of its own (its `</video>` on the same line or
+    /// the next): the address it plays, and how many lines it took.
+    fn video_line(&mut self, lines: &[&str], at: usize) -> Option<(MediaRef, usize)> {
+        let line = lines[at].trim();
+        let head = line.get(..6)?;
+        let after = line.as_bytes().get(6).copied()?;
+        if !head.eq_ignore_ascii_case("<video") || !(after.is_ascii_whitespace() || after == b'/') {
+            return None;
+        }
+        let window = line.len().min(MAX_HTML_TAG_BYTES);
+        let close = self.scan_for(&line.as_bytes()[..window], b'>')?;
+        let rest = line[close + 1..].trim();
+        let closes = |text: &str| text.len() == 8 && text.eq_ignore_ascii_case("</video>");
+        let used = if rest.is_empty() {
+            match lines.get(at + 1).map(|next| next.trim()) {
+                Some(next) if closes(next) => 2,
+                _ => 1,
+            }
+        } else if closes(rest) {
+            1
+        } else {
+            return None;
+        };
+        let attributes = &line[6..close];
+        let media = self.media_ref(
+            &html_address(attributes, "src"),
+            &html_attribute(attributes, "title"),
+            media::side(&html_attribute(attributes, "width")),
+            media::side(&html_attribute(attributes, "height")),
+        )?;
+        Some((media, used))
     }
 
     /// A tag of one of [`HTML_ELEMENTS`] at the start of `text`: `<name`,
@@ -1443,12 +1633,23 @@ fn small_print(words: &str) -> bool {
         .is_some()
 }
 
+/// Whether a superscript's words are one footnote mark, or the same one
+/// repeated (`*`, `††`).
+fn footnote_mark(words: &str) -> bool {
+    let mut chars = words.chars();
+    chars.next().is_some_and(|first| {
+        matches!(first, '*' | '\u{2020}' | '\u{2021}' | '\u{a7}' | '\u{b6}')
+            && chars.all(|c| c == first)
+    })
+}
+
 /// A superscript as `^x` and a subscript as `_x`, so an exponent never
-/// reads as another digit of its base (`2^10`, `H_2O`, a footnote's
-/// `^*`); anything more than one run of letters or digits or one character
-/// is grouped (`2^(n+1)`, `x_(total cost)`). Small print not attached to a
-/// base reads as its words, its own marks kept ("Measured on 2^10 rows").
-/// Nothing for an empty one.
+/// reads as another digit of its base (`2^10`, `H_2O`); anything more than
+/// one run of letters or digits or one character is grouped (`2^(n+1)`,
+/// `x_(total cost)`). A footnote mark (`*`, `†`, `‡`, `§`, `¶`, or one of
+/// them repeated) is raised already and reads attached with no caret
+/// (`rows*`). Small print not attached to a base reads as its words, its
+/// own marks kept ("Measured on 2^10 rows"). Nothing for an empty one.
 fn marked(mark: char, mut inner: Vec<Inline>, attached: bool) -> Vec<Inline> {
     if let Some(Inline::Text(first)) = inner.first_mut() {
         *first = first.trim_start().to_owned();
@@ -1462,6 +1663,9 @@ fn marked(mark: char, mut inner: Vec<Inline>, attached: bool) -> Vec<Inline> {
         return Vec::new();
     }
     if !attached && small_print(&words) {
+        return inner;
+    }
+    if mark == '^' && footnote_mark(&words) {
         return inner;
     }
     if words.chars().count() == 1 || words.chars().all(char::is_alphanumeric) {
@@ -1658,9 +1862,24 @@ fn starts_block(line: &str) -> bool {
             .is_some_and(|(start, column)| column < line.len() && matches!(start, None | Some(1)))
 }
 
+/// [`html_attribute`], for the media module's reading of rendered HTML.
+pub(crate) fn html_attribute_of(attributes: &str, name: &str) -> String {
+    html_attribute(attributes, name)
+}
+
 /// The attribute `name` (lowercase) of an HTML tag's attribute text,
 /// quoted or bare; empty when there is none.
 fn html_attribute(attributes: &str, name: &str) -> String {
+    attribute(attributes, name, false)
+}
+
+/// An address attribute: as [`html_attribute`], but an unquoted value runs
+/// to whitespace, a `/` included, as HTML reads it.
+fn html_address(attributes: &str, name: &str) -> String {
+    attribute(attributes, name, true)
+}
+
+fn attribute(attributes: &str, name: &str, address: bool) -> String {
     let lower = attributes.to_ascii_lowercase();
     let mut from = 0;
     while let Some(found) = lower[from..].find(name) {
@@ -1679,7 +1898,7 @@ fn html_attribute(attributes: &str, name: &str) -> String {
                 .unwrap_or_default()
                 .to_owned(),
             _ => value
-                .split(|c: char| c.is_whitespace() || c == '/')
+                .split(|c: char| c.is_whitespace() || (c == '/' && !address))
                 .next()
                 .unwrap_or_default()
                 .to_owned(),
@@ -1706,7 +1925,7 @@ fn inline_text(inlines: &[Inline], out: &mut String) {
             Inline::Text(text) | Inline::Code(text) => out.push_str(text),
             Inline::Emphasis(inner) | Inline::Strong(inner) => inline_text(inner, out),
             Inline::Link { label, .. } => inline_text(label, out),
-            Inline::Image { alt } => out.push_str(&crate::reader::copy::image_not_loaded(alt)),
+            Inline::Image { alt, .. } => out.push_str(&crate::reader::copy::image_not_loaded(alt)),
             Inline::Break => out.push('\n'),
             Inline::Task { done } => out.push_str(&task_mark(*done)),
         }
@@ -1734,6 +1953,7 @@ fn block_text(block: &Block, out: &mut String) {
             }
         }
         Block::Rule => {}
+        Block::Media { media, kind } => inline_text(&media_inlines(media, *kind), out),
         Block::Details { summary, blocks } => {
             inline_text(summary, out);
             if !blocks.is_empty() {
@@ -1819,6 +2039,7 @@ pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef
                         inlines(cell, out);
                     }
                 }
+                Block::Media { media, kind } => inlines(&media_inlines(media, *kind), out),
                 _ => {}
             }
         }
@@ -2521,28 +2742,60 @@ mod tests {
         );
     }
 
+    /// An image with its address, when the address passed [`safe_link`].
+    fn image(alt: &str, url: Option<&str>) -> Inline {
+        Inline::Image {
+            alt: alt.into(),
+            src: url.map(|url| media::media_ref(url, alt.into(), None, None).expect("valid")),
+        }
+    }
+
+    fn media_block(url: &str, alt: &str, kind: MediaKind) -> Block {
+        Block::Media {
+            media: media::media_ref(url, alt.into(), None, None).expect("valid"),
+            kind,
+        }
+    }
+
+    fn para(inlines: Vec<Inline>) -> Block {
+        Block::Paragraph(inlines)
+    }
+
+    const UPLOAD: &str =
+        "https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+
     #[test]
-    fn images_are_alt_text_and_their_urls_are_dropped() {
+    fn images_are_alt_text_and_keep_only_a_checked_address() {
         let blocks = parse(
             "see ![a chart](https://tracker.example/p.png) and ![](x.png)",
             false,
+        );
+        // Drawn text never contains an address; the parsed image carries it.
+        assert_eq!(
+            plain_text(&blocks),
+            "see Image not loaded: a chart and Image not loaded"
         );
         assert_eq!(
             blocks,
             vec![Block::Paragraph(vec![
                 text("see "),
-                Inline::Image {
-                    alt: "a chart".into()
-                },
+                image("a chart", Some("https://tracker.example/p.png")),
                 text(" and "),
-                Inline::Image { alt: String::new() },
+                image("", None),
             ])]
         );
-        assert!(!format!("{blocks:?}").contains("tracker"));
-        // HTML images read like Markdown ones: alt text, no address.
+        // HTML images read like Markdown ones: alt text, a checked address
+        // with its size; alone, an image is a block of its own.
         assert_eq!(
-            parse("<img src=\"https://t.example/x.gif\">", false),
-            vec![Block::Paragraph(vec![Inline::Image { alt: String::new() }])]
+            parse(
+                "<img src=\"https://t.example/x.gif\" width=\"1600\" height=50%>",
+                false
+            ),
+            vec![Block::Media {
+                media: media::media_ref("https://t.example/x.gif", String::new(), Some(1600), None)
+                    .expect("valid"),
+                kind: MediaKind::Image,
+            }]
         );
         assert_eq!(
             parse(
@@ -2551,13 +2804,9 @@ mod tests {
             ),
             vec![Block::Paragraph(vec![
                 text("a "),
-                Inline::Image {
-                    alt: "build log".into()
-                },
+                image("build log", Some("https://t.example/y.png/")),
                 text(" b "),
-                Inline::Image {
-                    alt: "plain".into()
-                },
+                image("plain", None),
             ])]
         );
         // Not an image tag, or one with no end in reach: literal text.
@@ -2570,6 +2819,195 @@ mod tests {
             parse(&long, false).as_slice(),
             [Block::Paragraph(inlines)] if matches!(inlines.as_slice(), [Inline::Image { .. }])
         ));
+    }
+
+    /// Only an address a link may have is kept: `javascript:`, `data:`,
+    /// userinfo, hosts outside ASCII and overlong addresses leave the
+    /// image its words alone.
+    #[test]
+    fn hostile_image_addresses_leave_only_words() {
+        let long = format!("https://a.example/{}", "x".repeat(MAX_LINK_BYTES));
+        for url in [
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "https://user:pw@github.com/a.png",
+            "https://gíthub.com/a.png",
+            long.as_str(),
+        ] {
+            for body in [
+                format!("![shot]({url})"),
+                format!("<img alt=shot src=\"{url}\">"),
+                format!("x ![shot]({url})"),
+            ] {
+                let blocks = parse(&body, false);
+                assert!(
+                    !format!("{blocks:?}").contains("src: Some"),
+                    "{body}: {blocks:?}"
+                );
+                // An `<img>` tag past its length bound is text as typed.
+                if body.len() < MAX_HTML_TAG_BYTES {
+                    assert!(
+                        plain_text(&blocks).contains("Image not loaded: shot"),
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A paragraph of images only, or of attachment addresses only, is one
+    /// media block per item in reading order; an image in running text, a
+    /// linked image and a refused address stay in their paragraph.
+    #[test]
+    fn standalone_media_are_blocks_in_reading_order() {
+        let upload_b = UPLOAD.replace('7', "8");
+        assert_eq!(
+            parse(
+                &format!("![one]({UPLOAD}) ![two](https://img.shields.io/b)\n<img alt=three src=\"{upload_b}\">"),
+                false
+            ),
+            vec![
+                media_block(UPLOAD, "one", MediaKind::Image),
+                media_block("https://img.shields.io/b", "two", MediaKind::Image),
+                media_block(&upload_b, "three", MediaKind::Image),
+            ]
+        );
+        // A bare attachment line, or a link to one: kind unknown until
+        // the rendered body or the fetch tells; the link's words are its
+        // description.
+        assert_eq!(
+            parse(&format!("{UPLOAD}\n\n[demo.mov]({upload_b})"), false),
+            vec![
+                media_block(UPLOAD, "", MediaKind::Attachment),
+                media_block(&upload_b, "demo.mov", MediaKind::Attachment),
+            ]
+        );
+        // A refused image among them keeps its words where it stood.
+        assert_eq!(
+            parse(&format!("![one]({UPLOAD}) ![bad](javascript:x)"), false),
+            vec![
+                media_block(UPLOAD, "one", MediaKind::Image),
+                para(vec![image("bad", None)]),
+            ]
+        );
+        // In running text, linked, or not an upload: a paragraph as before.
+        for body in [
+            format!("Before: ![one]({UPLOAD})"),
+            format!("See {UPLOAD} for the run"),
+            "[![build](https://img.shields.io/b)](https://ci.example/run)".to_owned(),
+            "https://github.com/o/r/pull/1".to_owned(),
+            "[report](https://github.com/user-attachments/files/1/report.pdf)".to_owned(),
+        ] {
+            let blocks = parse(&body, false);
+            assert!(
+                matches!(blocks.as_slice(), [Block::Paragraph(_)]),
+                "{body}: {blocks:?}"
+            );
+        }
+        // Inside a list item or a quote, the same.
+        assert_eq!(
+            parse(&format!("- ![one]({UPLOAD})\n\n> {UPLOAD}"), false),
+            vec![
+                Block::List {
+                    start: None,
+                    items: vec![vec![media_block(UPLOAD, "one", MediaKind::Image)]],
+                },
+                Block::Quote(vec![media_block(UPLOAD, "", MediaKind::Attachment)]),
+            ]
+        );
+        // They read as before wherever media is not drawn.
+        assert_eq!(
+            plain_text(&parse(
+                &format!("![one]({UPLOAD})\n\n[demo.mov]({UPLOAD})"),
+                false
+            )),
+            "Image not loaded: one\ndemo.mov"
+        );
+    }
+
+    /// A `<video>` on a line of its own plays its checked address; with
+    /// text beside it, it is no video.
+    #[test]
+    fn a_video_on_its_own_line_is_a_video_block() {
+        let video = |alt: &str, width| Block::Media {
+            media: media::media_ref(UPLOAD, alt.into(), width, None).expect("valid"),
+            kind: MediaKind::Video,
+        };
+        assert_eq!(
+            parse(
+                &format!("<video src=\"{UPLOAD}\" title=demo width=640></video>"),
+                false
+            ),
+            vec![video("demo", Some(640))]
+        );
+        assert_eq!(
+            parse(
+                &format!("Before\n\n<VIDEO src='{UPLOAD}' controls>\n</video>\nAfter"),
+                false
+            ),
+            vec![
+                para(vec![text("Before")]),
+                video("", None),
+                para(vec![text("After")])
+            ]
+        );
+        for body in [
+            format!("<video src=\"{UPLOAD}\"></video> and words"),
+            "<video src=\"javascript:x\"></video>".to_owned(),
+            "<video controls></video>".to_owned(),
+        ] {
+            let blocks = parse(&body, false);
+            assert!(
+                !blocks.iter().any(|b| matches!(b, Block::Media { .. })),
+                "{body}: {blocks:?}"
+            );
+        }
+    }
+
+    /// At most [`media::MAX_MEDIA_PER_BODY`] addresses are kept per body;
+    /// past it, and past the depth cap, an image is its words.
+    #[test]
+    fn media_addresses_are_capped_per_body_and_by_depth() {
+        let n = media::MAX_MEDIA_PER_BODY + 5;
+        let body = (0..n)
+            .map(|k| format!("![a{k}](https://a.example/{k}.png)"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let blocks = parse(&body, false);
+        // The images past the cap stay together, one paragraph of words.
+        assert_eq!(blocks.len(), media::MAX_MEDIA_PER_BODY + 1);
+        let kept = blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Media { .. }))
+            .count();
+        assert_eq!(kept, media::MAX_MEDIA_PER_BODY);
+        let Some(Block::Paragraph(rest)) = blocks.last() else {
+            panic!("{blocks:?}");
+        };
+        assert_eq!(rest.first(), Some(&image("a40", None)));
+        assert_eq!(rest.last(), Some(&image(&format!("a{}", n - 1), None)));
+        // However many images one paragraph holds, the blocks stay bounded.
+        let crowd = "![a](https://a.example/p.png) ".repeat(1_500);
+        assert!(parse(&crowd, false).len() <= media::MAX_MEDIA_PER_BODY + 1);
+        // Distinct tags, as one tag closes at its first closing tag.
+        let nested = |levels: usize| {
+            let tags = ["b", "i", "em", "strong", "sup", "sub"];
+            let open: String = tags[..levels].iter().map(|t| format!("<{t}>")).collect();
+            let close: String = tags[..levels]
+                .iter()
+                .rev()
+                .map(|t| format!("</{t}>"))
+                .collect();
+            format!("x {open}![deep](https://a.example/p.png){close}")
+        };
+        assert!(format!("{:?}", parse(&nested(MAX_DEPTH - 1), false)).contains("src: Some"));
+        assert!(!format!("{:?}", parse(&nested(MAX_DEPTH), false)).contains("src: Some"));
+        // Many images cost bounded work.
+        let many = "![a](https://a.example/p.png) ".repeat(20_000);
+        SCANNED.with(|n| n.set(0));
+        let blocks = parse(&many, false);
+        assert!(SCANNED.with(std::cell::Cell::get) <= MAX_INLINE_SCAN);
+        assert!(blocks.len() <= MAX_BLOCKS + 1);
     }
 
     #[test]
@@ -2738,7 +3176,10 @@ mod tests {
                 "<p align=\"center\">\n<img width=\"200\" alt=\"Logo\" src=\"x.png\">\n</p>",
                 false
             ),
-            para(vec![Inline::Image { alt: "Logo".into() }])
+            para(vec![Inline::Image {
+                alt: "Logo".into(),
+                src: None
+            }])
         );
         assert!(parse("<div>\n</div>", false).is_empty());
         // Not an allowed element, or no tag at all: as typed.
@@ -2992,8 +3433,22 @@ mod tests {
         assert_eq!(reads("2<sup>n+1</sup>"), "2^(n+1)");
         assert_eq!(reads("x<SUB>i, j</SUB>"), "x_(i, j)");
         assert_eq!(reads("e<sup> 2 </sup>"), "e^2");
-        // One character alone needs no grouping: a footnote mark.
-        assert_eq!(reads("rows<sup>*</sup>"), "rows^*");
+        // A footnote mark is raised already: it reads attached, no caret,
+        // one of them or the same one repeated. Digits and letters keep it,
+        // a mix is grouped, and a subscript is never a footnote.
+        assert_eq!(reads("rows<sup>*</sup>"), "rows*");
+        assert_eq!(reads("rows<sup> \u{2020} </sup> and"), "rows\u{2020} and");
+        assert_eq!(reads("a<sup>\u{2021}\u{2021}</sup>"), "a\u{2021}\u{2021}");
+        assert_eq!(
+            reads("a<sup>\u{a7}</sup> b<sup>\u{b6}</sup>"),
+            "a\u{a7} b\u{b6}"
+        );
+        assert_eq!(reads("a<sup>*\u{2020}</sup>"), "a^(*\u{2020})");
+        assert_eq!(reads("a<sup>*1</sup>"), "a^(*1)");
+        assert_eq!(reads("a<sup>#</sup>"), "a^#");
+        assert_eq!(reads("x<sub>*</sub>"), "x_*");
+        assert_eq!(reads("x<sub>\u{2020}</sub>"), "x_\u{2020}");
+        // One character alone needs no grouping.
         assert_eq!(reads("10<sup>-3</sup>"), "10^(-3)");
         // One word is always marked, attached or not.
         assert_eq!(
@@ -3009,7 +3464,7 @@ mod tests {
                 "<p align=\"center\">\n<sub>Measured on 2<sup>10</sup> rows<sup>*</sup>, \
                  <a href=\"https://bench.example/run/7\">run 7</a>.</sub>\n</p>"
             ),
-            "Measured on 2^10 rows^*, run 7."
+            "Measured on 2^10 rows*, run 7."
         );
         assert_eq!(reads("<sub>Generated by a bot</sub>"), "Generated by a bot");
         assert_eq!(reads("Done. <sup>Edited twice</sup>"), "Done. Edited twice");
