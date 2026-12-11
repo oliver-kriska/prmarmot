@@ -2578,6 +2578,28 @@ mod tests {
         );
     }
 
+    /// A glab that gave no answer may well be signed in, so the screen
+    /// must not tell the person they are signed out, in any words, nor head
+    /// it "Sign-in required" (from the review of the glab lookup).
+    #[test]
+    fn a_glab_that_gave_no_answer_is_not_called_signed_out_in_any_words() {
+        let sign_in = super::GitlabSignIn {
+            host: "gitlab.example".into(),
+            mode: AuthMode::Auto,
+            check: Some(prmarmot_core::gitlab::http::GlabLogin::NoAnswer),
+            token: None,
+        };
+        let shown = super::signed_out(&GhError::GitlabNotAuthenticated, &sign_in).expect("worded");
+        assert!(!shown.to_lowercase().contains("not signed in"), "{shown}");
+        assert!(!shown.contains("isn't signed in"), "{shown}");
+        assert_eq!(
+            shown,
+            "glab didn't respond within 10 seconds while checking your sign-in to \
+             gitlab.example. Choose Retry."
+        );
+        assert_eq!(super::sign_in_title(&sign_in), "Couldn't check sign-in");
+    }
+
     /// Pushin's missing token and refused token read as sign-in problems,
     /// each with its own step; network failures, a 403 and rate limits do
     /// not, and GitHub's sentence is what it was.

@@ -928,6 +928,20 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(broken.login(), GlabLogin::CouldNotStart);
         let _ = std::fs::remove_dir_all(dir);
+        // Found by the lookup (it has an execute bit, for others) but this
+        // user may not run it: starting it fails with a permission error,
+        // which is "couldn't start", never "couldn't find".
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-not-mine", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = stand_in(&root, "bin", "exit 0", 0o011);
+        let path = std::env::join_paths([theirs.parent().unwrap()]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(theirs.clone()));
+        let refused = GlabTransport::new("gitlab.example")
+            .unwrap()
+            .with_program(theirs);
+        assert_eq!(refused.login(), GlabLogin::CouldNotStart);
+        let _ = std::fs::remove_dir_all(root);
         for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
             let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
             let script = dir.join("glab");
@@ -1313,5 +1327,45 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("authorization:"));
+    }
+
+    /// Review: the PATH shapes a person's machine has. Homebrew's bin entries
+    /// are symlinks; an earlier entry may hold a directory, a dangling link
+    /// or a file without the execute bit; entries may end in a slash or be
+    /// empty. The lookup takes the first runnable glab, as a shell would,
+    /// and never one relative to the working directory.
+    #[cfg(unix)]
+    #[test]
+    fn glab_lookup_on_the_path_shapes_a_machine_has() {
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-shapes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = stand_in(&root, "Cellar/glab/1.0/bin", "exit 0", 0o755);
+        // A Homebrew-style symlink to it, found by the link's own path.
+        let brew = root.join("brew/bin");
+        std::fs::create_dir_all(&brew).unwrap();
+        std::os::unix::fs::symlink(&real, brew.join("glab")).unwrap();
+        // Earlier entries that hold something called glab that cannot run.
+        let dangling = root.join("dangling");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere/glab"), dangling.join("glab")).unwrap();
+        let directory = root.join("directory");
+        std::fs::create_dir_all(directory.join("glab")).unwrap();
+        let locked = stand_in(&root, "locked", "exit 0", 0o644);
+        let locked = locked.parent().unwrap().to_path_buf();
+        let path = std::env::join_paths([&dangling, &directory, &locked, &brew]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(brew.join("glab")));
+        // A trailing slash and an empty entry (which a shell reads as the
+        // working directory) are both fine; the empty one is never used.
+        let slashed = std::ffi::OsString::from(format!(":{}/:", brew.display()));
+        assert_eq!(find_glab(Some(&slashed), &[]), Some(brew.join("glab")));
+        assert_eq!(find_glab(Some(std::ffi::OsStr::new("::")), &[]), None);
+        // A symlink at a standard install location counts too.
+        let empty = std::ffi::OsString::new();
+        assert_eq!(
+            find_glab(Some(&empty), &[dangling.join("glab"), brew.join("glab")]),
+            Some(brew.join("glab"))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
