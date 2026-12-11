@@ -9,7 +9,12 @@
 //!
 //! Drawn, light and dark at 1440×860: My PRs, Details for a row, Review
 //! queue, All open, the shortcut sheet, Search without Open PR…, the
-//! repository picker, and the board after All repositories is chosen.
+//! repository picker; then a second boot with every repository restored,
+//! which Pushin cannot show: the board asks for a repository, its picker
+//! open, and the board once one is chosen. Each of the design ruling's four
+//! points (2026-12-11) is asserted as drawn: no All row, Stale, Agents or
+//! Smallest first; "Available to review"; a dash in the Review cell with its
+//! reason spoken; Pushin named in Details.
 //!
 //!     cargo test -p prmarmot --features shots shots::pushin_board -- --test-threads=1
 
@@ -459,16 +464,19 @@ struct Board {
     home: PathBuf,
 }
 
-fn config(theme: &str, host: &str) -> String {
+fn config(theme: &str, host: &str, scope: &str) -> String {
     format!(
         r#"repo = "{REPO}"
-scope = "repo"
+scope = "{scope}"
 refresh_secs = 300
 theme = "{theme}"
 colors = "classic"
 skin = "classic"
 view = "authored"
 automatic_update_checks = false
+
+[sort]
+review = "smallest"
 
 [auth]
 provider = "pushin"
@@ -477,8 +485,8 @@ host = "{host}"
     )
 }
 
-fn boot(theme: &str, fixture: &Fixture) -> Board {
-    let home = isolate(&config(theme, &fixture.host()));
+fn boot(theme: &str, fixture: &Fixture, scope: &str) -> Board {
+    let home = isolate(&config(theme, &fixture.host(), scope));
     // The board is the fixture's alone: no demo watches or snoozes.
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     for key in [
@@ -644,6 +652,51 @@ impl Board {
             .update(|cx| table.read(cx).delegate().shots_header_labels())
     }
 
+    /// Draw once with the drawn-controls record cleared, and return it.
+    fn drawn(&mut self) -> std::collections::BTreeSet<&'static str> {
+        crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow_mut().clear());
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        self.draw();
+        let mut drawn = crate::app::SHOTS_DRAWN.with(|drawn| drawn.borrow().clone());
+        drawn.extend(
+            crate::app::SHOTS_BOUNDS.with(|map| map.borrow().keys().copied().collect::<Vec<_>>()),
+        );
+        drawn
+    }
+
+    /// The Review column's spoken text for the row numbered `number`.
+    fn review_cell(&mut self, number: u64) -> String {
+        let table = self.table.clone();
+        self.cx.update(|cx| {
+            let delegate = table.read(cx).delegate();
+            let column = delegate
+                .shots_column_names(cx)
+                .iter()
+                .position(|name| name == "Review")
+                .expect("a Review column");
+            let ix = delegate
+                .shots_pr_rows()
+                .into_iter()
+                .find(|&ix| delegate.row(ix).is_some_and(|row| row.number == number))
+                .expect("the row is on the board");
+            delegate.cell_text(ix, column).unwrap_or_default()
+        })
+    }
+
+    /// Open the picker drawn under `probe` with a click, and let it settle.
+    fn open_picker(&mut self, probe: &'static str) {
+        let at = crate::app::SHOTS_BOUNDS
+            .with(|map| map.borrow().get(probe).copied())
+            .expect("the picker was drawn")
+            .center();
+        click(&mut self.cx, self.any, at);
+        for _ in 0..12 {
+            self.draw();
+            self.cx.advance_clock(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn opened(&self) -> Vec<String> {
         crate::open::SHOTS_OPENED.with(|opened| opened.borrow().clone())
     }
@@ -668,7 +721,7 @@ fn assert_pushin_links(rows: &[(u64, Vec<String>)]) {
 
 fn pushin_board(theme: &str) {
     let fixture = Fixture::start();
-    let mut board = boot(theme, &fixture);
+    let mut board = boot(theme, &fixture, "repo");
     board.loaded(Mode::Authored);
 
     // Connected through the configured host, as Pushin, signed in as the
@@ -706,6 +759,17 @@ fn pushin_board(theme: &str) {
         .update(|cx| board.table.read(cx).delegate().shots_column_names(cx));
     assert!(columns.iter().any(|c| c == "PR"), "{columns:?}");
     assert!(!columns.iter().any(|c| c == "MR"), "{columns:?}");
+    // Ruling 2: no Stale or Agents pill, Approved and Snoozed stay.
+    let drawn = board.drawn();
+    assert!(!drawn.contains("stale-filter"), "{drawn:?}");
+    assert!(!drawn.contains("agent-filter"), "{drawn:?}");
+    // Ruling 4: a real review stays as it was; nobody asked is a dash whose
+    // reason is spoken.
+    assert_eq!(board.review_cell(9), "sam approved");
+    assert_eq!(
+        board.review_cell(11),
+        "Reviewer requests unavailable from Pushin"
+    );
     shoot(
         &mut board.cx,
         board.any,
@@ -734,6 +798,15 @@ fn pushin_board(theme: &str) {
         })
         .expect("details");
     board.draw();
+    // Ruling 4: Details names the provider that cannot see the requests.
+    let detail = crate::app::SHOTS_DETAIL.with(|drawn| drawn.borrow().clone());
+    assert!(
+        detail.contains(&(
+            Some("Requested reviewers"),
+            "unavailable from Pushin".to_owned()
+        )),
+        "{detail:?}"
+    );
     shoot(
         &mut board.cx,
         board.any,
@@ -751,6 +824,25 @@ fn pushin_board(theme: &str) {
     assert_eq!(numbers.len(), 2, "{numbers:?}");
     assert!(numbers.contains(&8) && numbers.contains(&7), "{numbers:?}");
     assert_pushin_links(&rows);
+    // Ruling 3: the section nobody reviewed is "Available to review"; the
+    // notification section keeps its name.
+    assert_eq!(
+        board.headers(),
+        ["Review-request notifications", "Available to review"]
+    );
+    // Ruling 2: no Smallest first; the saved one reads as the default order
+    // and stays saved.
+    let drawn = board.drawn();
+    assert!(!drawn.contains("smallest-first"), "{drawn:?}");
+    let (sort, offers) = board.cx.update(|cx| {
+        let app = board.root.read(cx);
+        (app.sort_here(board.state.read(cx)), app.offers(cx))
+    });
+    assert_eq!(sort, prmarmot_core::layout::Sort::Wait);
+    assert!(!offers.smallest && !offers.stale && !offers.agents && !offers.conflict);
+    let saved =
+        std::fs::read_to_string(board.home.join("prmarmot/config.toml")).expect("the config file");
+    assert!(saved.contains("review = \"smallest\""), "{saved}");
     shoot(
         &mut board.cx,
         board.any,
@@ -764,6 +856,13 @@ fn pushin_board(theme: &str) {
     println!("shots: pushin all {rows:?} {:?}", board.headers());
     assert_eq!(rows.len(), PULLS.len());
     assert_pushin_links(&rows);
+    // Ruling 3 and 4 in All open too (the Review queue has no Review column).
+    assert!(board.headers().iter().any(|h| h == "Available to review"));
+    assert!(!board.headers().iter().any(|h| h == "No submitted review"));
+    assert_eq!(
+        board.review_cell(7),
+        "Reviewer requests unavailable from Pushin"
+    );
     shoot(
         &mut board.cx,
         board.any,
@@ -803,6 +902,18 @@ fn pushin_board(theme: &str) {
     // The shortcut sheet.
     assert!(board.act(Box::new(crate::app::ShowShortcuts)), "the sheet");
     board.draw();
+    // Ruling 2: the sheet teaches only grammar Pushin can serve; drafts keep
+    // their half of the mixed row.
+    let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
+    for gone in ["is:stale", "is:agent", "is:human", "is:conflict"] {
+        assert!(
+            !sheet.iter().any(|(_, _, keys)| keys.contains(gone)),
+            "{gone}: {sheet:?}"
+        );
+    }
+    assert!(sheet
+        .iter()
+        .any(|(_, what, keys)| what == "Search drafts" && keys == "is:draft"));
     shoot(
         &mut board.cx,
         board.any,
@@ -847,55 +958,25 @@ fn pushin_board(theme: &str) {
     assert!(outline
         .iter()
         .any(|(_, rows)| rows.iter().any(|row| row == "demo-labs/mobile")));
-    board.draw();
-    let at = crate::app::SHOTS_BOUNDS
-        .with(|map| map.borrow().get("repo-picker").copied())
-        .expect("the picker was drawn")
-        .center();
-    click(&mut board.cx, board.any, at);
-    for _ in 0..12 {
-        board.draw();
-        board.cx.advance_clock(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    shoot(&mut board.cx, board.any, &format!("pushin-picker-{theme}"));
-
-    // All repositories, which Pushin cannot load, chosen from the open
-    // picker with the keyboard (it is the row above the current one): what
-    // the board says.
-    let before = fixture.seen().len();
-    board.key("up");
-    board.key("enter");
-    let state = board.state.clone();
-    settle(&mut board.cx, Duration::from_secs(20), |cx| {
-        let board = state.read(cx);
-        board.scope.is_all() && !board.syncing()
-    });
-    board.draw();
-    let (mode, error, rows) = board.cx.update(|cx| {
-        let state = board.state.read(cx);
-        (state.mode, state.error_text(), state.rows.len())
-    });
-    println!("shots: pushin all repositories {mode:?} {error:?} rows {rows}");
-    // Today the picker offers it and the board says why it cannot load,
-    // retrying by itself; nothing is asked of Pushin for it.
-    assert_eq!(rows, 0);
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|e| e.contains("Pushin requires one repository")),
-        "{error:?}"
-    );
+    // Ruling 1: no All repositories; the list starts with the repositories.
     assert_eq!(
-        fixture.seen().len(),
-        before,
-        "no request for All repositories"
+        outline[0],
+        (
+            None,
+            vec![
+                "demo-labs/atlas".to_owned(),
+                "demo-labs/docs".to_owned(),
+                "demo-labs/mobile".to_owned()
+            ]
+        )
     );
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("pushin-all-repositories-{theme}"),
-    );
+    assert!(!outline
+        .iter()
+        .any(|(_, rows)| rows.iter().any(|row| row.starts_with("All "))));
+    board.draw();
+    board.open_picker("repo-picker");
+    shoot(&mut board.cx, board.any, &format!("pushin-picker-{theme}"));
+    board.key("escape");
 
     // Every link the app handed to the browser was Pushin's.
     let opened = board.opened();
@@ -923,10 +1004,98 @@ fn pushin_board(theme: &str) {
     std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
 }
 
+/// Every repository restored on Pushin, which shows one at a time (ruling
+/// 1): the board asks for a repository, fetches no board, counts nothing,
+/// fails nothing, and loads once one is chosen from its own picker.
+fn pushin_choose(theme: &str) {
+    let fixture = Fixture::start();
+    let mut board = boot(theme, &fixture, "all");
+    let state = board.state.clone();
+    let root = board.root.clone();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        let app = root.read(cx);
+        state.read(cx).awaits_repository()
+            && !app.shots_discovery().0
+            && app.shots_repo_outline(cx).len() > 1
+    });
+    // A refresh asked for anyway (r) still asks nothing.
+    board.key("r");
+    board.cx.advance_clock(Duration::from_secs(20));
+    board.cx.run_until_parked();
+    let drawn = board.drawn();
+    let (error, synced, status) = board.cx.update(|cx| {
+        let state = board.state.read(cx);
+        (
+            state.error_text(),
+            state.last_synced,
+            crate::app::chrome::SHOTS_STATUS.with(|slot| slot.borrow().clone()),
+        )
+    });
+    assert_eq!(error, None);
+    assert_eq!(synced, None);
+    assert_eq!(status.as_deref(), Some(""), "no sync, failure or countdown");
+    assert!(!drawn.contains("need-you"), "nothing counted: {drawn:?}");
+    assert!(drawn.contains("choose-repository"), "{drawn:?}");
+    let asked: Vec<String> = fixture
+        .seen()
+        .iter()
+        .map(|s| s.path.clone())
+        .filter(|path| path.contains("/pulls") || path == "notifications")
+        .collect();
+    assert!(asked.is_empty(), "no board before a repository: {asked:?}");
+    let outline = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
+    assert!(!outline
+        .iter()
+        .any(|(_, rows)| rows.iter().any(|row| row.starts_with("All "))));
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-choose-repository-{theme}"),
+    );
+    // The board's button opens the picker; the first repository is chosen
+    // with the keyboard.
+    board.open_picker("choose-repository");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-choose-repository-open-{theme}"),
+    );
+    board.key("down");
+    board.key("enter");
+    board.loaded(Mode::Authored);
+    let (scope, rows) = board.cx.update(|cx| {
+        let state = board.state.read(cx);
+        (
+            state.scope.repository().map(str::to_owned),
+            state.rows.len(),
+        )
+    });
+    assert_eq!(scope.as_deref(), Some(REPO));
+    assert_eq!(rows, 4);
+    // The header's picker names the repository chosen.
+    let named = board
+        .cx
+        .update(|cx| board.root.read(cx).shots_picker_value(cx));
+    assert_eq!(named.as_deref(), Some(REPO));
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("pushin-choose-repository-chosen-{theme}"),
+    );
+    let seen = fixture.seen();
+    let faults: Vec<_> = seen.iter().filter(|s| s.fault.is_some()).collect();
+    assert!(faults.is_empty(), "{faults:#?}");
+    assert!(seen.iter().all(|s| s.method == "GET"));
+    board.finish();
+    fixture.stop();
+    std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
+}
+
 #[test]
 fn pushin_whole_path() {
     for theme in ["light", "dark"] {
         pushin_board(theme);
+        pushin_choose(theme);
     }
 }
 
