@@ -125,13 +125,19 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
 
 /// A comment's blocks. `id` must be unique in the window (a comment ID).
 pub fn render_blocks(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
+    blocks_at(id, blocks, false, cx)
+}
+
+/// `prose`: the overview's description, whose text keeps the size its
+/// column sets; a comment's text is small (design review, hub 1800 #6).
+fn blocks_at(id: &str, blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
     v_flex()
         .gap_1p5()
         .children(
             blocks
                 .iter()
                 .enumerate()
-                .map(|(n, block)| render_block(&format!("{id}-{n}"), block, cx)),
+                .map(|(n, block)| render_block(&format!("{id}-{n}"), block, prose, cx)),
         )
         .into_any_element()
 }
@@ -153,7 +159,12 @@ pub fn render_description(id: &str, blocks: &[Block], cx: &App) -> AnyElement {
                             .map(|(k, alt)| image_placeholder(&format!("{id}-{k}"), &alt, cx)),
                     )
                     .into_any_element(),
-                None => render_block(&id, block, cx),
+                None if n == 0 => div()
+                    .relative()
+                    .children(crate::app::shots_probe("overview-description-first"))
+                    .child(render_block(&id, block, true, cx))
+                    .into_any_element(),
+                None => render_block(&id, block, true, cx),
             }
         }))
         .into_any_element()
@@ -197,10 +208,10 @@ fn image_placeholder(id: &str, alt: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
+fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
-        Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), cx),
+        Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), prose, cx),
         Block::Heading(inlines) => paragraph(
             id,
             inlines,
@@ -208,6 +219,7 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
                 strong: true,
                 ..Marks::default()
             },
+            prose,
             cx,
         ),
         Block::Quote(blocks) => div()
@@ -217,7 +229,7 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
             .border_l_2()
             .border_color(theme.border)
             .text_color(theme.muted_foreground)
-            .child(render_blocks(id, blocks, cx))
+            .child(blocks_at(id, blocks, prose, cx))
             .into_any_element(),
         Block::List { start, items } => v_flex()
             .gap_0p5()
@@ -231,13 +243,14 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
                         div()
                             .flex_none()
                             .min_w(px(14.))
-                            .text_sm()
+                            .when(!prose, |marker| marker.text_sm())
                             .text_color(theme.muted_foreground)
                             .child(marker),
                     )
-                    .child(div().flex_1().min_w_0().child(render_blocks(
+                    .child(div().flex_1().min_w_0().child(blocks_at(
                         &format!("{id}-{n}"),
                         &item,
+                        prose,
                         cx,
                     )))
             }))
@@ -271,14 +284,22 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
                 .into_any_element()
         }
         Block::Rule => div().h(px(1.)).w_full().bg(theme.border).into_any_element(),
-        Block::Details { summary, blocks } => details(id, summary, blocks, cx),
+        Block::Details { summary, blocks } => details(id, summary, blocks, prose, cx),
         Block::Table {
             align,
             header,
             rows,
             more_rows,
             more_columns,
-        } => table(id, align, header, rows, (*more_rows, *more_columns), cx),
+        } => table(
+            id,
+            align,
+            header,
+            rows,
+            (*more_rows, *more_columns),
+            prose,
+            cx,
+        ),
     }
 }
 
@@ -293,6 +314,7 @@ fn table(
     header: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
     (more_rows, more_columns): (usize, usize),
+    prose: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -349,6 +371,7 @@ fn table(
                             strong: head,
                             ..Marks::default()
                         },
+                        prose,
                         cx,
                     ))
                 }))
@@ -412,7 +435,7 @@ pub(crate) fn toggle_details(id: &str, window: &mut gpui::Window, cx: &mut App) 
 /// A details block: a chevron and its summary, which open and close it on
 /// a click (or Space and Return on the chevron), and what it holds below
 /// when open. Nothing else about it does anything.
-fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyElement {
+fn details(id: &str, summary: &[Inline], blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
     let open = cx
         .try_global::<OpenDetails>()
         .is_some_and(|details| details.is_open(id));
@@ -450,6 +473,7 @@ fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyEleme
                 strong: true,
                 ..Marks::default()
             },
+            prose,
             cx,
         )));
     v_flex()
@@ -459,7 +483,7 @@ fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyEleme
             column.child(
                 div()
                     .pl(px(22.))
-                    .child(render_blocks(&format!("{id}-d"), blocks, cx)),
+                    .child(blocks_at(&format!("{id}-d"), blocks, prose, cx)),
             )
         })
         .into_any_element()
@@ -489,11 +513,19 @@ fn code_box(id: &str, text: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn paragraph(id: &str, inlines: &[Inline], base: Marks, cx: &App) -> AnyElement {
+/// Inline code's fill: a wash of the ink, so code reads as code on the
+/// page and on a card alike (a thread card is the muted colour itself).
+pub(crate) fn inline_code_fill(theme: &gpui_component::Theme) -> gpui::Hsla {
+    theme.foreground.opacity(INLINE_CODE_WASH)
+}
+
+const INLINE_CODE_WASH: f32 = 0.1;
+
+fn paragraph(id: &str, inlines: &[Inline], base: Marks, prose: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let flat = flatten(inlines, base);
     let link = theme.link;
-    let code_bg = theme.muted;
+    let code_bg = inline_code_fill(theme);
     let quiet = theme.muted_foreground;
     let highlights: Vec<(Range<usize>, HighlightStyle)> = flat
         .spans
@@ -555,8 +587,9 @@ fn paragraph(id: &str, inlines: &[Inline], base: Marks, cx: &App) -> AnyElement 
         .id(SharedString::from(format!("mdp-{id}")))
         .role(gpui::Role::Paragraph)
         .when_some(described, |p, text| p.aria_description(text))
-        .text_sm()
+        .when(!prose, |p| p.text_sm())
         .whitespace_normal()
+        .children(crate::app::shots_text_size(id))
         .child(text)
         .into_any_element()
 }
