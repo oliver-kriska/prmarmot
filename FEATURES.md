@@ -104,7 +104,7 @@ values in the code. New features get the next free number in their area.
   their setting). On macOS these are the names VoiceOver reads; screen readers on Linux are untested.
   The menu also offers **Read overview** and **Read changes** (**Continue reading** on a row with a saved place)
   after **Show details**, for the right-clicked PR even when another row is selected; the selection and Details
-  stay as they were for Back. With several rows selected the menu is the selection's, without these. _unreleased_
+  stay as they were for Back. With several rows selected the menu is the selection's, without these. _since v0.25.0_
   _since v0.21.1_
 - **F-board-10** **Details** (`Space` or the Details button) shows the selected PR's loaded data:
   - labels, Note, author, CI, and size;
@@ -419,7 +419,7 @@ values in the code. New features get the next free number in their area.
     in the tooltip and the name VoiceOver reads.
   - A filter with a term this board can't check is shown unavailable, says why, and applies nothing.
   - To share a group: click the filter, select every PR with `⌘A`, and copy; folded sections and PRs the filter
-    leaves out are not copied. _unreleased_
+    leaves out are not copied. _since v0.25.0_
 
 ## Change tracking
 
@@ -981,7 +981,7 @@ values in the code. New features get the next free number in their area.
   marked Viewed on GitHub are read when the PR opens and ticked here; a file you unticked here stays unticked. When
   that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_ Marks are kept for up to
   1,000 files per PR; with that many kept, unticking a file holds for this visit only, and the footer says so.
-  _unreleased_
+  _since v0.25.0_
 - **F-reader-10** Lockfiles, minified and generated files, and any file over 2,000 lines or 256 KB or with a line
   over 1,000 bytes stay closed until you click **Load file**, and so does every file once those shown reach 20,000
   lines or 2 MB. Binary files, files over 4 MB or 50,000 lines or with a line over 64 KB, and files that would take
@@ -1016,7 +1016,7 @@ values in the code. New features get the next free number in their area.
   closed PR's place is forgotten. _since v0.23.0_ The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
-  viewed marks for owner/repo#N on this computer." _unreleased_
+  viewed marks for owner/repo#N on this computer." _since v0.25.0_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
   (default), **Review**, **Blue/orange** (added in blue, removed in orange, for red–green colour vision), or your own
   scheme, `reader_colors` = `app` | `review` | `blue-orange` | `user:<file name>`. A scheme is a JSON file in
@@ -1062,7 +1062,7 @@ values in the code. New features get the next free number in their area.
   leaves Details as it was. When a refresh shows the pull request changed, the description on screen is asked for
   again; while that answer is slow the line says "Updating description…" after a second, and if it fails the last
   loaded version stays under "Couldn’t refresh the description. Showing the last loaded version." with **Try
-  again**. Details' preview keeps the same line. GitHub only. _unreleased_
+  again**. Details' preview keeps the same line. GitHub only. _since v0.25.0_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
   Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
   what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
@@ -1073,7 +1073,7 @@ values in the code. New features get the next free number in their area.
   footnote mark stays on its word (rows*), and small print set that way reads as its plain words. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
   cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images load only in
-  the overview's description (F-reader-27); elsewhere they read as their words. _unreleased_
+  the overview's description (F-reader-27); elsewhere they read as their words. _since v0.25.0_
 - **F-reader-22** The overview shows the pull request's conversation under its description: comments and review
   summaries, oldest to newest, as cards with the time, the author, a review's decision ("approved", "changes
   requested", "commented", "dismissed") with its coloured dot, "edited" when the text was changed, and the text as
@@ -1095,7 +1095,7 @@ values in the code. New features get the next free number in their area.
   once more: that request counts toward the description's 20 a minute and waits out the same rate-limit pause.
   Nothing is asked for a row that is only selected. Kept in memory: 4 conversations, 10 pages each, 8 MB in all, a
   post cut at 256 KB. A page GitHub finds too large is asked again as 10 entries. Nothing in it can be acted on; it
-  is read-only like the rest. GitHub only. _unreleased_
+  is read-only like the rest. GitHub only. _since v0.25.0_
   - When **Load earlier** or **Try again** brings entries in, VoiceOver isn't told; the keyboard moves to the first
     new entry (or to **Try again** when a page fails), but nothing is announced.
   - At most the newest 300 entries (30 a page, 10 pages), fewer once 8 MB is held; past that, "Earlier entries
@@ -1109,24 +1109,24 @@ values in the code. New features get the next free number in their area.
   says so ("Mark 3 matching files as viewed"). What changed is said once in the footer, beside the progress, with
   **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
   "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
-  computer, for up to 1,000 files per PR. _unreleased_
+  computer, for up to 1,000 files per PR. _since v0.25.0_
 - **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
   viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
   no longer counts; filters and loading files don't change the numbers. While the file list is still loading
   there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
-  goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _unreleased_
+  goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _since v0.25.0_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
   key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
-  file being read, Files says "Current file hidden by filter" with **Clear filters**. _unreleased_
+  file being read, Files says "Current file hidden by filter" with **Clear filters**. _since v0.25.0_
 - **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
   the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
   it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
   itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
-  the footer button's tooltip and accessible description. Nothing is sent to GitHub. _unreleased_
+  the footer button's tooltip and accessible description. Nothing is sent to GitHub. _since v0.25.0_
 - **F-reader-27** The overview's description shows its pictures: GitHub's own uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
@@ -1139,7 +1139,7 @@ values in the code. New features get the next free number in their area.
   MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
   uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
   when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
-  read does not move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
+  read does not move the page. Comments and Details' preview keep images as words. GitHub only. _since v0.25.0_
 - **F-reader-28** A private repository's uploads show in the overview's description too. GitHub gives them only to a
   signed-in browser, so when an upload's own address is refused, the overview asks GitHub once for the description as
   GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
@@ -1154,7 +1154,7 @@ values in the code. New features get the next free number in their area.
   request fails it says "Couldn't load image" with **Try again**, and only that or opening the overview again asks
   once more. An upload GitHub draws as a video says "video preview unavailable", and one it does not draw as a picture
   (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as a link stays a link. A private
-  repository's own files (not uploads) still say "Couldn't load image". GitHub only. _unreleased_
+  repository's own files (not uploads) still say "Couldn't load image". GitHub only. _since v0.25.0_
 
 ## Platform notes
 
