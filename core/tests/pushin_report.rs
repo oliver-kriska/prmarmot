@@ -281,3 +281,13 @@ fn every_repository_or_a_missing_login_is_refused_without_a_request() {
         .is_err());
     assert!(fake.1.lock().unwrap().is_empty());
 }
+
+/// The report above is served, and it reads what is assigned to you: the
+/// provider's capabilities say both, as GitLab's do.
+#[test]
+fn the_capabilities_say_the_report_and_assignees_are_served() {
+    let (p, _) = provider(|_, _| (json!([]), false));
+    let capabilities = p.capabilities();
+    assert!(capabilities.reports);
+    assert!(capabilities.assignees);
+}
