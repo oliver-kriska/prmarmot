@@ -1596,8 +1596,10 @@ fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
 
 fn glab_refusals(theme: &str) {
     let gitlab = |s: &str| s.to_owned();
+    use prmarmot_core::gitlab::{sign_in_glab, sign_in_glab_missing, sign_in_glab_signed_out};
     // Not signed in: `glab auth status` fails, so auto mode has no way in
-    // and nothing else is asked.
+    // and nothing else is asked. The screen names glab's step for this host
+    // and the token.
     let fixture = Fixture::start(Via::Glab);
     fixture.control().signed_out = true;
     let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::StandIn);
@@ -1605,7 +1607,7 @@ fn glab_refusals(theme: &str) {
     println!("shots: gitlab glab signed out {setup:?}");
     assert_eq!(
         setup,
-        SetupStatus::NotAuthenticated(gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED))
+        SetupStatus::NotAuthenticated(sign_in_glab_signed_out(&fixture.host()))
     );
     assert_sent(&fixture, 0, 1);
     shoot(
@@ -1616,16 +1618,22 @@ fn glab_refusals(theme: &str) {
     board.finish();
     fixture.stop();
 
-    // No glab on PATH, auto mode: the same sign-in screen, nothing sent.
+    // No glab on PATH, auto mode: the sign-in screen says glab could not
+    // be found, and nothing is sent.
     let fixture = Fixture::start(Via::Glab);
     let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Missing);
     let setup = board.connected();
     println!("shots: gitlab glab missing (auto) {setup:?}");
     assert_eq!(
         setup,
-        SetupStatus::NotAuthenticated(gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED))
+        SetupStatus::NotAuthenticated(sign_in_glab_missing(&fixture.host()))
     );
     assert_sent(&fixture, 0, 0);
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-missing-auto-{theme}"),
+    );
     board.finish();
     fixture.stop();
 
@@ -1647,39 +1655,48 @@ fn glab_refusals(theme: &str) {
     board.finish();
     fixture.stop();
 
-    // A 401 for one request while the board is up: the sign-in screen,
-    // with glab's own step for this host.
-    let fixture = Fixture::start(Via::Glab);
-    let mut board = boot(theme, &fixture);
-    board.loaded(Mode::Authored);
-    let before = fixture.api().len();
-    fixture.control().refuse_next = true;
-    let _ = board.act(Box::new(crate::app::RefreshBoard));
-    let state = board.state.clone();
-    settle(&mut board.cx, Duration::from_secs(20), |cx| {
-        state.read(cx).setup != SetupStatus::Ready
-    });
-    board.draw();
-    let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
-    println!("shots: gitlab glab 401 while up {setup:?}");
-    assert_eq!(
-        setup,
-        SetupStatus::NotAuthenticated(prmarmot_core::gitlab::sign_in_glab(&fixture.host()))
-    );
-    let refused: Vec<_> = fixture.api()[before..].to_vec();
-    assert_eq!(
-        refused.iter().filter(|s| s.status == 401).count(),
-        1,
-        "{refused:#?}"
-    );
-    assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-glab-401-{theme}"),
-    );
-    board.finish();
-    fixture.stop();
+    // A 401 for one request while the board is up, in auto mode and with
+    // `mode = "glab"`: the sign-in screen with glab's own step for this
+    // host; only auto mode offers the token too.
+    for (auth, explicit) in [("", false), (r#"mode = "glab""#, true)] {
+        let fixture = Fixture::start(Via::Glab);
+        let mut board = boot_with(theme, &fixture, ATLAS, auth, Glab::StandIn);
+        board.loaded(Mode::Authored);
+        let before = fixture.api().len();
+        fixture.control().refuse_next = true;
+        let _ = board.act(Box::new(crate::app::RefreshBoard));
+        let state = board.state.clone();
+        settle(&mut board.cx, Duration::from_secs(20), |cx| {
+            state.read(cx).setup != SetupStatus::Ready
+        });
+        board.draw();
+        let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
+        println!("shots: gitlab glab 401 while up ({auth:?}) {setup:?}");
+        let host = fixture.host();
+        assert_eq!(
+            setup,
+            SetupStatus::NotAuthenticated(if explicit {
+                sign_in_glab(&host)
+            } else {
+                sign_in_glab_signed_out(&host)
+            })
+        );
+        let refused: Vec<_> = fixture.api()[before..].to_vec();
+        assert_eq!(
+            refused.iter().filter(|s| s.status == 401).count(),
+            1,
+            "{refused:#?}"
+        );
+        assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
+        let name = if explicit {
+            "gitlab-glab-mode-401"
+        } else {
+            "gitlab-glab-401"
+        };
+        shoot(&mut board.cx, board.any, &format!("{name}-{theme}"));
+        board.finish();
+        fixture.stop();
+    }
 
     // GitLab's time limit on a 60-row page: the board steps down to 30,
     // loads, and the next refresh asks for 30 again.

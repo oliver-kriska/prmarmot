@@ -81,11 +81,38 @@ pub const SIGN_IN_NOT_AUTHENTICATED: &str = "Not signed in to GitLab. Use a read
      PRMARMOT_GITLAB_TOKEN or run prmarmot-cli auth login --with-token). In auto mode, you can \
      also sign in to this host with glab auth login.";
 
-/// The sign-in screen's sentence when `glab` is not signed in to `host`:
-/// [`GhError::GlabNotAuthenticated`]'s text without literal backticks.
+/// The sign-in screen's sentence when `glab` is not signed in to `host` and
+/// `[auth] mode = "glab"` is set. That mode never uses a saved token, so it
+/// names none.
 #[cfg(feature = "providers")]
 pub fn sign_in_glab(host: &str) -> String {
-    format!("glab is not signed in to {host} — run glab auth login --hostname {host}")
+    format!(
+        "glab isn't signed in to {host}. Run glab auth login --hostname {host} in Terminal. \
+         Then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when automatic mode could not start glab
+/// and found no token for `host`. It names no install command.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_missing(host: &str) -> String {
+    format!(
+        "PR Marmot couldn't find the GitLab CLI (glab). Once glab is on the app's PATH, run \
+         glab auth login --hostname {host} in Terminal. Or pass a read_api token to \
+         prmarmot-cli auth login --with-token on standard input. Then choose Retry."
+    )
+}
+
+/// The sign-in screen's sentence when, in automatic mode, glab runs but is
+/// not signed in to `host` (at sign-in, or a 401 while the board is up) and
+/// no token was found.
+#[cfg(feature = "providers")]
+pub fn sign_in_glab_signed_out(host: &str) -> String {
+    format!(
+        "glab isn't signed in to {host}. Run glab auth login --hostname {host} in Terminal. \
+         Or pass a read_api token to prmarmot-cli auth login --with-token on standard input. \
+         Then choose Retry."
+    )
 }
 
 fn invalid(message: &str) -> GhError {
