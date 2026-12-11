@@ -25,9 +25,9 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   app onto GPUI Fast, so a new 12–24 h soak of a shipped build is owed. It does not block releases
   (decided 2026-12-10).
 
-## Where things stand — 2026-12-10
+## Where things stand — 2026-12-11
 
-- **v0.24.0** (2026-12-10) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
+- **v0.25.0** (2026-12-11) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
   `oliver-kriska/homebrew-tap`, and `prmarmot-cli` bundled in the app and linked by the cask, with its
   shell completions. Homebrew, the install script and `make install` all use the same
   `/Applications/prmarmot.app`.
@@ -43,20 +43,17 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   (v0.21.0–v0.21.1); `state:`, `ci:`, `is:draft`, `is:conflict` and an Approved quick filter (v0.22.0); a
   read-only diff reader in the board window, unified or side by side, with a Files tree, review threads beside
   the code, Viewed marks taken from GitHub, find, your reading place kept between sittings, code coloured by
-  its language, Open PR… and Load remaining files, writing nothing to GitHub (v0.23.0).
-- **New in v0.24.0:** stack ordering inside the Review queue (row 12 below), and a polish pass over
-  the board and the reader. In a narrow window the header keeps the need-you count whole, marks a partial board,
-  and says a failed or paused refresh in a few whole words, and the footer gives up whole key hints, never half a
-  label. The footer's `Enter` hint reads "open in browser", and "3 selected ▾" opens the selection's menu. Where
-  the filter row doesn't fit, it turns compact with **Filters** for the quick filters and **Sort**; an open Search
-  narrows first, and a chip that doesn't fit scrolls inside it. The repository picker lists pinned repositories
-  under **Pinned**, pins or unpins the current one, and ends with **Refresh repositories**; a failed discovery
-  keeps the known repositories and offers **Retry repositories**. The reader's **More** groups its steps under
-  **Navigate** and the comment modes under **Comments**, and scrolls in a short window with every item in keyboard
-  reach. A search that matches nothing suggests loading more only when there is more to load. Settings → **Reading
-  changes** opens on a working sample of the diff, with Syntax colouring and Diff colours right under it and
-  Layout, Include resolved threads and Comments under a quiet **Reader** name below; each control sits at its
-  row's right edge, `Tab` reaches each setting once, and a focused row scrolls into view with its help.
+  its language, Open PR… and Load remaining files, writing nothing to GitHub (v0.23.0); stack ordering inside
+  the Review queue, a narrow window's header, footer and compact filter row, repository picker groups, and
+  Settings → Reading changes with its sample (v0.24.0).
+- **New in v0.25.0:** a PR's description and conversation in the app (row 25 below). Details previews the
+  description, and an overview page shows the whole of it with the comments and review summaries as rich
+  Markdown: tables, folded details and task lists, with the description's pictures drawn, a private
+  repository's uploads included. A video reads as a video, with **Open on GitHub**. Up to three saved filters
+  keep a search one click away (row 14 below). In the reader, a folder in the Files tree shows how much of it
+  is viewed and marks its files viewed in one step, with Undo; the footer shows review progress as a bar beside
+  the count; the Files tree follows the reading into closed folders; and **Done reading** finishes a read and
+  returns to the board. Nothing is written to GitHub.
 - **PR Marmot for iPad** has been on the App Store since 2026-10-30; 1.0.1 went live on 2026-11-04 under the
   store name "PR Marmot: Pull Request Board". The diff reader for iPad is in progress (row 24 below).
 - **Gate G0 passed (2026-09-20):** a 37.4 h unattended soak of the installed v0.9.1 held a mean physical
@@ -196,7 +193,7 @@ reorder this list.
 | 11 | **Released in v0.15.1:** `prmarmot-cli pr OWNER/NAME#N` (or the URL) — one PR in full: the Details panel's lines, the evidence behind the Note, the app's marks; `--json` prints `pr@1`, the `board@1` PR object plus `status` | CLI | S | Agents keep asking for a compact per-PR summary |
 | 12 | **Released in v0.24.0:** **stack ordering inside the queue** — in the Review queue the lowest layer of a stack whose reviews are requested from you reads "Review first"; an approved PR says which open lower layer it builds on, as a fact beside its Note and not as a blocker | core → app | S | GitHub ships stack *creation*; ordering in a queue is still nobody's |
 | 13 | **Released in v0.15.1:** `prmarmot-cli report --since` standup Markdown — merged (yours or by whom), opened and where each stands, still needs you with the Note; `--json` prints `report@1` | CLI | S | Nearly free on the existing formatter |
-| 14 | **In progress:** **up to three saved filters** — keep a search as a button after Approved, under your own name; one click replaces the search with it, a second clears it; renamed, reordered and removed in Settings. Searches only, not whole views | app | S–M | Asked for on 2026-12-11: one click to the PRs still waiting on a requested reviewer, to select them all and share them with a colleague |
+| 14 | **Released in v0.25.0:** **up to three saved filters** — keep a search as a button after Approved, under your own name; one click replaces the search with it, a second clears it; renamed, reordered and removed in Settings. Searches only, not whole views | app | S–M | Asked for on 2026-12-11: one click to the PRs still waiting on a requested reviewer, to select them all and share them with a colleague |
 | 15 | **Released in v0.8.0:** JSON Schema for `board@1` and `event@1` (`cli/schema/`) + `prmarmot-cli completions bash\|zsh\|fish` | CLI | S | Hygiene, with a CLI release |
 | 16 | **Released in v0.12.0:** **All open**, every open PR in one repository. `label:` and `author:` chips go to GitHub's search, so a filter covers the whole repository and the count is GitHub's; the other views' sections, with Requested from you; other people's PRs never notify or badge; `prmarmot-cli all` | core → app + CLI, iPad next | M | View 1 of the original spec, asked for again on 2026-09-21; what it adds over GitHub's list is what the other views add: the Note, CI and review state, size band and stacks in one row |
 | 17 | **Released in v0.12.0:** **your own section order** — one name per section in every view, and the order they come in set in Settings or `section_order` in config.toml, for app and CLI alike; every header count is the open view's, and "need you" is the Dock badge's rule | core → app + CLI, iPad next | S | Asked for on 2026-09-22: different people read the board in a different order, e.g. what nobody was asked to review first |
@@ -207,7 +204,7 @@ reorder this list.
 | 22 | **Released in v0.23.0:** **read any PR by its link or number** (Open PR…) — open a pull request that is not on your board in the diff view | app | S–M | Decided 2026-12-10: the reader only opens PRs the board lists |
 | 23 | **Released in v0.23.0:** **load all files of a big PR** (Load remaining files) — one action that opens the files the reader keeps closed, within a stated limit | app | S | Decided 2026-12-10: on a very large PR most files stay closed until opened one by one |
 | 24 | **In progress:** **the diff view on iPad** — the reader and the features that came with it | core → iPad | L | Decided 2026-12-10: the iPad app keeps the desktop's features |
-| 25 | **In progress:** **read a PR's description and conversation in the app** — Details previews the description, and an overview page shows the whole of it with the comments and review summaries, as rich Markdown: tables, folded details, task lists, images and videos | core → app → iPad | L | Decided 2026-12-11: the conversation is built with the description; images are loaded and videos supported; still read-only |
+| 25 | **Released in v0.25.0 (desktop):** **read a PR's description and conversation in the app** — Details previews the description, and an overview page shows the whole of it with the comments and review summaries, as rich Markdown: tables, folded details, task lists and pictures in the description (private repositories included). **Still in progress:** pictures inside comments, videos, and the same on iPad | core → app → iPad | L | Decided 2026-12-11: the conversation is built with the description; images are loaded and videos supported; still read-only. Videos later, not in this release (2026-12-11) |
 
 **Not on the list, on purpose:** saved-view systems and a filter language of our own (GitHub's filtered
 lists do that, free; All open is one fixed view, and its chips are GitHub's own `label:` and `author:`; the three
