@@ -130,10 +130,31 @@ const FOLDERS: [(&str, &str, usize); 6] = [
     ("web/src", "w", 55),
 ];
 
-/// The fictional 240-file pull request, written beside the pictures.
-fn fixture() -> PathBuf {
-    let dir = out_dir().join("fixture-tree-follow");
+/// A scene's own copy of the fixture, in a temporary directory of its
+/// own (never among the pictures), removed when the scene is done with it.
+struct Fixture(PathBuf);
+
+impl std::ops::Deref for Fixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The fictional 240-file pull request, written for one scene.
+fn fixture() -> Fixture {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("prmarmot-tree-follow-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("fixture dir");
+    let fixture = Fixture(dir);
+    let dir: &Path = &fixture;
     let atlas = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
     let mut pull: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(atlas.join("pull.json")).expect("pull.json"))
@@ -170,7 +191,7 @@ fn fixture() -> PathBuf {
     std::fs::write(dir.join("compare.diff"), diff).expect("compare.diff");
     std::fs::write(dir.join("threads.json"), "[]").expect("threads.json");
     std::fs::write(dir.join("viewed.json"), "[]").expect("viewed.json");
-    dir
+    fixture
 }
 
 /// A left click at `at`, the pointer moved there first.
