@@ -290,7 +290,7 @@ pub(super) fn folder_row(ix: usize, folder: &Folder, look: &Context, cx: &App) -
     shell(ix, folder.reading, look.cursor == Some(ix), look.stroke, cx)
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
-        .aria_label(tree::folder_name(folder, look.filtered, look.partial))
+        .aria_label(tree::folder_name(folder, None, look.filtered, look.partial))
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })

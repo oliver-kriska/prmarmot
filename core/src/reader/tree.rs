@@ -703,6 +703,77 @@ pub fn folder_count(files: usize, filtered: bool, partial: bool) -> String {
     }
 }
 
+/// A closed folder's count beside its name: "3 files · 1 viewed" (every
+/// listed file below it, and how many are viewed); "loaded" while pages
+/// remain. Under a filter it counts its matches, as before, and never a
+/// viewed share of files the filter hides.
+pub fn folder_closed_count(files: usize, tally: Tally, filtered: bool, partial: bool) -> String {
+    if filtered {
+        folder_count(files, true, partial)
+    } else {
+        format!(
+            "{} \u{b7} {} viewed",
+            folder_count(tally.files, false, partial),
+            tally.viewed
+        )
+    }
+}
+
+/// The same when the row's width runs out: "1/3" (the full counts stay in
+/// the row's spoken name and tooltip). Under a filter, unchanged.
+pub fn folder_closed_count_short(
+    files: usize,
+    tally: Tally,
+    filtered: bool,
+    partial: bool,
+) -> String {
+    if filtered {
+        folder_count(files, true, partial)
+    } else {
+        format!("{}/{}", tally.viewed, tally.files)
+    }
+}
+
+/// Which of a closed folder's counts its row draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountFit {
+    Long,
+    Short,
+}
+
+/// The long count while the whole name and it fit in `available` (with
+/// `gap` between them); otherwise the short one: the name gives way to
+/// nothing but the count's own length, and "Reading" is never part of it.
+pub fn fit_folder_count(available: f32, name: f32, long: f32, gap: f32) -> CountFit {
+    if name + gap + long <= available {
+        CountFit::Long
+    } else {
+        CountFit::Short
+    }
+}
+
+/// A folder's Viewed slot: none, some or all of its listed files viewed
+/// (a file changed since it was viewed counts as not viewed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderMark {
+    None,
+    Some,
+    All,
+}
+
+impl Tally {
+    /// The folder's slot.
+    pub fn mark(&self) -> FolderMark {
+        if self.all_viewed() {
+            FolderMark::All
+        } else if self.viewed > 0 {
+            FolderMark::Some
+        } else {
+            FolderMark::None
+        }
+    }
+}
+
 /// The Files filter beside the path field: viewed files leave the tree.
 pub const UNVIEWED_ONLY: &str = "Unviewed only";
 /// The quiet suffix of a closed folder holding the file being read.
@@ -867,13 +938,17 @@ pub fn tallies(
 
 /// What a folder says: full path, folder, open or closed, its count when
 /// closed, and whether the file being read is inside.
-pub fn folder_name(folder: &Folder, filtered: bool, partial: bool) -> String {
+pub fn folder_name(folder: &Folder, tally: Option<Tally>, filtered: bool, partial: bool) -> String {
     let mut parts = vec![folder.path.clone(), "folder".to_owned()];
     if folder.open {
         parts.push("expanded".to_owned());
     } else {
         parts.push("collapsed".to_owned());
         parts.push(folder_count(folder.files, filtered, partial));
+    }
+    // The fraction, never the glyph: "1 of 3 viewed".
+    if let Some(tally) = tally.filter(|t| t.files > 0) {
+        parts.push(format!("{} of {} viewed", tally.viewed, tally.files));
     }
     if folder.reading {
         parts.push("contains current file".to_owned());
@@ -1432,18 +1507,31 @@ mod tests {
             reading: true,
         };
         assert_eq!(
-            folder_name(&folder, false, false),
+            folder_name(&folder, None, false, false),
             "src/tools/miri, folder, collapsed, 5 files, contains current file"
         );
         assert_eq!(
-            folder_name(&folder, false, true),
+            folder_name(&folder, None, false, true),
             "src/tools/miri, folder, collapsed, 5 files loaded, contains current file"
+        );
+        let tally = Tally {
+            files: 5,
+            viewed: 2,
+            changed: 1,
+        };
+        assert_eq!(
+            folder_name(&folder, Some(tally), false, false),
+            "src/tools/miri, folder, collapsed, 5 files, 2 of 5 viewed, contains current file"
         );
         folder.open = true;
         folder.reading = false;
         assert_eq!(
-            folder_name(&folder, true, true),
+            folder_name(&folder, None, true, true),
             "src/tools/miri, folder, expanded"
+        );
+        assert_eq!(
+            folder_name(&folder, Some(tally), true, true),
+            "src/tools/miri, folder, expanded, 2 of 5 viewed"
         );
         assert_eq!(empty("", false), None);
         assert_eq!(
@@ -1632,6 +1720,54 @@ mod tests {
     /// A folder's tally counts every listed file below it, nested
     /// included, open or closed, whatever the filter shows; a joined chain
     /// holds the same files under its outer and inner folder.
+    #[test]
+    fn a_closed_folder_counts_its_viewed_files() {
+        let tally = Tally {
+            files: 3,
+            viewed: 1,
+            changed: 1,
+        };
+        assert_eq!(
+            folder_closed_count(3, tally, false, false),
+            "3 files \u{b7} 1 viewed"
+        );
+        assert_eq!(
+            folder_closed_count(3, tally, false, true),
+            "3 files loaded \u{b7} 1 viewed"
+        );
+        // Under a filter: its matches, as before.
+        assert_eq!(folder_closed_count(2, tally, true, false), "2 matches");
+        assert_eq!(folder_closed_count_short(3, tally, false, true), "1/3");
+        assert_eq!(
+            folder_closed_count_short(2, tally, true, false),
+            "2 matches"
+        );
+        // The name keeps its room; the count gives way.
+        assert_eq!(fit_folder_count(200., 60., 90., 4.), CountFit::Long);
+        assert_eq!(fit_folder_count(140., 60., 90., 4.), CountFit::Short);
+        // One glyph family: none, some, all; changed is not viewed.
+        assert_eq!(tally.mark(), FolderMark::Some);
+        assert_eq!(
+            Tally {
+                files: 3,
+                viewed: 0,
+                changed: 3
+            }
+            .mark(),
+            FolderMark::None
+        );
+        assert_eq!(
+            Tally {
+                files: 3,
+                viewed: 3,
+                changed: 0
+            }
+            .mark(),
+            FolderMark::All
+        );
+        assert_eq!(Tally::default().mark(), FolderMark::None);
+    }
+
     #[test]
     fn a_folder_tallies_every_listed_file_below_it() {
         let paths = [
