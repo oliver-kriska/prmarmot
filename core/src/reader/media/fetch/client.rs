@@ -1,0 +1,1199 @@
+//! The network half of [`super`]: one `ureq` agent with its own resolver,
+//! redirects followed by hand so every hop is checked, and the body read
+//! within its bounds.
+//!
+//! Proxies: like core's GitHub client, the agent takes `ALL_PROXY` /
+//! `HTTPS_PROXY` / `HTTP_PROXY` (and `NO_PROXY`) from the environment, so one
+//! setting governs both. Through a proxy the target's address is resolved by
+//! the proxy, out of this resolver's sight: the host and scheme checks
+//! still apply to every hop, the private-address check does not. The proxy
+//! itself may sit on the reader's own network and is never refused.
+//!
+//! Time: core reads no clock, so the limits are ureq's own per request:
+//! [`CONNECT_TIMEOUT`] to resolve and to connect, [`REQUEST_TIMEOUT`] for
+//! the whole of one request. A fetch makes at most `MAX_REDIRECTS + 1`
+//! requests, and waits at most [`REQUEST_TIMEOUT`] for its turn among
+//! [`MAX_CONCURRENT_FETCHES`]; that bounds it however its hosts behave.
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use ureq::config::Config;
+use ureq::http::{Response, Uri};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::Body;
+
+use super::super::header::{sniff, Sniffed};
+use super::super::network::is_public;
+use super::hop::{first_hop, next_hop, Hop};
+use super::{
+    Fetched, LoadTicket, Refused, TooLarge, Unsupported, MAX_CONCURRENT_FETCHES,
+    MAX_IMAGE_WIRE_BYTES, MAX_REDIRECTS,
+};
+
+/// To resolve a host and to connect to it.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole of one request, its body included.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the reader accepts: the kinds the app decodes.
+const ACCEPT: &str = "image/png, image/jpeg, image/gif, image/webp";
+/// The `User-Agent` for any host that is not GitHub's: no version.
+const OTHER_AGENT: &str = "PR Marmot";
+/// Bytes read at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// Fetches a picture for a [`LoadTicket`].
+pub trait MediaFetch: Send + Sync {
+    fn fetch(&self, ticket: &LoadTicket) -> Fetched;
+}
+
+/// The `ureq` fetcher. It holds no credential and is given none.
+pub struct UreqFetch {
+    agent: ureq::Agent,
+    github_agent: String,
+    gate: Gate,
+    wait: Duration,
+    #[cfg(test)]
+    plain_http: bool,
+}
+
+impl UreqFetch {
+    /// A fetcher whose `User-Agent` to GitHub names `app_version`.
+    pub fn new(app_version: &str) -> Self {
+        let config = config(REQUEST_TIMEOUT, CONNECT_TIMEOUT, true);
+        UreqFetch {
+            agent: agent(config, PublicResolver::default()),
+            github_agent: format!("PR Marmot/{app_version}"),
+            gate: Gate::default(),
+            wait: REQUEST_TIMEOUT,
+            #[cfg(test)]
+            plain_http: false,
+        }
+    }
+
+    fn send(&self, url: &str, github: bool) -> Result<Response<Body>, ureq::Error> {
+        #[cfg(test)]
+        let wire = if self.plain_http {
+            url.replacen("https://", "http://", 1)
+        } else {
+            url.to_owned()
+        };
+        #[cfg(not(test))]
+        let wire = url;
+        let agent = if github {
+            self.github_agent.as_str()
+        } else {
+            OTHER_AGENT
+        };
+        self.agent
+            .get(wire)
+            .header("User-Agent", agent)
+            .header("Accept", ACCEPT)
+            .call()
+    }
+}
+
+impl MediaFetch for UreqFetch {
+    fn fetch(&self, ticket: &LoadTicket) -> Fetched {
+        let mut hop = first_hop(ticket);
+        if let Hop::Stop(result) = hop {
+            return result;
+        }
+        let Some(_turn) = self.gate.enter(self.wait) else {
+            return Fetched::Failed {
+                status: None,
+                retry: true,
+            };
+        };
+        for redirects in 0..=MAX_REDIRECTS {
+            let (url, github) = match hop {
+                Hop::Go { url, github } => (url, github),
+                Hop::Stop(result) => return result,
+            };
+            let response = match self.send(&url, github) {
+                Ok(response) => response,
+                Err(e) => return transport_error(e),
+            };
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if redirects == MAX_REDIRECTS {
+                    return Fetched::Refused(Refused::TooManyRedirects);
+                }
+                let Some(location) = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Fetched::Failed {
+                        status: Some(status),
+                        retry: false,
+                    };
+                };
+                hop = next_hop(ticket, &url, location);
+                continue;
+            }
+            if (200..300).contains(&status) {
+                return read(response);
+            }
+            return refused_status(ticket, status);
+        }
+        Fetched::Refused(Refused::TooManyRedirects)
+    }
+}
+
+/// The agent's settings. `env_proxy`: take a proxy from the environment,
+/// as core's GitHub client does (tests turn it off).
+fn config(request: Duration, connect: Duration, env_proxy: bool) -> Config {
+    let builder = Config::builder();
+    let builder = if env_proxy {
+        builder
+    } else {
+        builder.proxy(None)
+    };
+    builder
+        .http_status_as_error(false)
+        // Every redirect comes back here, to be checked before it is taken.
+        .max_redirects(0)
+        .timeout_global(Some(request))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        // No automatic headers: the request names its own User-Agent and
+        // Accept, and asks for no compression (pictures are compressed).
+        .user_agent("")
+        .accept("")
+        .accept_encoding("")
+        .build()
+}
+
+/// The agent with the resolver that refuses private addresses. Written
+/// against ureq 3.5.2's `unversioned` resolver API, which may change in a
+/// minor release: a change breaks the build, and
+/// `private_addresses_are_refused_before_connecting` pins the behaviour.
+fn agent(config: Config, resolver: PublicResolver) -> ureq::Agent {
+    ureq::Agent::with_parts(config, DefaultConnector::new(), resolver)
+}
+
+/// An answer that is neither a picture nor a redirect.
+fn refused_status(ticket: &LoadTicket, status: u16) -> Fetched {
+    if ticket.expires_at().is_some() && matches!(status, 400 | 403 | 404) {
+        return Fetched::Expired;
+    }
+    Fetched::Failed {
+        status: Some(status),
+        retry: status == 429 || status >= 500,
+    }
+}
+
+fn transport_error(e: ureq::Error) -> Fetched {
+    match e {
+        ureq::Error::Io(io) if io.get_ref().is_some_and(|inner| inner.is::<NotPublic>()) => {
+            Fetched::Refused(Refused::PrivateAddress)
+        }
+        ureq::Error::BodyExceedsLimit(_) => Fetched::TooLarge(TooLarge::Bytes),
+        _ => Fetched::Failed {
+            status: None,
+            retry: true,
+        },
+    }
+}
+
+/// The body, read within [`MAX_IMAGE_WIRE_BYTES`] and stopped as soon as
+/// its first bytes say it is not a picture we show.
+fn read(response: Response<Body>) -> Fetched {
+    let html = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|kind| {
+            kind.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/html")
+        });
+    if html {
+        return Fetched::Unsupported(Unsupported::Html);
+    }
+    let body = response.into_body();
+    if body
+        .content_length()
+        .is_some_and(|declared| declared > MAX_IMAGE_WIRE_BYTES)
+    {
+        return Fetched::TooLarge(TooLarge::Bytes);
+    }
+    let mut reader = body
+        .into_with_config()
+        .limit(MAX_IMAGE_WIRE_BYTES + 1)
+        .reader();
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    let mut image = None;
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return transport_error(ureq::Error::from(e)),
+        };
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() as u64 > MAX_IMAGE_WIRE_BYTES {
+            return Fetched::TooLarge(TooLarge::Bytes);
+        }
+        if image.is_none() {
+            match sniff(&bytes) {
+                Sniffed::NeedMore => {}
+                found => match judged(found) {
+                    Ok(size) => image = Some(size),
+                    Err(result) => return result,
+                },
+            }
+        }
+    }
+    let found = image.map_or_else(|| judged(sniff(&bytes)), Ok);
+    match found {
+        Ok((kind, width, height)) => Fetched::Loaded {
+            bytes,
+            kind,
+            width,
+            height,
+        },
+        Err(result) => result,
+    }
+}
+
+type Size = (super::super::header::ImageKind, u32, u32);
+
+/// A sniffed start as a picture to keep reading, or the result to end on.
+/// A body that ended before its header could be read is not a picture.
+fn judged(found: Sniffed) -> Result<Size, Fetched> {
+    match found {
+        Sniffed::Image { .. } if found.too_large() => Err(Fetched::TooLarge(TooLarge::Pixels)),
+        Sniffed::Image {
+            kind,
+            width,
+            height,
+        } => Ok((kind, width, height)),
+        Sniffed::Html => Err(Fetched::Unsupported(Unsupported::Html)),
+        Sniffed::Svg => Err(Fetched::Unsupported(Unsupported::Svg)),
+        Sniffed::Video => Err(Fetched::Unsupported(Unsupported::Video)),
+        Sniffed::Other | Sniffed::NeedMore => Err(Fetched::Unsupported(Unsupported::Other)),
+    }
+}
+
+/// At most [`MAX_CONCURRENT_FETCHES`] fetches at once.
+#[derive(Default)]
+struct Gate {
+    busy: Mutex<usize>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Gate);
+
+impl Gate {
+    /// A turn, waiting at most `wait` for one.
+    fn enter(&self, wait: Duration) -> Option<Turn<'_>> {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut busy, _) = self
+            .free
+            .wait_timeout_while(busy, wait, |busy| *busy >= MAX_CONCURRENT_FETCHES)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *busy >= MAX_CONCURRENT_FETCHES {
+            return None;
+        }
+        *busy += 1;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy = busy.saturating_sub(1);
+        self.0.free.notify_one();
+    }
+}
+
+/// The marker inside the error a refused address gives.
+#[derive(Debug)]
+struct NotPublic;
+
+impl std::fmt::Display for NotPublic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host resolved to a private network address")
+    }
+}
+
+impl std::error::Error for NotPublic {}
+
+/// ureq's resolver, keeping only public addresses ([`is_public`]). The
+/// connection goes to exactly the addresses kept, so a name cannot resolve
+/// one way for the check and another for the connection.
+#[derive(Debug, Default)]
+struct PublicResolver {
+    inner: DefaultResolver,
+    /// Tests only: names and the address each stands for, and whether that
+    /// address is the test server (let through) or checked like any other.
+    /// Any other name is not found: a test never reaches DNS.
+    #[cfg(test)]
+    names: Option<Vec<(String, SocketAddr, bool)>>,
+}
+
+impl PublicResolver {
+    fn kept(
+        &self,
+        found: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut kept = self.empty();
+        for addr in found {
+            if is_public(addr.ip()) {
+                kept.push(addr);
+            }
+        }
+        if kept.is_empty() {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                NotPublic,
+            )));
+        }
+        Ok(kept)
+    }
+}
+
+impl Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        // The proxy the reader set is theirs to choose, wherever it is.
+        if let Some(proxy) = config.proxy() {
+            if uri.host() == Some(proxy.host()) {
+                return self.inner.resolve(uri, config, timeout);
+            }
+        }
+        #[cfg(test)]
+        if let Some(names) = &self.names {
+            let host = uri.host().unwrap_or("");
+            if let Some((_, addr, server)) = names.iter().find(|(name, _, _)| name == host) {
+                if *server {
+                    let mut out = self.empty();
+                    out.push(*addr);
+                    return Ok(out);
+                }
+                return self.kept([*addr]);
+            }
+            return match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => self.kept([SocketAddr::new(ip, 443)]),
+                Err(_) => Err(ureq::Error::HostNotFound),
+            };
+        }
+        let found = self.inner.resolve(uri, config, timeout)?;
+        self.kept(found.iter().copied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::header::tests::{jpeg, png};
+    use super::super::super::header::ImageKind;
+    use super::super::super::policy;
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const UUID: &str = "786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+    const STORAGE: &str = "github-production-user-asset-6210df.s3.amazonaws.com";
+    const VERSION: &str = "9.9.9";
+
+    /// One request the test server received.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        host: String,
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    enum Reply {
+        /// Status, extra headers, body; `length: false` sends no
+        /// Content-Length (the body runs to the end of the connection).
+        Full {
+            status: u16,
+            headers: Vec<(&'static str, String)>,
+            body: Vec<u8>,
+            length: bool,
+        },
+        /// A body sent one byte at a time, slowly.
+        Trickle,
+        /// A reply after a pause.
+        Slow(Duration, Vec<u8>),
+    }
+
+    fn ok(body: Vec<u8>) -> Reply {
+        Reply::Full {
+            status: 200,
+            headers: vec![("Content-Type", "image/png".into())],
+            body,
+            length: true,
+        }
+    }
+
+    fn status(code: u16) -> Reply {
+        Reply::Full {
+            status: code,
+            headers: vec![("Content-Type", "application/xml".into())],
+            body: b"<?xml version=\"1.0\"?><Error/>".to_vec(),
+            length: true,
+        }
+    }
+
+    fn redirect(to: &str) -> Reply {
+        Reply::Full {
+            status: 302,
+            headers: vec![("Location", to.to_owned())],
+            body: Vec::new(),
+            length: true,
+        }
+    }
+
+    type Routes = HashMap<String, Arc<dyn Fn() -> Reply + Send + Sync>>;
+
+    /// A loopback HTTP server, written for these tests: it answers by host
+    /// and path, records every request head, and counts the most requests
+    /// it served at once.
+    struct Server {
+        port: u16,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl Server {
+        fn start(routes: Vec<(&str, Reply)>) -> Server {
+            let routes: Routes = routes
+                .into_iter()
+                .map(|(key, reply)| {
+                    let reply = Arc::new(Mutex::new(Some(reply)));
+                    let shared: Arc<dyn Fn() -> Reply + Send + Sync> = Arc::new(move || {
+                        // A route answers the same way every time.
+                        let guard = reply.lock().unwrap();
+                        clone_reply(guard.as_ref().unwrap())
+                    });
+                    (key.to_owned(), shared)
+                })
+                .collect();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let active = Arc::new(AtomicUsize::new(0));
+            let routes = Arc::new(routes);
+            {
+                let (seen, peak) = (seen.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let (seen, peak, active, routes) =
+                            (seen.clone(), peak.clone(), active.clone(), routes.clone());
+                        std::thread::spawn(move || {
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            serve(stream, &seen, &routes);
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+            Server { port, seen, peak }
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn requests_to(&self, host: &str) -> usize {
+            self.seen().iter().filter(|s| s.host == host).count()
+        }
+
+        /// A fetcher whose names all lead to this server, except those in
+        /// `checked`, which resolve to the address given and are checked.
+        fn fetcher(&self, checked: &[(&str, &str)]) -> UreqFetch {
+            let here = SocketAddr::from(([127, 0, 0, 1], self.port));
+            let mut names: Vec<(String, SocketAddr, bool)> = [
+                "github.com",
+                STORAGE,
+                "raw.githubusercontent.com",
+                "private-user-images.githubusercontent.com",
+                "camo.githubusercontent.com",
+                "a.example",
+                "b.example",
+                "tracker.example",
+            ]
+            .iter()
+            .map(|name| (name.to_string(), here, true))
+            .collect();
+            for (name, ip) in checked {
+                let ip: std::net::IpAddr = ip.parse().unwrap();
+                names.push((name.to_string(), SocketAddr::new(ip, self.port), false));
+            }
+            let resolver = PublicResolver {
+                inner: DefaultResolver::default(),
+                names: Some(names),
+            };
+            // No proxy, whatever the environment holds.
+            let config = config(
+                Duration::from_millis(1500),
+                Duration::from_millis(500),
+                false,
+            );
+            UreqFetch {
+                agent: agent(config, resolver),
+                github_agent: format!("PR Marmot/{VERSION}"),
+                gate: Gate::default(),
+                wait: Duration::from_millis(1500),
+                plain_http: true,
+            }
+        }
+
+        /// Every request carried only Host, User-Agent and Accept; the
+        /// version only to GitHub and its storage; never Authorization,
+        /// Cookie, Referer or Accept-Encoding.
+        fn assert_clean(&self) {
+            let seen = self.seen();
+            for request in &seen {
+                let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
+                for name in &names {
+                    assert!(
+                        matches!(*name, "host" | "user-agent" | "accept"),
+                        "{name} sent to {} {}",
+                        request.host,
+                        request.path
+                    );
+                }
+                for absent in [
+                    "authorization",
+                    "cookie",
+                    "referer",
+                    "accept-encoding",
+                    "proxy-authorization",
+                ] {
+                    assert!(!names.contains(&absent));
+                }
+                let agent = &request
+                    .headers
+                    .iter()
+                    .find(|(n, _)| n == "user-agent")
+                    .expect("a User-Agent")
+                    .1;
+                let github = request.host == "github.com"
+                    || request.host.ends_with(".githubusercontent.com")
+                    || request.host == STORAGE;
+                let want = if github {
+                    format!("PR Marmot/{VERSION}")
+                } else {
+                    "PR Marmot".to_owned()
+                };
+                assert_eq!(agent, &want, "{}", request.host);
+            }
+        }
+    }
+
+    fn clone_reply(reply: &Reply) -> Reply {
+        match reply {
+            Reply::Full {
+                status,
+                headers,
+                body,
+                length,
+            } => Reply::Full {
+                status: *status,
+                headers: headers.clone(),
+                body: body.clone(),
+                length: *length,
+            },
+            Reply::Trickle => Reply::Trickle,
+            Reply::Slow(pause, body) => Reply::Slow(*pause, body.clone()),
+        }
+    }
+
+    fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, routes: &Routes) {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let mut lines = head.split("\r\n");
+        let path = lines
+            .next()
+            .and_then(|line| line.split(' ').nth(1))
+            .unwrap_or("")
+            .to_owned();
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        let host = headers
+            .iter()
+            .find(|(n, _)| n == "host")
+            .map(|(_, v)| v.split(':').next().unwrap_or("").to_owned())
+            .unwrap_or_default();
+        seen.lock().unwrap().push(Seen {
+            host: host.clone(),
+            path: path.clone(),
+            headers,
+        });
+        let reply = routes
+            .get(&format!("{host}{path}"))
+            .map_or_else(|| status(404), |route| route());
+        let _ = match reply {
+            Reply::Full {
+                status,
+                headers,
+                body,
+                length,
+            } => {
+                let mut out = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+                for (name, value) in headers {
+                    out.push_str(&format!("{name}: {value}\r\n"));
+                }
+                if length {
+                    out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                }
+                out.push_str("\r\n");
+                stream
+                    .write_all(out.as_bytes())
+                    .and_then(|()| stream.write_all(&body))
+            }
+            Reply::Trickle => {
+                let first = png(10, 10);
+                let out = "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: 100000\r\n\r\n";
+                stream.write_all(out.as_bytes()).and_then(|()| {
+                    for b in first.iter().chain(std::iter::repeat_n(&0u8, 200)) {
+                        stream.write_all(&[*b])?;
+                        stream.flush()?;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(())
+                })
+            }
+            Reply::Slow(pause, body) => {
+                std::thread::sleep(pause);
+                let out = format!(
+                    "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(out.as_bytes())
+                    .and_then(|()| stream.write_all(&body))
+            }
+        };
+    }
+
+    fn picture(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = png(w, h);
+        bytes.resize(4096, 0);
+        bytes
+    }
+
+    fn attachment() -> String {
+        format!("https://github.com/user-attachments/assets/{UUID}")
+    }
+
+    fn ticket(url: &str) -> LoadTicket {
+        policy(url, None).ticket().expect("a Load")
+    }
+
+    fn loaded(kind: ImageKind, width: u32, height: u32, result: &Fetched) {
+        match result {
+            Fetched::Loaded {
+                kind: k,
+                width: w,
+                height: h,
+                ..
+            } => assert_eq!((*k, *w, *h), (kind, width, height)),
+            other => panic!("not loaded: {other:?}"),
+        }
+    }
+
+    /// GitHub's attachment address redirects to its storage, which serves
+    /// the picture: the main path for anything uploaded to a comment.
+    #[test]
+    fn an_attachment_loads_through_githubs_storage() {
+        let stored = format!("https://{STORAGE}/1/2-{UUID}.png?X-Amz-Signature=s");
+        let server = Server::start(vec![
+            (
+                &format!("github.com/user-attachments/assets/{UUID}"),
+                redirect(&stored),
+            ),
+            (
+                &format!("{STORAGE}/1/2-{UUID}.png?X-Amz-Signature=s"),
+                ok(picture(1600, 556)),
+            ),
+            ("raw.githubusercontent.com/o/r/main/a.jpg", {
+                let mut body = jpeg(1320, 459, 100);
+                body.resize(2048, 0);
+                ok(body)
+            }),
+        ]);
+        let fetch = server.fetcher(&[]);
+        loaded(
+            ImageKind::Png,
+            1600,
+            556,
+            &fetch.fetch(&ticket(&attachment())),
+        );
+        loaded(
+            ImageKind::Jpeg,
+            1320,
+            459,
+            &fetch.fetch(&ticket("https://raw.githubusercontent.com/o/r/main/a.jpg")),
+        );
+        assert_eq!(server.seen().len(), 3);
+        server.assert_clean();
+    }
+
+    /// A redirect to a host the reader has not accepted ends the fetch
+    /// with the ordinary ask, before any request goes there.
+    #[test]
+    fn a_redirect_to_another_host_asks_first() {
+        let server = Server::start(vec![
+            ("github.com/r/1", redirect("https://tracker.example/p.gif")),
+            ("a.example/x.png", redirect("https://b.example/y.png")),
+            ("a.example/move.png", redirect("/moved/y.png")),
+            ("a.example/moved/y.png", ok(picture(10, 10))),
+            ("b.example/y.png", ok(picture(10, 10))),
+            ("tracker.example/p.gif", ok(picture(1, 1))),
+        ]);
+        let fetch = server.fetcher(&[]);
+        assert_eq!(
+            fetch.fetch(&ticket("https://github.com/r/1")),
+            Fetched::AskHost {
+                host: "tracker.example".into(),
+                url: "https://tracker.example/p.gif".into()
+            }
+        );
+        // An external image starts as an ask; accepted, it loads.
+        let ask = policy("https://a.example/x.png", None);
+        assert_eq!(
+            fetch.fetch(&LoadTicket::for_test("https://a.example/x.png", None, None)),
+            Fetched::AskHost {
+                host: "a.example".into(),
+                url: "https://a.example/x.png".into()
+            }
+        );
+        let asked = fetch.fetch(&ask.accept().unwrap());
+        assert_eq!(
+            asked,
+            Fetched::AskHost {
+                host: "b.example".into(),
+                url: "https://b.example/y.png".into()
+            }
+        );
+        assert_eq!(server.requests_to("tracker.example"), 0);
+        assert_eq!(server.requests_to("b.example"), 0);
+        // Accepting the second host lets that one load.
+        loaded(
+            ImageKind::Png,
+            10,
+            10,
+            &fetch.fetch(&asked.accept().unwrap()),
+        );
+        assert_eq!(server.requests_to("b.example"), 1);
+        // Within the accepted host, a redirect is followed.
+        let moved = policy("https://a.example/move.png", None).accept().unwrap();
+        loaded(ImageKind::Png, 10, 10, &fetch.fetch(&moved));
+        server.assert_clean();
+    }
+
+    #[test]
+    fn redirects_are_counted_and_checked() {
+        let server = Server::start(vec![
+            ("github.com/r/0", redirect("https://github.com/r/1")),
+            ("github.com/r/1", redirect("https://github.com/r/2")),
+            ("github.com/r/2", redirect("https://github.com/r/3")),
+            ("github.com/r/3", ok(picture(20, 30))),
+            ("github.com/s/0", redirect("https://github.com/s/1")),
+            ("github.com/s/1", redirect("https://github.com/s/2")),
+            ("github.com/s/2", redirect("https://github.com/s/3")),
+            ("github.com/s/3", redirect("https://github.com/s/4")),
+            ("github.com/s/4", ok(picture(20, 30))),
+            ("github.com/loop", redirect("/loop")),
+            ("github.com/plain", redirect("http://github.com/r/3")),
+            ("github.com/who", redirect("https://me@github.com/r/3")),
+            (
+                "github.com/none",
+                Reply::Full {
+                    status: 302,
+                    headers: vec![],
+                    body: vec![],
+                    length: true,
+                },
+            ),
+        ]);
+        let fetch = server.fetcher(&[]);
+        loaded(
+            ImageKind::Png,
+            20,
+            30,
+            &fetch.fetch(&ticket("https://github.com/r/0")),
+        );
+        for (path, why) in [
+            ("s/0", Refused::TooManyRedirects),
+            ("loop", Refused::TooManyRedirects),
+            ("plain", Refused::NotHttps),
+            ("who", Refused::NotALink),
+        ] {
+            assert_eq!(
+                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                Fetched::Refused(why),
+                "{path}"
+            );
+        }
+        // r: 4, s: 4 (the fifth is never asked), loop: 4, plain and who: 1 each.
+        assert_eq!(server.requests_to("github.com"), 14);
+        assert_eq!(
+            fetch.fetch(&ticket("https://github.com/none")),
+            Fetched::Failed {
+                status: Some(302),
+                retry: false
+            }
+        );
+        server.assert_clean();
+    }
+
+    /// A name that resolves into the reader's own network is refused
+    /// before connecting, as the first address or behind a redirect.
+    #[test]
+    fn private_addresses_are_refused_before_connecting() {
+        let server = Server::start(vec![
+            (
+                "github.com/in",
+                redirect("https://intranet.githubusercontent.com/a.png"),
+            ),
+            ("intranet.githubusercontent.com/a.png", ok(picture(1, 1))),
+            ("loop.githubusercontent.com/a.png", ok(picture(1, 1))),
+        ]);
+        let fetch = server.fetcher(&[
+            ("intranet.githubusercontent.com", "10.0.0.1"),
+            ("loop.githubusercontent.com", "127.0.0.1"),
+            ("meta.githubusercontent.com", "169.254.169.254"),
+            ("mapped.githubusercontent.com", "::ffff:192.168.1.1"),
+        ]);
+        let private = Fetched::Refused(Refused::PrivateAddress);
+        for url in [
+            "https://github.com/in",
+            "https://intranet.githubusercontent.com/a.png",
+            "https://loop.githubusercontent.com/a.png",
+            "https://meta.githubusercontent.com/a.png",
+            "https://mapped.githubusercontent.com/a.png",
+        ] {
+            assert_eq!(fetch.fetch(&ticket(url)), private, "{url}");
+        }
+        // An address typed as numbers, once accepted, is checked the same.
+        for url in ["https://127.0.0.1/a.png", "https://10.1.2.3/a.png"] {
+            let accepted = policy(url, None).accept().unwrap();
+            assert_eq!(fetch.fetch(&accepted), private, "{url}");
+        }
+        assert_eq!(server.requests_to("intranet.githubusercontent.com"), 0);
+        assert_eq!(server.requests_to("loop.githubusercontent.com"), 0);
+        assert_eq!(server.seen().len(), 1);
+        server.assert_clean();
+    }
+
+    /// The reader's own proxy is let through wherever it is; the hosts
+    /// behind it are not resolved here at all.
+    #[test]
+    fn a_proxy_on_the_readers_network_is_theirs() {
+        let resolver = PublicResolver::default();
+        let config = Config::builder()
+            .proxy(Some(ureq::Proxy::new("http://10.1.2.3:3128").unwrap()))
+            .build();
+        let to =
+            |uri: &str| resolver.resolve(&uri.parse().unwrap(), &config, NextTimeout::default());
+        assert!(to("http://10.1.2.3:3128").is_ok());
+        assert!(matches!(to("http://10.9.9.9/"), Err(ureq::Error::Io(_))));
+    }
+
+    #[test]
+    fn bodies_are_bounded_as_they_arrive() {
+        let max = MAX_IMAGE_WIRE_BYTES as usize;
+        let sized = |len: usize, length: bool| {
+            let mut body = png(100, 100);
+            body.resize(len, 7);
+            Reply::Full {
+                status: 200,
+                headers: vec![],
+                body,
+                length,
+            }
+        };
+        let declared = Reply::Full {
+            status: 200,
+            headers: vec![("Content-Length", (max + 1).to_string())],
+            body: png(10, 10),
+            length: false,
+        };
+        let server = Server::start(vec![
+            ("github.com/exact", sized(max, true)),
+            ("github.com/over", sized(max + 1, false)),
+            ("github.com/declared", declared),
+            ("github.com/huge", ok(picture(6000, 4001))),
+            ("github.com/wide", ok(picture(12_001, 10))),
+        ]);
+        let fetch = server.fetcher(&[]);
+        loaded(
+            ImageKind::Png,
+            100,
+            100,
+            &fetch.fetch(&ticket("https://github.com/exact")),
+        );
+        for (path, why) in [
+            ("over", TooLarge::Bytes),
+            ("declared", TooLarge::Bytes),
+            ("huge", TooLarge::Pixels),
+            ("wide", TooLarge::Pixels),
+        ] {
+            assert_eq!(
+                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                Fetched::TooLarge(why),
+                "{path}"
+            );
+        }
+        server.assert_clean();
+    }
+
+    /// A gzip stream of a PNG header followed by zero bytes, `len` in all,
+    /// written by hand: fixed Huffman codes, the header as literals, then
+    /// copies of 258 bytes at distance 1.
+    fn gzip_picture(len: usize) -> Vec<u8> {
+        struct Bits {
+            out: Vec<u8>,
+            acc: u32,
+            n: u32,
+        }
+        impl Bits {
+            fn put(&mut self, value: u32, count: u32) {
+                self.acc |= value << self.n;
+                self.n += count;
+                while self.n >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.n -= 8;
+                }
+            }
+            /// A Huffman code, most significant bit first.
+            fn code(&mut self, code: u32, count: u32) {
+                let reversed = (0..count).fold(0, |r, k| r | ((code >> k) & 1) << (count - 1 - k));
+                self.put(reversed, count);
+            }
+        }
+        let mut bits = Bits {
+            out: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff],
+            acc: 0,
+            n: 0,
+        };
+        bits.put(1, 1); // last block
+        bits.put(1, 2); // fixed codes
+        let head = png(100, 100);
+        assert_eq!(head.last(), Some(&0));
+        for &b in &head {
+            match b {
+                0..=143 => bits.code(0x30 + u32::from(b), 8),
+                _ => bits.code(0x190 + u32::from(b) - 144, 9),
+            }
+        }
+        for _ in 0..(len - head.len()) / 258 {
+            bits.code(0xc5, 8); // length 258
+            bits.code(0, 5); // distance 1
+        }
+        bits.code(0, 7); // end of block
+        bits.put(0, 7);
+        let mut out = bits.out;
+        out.extend([0; 8]); // checksum and size, never reached
+        out
+    }
+
+    /// No compression is asked for; a compressed body sent anyway counts
+    /// its expanded bytes against the bound.
+    #[test]
+    fn a_compressed_body_counts_what_it_expands_to() {
+        let zeros = gzip_picture(11 * 1024 * 1024);
+        assert!(zeros.len() < 100 * 1024);
+        let server = Server::start(vec![(
+            "github.com/gz",
+            Reply::Full {
+                status: 200,
+                headers: vec![("Content-Encoding", "gzip".into())],
+                body: zeros,
+                length: true,
+            },
+        )]);
+        let fetch = server.fetcher(&[]);
+        assert_eq!(
+            fetch.fetch(&ticket("https://github.com/gz")),
+            Fetched::TooLarge(TooLarge::Bytes)
+        );
+        server.assert_clean();
+    }
+
+    #[test]
+    fn pages_drawings_and_videos_are_not_pictures() {
+        let typed = |kind: &str, body: &[u8]| Reply::Full {
+            status: 200,
+            headers: vec![("Content-Type", kind.to_owned())],
+            body: body.to_vec(),
+            length: true,
+        };
+        let server = Server::start(vec![
+            (
+                "github.com/page",
+                typed("text/html; charset=utf-8", b"<html>"),
+            ),
+            (
+                "github.com/lying",
+                typed("image/png", b"<!DOCTYPE html><title>404</title>"),
+            ),
+            (
+                "github.com/badge.svg",
+                typed(
+                    "image/svg+xml",
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\">",
+                ),
+            ),
+            (
+                "github.com/clip.mp4",
+                typed("video/mp4", b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2"),
+            ),
+            (
+                "github.com/still.avif",
+                typed("image/avif", b"\0\0\0\x1cftypavif\0\0\0\0avifmif1"),
+            ),
+            ("github.com/short", typed("image/png", b"\x89PNG\r\n\x1a\n")),
+        ]);
+        let fetch = server.fetcher(&[]);
+        for (path, why) in [
+            ("page", Unsupported::Html),
+            ("lying", Unsupported::Html),
+            ("badge.svg", Unsupported::Svg),
+            ("clip.mp4", Unsupported::Video),
+            ("still.avif", Unsupported::Other),
+            ("short", Unsupported::Other),
+        ] {
+            assert_eq!(
+                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                Fetched::Unsupported(why),
+                "{path}"
+            );
+        }
+        server.assert_clean();
+    }
+
+    /// Statuses: a signed address refused is expired (ask the body again);
+    /// anything else failed, worth retrying only for 429 and 5xx.
+    #[test]
+    fn answers_say_whether_to_retry_or_renew() {
+        let signed =
+            format!("https://private-user-images.githubusercontent.com/1/2-{UUID}.png?jwt=x");
+        let server = Server::start(vec![
+            ("github.com/gone", status(404)),
+            ("github.com/busy", status(503)),
+            ("github.com/slow-down", status(429)),
+            ("github.com/no", status(403)),
+            (
+                &format!("private-user-images.githubusercontent.com/1/2-{UUID}.png?jwt=x"),
+                status(403),
+            ),
+            (
+                "github.com/signed",
+                redirect(&format!("https://{STORAGE}/x")),
+            ),
+            (&format!("{STORAGE}/x"), status(404)),
+        ]);
+        let fetch = server.fetcher(&[]);
+        for (path, code, retry) in [
+            ("gone", 404, false),
+            ("busy", 503, true),
+            ("slow-down", 429, true),
+            ("no", 403, false),
+        ] {
+            assert_eq!(
+                fetch.fetch(&ticket(&format!("https://github.com/{path}"))),
+                Fetched::Failed {
+                    status: Some(code),
+                    retry
+                },
+                "{path}"
+            );
+        }
+        let at = Some(1_900_000_000);
+        assert_eq!(
+            fetch.fetch(&LoadTicket::for_test(&signed, at, None)),
+            Fetched::Expired
+        );
+        assert_eq!(
+            fetch.fetch(&LoadTicket::for_test("https://github.com/signed", at, None)),
+            Fetched::Expired
+        );
+        server.assert_clean();
+    }
+
+    #[test]
+    fn a_slow_host_fails_within_the_limit() {
+        let server = Server::start(vec![("github.com/drip", Reply::Trickle)]);
+        let fetch = server.fetcher(&[]);
+        assert_eq!(
+            fetch.fetch(&ticket("https://github.com/drip")),
+            Fetched::Failed {
+                status: None,
+                retry: true
+            }
+        );
+        // A host nobody answers for fails the same way, with no request.
+        let none = LoadTicket::for_test("https://nowhere.githubusercontent.com/a.png", None, None);
+        assert_eq!(
+            fetch.fetch(&none),
+            Fetched::Failed {
+                status: None,
+                retry: true
+            }
+        );
+        server.assert_clean();
+    }
+
+    #[test]
+    fn no_more_than_four_fetches_at_once() {
+        let server = Server::start(vec![(
+            "github.com/wait",
+            Reply::Slow(Duration::from_millis(200), picture(8, 8)),
+        )]);
+        let fetch = Arc::new(server.fetcher(&[]));
+        let threads: Vec<_> = (0..9)
+            .map(|_| {
+                let fetch = fetch.clone();
+                std::thread::spawn(move || fetch.fetch(&ticket("https://github.com/wait")))
+            })
+            .collect();
+        for thread in threads {
+            loaded(ImageKind::Png, 8, 8, &thread.join().unwrap());
+        }
+        let peak = server.peak.load(Ordering::SeqCst);
+        assert!((1..=MAX_CONCURRENT_FETCHES).contains(&peak), "{peak}");
+        // A turn is waited for within the limit, never longer.
+        let gate = Gate::default();
+        let turns: Vec<_> = (0..MAX_CONCURRENT_FETCHES)
+            .map(|_| gate.enter(Duration::ZERO).unwrap())
+            .collect();
+        assert!(gate.enter(Duration::from_millis(20)).is_none());
+        drop(turns);
+        assert!(gate.enter(Duration::ZERO).is_some());
+        server.assert_clean();
+    }
+}

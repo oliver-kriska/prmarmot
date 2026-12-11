@@ -9,6 +9,7 @@
 //! through a signed address that lives a few minutes, and an external image
 //! through GitHub's proxy, which keeps the reader's address from its host.
 
+pub mod fetch;
 pub mod header;
 pub mod network;
 
@@ -123,7 +124,7 @@ pub fn side(attribute: &str) -> Option<u32> {
 }
 
 /// The host and the path of a validated address, the host in lowercase.
-fn host_and_path(url: &str) -> (String, &str) {
+pub(crate) fn host_and_path(url: &str) -> (String, &str) {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let path_end = rest[end..]
@@ -154,7 +155,7 @@ pub fn classify(url: &str) -> MediaOrigin {
 /// own: exactly `github.com`, or a name ending in `.githubusercontent.com`
 /// or `.githubassets.com`. A port, a trailing dot or anything around the
 /// name makes it another host.
-fn github_host(host: &str) -> bool {
+pub(crate) fn github_host(host: &str) -> bool {
     host == "github.com"
         || [".githubusercontent.com", ".githubassets.com"]
             .iter()
