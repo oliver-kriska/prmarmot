@@ -63,6 +63,19 @@ pub(crate) enum Follow {
     Hidden(bool),
     /// Remember the tree as it is now.
     Snapshot,
+    /// Take a picture now, named after this label.
+    Shoot(&'static str),
+    /// The folder menu is open on this folder with these rows, in order
+    /// (`None`: no menu open).
+    Menu(Option<(&'static str, &'static [&'static str])>),
+    /// Choose the open menu's row, as a click on it does.
+    MenuPick(usize),
+    /// This folder row's tally: its listed files and how many are viewed.
+    Tally(&'static str, usize, usize),
+    /// The tree's keyboard cursor is on this real path's row.
+    Cursor(&'static str),
+    /// Whether keyboard focus is on the tree itself.
+    TreeFocused(bool),
     /// Since the snapshot, the folds changed this many times and the list
     /// moved (or not).
     Since {
@@ -170,6 +183,18 @@ fn wheel(cx: &mut HeadlessAppContext, any: AnyWindowHandle, points: f32) {
     cx.run_until_parked();
 }
 
+/// The middle of a shown tree row, in window points.
+fn row_center(
+    cx: &mut HeadlessAppContext,
+    any: AnyWindowHandle,
+    view: &gpui::Entity<crate::reader::ReaderView>,
+    path: &str,
+) -> gpui::Point<gpui::Pixels> {
+    cx.update_window(any, |_, _, cx| view.read(cx).shots_row_center(path))
+        .expect("row")
+        .unwrap_or_else(|| panic!("{path}'s row is not shown"))
+}
+
 /// Runs a follow scene's steps on the loaded reader.
 pub(super) fn run(
     cx: &mut HeadlessAppContext,
@@ -200,6 +225,146 @@ pub(super) fn run(
                 assert_eq!(now.hidden, hidden, "hidden by filter: {now:?}");
             }
             Follow::Snapshot => snap = Some(mark(cx)),
+            Follow::Shoot(label) => {
+                draw(cx, any);
+                shoot(cx, any, &format!("{name}-{label}"));
+            }
+            Follow::Menu(want) => {
+                let now = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_menu())
+                    .expect("menu");
+                let want = want.map(|(folder, rows)| {
+                    (
+                        folder.to_owned(),
+                        rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>(),
+                    )
+                });
+                assert_eq!(now, want, "the folder menu");
+            }
+            Follow::MenuPick(at) => {
+                cx.update_window(any, |_, _, cx| {
+                    view.update(cx, |reader, cx| reader.shots_menu_pick(at, cx));
+                })
+                .expect("pick");
+                cx.run_until_parked();
+                draw(cx, any);
+            }
+            Follow::Tally(path, files, viewed) => {
+                let tally = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_folder_tally(path))
+                    .expect("tally")
+                    .expect("a folder row");
+                assert_eq!((tally.files, tally.viewed), (files, viewed), "{path} tally");
+            }
+            Follow::TreeFocused(want) => {
+                let now = cx
+                    .update_window(any, |_, window, cx| {
+                        view.read(cx).shots_tree_focused(window)
+                    })
+                    .expect("focus");
+                assert_eq!(now, want, "focus on the tree");
+            }
+            Follow::Cursor(path) => {
+                let cursor = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_tree_cursor())
+                    .expect("cursor");
+                assert_eq!(cursor.as_deref(), Some(path), "the tree's cursor");
+            }
+            Follow::Do(TreeOp::HoverRow(path)) => {
+                let at = row_center(cx, any, view, path);
+                cx.update_window(any, |_, window, cx| {
+                    let moved = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+                })
+                .expect("hover");
+                cx.run_until_parked();
+                draw(cx, any);
+            }
+            Follow::Do(TreeOp::ClickMore(path)) => {
+                let center = row_center(cx, any, view, path);
+                let width = cx
+                    .update_window(any, |_, _, cx| view.read(cx).shots_rail_width())
+                    .expect("width");
+                // The button sits 4 pt in from the row's end, about 20 wide.
+                let at = gpui::point(center.x + width / 2. - gpui::px(14.), center.y);
+                cx.update_window(any, |_, window, cx| {
+                    let moved = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+                })
+                .expect("hover");
+                draw(cx, any);
+                cx.update_window(any, |_, window, cx| {
+                    let down = gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: at,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+                    let up = gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position: at,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+                })
+                .expect("click");
+                cx.run_until_parked();
+                draw(cx, any);
+            }
+            Follow::Do(TreeOp::RightClick(path)) => {
+                let at = row_center(cx, any, view, path);
+                cx.update_window(any, |_, window, cx| {
+                    let moved = gpui::MouseMoveEvent {
+                        position: at,
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx);
+                    let down = gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Right,
+                        position: at,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+                    let up = gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Right,
+                        position: at,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+                })
+                .expect("right-click");
+                cx.run_until_parked();
+                draw(cx, any);
+            }
+            Follow::Do(TreeOp::Press(keys)) => {
+                draw(cx, any);
+                cx.update_window(any, |_, window, cx| {
+                    let event = gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(keys).expect("a keystroke"),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    window.dispatch_event(gpui::PlatformInput::KeyDown(event), cx);
+                })
+                .expect("press");
+                cx.run_until_parked();
+                draw(cx, any);
+            }
             Follow::Since { folds, list_moved } => {
                 let then = snap.clone().expect("a snapshot");
                 let now = mark(cx);
@@ -662,6 +827,36 @@ fn tree_follow_waits_for_keyboard_focus() {
     follow_scene("light", STEPS, "focus");
 }
 
+/// A folder's menu open on the tree: the same wait, with the pointer gone
+/// from the list, and one catch-up when the menu closes.
+#[test]
+fn tree_follow_waits_for_a_folder_menu() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::RightClick("docs")),
+        Follow::Menu(Some(("docs", &["Mark 6 files as viewed"]))),
+        Follow::Do(TreeOp::Hover(800., 300.)),
+        Follow::Snapshot,
+        Follow::Do(TreeOp::CodeTo("web/src/w050.ts", 1)),
+        Follow::Since {
+            folds: 0,
+            list_moved: false,
+        },
+        Follow::Do(TreeOp::Press("escape")),
+        Follow::Menu(None),
+        Follow::Expect {
+            label: "closed",
+            current: "web/src/w050.ts",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Since {
+            folds: 1,
+            list_moved: true,
+        },
+    ];
+    follow_scene("light", STEPS, "menu");
+}
+
 /// Find file by path keeps only matching files: a current file the query
 /// leaves out carries no mark anywhere, the list says so with Clear
 /// filters and stays still; a matching file is followed as ever.
@@ -877,4 +1072,127 @@ fn a_finished_read_reopens_with_its_marks_and_saves_nothing_until_a_move() {
         },
         &fixture(),
     );
+}
+
+/// A scene on the demo pull request's six files (demo-labs/atlas#128), in
+/// a skin.
+fn folder_scene(
+    theme: &'static str,
+    skin: &'static str,
+    width: f32,
+    steps: &'static [Follow],
+    name: &str,
+) {
+    READER_SKIN.with(|cell| cell.set(skin));
+    let atlas = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    reader(
+        Reader {
+            theme,
+            colors: "app",
+            split: false,
+            comments: crate::reader::Comments::Expanded,
+            act: Act::Follow(steps),
+            width,
+            height: 640.,
+            name: format!("folder-row-{name}-{skin}-{theme}"),
+        },
+        &atlas,
+    );
+    READER_SKIN.with(|cell| cell.set("classic"));
+}
+
+/// The closed src folder of three with one viewed, the reading inside it:
+/// the some-viewed slot, "3 files · 1 viewed", "Reading"; a right-click
+/// opens its counted menu ("Mark 2 files as viewed", "Mark 1 file as
+/// unviewed"), and choosing the first marks the rest: the all-viewed
+/// slot. In both appearances and both skins.
+const FOLDER_MENU: &[Follow] = &[
+    Follow::Do(TreeOp::Jump("src/turns.rs")),
+    Follow::Do(TreeOp::View("src/lib.rs")),
+    Follow::Tally("src", 3, 1),
+    Follow::Do(TreeOp::Fold("src", false)),
+    Follow::Do(TreeOp::FocusCode),
+    Follow::Shoot("closed"),
+    Follow::Do(TreeOp::RightClick("src")),
+    Follow::Menu(Some((
+        "src",
+        &["Mark 2 files as viewed", "Mark 1 file as unviewed"],
+    ))),
+    Follow::Shoot("menu"),
+    Follow::MenuPick(0),
+    Follow::Menu(None),
+    Follow::Tally("src", 3, 3),
+    Follow::Shoot("all"),
+];
+
+#[test]
+fn folder_row_counts_and_menu() {
+    for skin in ["classic", "glacier"] {
+        for theme in ["light", "dark"] {
+            folder_scene(theme, skin, 1200., FOLDER_MENU, "menu");
+        }
+    }
+}
+
+/// The narrow window's file list: the same row, the count shortened only
+/// if the width runs out.
+#[test]
+fn folder_row_narrow() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::Fold("src", false)),
+        Follow::Do(TreeOp::Picker),
+        Follow::Shoot("picker"),
+    ];
+    folder_scene("light", "classic", 900., STEPS, "narrow");
+}
+
+/// The keyboard's way: Shift+F10 on the cursor's folder opens its menu,
+/// Escape closes it; `v` on a folder marks the rest, or unmarks all once
+/// all is viewed; the More button opens the same menu; under Unviewed only
+/// a folder marked by `v` leaves, and the cursor goes to the next row
+/// that stays.
+#[test]
+fn folder_row_keys_and_more() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src")),
+        Follow::Do(TreeOp::Press("shift-f10")),
+        Follow::Menu(Some((
+            "src",
+            &["Mark 2 files as viewed", "Mark 1 file as unviewed"],
+        ))),
+        Follow::Shoot("keyboard"),
+        Follow::Do(TreeOp::Press("escape")),
+        Follow::Menu(None),
+        // Escape closed the menu, not the reader: focus is back on the tree.
+        Follow::TreeFocused(true),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 0),
+        // On a file, `v` is that file's tick.
+        Follow::Do(TreeOp::CursorTo("lib/atlas/board.ex")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("lib/atlas", 1, 1),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("lib/atlas", 1, 0),
+        Follow::Do(TreeOp::HoverRow("lib/atlas")),
+        Follow::Shoot("hover"),
+        Follow::Do(TreeOp::ClickMore("lib/atlas")),
+        Follow::Menu(Some(("lib/atlas", &["Mark 1 file as viewed"]))),
+        Follow::Shoot("more"),
+        Follow::Do(TreeOp::Press("escape")),
+        Follow::Menu(None),
+        Follow::Do(TreeOp::UnviewedOnly),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("web/src", 1, 0),
+        Follow::Cursor("web/src"),
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "keys");
 }

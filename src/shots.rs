@@ -540,6 +540,23 @@ pub(crate) enum TreeOp {
     /// Wheel the code by this many points (down is negative) at a point
     /// over the code.
     Wheel(f32),
+    /// A right-click on the middle of this real path's tree row.
+    RightClick(&'static str),
+    /// A key press, as typed (`v`, `shift-f10`), to whatever has focus.
+    Press(&'static str),
+    /// Put the tree's keyboard cursor on this real path's row.
+    CursorTo(&'static str),
+    /// Rest the pointer on this real path's tree row.
+    HoverRow(&'static str),
+    /// Click this real path's row's More button (at the row's end).
+    ClickMore(&'static str),
+}
+
+thread_local! {
+    /// The skin the next reader scene draws in (`classic` unless a scene
+    /// sets it around its call).
+    pub(crate) static READER_SKIN: std::cell::Cell<&'static str> =
+        const { std::cell::Cell::new("classic") };
 }
 
 /// Where the Files tree's current mark is (`ReaderView::shots_tree_mark`).
@@ -837,7 +854,10 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
     let home = isolate(&format!(
         "reader_colors = {:?}\n{}",
         scene.colors,
-        demo_config(scene.theme)
+        demo_config(scene.theme).replace(
+            "skin = \"classic\"",
+            &format!("skin = \"{}\"", READER_SKIN.with(|skin| skin.get()))
+        )
     ));
     std::env::set_var("PRMARMOT_DEMO_READER", fixture);
     let diffs = home.join("prmarmot/themes/diffs");

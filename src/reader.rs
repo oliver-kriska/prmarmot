@@ -479,7 +479,14 @@ impl ReaderView {
                         .update(cx, |state, cx| state.scroll_to_line(position, cx));
                 }
             }
-            TreeOp::Rerender | TreeOp::Hover(..) | TreeOp::Wheel(..) => {}
+            TreeOp::Rerender
+            | TreeOp::Hover(..)
+            | TreeOp::Wheel(..)
+            | TreeOp::RightClick(..)
+            | TreeOp::HoverRow(..)
+            | TreeOp::ClickMore(..)
+            | TreeOp::Press(..) => {}
+            TreeOp::CursorTo(path) => self.tree_cursor = Some(path.to_owned()),
             TreeOp::Changed(path) => {
                 Rc::make_mut(&mut self.viewed).remove(path);
                 Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
@@ -729,6 +736,67 @@ impl ReaderView {
             Body::Empty(pull) => pull.state.label(),
             _ => None,
         }
+    }
+
+    /// The middle of this real path's tree row, in window points, when the
+    /// row is shown.
+    pub(crate) fn shots_row_center(&self, path: &str) -> Option<gpui::Point<gpui::Pixels>> {
+        let rows = self.tree_rows();
+        let ix = rows.iter().position(|row| row.path() == path)?;
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let bounds = handle.bounds();
+        Some(point(
+            bounds.left() + bounds.size.width / 2.,
+            bounds.top() + handle.offset().y + px((ix as f32 + 0.5) * tree_rail::TREE_ROW_HEIGHT),
+        ))
+    }
+
+    /// The real path under the tree's keyboard cursor, as shown (a row that
+    /// left gives way to the next one that stayed).
+    pub(crate) fn shots_tree_cursor(&self) -> Option<String> {
+        let rows = self.tree_rows();
+        self.tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+            .map(|ix| rows[ix].path().to_owned())
+    }
+
+    /// Whether keyboard focus is on the tree itself.
+    pub(crate) fn shots_tree_focused(&self, window: &Window) -> bool {
+        self.tree_focus.is_focused(window)
+    }
+
+    /// The tree list's width, in window points.
+    pub(crate) fn shots_rail_width(&self) -> gpui::Pixels {
+        self.rail_scroll.0.borrow().base_handle.bounds().size.width
+    }
+
+    /// The open folder menu: its folder and its rows' words.
+    pub(crate) fn shots_menu(&self) -> Option<(String, Vec<String>)> {
+        self.tree_menu.as_ref().map(|menu| {
+            (
+                menu.folder.clone(),
+                menu.items.iter().map(|(label, _)| label.clone()).collect(),
+            )
+        })
+    }
+
+    /// Choose the open menu's row `at`, as a click on it does, and close it.
+    pub(crate) fn shots_menu_pick(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(menu) = &self.tree_menu else {
+            return;
+        };
+        let (folder, on) = (menu.folder.clone(), menu.items[at].1);
+        let view = menu.view.clone();
+        self.mark_folder(&folder, on, cx);
+        view.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+    }
+
+    /// A folder row's Viewed tally, by its real path.
+    pub(crate) fn shots_folder_tally(&self, path: &str) -> Option<tree::Tally> {
+        let projection = self.tree_projection();
+        let ix = projection.rows.iter().position(|row| row.path() == path)?;
+        projection.tallies.get(ix).copied().flatten()
     }
 
     /// Whether the tree's folder kept by `key` is open.
@@ -2630,6 +2698,7 @@ impl ReaderView {
         if items.is_empty() {
             return;
         }
+        let rows = items.clone();
         // Back to the tree when focus was in it (a row's More button is
         // gone once the pointer leaves), else where it was.
         let back = if self.tree_focus.contains_focused(window, cx) {
@@ -2664,6 +2733,7 @@ impl ReaderView {
         menu.focus_handle(cx).focus(window, cx);
         self.tree_menu = Some(TreeMenu {
             folder: folder.to_owned(),
+            items: rows,
             at,
             anchor,
             view: menu,
@@ -5479,6 +5549,10 @@ fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
 struct TreeMenu {
     /// The real folder it acts on.
     folder: String,
+    /// Its rows: words, and whether each marks viewed (read by the
+    /// scenes).
+    #[cfg_attr(not(all(test, feature = "shots")), allow(dead_code))]
+    items: Vec<(String, bool)>,
     /// Where it opened, in window points, and which of its corners is there.
     at: gpui::Point<gpui::Pixels>,
     anchor: gpui::Anchor,
