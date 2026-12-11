@@ -436,9 +436,15 @@ fn resolve_and_track_use_gids_and_do_not_confuse_missing_with_closed() {
     let invalid = p
         .fetch_tracked_status(&["gid://gitlab/Issue/101".into()])
         .unwrap_err();
+    // The noun is GitLab's with `providers`; the iPad's core, which has
+    // no merge-request wording, says the shared one.
     assert_eq!(
         invalid.message_for(p.display_name()),
-        "GraphQL errors: GitLab: invalid or excessive tracked MR identities"
+        if cfg!(feature = "providers") {
+            "GraphQL errors: GitLab: invalid or excessive tracked MR identities"
+        } else {
+            "GraphQL errors: GitLab: invalid or excessive tracked PR identities"
+        }
     );
     assert_eq!(
         invalid.stream_message_for(p.display_name()),

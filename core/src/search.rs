@@ -772,9 +772,16 @@ mod tests {
         {
             assert_eq!(pull_syntax, merge_syntax);
             // GitLab's first line names a project; the syntax stays `repo:`.
-            let expected = match *pull {
-                "Search one label, author, or repo" => "Filter by label, author, or project".into(),
-                pull => pull.replace("PRs", "MRs"),
+            // Without `providers` (the iPad) GitLab's help is the shared one.
+            let expected = if !cfg!(feature = "providers") {
+                (*pull).to_owned()
+            } else {
+                match *pull {
+                    "Search one label, author, or repo" => {
+                        "Filter by label, author, or project".into()
+                    }
+                    pull => pull.replace("PRs", "MRs"),
+                }
             };
             assert_eq!(expected, *merge);
         }
@@ -1158,13 +1165,17 @@ mod tests {
         r.id = "pushin:acme/widgets#7".into();
         assert!(filtered(&r, "#7") && !filtered(&r, "!7"));
 
-        r.id = "gid://gitlab/MergeRequest/700".into();
-        assert!(filtered(&r, "!7"));
-        assert!(filtered(&r, "7"));
-        assert!(!filtered(&r, "#7"));
-        assert!(!filtered(&r, "!8"));
-        r.title = "Fixes #7".into();
-        assert!(filtered(&r, "#7"), "literal text still matches");
+        // GitLab rows exist only with `providers`; the iPad's core has none.
+        #[cfg(feature = "providers")]
+        {
+            r.id = "gid://gitlab/MergeRequest/700".into();
+            assert!(filtered(&r, "!7"));
+            assert!(filtered(&r, "7"));
+            assert!(!filtered(&r, "#7"));
+            assert!(!filtered(&r, "!8"));
+            r.title = "Fixes #7".into();
+            assert!(filtered(&r, "#7"), "literal text still matches");
+        }
     }
 
     #[test]
@@ -1185,8 +1196,12 @@ mod tests {
         // GitHub's established behavior; GitLab filters on the current fetch.
         r.conflict = true;
         assert!(filtered(&r, "is:conflict"));
-        r.id = "gid://gitlab/MergeRequest/13".into();
-        assert!(!filtered(&r, "is:conflict"));
+        // GitLab rows exist only with `providers`; the iPad's core has none.
+        #[cfg(feature = "providers")]
+        {
+            r.id = "gid://gitlab/MergeRequest/13".into();
+            assert!(!filtered(&r, "is:conflict"));
+        }
     }
 
     #[test]

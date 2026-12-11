@@ -78,6 +78,20 @@ impl RequestNoun {
     }
 }
 
+/// For tests: what one configuration must say, `with` the `providers`
+/// feature or `without` it (the iPad's GitHub-only core, where every noun
+/// reads as a pull request). Written out in each test rather than drawn
+/// from [`RequestNoun::choose`], so a test does not repeat the code it
+/// checks.
+#[cfg(test)]
+pub(crate) fn said<'a>(with: &'a str, without: &'a str) -> &'a str {
+    if cfg!(feature = "providers") {
+        with
+    } else {
+        without
+    }
+}
+
 /// Documented API capabilities, not whether a particular response contained
 /// a fact. An undocumented response header can still be used when present.
 /// Missing fields on old saved GitHub rows retain the historical behavior.

@@ -251,6 +251,10 @@ mod tests {
         let link = "https://gitlab.example/team/app/-/merge_requests/7";
         let pulled = gitlab.open_reference(link, "gitlab.example", None).unwrap();
         assert_eq!(pulled.label_for(RequestNoun::Merge), "team/app!7");
+        // Without `providers` no GitLab provider reaches a user, and the
+        // URL would be built with GitHub's `pull` path: asserted only where
+        // it can be opened.
+        #[cfg(feature = "providers")]
         assert_eq!(pulled.url_for(RequestNoun::Merge, "gitlab.example"), link);
         assert_eq!(
             gitlab.open_reference(
@@ -325,7 +329,10 @@ mod tests {
         }
         assert_eq!(
             said("!45", None).as_deref(),
-            Some("Add the project, for example group/project!123.")
+            Some(crate::provider::said(
+                "Add the project, for example group/project!123.",
+                "Add the repository, for example owner/repo#123."
+            ))
         );
         // GitHub's sheet says what it always said.
         let refused = github.open_reference("#x", "github.com", None).unwrap_err();
@@ -337,7 +344,10 @@ mod tests {
             Refusal::NeedsRepository
                 .sentence_for(RequestNoun::Merge)
                 .as_deref(),
-            Some("Add the project, for example group/project!123.")
+            Some(crate::provider::said(
+                "Add the project, for example group/project!123.",
+                "Add the repository, for example owner/repo#123."
+            ))
         );
         assert_eq!(
             Refusal::NotAPullRequest.sentence(),

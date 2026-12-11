@@ -1311,32 +1311,45 @@ mod tests {
 
     #[test]
     fn merge_request_status_has_static_copy_and_keeps_the_empty_queue_action() {
+        use crate::provider::said;
         let noun = RequestNoun::Merge;
         let title: &'static str = noun.view_title(Mode::Authored, true, true);
-        assert_eq!(title, "My MRs");
+        assert_eq!(title, said("My MRs", "My PRs"));
         assert_eq!(
             noun.queue_sync_text(Mode::Authored, true, false, None),
-            "Loading your open MRs…"
+            said("Loading your open MRs…", "Loading your open PRs…")
         );
         assert_eq!(
             noun.queue_empty_for(Mode::Review, true, true, Capabilities::GITLAB, true),
             QueueEmpty {
-                text: "Nothing in the MRs loaded so far needs your review.",
+                text: said(
+                    "Nothing in the MRs loaded so far needs your review.",
+                    "Nothing in the PRs loaded so far needs your review."
+                ),
                 action: Some(EmptyAction::LoadMore),
             }
         );
         assert_eq!(
             noun.no_confirmed_conflict_text(),
-            "No loaded MR has a confirmed conflict matching the filter."
+            said(
+                "No loaded MR has a confirmed conflict matching the filter.",
+                "No loaded PR has a confirmed conflict matching the filter."
+            )
         );
         assert_eq!(noun.unknown_conflict_notice(0), None);
         assert_eq!(
             noun.unknown_conflict_notice(1).as_deref(),
-            Some("is:conflict excludes 1 MR with unknown conflict status.")
+            Some(said(
+                "is:conflict excludes 1 MR with unknown conflict status.",
+                "is:conflict excludes 1 PR with unknown conflict status."
+            ))
         );
         assert_eq!(
             noun.unknown_conflict_notice(3).as_deref(),
-            Some("is:conflict excludes 3 MRs with unknown conflict status.")
+            Some(said(
+                "is:conflict excludes 3 MRs with unknown conflict status.",
+                "is:conflict excludes 3 PRs with unknown conflict status."
+            ))
         );
     }
 
@@ -1364,7 +1377,11 @@ mod tests {
         };
         for (noun, place, request) in [
             (RequestNoun::Pull, "repository", "PR"),
-            (RequestNoun::Merge, "project", "MR"),
+            (
+                RequestNoun::Merge,
+                crate::provider::said("project", "repository"),
+                crate::provider::said("MR", "PR"),
+            ),
         ] {
             assert_eq!(
                 noun.all_open_needs_repository(),
@@ -1401,7 +1418,7 @@ mod tests {
         );
         assert_eq!(
             EmptyAction::ShowAllRepositories.label_for(RequestNoun::Merge),
-            "Show all projects"
+            crate::provider::said("Show all projects", "Show all repositories")
         );
         assert_eq!(
             EmptyAction::LoadMore.label_for(RequestNoun::Merge),
@@ -1411,15 +1428,22 @@ mod tests {
 
     #[test]
     fn merge_request_copy_does_not_rewrite_interpolated_text() {
+        use crate::provider::said;
         let noun = RequestNoun::Merge;
         let filter = "label:PRs \"pull request #23\"";
         assert_eq!(
             noun.all_open_no_match_text(filter),
-            "No open MRs in this project match label:PRs \"pull request #23\"."
+            said(
+                "No open MRs in this project match label:PRs \"pull request #23\".",
+                "No open PRs in this repository match label:PRs \"pull request #23\"."
+            )
         );
         assert_eq!(
             noun.changed_marker_tooltip_for(&["New PRs from #23".into()], GITLAB_NAME),
-            "Changed since you last selected it: New PRs from #23. Select the MR to clear."
+            said(
+                "Changed since you last selected it: New PRs from #23. Select the MR to clear.",
+                "Changed since you last selected it: New PRs from #23. Select the PR to clear."
+            )
         );
         assert_eq!(
             noun.selection_done_text_for(
@@ -1429,15 +1453,21 @@ mod tests {
                 },
                 "PR Tools",
             ),
-            "Opened 1 MR on PR Tools"
+            said("Opened 1 MR on PR Tools", "Opened 1 PR on PR Tools")
         );
         assert_eq!(
             noun.changed_toggle_tooltip(false, 2),
-            "Show only MRs changed since you looked. The count includes all loaded MRs, including those hidden by your search."
+            said(
+                "Show only MRs changed since you looked. The count includes all loaded MRs, including those hidden by your search.",
+                "Show only PRs changed since you looked. The count includes all loaded PRs, including those hidden by your search."
+            )
         );
         assert_eq!(
             noun.access_notice(&AccessGaps { other: 2, pull_requests: 1, ..Default::default() }).as_deref(),
-            Some("This token can't read some details of 2 merge requests and 1 merge request at all.")
+            Some(said(
+                "This token can't read some details of 2 merge requests and 1 merge request at all.",
+                "This token can't read some details of 2 pull requests and 1 pull request at all."
+            ))
         );
     }
 
@@ -1456,7 +1486,10 @@ mod tests {
         };
         assert_eq!(
             retry(RequestNoun::Merge, GITLAB_NAME),
-            "GitLab took too long; asking for fewer MRs at a time… 7 s · synced 3m ago"
+            crate::provider::said(
+                "GitLab took too long; asking for fewer MRs at a time… 7 s · synced 3m ago",
+                "GitLab took too long; asking for fewer PRs at a time… 7 s · synced 3m ago"
+            )
         );
         assert_eq!(
             retry(RequestNoun::Pull, PUSHIN_NAME),
@@ -2069,8 +2102,9 @@ mod tests {
                 }
             ),
             format!(
-                "Couldn't refresh from {GITLAB_NAME} — retrying in {}. MRs may have changed or merged.",
-                human_duration(60)
+                "Couldn't refresh from {GITLAB_NAME} — retrying in {}. {} may have changed or merged.",
+                human_duration(60),
+                crate::provider::said("MRs", "PRs")
             )
         );
     }

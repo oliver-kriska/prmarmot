@@ -276,7 +276,10 @@ mod tests {
         pull.changed_files = 0;
         assert_eq!(
             empty_sentence_for(&pull, crate::provider::RequestNoun::Merge),
-            "This merge request has no file changes."
+            crate::provider::said(
+                "This merge request has no file changes.",
+                "This pull request has no file changes."
+            )
         );
         assert_eq!(pull.reference(), "cli/cli#1");
         assert_eq!(
