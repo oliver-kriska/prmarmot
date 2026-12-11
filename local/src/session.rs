@@ -204,25 +204,9 @@ pub fn connect(settings: &AuthSettings, user_agent: &str) -> Result<Session, GhE
     connect_noting(settings, user_agent, &mut SignInNotes::default())
 }
 
-/// Where the token a GitLab connection sends came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenOrigin {
-    /// The settings' inline token: `PRMARMOT_GITLAB_TOKEN`, read when the
-    /// settings were (for the app, at launch). It wins over a saved one.
-    Environment,
-    /// The token PR Marmot saved for the host, read again on every connect.
-    Saved,
-}
-
-/// What a GitLab sign-in learnt on the way, so a refusal can be worded by
-/// it: what automatic mode's glab check found (`None` when nothing asked
-/// glab), and where the token every request sends came from (`None` when no
-/// token is sent).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SignInNotes {
-    pub glab: Option<GlabLogin>,
-    pub token: Option<TokenOrigin>,
-}
+/// What a GitLab sign-in learnt, kept in core so the CLI's wording there
+/// can read it too.
+pub use prmarmot_core::gitlab::http::{SignInNotes, TokenOrigin};
 
 /// [`connect`], also filling `notes` with what the GitLab sign-in learnt.
 /// Left as it is for the other providers.

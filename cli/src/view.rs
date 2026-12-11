@@ -19,7 +19,7 @@ use prmarmot_core::search::{
 use prmarmot_core::stack_order::{stack_orders, StackOrder};
 use prmarmot_local::attention_state::AttentionState;
 use prmarmot_local::config::{self, AuthMode, AuthSettings, FileConfig};
-use prmarmot_local::session::{self, Session};
+use prmarmot_local::session::{self, Session, SignInNotes};
 
 /// Everything resolved before talking to GitHub.
 pub struct Setup {
@@ -61,14 +61,39 @@ pub fn setup(
 }
 
 /// Open the GitHub connection this setup asks for: the `gh` CLI, or direct
-/// HTTPS with a token this machine stored.
-pub fn connect(setup: &Setup, public_project: bool) -> Result<Session, GhError> {
+/// HTTPS with a token this machine stored. `notes` gets what a GitLab
+/// sign-in learnt on the way (a public project's board signs in to nothing).
+pub fn connect(
+    setup: &Setup,
+    public_project: bool,
+    notes: &mut SignInNotes,
+) -> Result<Session, GhError> {
     let agent = session::user_agent("prmarmot-cli", env!("CARGO_PKG_VERSION"));
     if public_project {
         session::connect_project_board(&setup.auth, &agent)
     } else {
-        session::connect(&setup.auth, &agent)
+        session::connect_noting(&setup.auth, &agent, notes)
     }
+}
+
+/// What this run's GitLab sign-in was and learnt, for wording its refusal;
+/// `None` for every other provider. The settings, and so the token from
+/// `PRMARMOT_GITLAB_TOKEN`, are read again on every run.
+pub fn sign_in_facts(
+    auth: &config::AuthSettings,
+    notes: SignInNotes,
+) -> Option<prmarmot_core::gitlab::SignInFacts> {
+    use prmarmot_core::gitlab::SignInMode;
+    (auth.provider == config::ProviderKind::Gitlab).then(|| prmarmot_core::gitlab::SignInFacts {
+        host: auth.host.clone(),
+        mode: match auth.mode {
+            config::AuthMode::Auto => SignInMode::Automatic,
+            config::AuthMode::Token => SignInMode::Token,
+            config::AuthMode::Glab => SignInMode::Glab,
+            config::AuthMode::Gh | config::AuthMode::Device => SignInMode::Other,
+        },
+        notes,
+    })
 }
 
 /// The app's attention file for this account, loaded for reading only.
@@ -595,6 +620,61 @@ pub fn marks_for(
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// A run's GitLab sign-in facts are the ones its connect learnt: a
+    /// token from the environment that GitLab refused (401, from a local
+    /// stand-in) is named as such, token mode with none sends nothing, and
+    /// other providers carry no facts.
+    #[test]
+    fn a_run_keeps_what_its_gitlab_sign_in_learnt() {
+        use prmarmot_core::gitlab::http::TokenOrigin;
+        use prmarmot_core::gitlab::SignInMode;
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let file = config::FileConfig::from_toml_str(&format!(
+            "repo = \"demo-labs/atlas\"\n[auth]\nprovider = \"gitlab\"\nhost = \"{host}\"\nstore = \"file\"\n"
+        ));
+        let mut setup = setup(file, None, None, Some(AuthMode::Auto));
+        // Made up; never a real token.
+        setup.auth.inline_token = Some("fixture-only".into());
+        let mut notes = SignInNotes::default();
+        // The token is first sent when the run asks who is signed in.
+        assert_eq!(
+            connect(&setup, false, &mut notes).and_then(|session| session.login()),
+            Err(GhError::GitlabNotAuthenticated)
+        );
+        let facts = sign_in_facts(&setup.auth, notes).expect("GitLab");
+        assert_eq!(facts.host, host);
+        assert_eq!(facts.mode, SignInMode::Automatic);
+        assert_eq!(facts.notes.token, Some(TokenOrigin::Environment));
+        assert_eq!(facts.notes.glab, None);
+
+        setup.auth.inline_token = None;
+        setup.auth.mode = AuthMode::Token;
+        setup.auth.host = "127.0.0.1:9".into();
+        let mut notes = SignInNotes::default();
+        assert!(connect(&setup, false, &mut notes).is_err());
+        let facts = sign_in_facts(&setup.auth, notes).expect("GitLab");
+        assert_eq!(
+            (facts.mode, facts.notes),
+            (SignInMode::Token, SignInNotes::default())
+        );
+
+        for provider in [config::ProviderKind::Github, config::ProviderKind::Pushin] {
+            setup.auth.provider = provider;
+            assert_eq!(sign_in_facts(&setup.auth, SignInNotes::default()), None);
+        }
+    }
 
     pub fn build(
         board: BoardFetch,

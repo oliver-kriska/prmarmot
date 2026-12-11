@@ -12,7 +12,7 @@ use prmarmot_core::github::device_flow::{DeviceFlow, DevicePoll, TokenSet};
 use prmarmot_core::github::{viewer_login, GhError};
 use prmarmot_local::auth::{token_store, StoredAuth, TokenKind};
 use prmarmot_local::config::{self, AuthMode, AuthSettings, ProviderKind};
-use prmarmot_local::session::{self, GhLogin, SignIn};
+use prmarmot_local::session::{self, GhLogin, SignIn, SignInNotes};
 
 /// What `auth` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,8 @@ pub enum Outcome {
     Ok,
     /// Not signed in; the caller exits with the auth code.
     NotSignedIn,
-    Failed(GhError),
+    /// Failed; a GitLab sign-in refusal carries what the sign-in learnt.
+    Failed(GhError, Option<prmarmot_core::gitlab::SignInFacts>),
 }
 
 pub fn run(file: crate::ConfigFile, action: Action, options: Options, version: &str) -> Outcome {
@@ -55,7 +56,7 @@ pub fn run(file: crate::ConfigFile, action: Action, options: Options, version: &
         eprintln!("prmarmot-cli: {warning}");
     }
     if settings.provider == ProviderKind::Unsupported {
-        return Outcome::Failed(GhError::Network("Unsupported [auth] provider".into()));
+        return Outcome::Failed(GhError::Network("Unsupported [auth] provider".into()), None);
     }
     let agent = session::user_agent("prmarmot-cli", version);
     match action {
@@ -76,7 +77,7 @@ fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
     };
     let login = match session::probe_login(settings, &token, agent) {
         Ok(login) => login,
-        Err(error) => return Outcome::Failed(error),
+        Err(error) => return Outcome::Failed(error, None),
     };
     let stored = StoredAuth::pat(&settings.token_namespace(), &token).with_login(&login);
     store(settings, &stored, &login, "a personal access token")
@@ -111,7 +112,10 @@ fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
         if matches!(settings.mode, AuthMode::Auto | AuthMode::Glab) {
             return status(settings, agent);
         }
-        return Outcome::Failed(GhError::GitlabNotAuthenticated);
+        return Outcome::Failed(
+            GhError::GitlabNotAuthenticated,
+            crate::view::sign_in_facts(settings, SignInNotes::default()),
+        );
     }
     if settings.provider != ProviderKind::Github {
         eprintln!("Pushin has no device flow; use `prmarmot-cli auth login --with-token`.");
@@ -131,7 +135,7 @@ fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
     let flow = DeviceFlow::new(&settings.host, &settings.client_id);
     let code = match flow.start(transport.as_ref()) {
         Ok(code) => code,
-        Err(error) => return Outcome::Failed(error),
+        Err(error) => return Outcome::Failed(error, None),
     };
 
     println!("One-time code: {}", code.user_code);
@@ -145,14 +149,14 @@ fn login_with_device_flow(settings: &AuthSettings, agent: &str) -> Outcome {
     let token = match poll_until_signed_in(&flow, transport.as_ref(), &code) {
         Ok(Some(token)) => token,
         Ok(None) => return Outcome::NotSignedIn,
-        Err(error) => return Outcome::Failed(error),
+        Err(error) => return Outcome::Failed(error, None),
     };
 
     let stored = StoredAuth::device(&settings.host, &settings.client_id, token);
     let probe = session::probe_transport(&settings.host, &stored.token.access_token, agent);
     let login = match viewer_login(&probe) {
         Ok(login) => login,
-        Err(error) => return Outcome::Failed(error),
+        Err(error) => return Outcome::Failed(error, None),
     };
     let stored = stored.with_login(&login);
     store(settings, &stored, &login, "the device flow")
@@ -192,7 +196,7 @@ fn poll_until_signed_in(
 fn store(settings: &AuthSettings, stored: &StoredAuth, login: &str, how: &str) -> Outcome {
     let store = token_store(settings.store);
     if let Err(error) = store.save(stored) {
-        return Outcome::Failed(error.into());
+        return Outcome::Failed(error.into(), None);
     }
     println!("Signed in to {} as {login} with {how}.", settings.host);
     println!("Token stored in {}.", store.describe());
@@ -212,14 +216,15 @@ fn store(settings: &AuthSettings, stored: &StoredAuth, login: &str, how: &str) -
 
 fn status(settings: &AuthSettings, agent: &str) -> Outcome {
     if settings.provider == ProviderKind::Gitlab {
-        return match session::connect(settings, agent)
+        let mut notes = SignInNotes::default();
+        return match session::connect_noting(settings, agent, &mut notes)
             .and_then(|s| Ok((s.login()?, s.connection.word())))
         {
             Ok((login, via)) => {
                 println!("{}: signed in as {login} via {via}.", settings.host);
                 Outcome::Ok
             }
-            Err(error) => Outcome::Failed(error),
+            Err(error) => Outcome::Failed(error, crate::view::sign_in_facts(settings, notes)),
         };
     }
     if settings.provider == ProviderKind::Pushin {
@@ -231,7 +236,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
                 );
                 Outcome::Ok
             }
-            Err(error) => Outcome::Failed(error),
+            Err(error) => Outcome::Failed(error, None),
         };
     }
     let store = token_store(settings.store);
@@ -260,7 +265,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
                     println!("  PRMARMOT_TOKEN is set, but GitHub did not accept it: {error}.");
                     Outcome::NotSignedIn
                 }
-                Err(error) => Outcome::Failed(error),
+                Err(error) => Outcome::Failed(error, None),
             }
         }
         Some(SignIn::GhCli) => {
@@ -270,7 +275,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
                     println!("  Set to use the GitHub CLI, which is not signed in: {error}.");
                     return Outcome::NotSignedIn;
                 }
-                Err(error) => return Outcome::Failed(error),
+                Err(error) => return Outcome::Failed(error, None),
             };
             println!("  Using the GitHub CLI login as {login}.");
             if let Some(stored) = stored {
@@ -333,7 +338,7 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
 fn logout(settings: &AuthSettings) -> Outcome {
     let store = token_store(settings.store);
     match store.load(&settings.token_namespace()) {
-        Err(error) => return Outcome::Failed(error.into()),
+        Err(error) => return Outcome::Failed(error.into(), None),
         Ok(None) => {
             println!("No stored token for {}.", settings.host);
             return Outcome::Ok;
@@ -341,7 +346,7 @@ fn logout(settings: &AuthSettings) -> Outcome {
         Ok(Some(_)) => {}
     }
     if let Err(error) = store.delete(&settings.token_namespace()) {
-        return Outcome::Failed(error.into());
+        return Outcome::Failed(error.into(), None);
     }
     println!("Removed the stored token for {}.", settings.host);
     if settings.provider == ProviderKind::Gitlab {

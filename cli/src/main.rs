@@ -28,8 +28,9 @@ use prmarmot_core::board::{
     carry_forward_conflicts, Mode, PageSize, TrackedFetch, TrackedPrStatus,
 };
 use prmarmot_core::github::GhError;
+use prmarmot_core::gitlab::SignInFacts;
 use prmarmot_local::config;
-use prmarmot_local::session::Session;
+use prmarmot_local::session::{Session, SignInNotes};
 
 use args::PrArgs;
 use args::ReportArgs;
@@ -82,7 +83,9 @@ fn run_auth(
     match auth::run(file, action, options, env!("CARGO_PKG_VERSION")) {
         auth::Outcome::Ok => ExitCode::SUCCESS,
         auth::Outcome::NotSignedIn => ExitCode::from(EXIT_AUTH),
-        auth::Outcome::Failed(error) => fail(&error, provider.display_name()),
+        auth::Outcome::Failed(error, sign_in) => {
+            fail(&error, provider.display_name(), sign_in.as_ref())
+        }
     }
 }
 
@@ -163,13 +166,21 @@ fn exit_code_for(error: &GhError) -> u8 {
     }
 }
 
-fn fail(error: &GhError, provider: &str) -> ExitCode {
+/// The line printed to standard error for `error` and the exit code, a
+/// GitLab sign-in refusal worded by what the run's sign-in learnt.
+fn failure(error: &GhError, provider: &str, sign_in: Option<&SignInFacts>) -> (String, u8) {
     // Server error text can reach the terminal; clean it as we do titles.
-    eprintln!(
-        "prmarmot-cli: {}",
-        term::clean(&error.message_for(provider))
-    );
-    ExitCode::from(exit_code_for(error))
+    let text = prmarmot_core::gitlab::terminal_message(error, provider, sign_in);
+    (
+        format!("prmarmot-cli: {}", term::clean(&text)),
+        exit_code_for(error),
+    )
+}
+
+fn fail(error: &GhError, provider: &str, sign_in: Option<&SignInFacts>) -> ExitCode {
+    let (line, code) = failure(error, provider, sign_in);
+    eprintln!("{line}");
+    ExitCode::from(code)
 }
 
 fn setup(
@@ -185,8 +196,12 @@ fn setup(
     setup
 }
 
-fn connect(setup: &view::Setup, public_project: bool) -> Result<(Session, String), GhError> {
-    let session = view::connect(setup, public_project)?;
+fn connect(
+    setup: &view::Setup,
+    public_project: bool,
+    notes: &mut SignInNotes,
+) -> Result<(Session, String), GhError> {
+    let session = view::connect(setup, public_project, notes)?;
     let login = if session.connection == prmarmot_local::session::Connection::Anonymous {
         String::new()
     } else {
@@ -195,16 +210,26 @@ fn connect(setup: &view::Setup, public_project: bool) -> Result<(Session, String
     Ok((session, login))
 }
 
+/// A connected run: its setup, session, viewer and what its sign-in learnt.
+type Resolved = (view::Setup, Session, String, Option<SignInFacts>);
+/// A refused connect: the error, the provider's name and what the sign-in
+/// learnt before it was refused.
+type Unresolved = (GhError, &'static str, Option<SignInFacts>);
+
 fn resolve(
     file: ConfigFile,
     cli_scope: Option<prmarmot_core::board::BoardScope>,
     cli_host: Option<&str>,
     cli_auth: Option<config::AuthMode>,
-) -> Result<(view::Setup, Session, String), (GhError, &'static str)> {
+) -> Result<Resolved, Unresolved> {
     let setup = setup(file, cli_scope, cli_host, cli_auth);
-    let (session, login) =
-        connect(&setup, false).map_err(|error| (error, setup.auth.provider.display_name()))?;
-    Ok((setup, session, login))
+    let mut notes = SignInNotes::default();
+    let connected = connect(&setup, false, &mut notes);
+    let sign_in = view::sign_in_facts(&setup.auth, notes);
+    match connected {
+        Ok((session, login)) => Ok((setup, session, login, sign_in)),
+        Err(error) => Err((error, setup.auth.provider.display_name(), sign_in)),
+    }
 }
 
 fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
@@ -219,9 +244,12 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     }
     let public_project =
         args.mode == Mode::AllOpen && args.scope.as_ref().and_then(|s| s.repository()).is_some();
-    let (session, login) = match connect(&setup, public_project) {
+    let mut notes = SignInNotes::default();
+    let connected = connect(&setup, public_project, &mut notes);
+    let sign_in = view::sign_in_facts(&setup.auth, notes);
+    let (session, login) = match connected {
         Ok(connected) => connected,
-        Err(error) => return fail(&error, setup.auth.provider.display_name()),
+        Err(error) => return fail(&error, setup.auth.provider.display_name(), sign_in.as_ref()),
     };
     setup.board.authored_only =
         args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
@@ -265,7 +293,7 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
     let mut fetch = match fetched {
         Ok(fetch) => fetch,
         Err(error) => {
-            let code = fail(&error, session.provider().display_name());
+            let code = fail(&error, session.provider().display_name(), sign_in.as_ref());
             if anonymous && matches!(error, GhError::GitlabScopeInaccessible(_)) {
                 eprintln!(
                     "If this is a private project, sign in to {} and try again.",
@@ -326,10 +354,10 @@ fn run_view(file: ConfigFile, args: ViewArgs) -> ExitCode {
 }
 
 fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
-    let (mut setup, session, login) =
+    let (mut setup, session, login, sign_in) =
         match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
-            Err((error, provider)) => return fail(&error, provider),
+            Err((error, provider, sign_in)) => return fail(&error, provider, sign_in.as_ref()),
         };
     setup.board.authored_only =
         args.authored || setup.auth.provider == config::ProviderKind::Gitlab;
@@ -385,7 +413,7 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let stop = watch::run(watch_session, &mut stdout, &mut watch::SystemClock::start());
     match stop {
-        watch::Stop::Failed(error) => fail(&error, provider),
+        watch::Stop::Failed(error) => fail(&error, provider, sign_in.as_ref()),
         stop => ExitCode::from(watch_exit_code(&stop)),
     }
 }
@@ -393,24 +421,25 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
 /// `prmarmot-cli pr OWNER/NAME#N`: resolve the id, fetch that one PR the way
 /// `watch --pr` does, and print it in full.
 fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
-    let (setup, session, login) = match resolve(file, None, args.host.as_deref(), args.auth) {
-        Ok(resolved) => resolved,
-        Err((error, provider)) => return fail(&error, provider),
-    };
+    let (setup, session, login, sign_in) =
+        match resolve(file, None, args.host.as_deref(), args.auth) {
+            Ok(resolved) => resolved,
+            Err((error, provider, sign_in)) => return fail(&error, provider, sign_in.as_ref()),
+        };
     let transport = session.provider();
     // A PR GitHub doesn't return still gets its document (status
     // inaccessible, pr null), so a `--json` reader sees why; the exit is 1.
     let mut fetched = match transport.resolve_pr(&args.pr.repo, args.pr.number) {
         Ok(id) => match transport.fetch_tracked(&[id], &login, &setup.board) {
             Ok(fetched) => fetched,
-            Err(error) => return fail(&error, transport.display_name()),
+            Err(error) => return fail(&error, transport.display_name(), sign_in.as_ref()),
         },
         Err(GhError::PullRequestNotFound(_)) => TrackedFetch {
             tracked: Vec::new(),
             rate: None,
             access: Default::default(),
         },
-        Err(error) => return fail(&error, transport.display_name()),
+        Err(error) => return fail(&error, transport.display_name(), sign_in.as_ref()),
     };
     let attention = view::attention(&setup.auth.provider.state_host(&setup.auth.host), &login);
     for tracked in &mut fetched.tracked {
@@ -466,10 +495,10 @@ fn run_pr(file: ConfigFile, args: PrArgs) -> ExitCode {
 /// `prmarmot-cli report --since`: one report request (merged, opened) and
 /// one board fetch of your open PRs (still needs you), then one document.
 fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
-    let (mut setup, session, login) =
+    let (mut setup, session, login, sign_in) =
         match resolve(file, args.scope.clone(), args.host.as_deref(), args.auth) {
             Ok(resolved) => resolved,
-            Err((error, provider)) => return fail(&error, provider),
+            Err((error, provider, sign_in)) => return fail(&error, provider, sign_in.as_ref()),
         };
     // Across every repository the board is your PRs, not everything
     // involving you: "still needs you" is about your own work.
@@ -479,7 +508,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     let transport = session.provider();
     let report = match transport.fetch_report(&setup.scope, &login, since) {
         Ok(report) => report,
-        Err(error) => return fail(&error, transport.display_name()),
+        Err(error) => return fail(&error, transport.display_name(), sign_in.as_ref()),
     };
     let state_host = setup.auth.provider.state_host(&setup.auth.host);
     let small_pages_key =
@@ -501,7 +530,7 @@ fn run_report(file: ConfigFile, args: ReportArgs) -> ExitCode {
     );
     let mut board = match fetched {
         Ok(fetch) => fetch,
-        Err(error) => return fail(&error, transport.display_name()),
+        Err(error) => return fail(&error, transport.display_name(), sign_in.as_ref()),
     };
     let attention = view::attention(&state_host, &login);
     carry_forward_conflicts(
@@ -559,6 +588,200 @@ mod tests {
             .map(|value| value.trim().trim_matches('"'))
             .expect("root Cargo.toml has a package version");
         assert_eq!(env!("CARGO_PKG_VERSION"), app_version);
+    }
+
+    /// Every GitLab sign-in refusal names its own step on the host the run
+    /// used (the design's terminal sentences, pinned literally), with the
+    /// exit code it always had; a refusal the facts cannot place, the
+    /// default host's and Pushin's print what they printed before.
+    #[test]
+    fn every_sign_in_refusal_names_its_step_and_keeps_its_exit_code() {
+        use prmarmot_core::gitlab::http::{GlabLogin, SignInNotes, TokenOrigin};
+        use prmarmot_core::gitlab::{SignInFacts, SignInMode};
+        let host = "gitlab.example:8443";
+        let facts = |mode, glab, token| SignInFacts {
+            host: host.into(),
+            mode,
+            notes: SignInNotes { glab, token },
+        };
+        let refused = GhError::GitlabNotAuthenticated;
+        let glab_401 = GhError::GlabNotAuthenticated(host.into());
+        let general = "prmarmot-cli: Not signed in to GitLab. Use a read_api token (set \
+                       PRMARMOT_GITLAB_TOKEN or run `prmarmot-cli auth login --with-token`). In \
+                       auto mode, you can also sign in to this host with `glab auth login`.";
+        let glab_line = "prmarmot-cli: glab is not signed in to gitlab.example:8443 \u{2014} run \
+                         `glab auth login --hostname gitlab.example:8443`";
+        let signed_out = "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab \
+                          auth login --hostname gitlab.example:8443`, or pass a read_api token to \
+                          `prmarmot-cli auth login --with-token --host gitlab.example:8443` on \
+                          standard input.";
+        let auto = SignInMode::Automatic;
+        let cases: Vec<(&str, &GhError, Option<SignInFacts>, &str)> = vec![
+            (
+                "a. glab not found",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::Missing), None)),
+                "prmarmot-cli: Couldn't find glab, the GitLab CLI. If you don't have it, install \
+                 it, then run `glab auth login --hostname gitlab.example:8443`. Or pass a \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            (
+                "b. glab could not start",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::CouldNotStart), None)),
+                "prmarmot-cli: Couldn't start glab, the GitLab CLI. Check that `glab --version` \
+                 runs, or pass a read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            (
+                "c. glab signed out",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::SignedOut), None)),
+                signed_out,
+            ),
+            (
+                "d. glab no answer",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::NoAnswer), None)),
+                "prmarmot-cli: glab didn't respond within 10 seconds while checking your sign-in \
+                 to gitlab.example:8443. Try again in a moment.",
+            ),
+            (
+                "e. saved token rejected",
+                &refused,
+                Some(facts(auto, None, Some(TokenOrigin::Saved))),
+                "prmarmot-cli: gitlab.example:8443 rejected your saved token. Pass a new \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            (
+                "e. saved token rejected, token mode",
+                &refused,
+                Some(facts(SignInMode::Token, None, Some(TokenOrigin::Saved))),
+                "prmarmot-cli: gitlab.example:8443 rejected your saved token. Pass a new \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            (
+                "f. environment token rejected",
+                &refused,
+                Some(facts(auto, None, Some(TokenOrigin::Environment))),
+                "prmarmot-cli: gitlab.example:8443 rejected the token in PRMARMOT_GITLAB_TOKEN. \
+                 Set PRMARMOT_GITLAB_TOKEN to a new read_api token for gitlab.example:8443 and \
+                 run the original command again.",
+            ),
+            (
+                "g. token mode, no token",
+                &refused,
+                Some(facts(SignInMode::Token, None, None)),
+                "prmarmot-cli: No token found for gitlab.example:8443. Pass a read_api token to \
+                 `prmarmot-cli auth login --with-token --host gitlab.example:8443` on standard \
+                 input.",
+            ),
+            (
+                "h. glab mode 401",
+                &glab_401,
+                Some(facts(SignInMode::Glab, None, None)),
+                "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab auth login \
+                 --hostname gitlab.example:8443`.",
+            ),
+            // glab's 401 while a run is under way in automatic mode: c.
+            (
+                "glab 401, auto",
+                &glab_401,
+                Some(facts(auto, Some(GlabLogin::SignedIn), None)),
+                signed_out,
+            ),
+            // What the facts cannot place keeps the error's own text: no
+            // facts (a token read from standard input), a glab that signed
+            // in, a mode this provider does not offer.
+            ("no facts", &refused, None, general),
+            ("glab 401, no facts", &glab_401, None, glab_line),
+            (
+                "glab signed in",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::SignedIn), None)),
+                general,
+            ),
+            (
+                "device mode",
+                &refused,
+                Some(facts(SignInMode::Other, None, None)),
+                general,
+            ),
+        ];
+        for (case, error, sign_in, line) in &cases {
+            assert_eq!(
+                failure(error, "GitLab", sign_in.as_ref()),
+                ((*line).to_owned(), EXIT_AUTH),
+                "{case}"
+            );
+            assert!(line.is_ascii() || line.contains('\u{2014}'), "{case}");
+        }
+        // The number is the check's own wait.
+        assert_eq!(
+            prmarmot_core::gitlab::GLAB_CHECK_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+        // Facts never reword another provider's error.
+        let gitlab_facts = facts(SignInMode::Token, None, None);
+        assert_eq!(
+            failure(&GhError::NotAuthenticated, "GitHub", Some(&gitlab_facts)),
+            failure(&GhError::NotAuthenticated, "GitHub", None)
+        );
+        // The default host and Pushin: no facts, their own text and code.
+        let others = [
+            (
+                GhError::NotAuthenticated,
+                "GitHub",
+                "prmarmot-cli: not signed in to GitHub \u{2014} run `gh auth login`, or \
+                 `prmarmot-cli auth login`",
+            ),
+            (
+                GhError::NotInstalled,
+                "GitHub",
+                "prmarmot-cli: no GitHub sign-in found \u{2014} run `prmarmot-cli auth login`, or \
+                 install the GitHub CLI and run `gh auth login`",
+            ),
+            (
+                GhError::PushinTokenRejected,
+                "Pushin",
+                "prmarmot-cli: Pushin rejected the token (HTTP 401): it may be invalid, expired, \
+                 or revoked",
+            ),
+        ];
+        for (error, provider, line) in &others {
+            assert_eq!(
+                failure(error, provider, None),
+                ((*line).to_owned(), EXIT_AUTH),
+                "{provider}"
+            );
+        }
+        let pushin_missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
+        assert_eq!(
+            failure(&pushin_missing, "Pushin", None),
+            (
+                "prmarmot-cli: Pushin needs PRMARMOT_PUSHIN_TOKEN or `prmarmot-cli auth login \
+                 --with-token`"
+                    .to_owned(),
+                EXIT_GITHUB
+            )
+        );
+        // Without facts every case equals the formula the CLI used before.
+        for (error, provider) in cases
+            .iter()
+            .map(|(_, error, _, _)| (*error, "GitLab"))
+            .chain(others.iter().map(|(error, provider, _)| (error, *provider)))
+        {
+            assert_eq!(
+                failure(error, provider, None).0,
+                format!(
+                    "prmarmot-cli: {}",
+                    term::clean(&error.message_for(provider))
+                )
+            );
+        }
     }
 
     #[test]
