@@ -1,6 +1,7 @@
 //! The command-line tool's GitLab sign-in refusals, through the real binary:
-//! each case prints exactly the line it printed before its sign-in facts
-//! reached the wording, with the same exit code. Token cases talk to a local
+//! each case names its own step on the host the run used, on standard error
+//! only (a watch prints no event for it), with the sign-in exit code. Token
+//! cases talk to a local
 //! stand-in for GitLab on 127.0.0.1 only; glab cases put a stand-in `glab`
 //! first on PATH, so the lookup never reaches a real one. Every value is
 //! invented and nothing reaches a hosted service.
@@ -20,10 +21,9 @@ const TOKEN: &str = "fixture-only";
 
 const EXIT_AUTH: i32 = 3;
 
-/// The line every GitLab refusal without glab's own 401 prints today.
-const GENERAL: &str = "prmarmot-cli: Not signed in to GitLab. Use a read_api token (set \
-                       PRMARMOT_GITLAB_TOKEN or run `prmarmot-cli auth login --with-token`). In \
-                       auto mode, you can also sign in to this host with `glab auth login`.\n";
+/// Every command that signs in: a view, a watch writing NDJSON, and the
+/// status check a person runs first.
+const COMMANDS: [&[&str]; 3] = [&["mine"], &["watch", "--json"], &["auth", "status"]];
 
 /// Answers GitLab's GraphQL: the viewer while `accept` is set, else 401.
 /// Records each request's authorization header.
@@ -176,10 +176,11 @@ impl Home {
         self.command(args, token).output().unwrap()
     }
 
-    /// `auth login --with-token` with `token` on standard input.
-    fn save(&self, token: &str) -> Output {
+    /// `auth login --with-token --host HOST` with `token` on standard input:
+    /// the command the refusals name.
+    fn save(&self, token: &str, host: &str) -> Output {
         let mut child = self
-            .command(&["auth", "login", "--with-token"], None)
+            .command(&["auth", "login", "--with-token", "--host", host], None)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -208,66 +209,121 @@ fn assert_refused(output: &Output, line: &str, case: &str) {
     assert!(output.stdout.is_empty(), "{case}");
 }
 
-/// A token GitLab refuses (401): set in the environment, or saved by
-/// `auth login --with-token`. One request, sent with that token, refused;
+/// A token GitLab refuses (401): set in the environment, or saved by the
+/// command the sentence names. One request per run, sent with that token;
 /// glab is never asked (there is none on PATH, and a token wins anyway).
 #[test]
-fn a_rejected_token_prints_what_it_printed_before() {
+fn a_rejected_token_names_where_it_came_from() {
     let server = Server::start();
-    let home = Home::new(&server.host(), "", Glab::Absent);
-    for args in [&["mine"][..], &["auth", "status"][..]] {
-        let output = home.run(args, Some(TOKEN));
-        assert_refused(&output, GENERAL, &format!("environment {args:?}"));
-    }
-    assert_eq!(
-        server.seen(),
-        [format!("Bearer {TOKEN}"), format!("Bearer {TOKEN}")]
+    let host = server.host();
+    let home = Home::new(&host, "", Glab::Absent);
+    let line = format!(
+        "prmarmot-cli: {host} rejected the token in PRMARMOT_GITLAB_TOKEN. Set \
+         PRMARMOT_GITLAB_TOKEN to a new read_api token for {host} and run the original command \
+         again.\n"
     );
+    for args in COMMANDS {
+        let output = home.run(args, Some(TOKEN));
+        assert_refused(&output, &line, &format!("environment {args:?}"));
+    }
+    assert_eq!(server.seen(), vec![format!("Bearer {TOKEN}"); 3]);
 
+    // Saved with the named command, refused, then replaced the same way:
+    // the replacement lands under the key the run looks up.
     let server = Server::start();
-    let home = Home::new(&server.host(), "", Glab::Absent);
+    let host = server.host();
+    let home = Home::new(&host, "", Glab::Absent);
     server.accept.store(true, Ordering::SeqCst);
-    let saved = home.save(TOKEN);
+    let saved = home.save(TOKEN, &host);
     assert_eq!(saved.status.code(), Some(0), "{saved:?}");
     server.accept.store(false, Ordering::SeqCst);
-    for args in [&["mine"][..], &["auth", "status"][..]] {
-        let output = home.run(args, None);
-        assert_refused(&output, GENERAL, &format!("saved {args:?}"));
+    let line = format!(
+        "prmarmot-cli: {host} rejected your saved token. Pass a new read_api token to \
+         `prmarmot-cli auth login --with-token --host {host}` on standard input.\n"
+    );
+    for args in COMMANDS {
+        assert_refused(&home.run(args, None), &line, &format!("saved {args:?}"));
     }
-    assert!(server
-        .seen()
-        .iter()
-        .all(|seen| seen == &format!("Bearer {TOKEN}")));
-    assert_eq!(server.seen().len(), 3);
+    server.accept.store(true, Ordering::SeqCst);
+    assert_eq!(home.save("fixture-new", &host).status.code(), Some(0));
+    let status = home.run(&["auth", "status"], None);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        format!("{host}: signed in as morgan via token.\n")
+    );
+    let seen = server.seen();
+    assert_eq!(
+        seen.last(),
+        Some(&"Bearer fixture-new".to_owned()),
+        "{seen:?}"
+    );
+}
+
+/// A run with --host names that host, not the configured one, and a token
+/// saved for it with the named command is the one that run reads.
+#[test]
+fn a_host_override_is_the_host_named() {
+    let server = Server::start();
+    let host = server.host();
+    let home = Home::new("gitlab.invalid", "", Glab::Absent);
+    server.accept.store(true, Ordering::SeqCst);
+    assert_eq!(home.save(TOKEN, &host).status.code(), Some(0));
+    server.accept.store(false, Ordering::SeqCst);
+    let output = home.run(&["mine", "--host", &host], None);
+    assert_refused(
+        &output,
+        &format!(
+            "prmarmot-cli: {host} rejected your saved token. Pass a new read_api token to \
+             `prmarmot-cli auth login --with-token --host {host}` on standard input.\n"
+        ),
+        "override",
+    );
+    assert_eq!(server.seen().last(), Some(&format!("Bearer {TOKEN}")));
 }
 
 /// `mode = "token"` with no token anywhere: refused before anything is sent.
 #[test]
-fn token_mode_with_no_token_prints_what_it_printed_before() {
+fn token_mode_with_no_token_asks_for_one() {
     let server = Server::start();
-    let home = Home::new(&server.host(), "token", Glab::Absent);
-    for args in [&["mine"][..], &["auth", "status"][..]] {
-        assert_refused(&home.run(args, None), GENERAL, &format!("{args:?}"));
+    let host = server.host();
+    let home = Home::new(&host, "token", Glab::Absent);
+    let line = format!(
+        "prmarmot-cli: No token found for {host}. Pass a read_api token to `prmarmot-cli auth \
+         login --with-token --host {host}` on standard input.\n"
+    );
+    for args in COMMANDS {
+        assert_refused(&home.run(args, None), &line, &format!("{args:?}"));
     }
     assert!(server.seen().is_empty());
 }
 
 /// Automatic mode with no token, glab first on PATH: one that is not
 /// signed in, and one that cannot start. glab mode with a glab whose
-/// request GitLab refuses prints glab's own line.
+/// request GitLab refuses names glab's login only.
 #[test]
-fn a_glab_refusal_prints_what_it_printed_before() {
+fn a_glab_refusal_names_its_step() {
     let host = "127.0.0.1:9";
-    for (script, case) in [
-        ("#!/bin/sh\nexit 1\n", "signed out"),
+    let save = format!("`prmarmot-cli auth login --with-token --host {host}`");
+    for (script, line) in [
+        (
+            "#!/bin/sh\nexit 1\n",
+            format!(
+                "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname \
+                 {host}`, or pass a read_api token to {save} on standard input.\n"
+            ),
+        ),
         (
             "#!/nonexistent/prmarmot-interpreter\nexit 0\n",
-            "cannot start",
+            format!(
+                "prmarmot-cli: Couldn't start glab, the GitLab CLI. Check that `glab --version` \
+                 runs, or pass a read_api token to {save} on standard input.\n"
+            ),
         ),
     ] {
         let home = Home::new(host, "", Glab::StandIn(script));
-        for args in [&["mine"][..], &["auth", "status"][..]] {
-            assert_refused(&home.run(args, None), GENERAL, &format!("{case} {args:?}"));
+        for args in COMMANDS {
+            assert_refused(&home.run(args, None), &line, &format!("{line} {args:?}"));
         }
     }
     let home = Home::new(
@@ -276,10 +332,9 @@ fn a_glab_refusal_prints_what_it_printed_before() {
         Glab::StandIn("#!/bin/sh\nprintf 'HTTP/2.0 401 Unauthorized\\r\\n\\r\\n{}'\nexit 1\n"),
     );
     let line = format!(
-        "prmarmot-cli: glab is not signed in to {host} \u{2014} run `glab auth login --hostname \
-         {host}`\n"
+        "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname {host}`.\n"
     );
-    for args in [&["mine"][..], &["auth", "status"][..]] {
+    for args in COMMANDS {
         assert_refused(&home.run(args, None), &line, &format!("glab mode {args:?}"));
     }
 }

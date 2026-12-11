@@ -590,16 +590,15 @@ mod tests {
         assert_eq!(env!("CARGO_PKG_VERSION"), app_version);
     }
 
-    /// Every sign-in refusal prints, byte for byte, what it printed before
-    /// the run's sign-in facts reached the wording, with the same exit code:
-    /// each GitLab case with and without facts, the default host's and
-    /// Pushin's. The GitLab lines are pinned literally, so a wording change
-    /// shows here.
+    /// Every GitLab sign-in refusal names its own step on the host the run
+    /// used (the design's terminal sentences, pinned literally), with the
+    /// exit code it always had; a refusal the facts cannot place, the
+    /// default host's and Pushin's print what they printed before.
     #[test]
-    fn every_sign_in_refusal_prints_what_it_printed_before() {
+    fn every_sign_in_refusal_names_its_step_and_keeps_its_exit_code() {
         use prmarmot_core::gitlab::http::{GlabLogin, SignInNotes, TokenOrigin};
         use prmarmot_core::gitlab::{SignInFacts, SignInMode};
-        let host = "gitlab.example";
+        let host = "gitlab.example:8443";
         let facts = |mode, glab, token| SignInFacts {
             host: host.into(),
             mode,
@@ -610,66 +609,107 @@ mod tests {
         let general = "prmarmot-cli: Not signed in to GitLab. Use a read_api token (set \
                        PRMARMOT_GITLAB_TOKEN or run `prmarmot-cli auth login --with-token`). In \
                        auto mode, you can also sign in to this host with `glab auth login`.";
-        let glab_line = "prmarmot-cli: glab is not signed in to gitlab.example \u{2014} run `glab \
-                         auth login --hostname gitlab.example`";
+        let glab_line = "prmarmot-cli: glab is not signed in to gitlab.example:8443 \u{2014} run \
+                         `glab auth login --hostname gitlab.example:8443`";
+        let signed_out = "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab \
+                          auth login --hostname gitlab.example:8443`, or pass a read_api token to \
+                          `prmarmot-cli auth login --with-token --host gitlab.example:8443` on \
+                          standard input.";
         let auto = SignInMode::Automatic;
         let cases: Vec<(&str, &GhError, Option<SignInFacts>, &str)> = vec![
-            ("no facts", &refused, None, general),
             (
-                "glab not found",
+                "a. glab not found",
                 &refused,
                 Some(facts(auto, Some(GlabLogin::Missing), None)),
-                general,
+                "prmarmot-cli: Couldn't find glab, the GitLab CLI. If you don't have it, install \
+                 it, then run `glab auth login --hostname gitlab.example:8443`. Or pass a \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
             ),
             (
-                "glab could not start",
+                "b. glab could not start",
                 &refused,
                 Some(facts(auto, Some(GlabLogin::CouldNotStart), None)),
-                general,
+                "prmarmot-cli: Couldn't start glab, the GitLab CLI. Check that `glab --version` \
+                 runs, or pass a read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
             ),
             (
-                "glab signed out",
+                "c. glab signed out",
                 &refused,
                 Some(facts(auto, Some(GlabLogin::SignedOut), None)),
-                general,
+                signed_out,
             ),
             (
-                "glab no answer",
+                "d. glab no answer",
                 &refused,
                 Some(facts(auto, Some(GlabLogin::NoAnswer), None)),
-                general,
+                "prmarmot-cli: glab didn't respond within 10 seconds while checking your sign-in \
+                 to gitlab.example:8443. Try again in a moment.",
             ),
             (
-                "saved token rejected",
+                "e. saved token rejected",
                 &refused,
                 Some(facts(auto, None, Some(TokenOrigin::Saved))),
-                general,
+                "prmarmot-cli: gitlab.example:8443 rejected your saved token. Pass a new \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
             ),
             (
-                "environment token rejected",
+                "e. saved token rejected, token mode",
+                &refused,
+                Some(facts(SignInMode::Token, None, Some(TokenOrigin::Saved))),
+                "prmarmot-cli: gitlab.example:8443 rejected your saved token. Pass a new \
+                 read_api token to `prmarmot-cli auth login --with-token --host \
+                 gitlab.example:8443` on standard input.",
+            ),
+            (
+                "f. environment token rejected",
                 &refused,
                 Some(facts(auto, None, Some(TokenOrigin::Environment))),
-                general,
+                "prmarmot-cli: gitlab.example:8443 rejected the token in PRMARMOT_GITLAB_TOKEN. \
+                 Set PRMARMOT_GITLAB_TOKEN to a new read_api token for gitlab.example:8443 and \
+                 run the original command again.",
             ),
             (
-                "token mode, no token",
+                "g. token mode, no token",
                 &refused,
                 Some(facts(SignInMode::Token, None, None)),
-                general,
+                "prmarmot-cli: No token found for gitlab.example:8443. Pass a read_api token to \
+                 `prmarmot-cli auth login --with-token --host gitlab.example:8443` on standard \
+                 input.",
             ),
             (
-                "glab mode 401",
+                "h. glab mode 401",
                 &glab_401,
                 Some(facts(SignInMode::Glab, None, None)),
-                glab_line,
+                "prmarmot-cli: glab isn't signed in to gitlab.example:8443. Run `glab auth login \
+                 --hostname gitlab.example:8443`.",
             ),
+            // glab's 401 while a run is under way in automatic mode: c.
             (
                 "glab 401, auto",
                 &glab_401,
                 Some(facts(auto, Some(GlabLogin::SignedIn), None)),
-                glab_line,
+                signed_out,
             ),
+            // What the facts cannot place keeps the error's own text: no
+            // facts (a token read from standard input), a glab that signed
+            // in, a mode this provider does not offer.
+            ("no facts", &refused, None, general),
             ("glab 401, no facts", &glab_401, None, glab_line),
+            (
+                "glab signed in",
+                &refused,
+                Some(facts(auto, Some(GlabLogin::SignedIn), None)),
+                general,
+            ),
+            (
+                "device mode",
+                &refused,
+                Some(facts(SignInMode::Other, None, None)),
+                general,
+            ),
         ];
         for (case, error, sign_in, line) in &cases {
             assert_eq!(
@@ -677,7 +717,19 @@ mod tests {
                 ((*line).to_owned(), EXIT_AUTH),
                 "{case}"
             );
+            assert!(line.is_ascii() || line.contains('\u{2014}'), "{case}");
         }
+        // The number is the check's own wait.
+        assert_eq!(
+            prmarmot_core::gitlab::GLAB_CHECK_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+        // Facts never reword another provider's error.
+        let gitlab_facts = facts(SignInMode::Token, None, None);
+        assert_eq!(
+            failure(&GhError::NotAuthenticated, "GitHub", Some(&gitlab_facts)),
+            failure(&GhError::NotAuthenticated, "GitHub", None)
+        );
         // The default host and Pushin: no facts, their own text and code.
         let others = [
             (
@@ -716,7 +768,7 @@ mod tests {
                 EXIT_GITHUB
             )
         );
-        // Every case equals the formula the CLI used before.
+        // Without facts every case equals the formula the CLI used before.
         for (error, provider) in cases
             .iter()
             .map(|(_, error, _, _)| (*error, "GitLab"))

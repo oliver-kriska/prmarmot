@@ -188,15 +188,84 @@ pub struct SignInFacts {
     pub notes: http::SignInNotes,
 }
 
-/// The text the command-line tool prints for `error` from `provider`. A
-/// GitLab sign-in refusal is worded by `sign_in` when the run knows it
-/// (`None` where nothing connected, and for every other provider). Today
-/// every case prints the error's own text, exactly as before; the sentences
-/// for each refusal come next.
+/// The text the command-line tool prints for `error` from `provider` (and
+/// the message a watch would carry for it). A GitLab sign-in refusal is
+/// worded by what the run's sign-in learnt, `sign_in`: which step is
+/// missing, or which token was rejected, on the host the run used. Commands
+/// keep their backticks, as in the rest of the terminal text. Every other
+/// error, every other provider, and a refusal the facts cannot place (`None`
+/// where nothing connected) print the error's own text, as before.
 #[cfg(all(feature = "providers", feature = "http"))]
 pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignInFacts>) -> String {
-    let _ = sign_in;
-    error.message_for(provider)
+    use http::{GlabLogin, TokenOrigin};
+    let own = || error.message_for(provider);
+    let Some(facts) = sign_in.filter(|_| provider == crate::provider::GITLAB_NAME) else {
+        return own();
+    };
+    // The host the run used, flag or config, so a token saved with this
+    // command lands under the key the run looked up.
+    let save = |host: &str| format!("`prmarmot-cli auth login --with-token --host {host}`");
+    let glab_login = |host: &str| format!("`glab auth login --hostname {host}`");
+    match error {
+        GhError::GitlabNotAuthenticated => {
+            let host = facts.host.as_str();
+            match (facts.notes.token, facts.mode, facts.notes.glab) {
+                (Some(TokenOrigin::Saved), _, _) => format!(
+                    "{host} rejected your saved token. Pass a new read_api token to {} on \
+                     standard input.",
+                    save(host)
+                ),
+                (Some(TokenOrigin::Environment), _, _) => format!(
+                    "{host} rejected the token in PRMARMOT_GITLAB_TOKEN. Set \
+                     PRMARMOT_GITLAB_TOKEN to a new read_api token for {host} and run the \
+                     original command again."
+                ),
+                (None, SignInMode::Token, _) => format!(
+                    "No token found for {host}. Pass a read_api token to {} on standard input.",
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::Missing)) => format!(
+                    "Couldn't find glab, the GitLab CLI. If you don't have it, install it, then \
+                     run {}. Or pass a read_api token to {} on standard input.",
+                    glab_login(host),
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::CouldNotStart)) => format!(
+                    "Couldn't start glab, the GitLab CLI. Check that `glab --version` runs, or \
+                     pass a read_api token to {} on standard input.",
+                    save(host)
+                ),
+                (None, SignInMode::Automatic, Some(GlabLogin::SignedOut)) => {
+                    glab_signed_out_terminal(host, &save(host))
+                }
+                (None, SignInMode::Automatic, Some(GlabLogin::NoAnswer)) => format!(
+                    "glab didn't respond within {} seconds while checking your sign-in to \
+                     {host}. Try again in a moment.",
+                    GLAB_CHECK_TIMEOUT.as_secs()
+                ),
+                _ => own(),
+            }
+        }
+        // glab's own 401: `mode = "glab"` never uses a token; automatic
+        // mode can take one instead.
+        GhError::GlabNotAuthenticated(host) => match facts.mode {
+            SignInMode::Glab => {
+                format!("glab isn't signed in to {host}. Run {}.", glab_login(host))
+            }
+            SignInMode::Automatic => glab_signed_out_terminal(host, &save(host)),
+            SignInMode::Token | SignInMode::Other => own(),
+        },
+        _ => own(),
+    }
+}
+
+/// glab not signed in to `host` in automatic mode: its login, or a token.
+#[cfg(all(feature = "providers", feature = "http"))]
+fn glab_signed_out_terminal(host: &str, save: &str) -> String {
+    format!(
+        "glab isn't signed in to {host}. Run `glab auth login --hostname {host}`, or pass a \
+         read_api token to {save} on standard input."
+    )
 }
 
 /// The sign-in screen's sentence when, in automatic mode, glab runs but is
