@@ -300,6 +300,28 @@ mod tests {
         );
     }
 
+    /// A nested list reaches the iPad inside its item, between the item's
+    /// words and its end; a task nested under a plain item keeps its box.
+    #[test]
+    fn nested_lists_arrive_inside_their_item() {
+        let got = reader_comment_blocks("- a\n  - [ ] b\n- c".into(), false);
+        let shape: Vec<String> = got
+            .iter()
+            .map(|block| match block {
+                ReaderBlock::ListStart => "[".to_owned(),
+                ReaderBlock::ListEnd => "]".to_owned(),
+                ReaderBlock::ItemStart { marker } => marker.clone(),
+                ReaderBlock::ItemEnd => ";".to_owned(),
+                ReaderBlock::Paragraph { text } => text.text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape.join(" "),
+            "[ \u{2022} a [ \u{2610} b ; ] ; \u{2022} c ; ]"
+        );
+    }
+
     /// A table reaches the iPad as code lines, padded and aligned, cells
     /// as plain text, then how much more it has.
     #[test]

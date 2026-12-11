@@ -422,8 +422,35 @@ fn list_marker(line: &str) -> Option<(Option<u64>, usize)> {
 }
 
 fn dedent(line: &str, columns: usize) -> &str {
-    let spaces = line.len() - line.trim_start_matches(' ').len();
-    &line[spaces.min(columns)..]
+    let (mut column, mut at) = (0, 0);
+    for byte in line.bytes() {
+        if column >= columns {
+            break;
+        }
+        match byte {
+            b' ' => column += 1,
+            // A tab is one indentation level: to the next multiple of four,
+            // and never split.
+            b'\t' => column = (column / 4 + 1) * 4,
+            _ => break,
+        }
+        at += 1;
+    }
+    &line[at..]
+}
+
+/// A line's leading whitespace in columns, a tab to the next multiple of
+/// four.
+fn indent_of(line: &str) -> usize {
+    let mut column = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column = (column / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    column
 }
 
 impl Parser<'_> {
@@ -569,24 +596,30 @@ impl Parser<'_> {
                 if let Some((start, _)) = list_marker(line) {
                     let ordered = start.is_some();
                     let mut items: Vec<Vec<&str>> = Vec::new();
+                    // Where the last item's words start: a marker indented
+                    // that far or more opens a list inside that item
+                    // (CommonMark's content column), one less a sibling.
+                    let mut content = 0;
                     while i < lines.len() {
                         let current = lines[i];
+                        let indent = indent_of(current);
                         match list_marker(current) {
-                            Some((s, column)) if s.is_some() == ordered => {
+                            Some((s, column))
+                                if s.is_some() == ordered
+                                    && (items.is_empty() || indent < content) =>
+                            {
+                                content = column;
                                 items.push(vec![dedent(&current[column.min(current.len())..], 0)]);
                                 i += 1;
                             }
                             _ => {
-                                let indent = current.len() - current.trim_start_matches(' ').len();
                                 if current.trim().is_empty() {
                                     // A blank line continues the list only if
                                     // an item or its body follows.
                                     let next = lines.get(i + 1).copied().unwrap_or("");
                                     let continues = list_marker(next)
                                         .is_some_and(|(s, _)| s.is_some() == ordered)
-                                        || (!next.trim().is_empty()
-                                            && next.len() - next.trim_start_matches(' ').len()
-                                                >= 2);
+                                        || (!next.trim().is_empty() && indent_of(next) >= 2);
                                     if !continues || items.is_empty() {
                                         break;
                                     }
@@ -596,8 +629,10 @@ impl Parser<'_> {
                                     i += 1;
                                 } else if indent >= 2 || !items.is_empty() && !starts_block(current)
                                 {
+                                    // Dedented to the item's words, so what
+                                    // is nested deeper keeps its indent.
                                     if let Some(item) = items.last_mut() {
-                                        item.push(dedent(current, 4));
+                                        item.push(dedent(current, content.max(2)));
                                     }
                                     i += 1;
                                 } else {
@@ -2758,6 +2793,138 @@ mod tests {
             );
             assert!(plain.ends_with("tail"), "{}", &hostile[..6]);
         }
+    }
+
+    /// An item indented to the words of the item above (two to four
+    /// spaces, or a tab, per level) is a list inside that item, ordered and
+    /// unordered mixed; one indented less is the next item.
+    #[test]
+    fn indented_items_nest_under_the_item_above() {
+        let para = |s: &str| Block::Paragraph(vec![text(s)]);
+        let list = |start: Option<u64>, items: Vec<Vec<Block>>| Block::List { start, items };
+        assert_eq!(
+            parse(
+                "- parent\n  - child\n  - [ ] task\n    1. deep\n    2. deeper\n- next",
+                false
+            ),
+            vec![list(
+                None,
+                vec![
+                    vec![
+                        para("parent"),
+                        list(
+                            None,
+                            vec![
+                                vec![para("child")],
+                                vec![
+                                    Block::Paragraph(vec![
+                                        Inline::Task { done: false },
+                                        text("task")
+                                    ]),
+                                    list(Some(1), vec![vec![para("deep")], vec![para("deeper")]]),
+                                ],
+                            ]
+                        ),
+                    ],
+                    vec![para("next")],
+                ]
+            )]
+        );
+        // A tab is a level; an ordered item's words start after "1. ".
+        assert_eq!(
+            parse("- a\n\t- b\n\t\t- c", false),
+            vec![list(
+                None,
+                vec![vec![
+                    para("a"),
+                    list(
+                        None,
+                        vec![vec![para("b"), list(None, vec![vec![para("c")]])]]
+                    )
+                ]]
+            )]
+        );
+        assert_eq!(
+            parse("1. a\n   1. b\n   - c\n2. d", false),
+            vec![list(
+                Some(1),
+                vec![
+                    vec![
+                        para("a"),
+                        list(Some(1), vec![vec![para("b")]]),
+                        list(None, vec![vec![para("c")]]),
+                    ],
+                    vec![para("d")],
+                ]
+            )]
+        );
+        // Short of the words above: the next item, as CommonMark has it.
+        assert_eq!(
+            parse("1. a\n  2. b\n- x\n - y", false),
+            vec![
+                list(Some(1), vec![vec![para("a")], vec![para("b")]]),
+                list(None, vec![vec![para("x")], vec![para("y")]]),
+            ]
+        );
+        // A nested item's own lines stay with it; plain text reads in order.
+        let blocks = parse("- a\n  - b\n    more\n\n  after b", false);
+        assert_eq!(
+            blocks,
+            vec![list(
+                None,
+                vec![vec![
+                    para("a"),
+                    list(
+                        None,
+                        vec![vec![Block::Paragraph(vec![
+                            text("b"),
+                            Inline::Break,
+                            text("more")
+                        ])]]
+                    ),
+                    para("after b"),
+                ]]
+            )]
+        );
+        assert_eq!(plain_text(&blocks), "a\nb\nmore\nafter b");
+    }
+
+    /// Nesting stops at the depth cap, deeper markers reading as text, and
+    /// costs linear work however the lines are indented.
+    #[test]
+    fn nested_lists_stop_at_the_depth_cap() {
+        fn deepest(blocks: &[Block]) -> usize {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::List { items, .. } => {
+                        1 + items.iter().map(|item| deepest(item)).max().unwrap_or(0)
+                    }
+                    Block::Quote(inner) | Block::Details { blocks: inner, .. } => deepest(inner),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        let staircase: String = (0..40)
+            .map(|level| format!("{}- level {level}\n", "  ".repeat(level)))
+            .collect();
+        let blocks = parse(&staircase, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH, "{}", deepest(&blocks));
+        assert!(plain_text(&blocks).contains("level 39"));
+        let tabs: String = (0..40)
+            .map(|level| format!("{}- t{level}\n", "\t".repeat(level)))
+            .collect();
+        let blocks = parse(&tabs, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH);
+        assert!(plain_text(&blocks).contains("t39"));
+        // Many items at many depths: all there, within the block cap.
+        let wide: String = (0..20_000)
+            .map(|n| format!("{}- {n}\n", "  ".repeat(n % 8)))
+            .collect();
+        let blocks = parse(&wide, false);
+        assert!(deepest(&blocks) <= MAX_DEPTH);
+        assert!(plain_text(&blocks).contains("19999"));
     }
 
     /// An unordered task's box stands where the bullet would, and its words

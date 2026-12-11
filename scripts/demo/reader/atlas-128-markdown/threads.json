@@ -18,7 +18,7 @@
     "id": "PRRC_md_2",
     "author": "sam",
     "createdAt": "2026-12-09T10:40:00Z",
-    "body": "Plan for the next commit:\n\n- [x] Failed checks go to Action\n- [ ] Running checks stay here\n- [ ] Note it in the guide (https://docs.example/atlas/turns#running)\n\n> [!NOTE]\n> Running checks keep the row in *Waiting* until they finish.\n\nIn order:\n\n1. [x] Read checks once\n2. [ ] Release notes",
+    "body": "Plan for the next commit:\n\n- [x] Failed checks go to Action\n- [ ] Running checks stay here\n- [ ] Note it in the guide (https://docs.example/atlas/turns#running)\n\n> [!NOTE]\n> Running checks keep the row in *Waiting* until they finish.\n\nIn order:\n\n1. [x] Read checks once\n2. Release notes\n   - [ ] Mention the *Waiting* row\n   - [ ] Link the guide",
     "url": "https://github.com/demo-labs/atlas/pull/128#discussion_r2"
    },
    {
