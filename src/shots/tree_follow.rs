@@ -54,6 +54,8 @@ pub(crate) enum Follow {
     FooterSlot {
         count: bool,
     },
+    /// The row drawn with the keyboard ring, by its real path.
+    Ring(Option<&'static str>),
     /// The reader finishes the pull request.
     Finish,
     /// Press the footer's Done reading where it was drawn; it must be.
@@ -614,6 +616,16 @@ pub(super) fn run(
                 if let Some(drawn) = drawn {
                     assert!(drawn.right() <= slot.left(), "the count before the notice");
                 }
+            }
+            Follow::Ring(want) => {
+                draw(cx, any);
+                let ring = cx
+                    .update_window(any, |_, window, cx| {
+                        view.read(cx).shots_tree_ring(window, cx)
+                    })
+                    .expect("ring");
+                println!("follow {name} ring: {ring:?}");
+                assert_eq!(ring.as_deref(), want, "the keyboard ring");
             }
             Follow::Finish => {
                 cx.update_window(any, |_, _, cx| {
@@ -1356,6 +1368,41 @@ fn folder_row_keys_and_more() {
         Follow::Cursor("web/src"),
     ];
     folder_scene("light", "classic", 1200., STEPS, "keys");
+}
+
+/// A folder's menu opened from the keyboard: the ring leaves the folder's
+/// row and the focus shows on the menu's first row, which Enter chooses;
+/// Escape closes it and the ring is back on the folder. The Reading
+/// stroke stays on the file being read throughout.
+#[test]
+fn folder_menu_takes_the_focus_ring() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src")),
+        Follow::Ring(Some("src")),
+        Follow::Do(TreeOp::Press("shift-f10")),
+        Follow::Menu(Some((
+            "src",
+            &["Mark 2 files as viewed", "Mark 1 file as unviewed"],
+        ))),
+        Follow::Ring(None),
+        Follow::Shoot("open"),
+        Follow::Do(TreeOp::Press("escape")),
+        Follow::Menu(None),
+        Follow::Ring(Some("src")),
+        Follow::Shoot("closed"),
+        // Again; Enter takes the active row: the first one.
+        Follow::Do(TreeOp::Press("shift-f10")),
+        Follow::Do(TreeOp::Press("enter")),
+        Follow::Menu(None),
+        Follow::Tally("src", 3, 3),
+        Follow::Ring(Some("src")),
+    ];
+    for theme in ["light", "dark"] {
+        folder_scene(theme, "classic", 1200., STEPS, "menu-ring");
+    }
 }
 
 /// The footer's review progress on the demo's six files: one quiet 84 × 4

@@ -26,7 +26,7 @@ mod word_marks;
 pub(crate) use threads::time_text;
 pub use threads::Comments;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -805,6 +805,13 @@ impl ReaderView {
         ))
     }
 
+    /// The real path drawn with the keyboard ring.
+    pub(crate) fn shots_tree_ring(&self, window: &Window, cx: &App) -> Option<String> {
+        let rows = self.tree_rows();
+        self.tree_ring(&rows, window, cx)
+            .map(|ix| rows[ix].path().to_owned())
+    }
+
     /// The real path under the tree's keyboard cursor, as shown (a row that
     /// left gives way to the next one that stayed).
     pub(crate) fn shots_tree_cursor(&self) -> Option<String> {
@@ -1443,6 +1450,19 @@ impl ReaderView {
         self.tree_cache
             .borrow_mut()
             .get(inputs.key(), &ready.entries, || inputs.project())
+    }
+
+    /// The row drawn with the keyboard ring, if any: the shown cursor
+    /// while the tree has focus. While a folder's menu is open the focus
+    /// shows on the menu's row, not as a ring on the folder too (design);
+    /// Escape brings it back.
+    fn tree_ring(&self, rows: &[tree::Row], window: &Window, cx: &App) -> Option<usize> {
+        if self.tree_menu.is_some() || !self.tree_focus.contains_focused(window, cx) {
+            return None;
+        }
+        self.tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(rows, path))
     }
 
     /// The tree's displayed rows.
@@ -2814,6 +2834,7 @@ impl ReaderView {
             at,
             anchor,
             view: menu,
+            select_first: Rc::new(Cell::new(false)),
             _dismiss: dismiss,
         });
         cx.notify();
@@ -2888,6 +2909,9 @@ impl ReaderView {
         let at = point(left + px(24.), self.tree_row_bottom(ix));
         let path = folder.path.clone();
         self.open_tree_menu(&path, at, gpui::Anchor::TopLeft, window, cx);
+        if let Some(menu) = &self.tree_menu {
+            menu.select_first.set(true);
+        }
     }
 
     /// The bottom edge of the tree's row `ix`, in window points.
@@ -4557,12 +4581,7 @@ impl ReaderView {
         let menu_folder = self.tree_menu.as_ref().map(|menu| menu.folder.clone());
         let hover_folder = self.tree_hover.clone();
         let filtered = self.searching() || self.unviewed_only;
-        let tree_focused = self.tree_focus.contains_focused(window, cx);
-        let cursor = self
-            .tree_cursor
-            .as_deref()
-            .filter(|_| tree_focused)
-            .and_then(|path| tree::locate(&rows, path));
+        let cursor = self.tree_ring(&rows, window, cx);
         let inks = self.kind_inks(cx);
         let stroke = crate::code_colors::current_stroke(&cx.theme().colors);
         // While pages remain the counts are of what is loaded (review
@@ -4712,12 +4731,30 @@ impl ReaderView {
                 },
             ))
             .children(self.tree_menu.as_ref().map(|menu| {
+                // Opened from the keyboard: once this frame is drawn the menu
+                // can take its first row as active (a down arrow's work).
+                let first = menu.select_first.clone();
+                let handle = menu.view.focus_handle(cx);
+                let select = canvas(
+                    move |_, window, cx| {
+                        if first.replace(false) {
+                            let handle = handle.clone();
+                            window.defer(cx, move |window, cx| {
+                                handle.dispatch_action(&gpui_base::actions::SelectDown, window, cx);
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0();
                 gpui::deferred(
                     gpui::anchored()
                         .position(menu.at)
                         .anchor(menu.anchor)
                         .snap_to_window_with_margin(px(8.))
-                        .child(menu.view.clone()),
+                        .child(menu.view.clone())
+                        .child(select),
                 )
                 .with_priority(1)
             }))
@@ -5834,6 +5871,10 @@ struct TreeMenu {
     at: gpui::Point<gpui::Pixels>,
     anchor: gpui::Anchor,
     view: Entity<gpui_component::menu::PopupMenu>,
+    /// Opened from the keyboard: its first row becomes the active one once
+    /// it is drawn, so focus shows on a row of the menu (design), not on
+    /// the folder that opened it. Cleared when done.
+    select_first: Rc<Cell<bool>>,
     _dismiss: Subscription,
 }
 
