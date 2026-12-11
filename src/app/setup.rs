@@ -134,8 +134,12 @@ impl RootView {
 const WHOLE_WORD: usize = 40;
 
 /// Commands a step names, kept on one line when the line has room for the
-/// whole command; on a narrower screen they break between arguments.
-const COMMANDS: [&str; 1] = ["prmarmot-cli auth login --with-token"];
+/// whole command; on a narrower screen they break between arguments. Each
+/// with the number of words after it that belong to it (glab's host).
+const COMMANDS: [(&str, usize); 2] = [
+    ("prmarmot-cli auth login --with-token", 0),
+    ("glab auth login --hostname", 1),
+];
 
 /// `detail` laid out word by word, so a line only breaks between words.
 /// The text wrapper also breaks after a hyphen, which split a command's
@@ -163,9 +167,9 @@ fn units(detail: &str) -> Vec<Vec<&str>> {
     let mut units = Vec::new();
     let mut ix = 0;
     while ix < words.len() {
-        let command = COMMANDS.iter().find_map(|command| {
+        let command = COMMANDS.iter().find_map(|(command, arguments)| {
             let parts: Vec<&str> = command.split(' ').collect();
-            let end = ix + parts.len();
+            let end = ix + parts.len() + arguments;
             let found = end <= words.len()
                 && words[ix..end].iter().zip(&parts).all(|(word, part)| {
                     *word == *part || word.trim_end_matches([')', '.', ',', ';', ':']) == *part
@@ -240,6 +244,38 @@ mod tests {
         assert_eq!(
             units("prmarmot-cli auth status"),
             [["prmarmot-cli"], ["auth"], ["status"]]
+        );
+    }
+
+    /// glab's login for a host is kept whole with the host it names, in
+    /// each sentence that names it; the token command stays whole beside it.
+    #[test]
+    fn glab_login_is_one_unit_with_its_host() {
+        let host = "gitlab.example.com:8443";
+        let glab = vec!["glab", "auth", "login", "--hostname", host];
+        let token = vec!["prmarmot-cli", "auth", "login", "--with-token"];
+        for (detail, with_token) in [
+            (prmarmot_core::gitlab::sign_in_glab_missing(host), true),
+            (prmarmot_core::gitlab::sign_in_glab_signed_out(host), true),
+            (prmarmot_core::gitlab::sign_in_glab(host), false),
+        ] {
+            let split = units(&detail);
+            assert!(split.contains(&glab), "{split:?}");
+            assert_eq!(split.contains(&token), with_token, "{split:?}");
+            assert_eq!(
+                split.concat(),
+                detail.split_whitespace().collect::<Vec<_>>(),
+                "every word once, in order"
+            );
+        }
+        // Without its host, or at the very end, the words stay apart.
+        assert_eq!(
+            units("with glab auth login."),
+            [["with"], ["glab"], ["auth"], ["login."]]
+        );
+        assert_eq!(
+            units("run glab auth login --hostname"),
+            [["run"], ["glab"], ["auth"], ["login"], ["--hostname"]]
         );
     }
 }
