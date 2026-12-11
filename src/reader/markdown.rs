@@ -3,6 +3,7 @@
 //! ever open an `http(s)` URL in the browser on a click; images show their
 //! alt text; nothing here loads anything.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use gpui::prelude::FluentBuilder;
@@ -11,7 +12,9 @@ use gpui::{
     InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
     StyledText, UnderlineStyle,
 };
+use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::tooltip::Tooltip;
+use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
@@ -268,7 +271,106 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
                 .into_any_element()
         }
         Block::Rule => div().h(px(1.)).w_full().bg(theme.border).into_any_element(),
+        Block::Details { summary, blocks } => details(id, summary, blocks, cx),
     }
+}
+
+/// The most details blocks kept open at once; opening one more closes the
+/// one opened longest ago.
+pub const MAX_OPEN_DETAILS: usize = 64;
+
+/// Which details blocks are open, by where each is drawn: its element id,
+/// unique in the window (a comment's or a description's id and the block's
+/// place in it), so the Overview and the thread reader each keep their
+/// own. Closed is the default. A global, so every view that drew a
+/// details block draws again when one opens or closes.
+#[derive(Debug, Default)]
+pub struct OpenDetails(VecDeque<String>);
+
+impl gpui::Global for OpenDetails {}
+
+impl OpenDetails {
+    pub fn is_open(&self, id: &str) -> bool {
+        self.0.iter().any(|open| open == id)
+    }
+
+    /// Open it if closed, close it if open; bounded by
+    /// [`MAX_OPEN_DETAILS`].
+    pub fn toggle(&mut self, id: &str) {
+        if let Some(at) = self.0.iter().position(|open| open == id) {
+            self.0.remove(at);
+            return;
+        }
+        if self.0.len() >= MAX_OPEN_DETAILS {
+            self.0.pop_front();
+        }
+        self.0.push_back(id.to_owned());
+    }
+}
+
+/// What a click on a details block's summary or chevron does.
+pub(crate) fn toggle_details(id: &str, window: &mut gpui::Window, cx: &mut App) {
+    if !cx.has_global::<OpenDetails>() {
+        cx.set_global(OpenDetails::default());
+    }
+    gpui::BorrowAppContext::update_global::<OpenDetails, _>(cx, |open, _| open.toggle(id));
+    window.refresh();
+}
+
+/// A details block: a chevron and its summary, which open and close it on
+/// a click (or Space and Return on the chevron), and what it holds below
+/// when open. Nothing else about it does anything.
+fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyElement {
+    let open = cx
+        .try_global::<OpenDetails>()
+        .is_some_and(|details| details.is_open(id));
+    let name = prmarmot_core::reader::comment::plain_text(&[Block::Paragraph(summary.to_vec())]);
+    let tip = if open {
+        copy::HIDE_DETAILS
+    } else {
+        copy::SHOW_DETAILS
+    };
+    let key = id.to_owned();
+    let chevron = Button::new(SharedString::from(format!("mdd-toggle-{id}")))
+        .xsmall()
+        .ghost()
+        .icon(if open {
+            gpui_component::IconName::ChevronDown
+        } else {
+            gpui_component::IconName::ChevronRight
+        })
+        .accessibility_label(name)
+        .tooltip(tip)
+        .aria_expanded(open)
+        .on_click(move |_, window, cx| toggle_details(&key, window, cx));
+    let key = id.to_owned();
+    let header = h_flex()
+        .id(SharedString::from(format!("mdd-{id}")))
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .on_click(move |_, window, cx| toggle_details(&key, window, cx))
+        .child(chevron)
+        .child(div().flex_1().min_w_0().child(paragraph(
+            &format!("{id}-s"),
+            summary,
+            Marks {
+                strong: true,
+                ..Marks::default()
+            },
+            cx,
+        )));
+    v_flex()
+        .gap_1()
+        .child(header)
+        .when(open, |column| {
+            column.child(
+                div()
+                    .pl(px(22.))
+                    .child(render_blocks(&format!("{id}-d"), blocks, cx)),
+            )
+        })
+        .into_any_element()
 }
 
 /// Code and suggestions keep their whitespace, one row per line.
@@ -382,6 +484,24 @@ fn suggestion_label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The open set is bounded: opening one past the cap closes the one
+    /// opened longest ago; a second toggle closes.
+    #[test]
+    fn open_details_are_bounded_and_toggle() {
+        let mut open = OpenDetails::default();
+        assert!(!open.is_open("a"));
+        open.toggle("a");
+        assert!(open.is_open("a"));
+        open.toggle("a");
+        assert!(!open.is_open("a"));
+        for n in 0..=MAX_OPEN_DETAILS {
+            open.toggle(&format!("d{n}"));
+        }
+        assert_eq!(open.0.len(), MAX_OPEN_DETAILS);
+        assert!(!open.is_open("d0"));
+        assert!(open.is_open(&format!("d{MAX_OPEN_DETAILS}")));
+    }
     use prmarmot_core::reader::comment::parse;
 
     fn first(body: &str) -> Vec<Inline> {

@@ -150,6 +150,14 @@ fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
                 note: (!complete).then(|| copy::PART_OF_COMMENT.to_owned()),
             }),
             Block::Rule => out.push(ReaderBlock::Rule),
+            // No record of its own: the summary, then what it holds, always
+            // open.
+            Block::Details { summary, blocks } => {
+                out.push(ReaderBlock::Paragraph {
+                    text: text(comment_view::flatten(summary, HEADING)),
+                });
+                self::blocks(blocks, out);
+            }
         }
     }
 }
@@ -218,6 +226,26 @@ mod tests {
         );
         assert_eq!(got[13], ReaderBlock::Rule);
         assert_eq!(got.len(), 14);
+    }
+
+    /// A details block reaches the iPad through the records it has: its
+    /// summary in bold as a paragraph, then what it holds, always open.
+    #[test]
+    fn details_arrive_as_their_summary_then_their_blocks() {
+        let got = reader_comment_blocks(
+            "<details><summary>Build log</summary>\n\n- one\n</details>\nafter".into(),
+            false,
+        );
+        let ReaderBlock::Paragraph { text } = &got[0] else {
+            panic!("{got:?}");
+        };
+        assert_eq!(text.text, "Build log");
+        assert!(text.spans.iter().all(|s| s.strong));
+        assert_eq!(got[1], ReaderBlock::ListStart);
+        assert!(matches!(&got[3], ReaderBlock::Paragraph { text } if text.text == "one"));
+        assert_eq!(got[5], ReaderBlock::ListEnd);
+        assert!(matches!(&got[6], ReaderBlock::Paragraph { text } if text.text == "after"));
+        assert_eq!(got.len(), 7);
     }
 
     #[test]

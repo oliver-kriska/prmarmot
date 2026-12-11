@@ -213,6 +213,11 @@ pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// (spec §5: an empty replacement needs words).
 pub const SUGGESTED_CHANGE: &str = "Suggested change";
 pub const REMOVE_THESE_LINES: &str = "Remove these lines";
+/// A details block's summary when it gives none, as a browser shows it,
+/// and its open/close control's tooltip.
+pub const DETAILS: &str = "Details";
+pub const SHOW_DETAILS: &str = "Show details";
+pub const HIDE_DETAILS: &str = "Hide details";
 /// An alert's kind, drawn in bold over its quote (`> [!NOTE]`).
 pub const ALERT_NOTE: &str = "Note";
 pub const ALERT_TIP: &str = "Tip";

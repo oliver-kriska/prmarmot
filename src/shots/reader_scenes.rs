@@ -80,16 +80,41 @@ fn reader_syntax_rust_and_elixir() {
 
 /// A thread whose comments use what comment bodies use beyond plain
 /// words (atlas-128-markdown): a template's HTML comment (not shown), raw
-/// HTML read for what it means, bare addresses as links, a task list and
-/// an alert.
+/// HTML read for what it means, bare addresses as links, a task list, an
+/// alert and a details block, closed.
 #[test]
 fn reader_comment_markdown() {
     for theme in THEMES {
         let act = Act::Open("src/turns.rs", &["PRRT_turns"]);
         reader(
-            scene(theme, act, format!("reader-markdown-{theme}")),
+            tall(scene(theme, act, format!("reader-markdown-{theme}"))),
             &atlas("atlas-128-markdown"),
         );
+    }
+}
+
+/// The same thread with its details block opened, as a click on its
+/// summary does (the second reply's second block).
+#[test]
+fn reader_comment_details_open() {
+    for theme in THEMES {
+        let act = Act::OpenDetails("src/turns.rs", &["PRRT_turns"], &["PRRT_turns-r1-1"]);
+        reader(
+            tall(scene(
+                theme,
+                act,
+                format!("reader-markdown-details-{theme}"),
+            )),
+            &atlas("atlas-128-markdown"),
+        );
+    }
+}
+
+/// Room for the whole Markdown thread under its line.
+fn tall(scene: Reader) -> Reader {
+    Reader {
+        height: 1200.,
+        ..scene
     }
 }
 

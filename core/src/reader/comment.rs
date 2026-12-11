@@ -157,6 +157,15 @@ pub enum Block {
         complete: bool,
     },
     Rule,
+    /// A `<details>` block: its summary, and what it holds. Closed until
+    /// opened by a click; the block carries no state of its own, so each
+    /// front end keeps which ones are open (desktop: a bounded set keyed
+    /// by where it is drawn). The summary is "Details" when none is given,
+    /// as a browser shows it.
+    Details {
+        summary: Vec<Inline>,
+        blocks: Vec<Block>,
+    },
 }
 
 #[cfg(test)]
@@ -457,6 +466,34 @@ impl Parser<'_> {
                 }
                 continue;
             }
+            if let Some(after) = details_opener(line).filter(|_| depth < MAX_DEPTH) {
+                let (end, rest) = self.details_end(&lines, i, after);
+                let mut held: Vec<&str> = Vec::new();
+                match end {
+                    Some((j, before)) if j == i => held.push(before),
+                    Some((j, before)) => {
+                        held.push(after);
+                        held.extend_from_slice(&lines[i + 1..j]);
+                        held.push(before);
+                    }
+                    None => {
+                        held.push(after);
+                        held.extend_from_slice(&lines[i + 1..]);
+                    }
+                }
+                let (summary, held) = self.summary(held);
+                let blocks = self.blocks(&held, depth + 1);
+                out.push(Block::Details { summary, blocks });
+                match (end, rest) {
+                    (Some((j, _)), Some(rest)) if !rest.trim().is_empty() => {
+                        lines[j] = rest;
+                        i = j;
+                    }
+                    (Some((j, _)), _) => i = j + 1,
+                    (None, _) => break,
+                }
+                continue;
+            }
             if let Some(text) = heading(line) {
                 let text = self.uncommented(&[text]);
                 let text = text.first().map_or("", |text| text.trim_end());
@@ -647,6 +684,130 @@ impl Parser<'_> {
             }
         }
         out
+    }
+
+    /// Where the `<details>` opened on line `at` (its text after the tag
+    /// being `after`) closes: the line of its matching `</details>`, the
+    /// text before that tag on the line, and the text after it. Nested
+    /// details count; fenced code does not. `None` when it never closes:
+    /// it holds the rest of the body, as a browser reads it. The lines
+    /// looked at are charged to the scan budget.
+    fn details_end<'l>(
+        &mut self,
+        lines: &[&'l str],
+        at: usize,
+        after: &'l str,
+    ) -> (Option<(usize, &'l str)>, Option<&'l str>) {
+        let mut open = 1usize;
+        let mut fenced: Option<(char, usize)> = None;
+        for (j, whole) in lines.iter().enumerate().skip(at) {
+            let line: &str = if j == at { after } else { whole };
+            if !self.spend(line.len()) {
+                return (None, None);
+            }
+            if let Some((ch, len)) = fenced {
+                if closes(line, ch, len) {
+                    fenced = None;
+                }
+                continue;
+            }
+            if j > at {
+                if let Some((ch, len, _)) = fence(line) {
+                    fenced = Some((ch, len));
+                    continue;
+                }
+            }
+            let lower = line.to_ascii_lowercase();
+            let find = |from: usize, what: &str| lower[from..].find(what).map(|f| from + f);
+            // Each search resumes where the last of its kind ended: linear.
+            let mut next_open = find(0, "<details");
+            let mut next_close = find(0, "</details");
+            loop {
+                let (found, closing) = match (next_open, next_close) {
+                    (Some(o), Some(c)) if c < o => (c, true),
+                    (Some(o), _) => (o, false),
+                    (None, Some(c)) => (c, true),
+                    (None, None) => break,
+                };
+                if closing {
+                    let close = lower[found..]
+                        .find('>')
+                        .map_or(lower.len(), |c| found + c + 1);
+                    open -= 1;
+                    if open == 0 {
+                        return (Some((j, &line[..found])), Some(&line[close..]));
+                    }
+                    next_close = find(close, "</details");
+                    if next_open.is_some_and(|o| o < close) {
+                        next_open = find(close, "<details");
+                    }
+                } else {
+                    let tail = lower.as_bytes().get(found + 8).copied();
+                    if tail.is_none_or(|b| b == b'>' || b.is_ascii_whitespace()) {
+                        open += 1;
+                    }
+                    next_open = find(found + 8, "<details");
+                }
+            }
+        }
+        (None, None)
+    }
+
+    /// A details block's summary, from a `<summary>` opening what it holds
+    /// (after blank lines), and the lines left after it. Without one, the
+    /// summary is the word a browser shows.
+    fn summary<'l>(&mut self, mut held: Vec<&'l str>) -> (Vec<Inline>, Vec<&'l str>) {
+        let fallback = || vec![Inline::Text(crate::reader::copy::DETAILS.to_owned())];
+        let Some(first) = held.iter().position(|line| !line.trim().is_empty()) else {
+            return (fallback(), held);
+        };
+        let line = held[first].trim_start();
+        let opens = line.len() >= 8
+            && line[..8].eq_ignore_ascii_case("<summary")
+            && line
+                .as_bytes()
+                .get(8)
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace());
+        let Some(tag_end) = opens.then(|| line.find('>')).flatten() else {
+            return (fallback(), held);
+        };
+        // The summary runs to its `</summary>`, on this line or a later one.
+        let mut words: Vec<&str> = Vec::new();
+        let mut j = first;
+        let mut text = &line[tag_end + 1..];
+        let rest = loop {
+            let lower = text.to_ascii_lowercase();
+            if let Some(at) = lower.find("</summary") {
+                words.push(&text[..at]);
+                let close = lower[at..].find('>').map_or(text.len(), |c| at + c + 1);
+                break Some(&text[close..]);
+            }
+            words.push(text);
+            j += 1;
+            match held.get(j) {
+                Some(next) => text = next,
+                None => break None,
+            }
+        };
+        let Some(rest) = rest else {
+            // Never closed: the opener was text after all.
+            return (fallback(), held);
+        };
+        let joined = words
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let summary = self.inlines(&joined, 0);
+        held.drain(..j);
+        held[0] = rest;
+        let summary = if summary.is_empty() {
+            fallback()
+        } else {
+            summary
+        };
+        (summary, held)
     }
 
     fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
@@ -1208,9 +1369,31 @@ fn comment_opener(line: &str) -> Option<&str> {
     trimmed.strip_prefix("<!--")
 }
 
+/// A `<details>` tag opening a line (up to three spaces in): what follows
+/// its `>` on the line.
+fn details_opener(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 || trimmed.len() < 8 {
+        return None;
+    }
+    if !trimmed.is_char_boundary(8) || !trimmed[..8].eq_ignore_ascii_case("<details") {
+        return None;
+    }
+    let after = trimmed.as_bytes().get(8).copied()?;
+    if !(after == b'>' || after.is_ascii_whitespace()) {
+        return None;
+    }
+    let window = trimmed.len().min(MAX_HTML_TAG_BYTES);
+    let close = trimmed.as_bytes()[..window]
+        .iter()
+        .position(|b| *b == b'>')?;
+    Some(&trimmed[close + 1..])
+}
+
 /// A line that starts a block of its own, ending a paragraph.
 fn starts_block(line: &str) -> bool {
     fence(line).is_some()
+        || details_opener(line).is_some()
         || comment_opener(line).is_some()
         || heading(line).is_some()
         || quote(line).is_some()
@@ -1296,6 +1479,13 @@ fn block_text(block: &Block, out: &mut String) {
             }
         }
         Block::Rule => {}
+        Block::Details { summary, blocks } => {
+            inline_text(summary, out);
+            if !blocks.is_empty() {
+                out.push('\n');
+                out.push_str(&plain_text(blocks));
+            }
+        }
     }
 }
 
@@ -1342,6 +1532,13 @@ pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef
                     for item in items {
                         blocks(item, out);
                     }
+                }
+                Block::Details {
+                    summary,
+                    blocks: held,
+                } => {
+                    inlines(summary, out);
+                    blocks(held, out);
                 }
                 _ => {}
             }
@@ -1577,6 +1774,114 @@ mod tests {
             plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
         );
         assert!(!plain.contains("javascript"));
+    }
+
+    /// `<details>`: its summary and what it holds, parsed as Markdown;
+    /// closed by default is the front ends' (the block has no state).
+    #[test]
+    fn details_hold_their_blocks_under_a_summary() {
+        let para = |s: &str| Block::Paragraph(vec![text(s)]);
+        let details = |summary: Vec<Inline>, blocks: Vec<Block>| Block::Details { summary, blocks };
+        // The common shape: tags on lines of their own, Markdown inside.
+        assert_eq!(
+            parse(
+                "Before\n<details>\n<summary>Build log</summary>\n\n- one\n- two\n\n```\nerror: x\n```\n</details>\nAfter",
+                false
+            ),
+            vec![
+                para("Before"),
+                details(
+                    vec![text("Build log")],
+                    vec![
+                        Block::List {
+                            start: None,
+                            items: vec![vec![para("one")], vec![para("two")]]
+                        },
+                        Block::Code("error: x".into())
+                    ]
+                ),
+                para("After")
+            ]
+        );
+        // On one line, `open`, a bold summary over two lines.
+        assert_eq!(
+            parse(
+                "<details open><summary><b>Why</b>\nit fails</summary>Because.</details> tail",
+                false
+            ),
+            vec![
+                details(
+                    vec![Inline::Strong(vec![text("Why")]), text(" it fails")],
+                    vec![para("Because.")]
+                ),
+                para("tail")
+            ]
+        );
+        // No summary: the word a browser shows. Nested: inside, whole.
+        assert_eq!(
+            parse(
+                "<details>\nouter\n<details><summary>in</summary>\ninner\n</details>\nlast\n</details>",
+                false
+            ),
+            vec![details(
+                vec![text("Details")],
+                vec![
+                    para("outer"),
+                    details(vec![text("in")], vec![para("inner")]),
+                    para("last")
+                ]
+            )]
+        );
+        // A `</details>` inside fenced code does not close it; never
+        // closed, it holds the rest of the body.
+        assert_eq!(
+            parse(
+                "<details><summary>S</summary>\n```\n</details>\n```\nmore",
+                false
+            ),
+            vec![details(
+                vec![text("S")],
+                vec![Block::Code("</details>".into()), para("more")]
+            )]
+        );
+        // Not at the start of a line, or another name: not a block.
+        assert_eq!(
+            parse("say <details> here\n<detailsx>", false),
+            vec![Block::Paragraph(vec![
+                text("say  here"),
+                Inline::Break,
+                text("<detailsx>")
+            ])]
+        );
+        // Plain text and links reach inside: the card's first line and
+        // its Links menu.
+        let blocks = parse(
+            "<details><summary>See [x](https://a.example)</summary>\nhttps://b.example\n</details>",
+            false,
+        );
+        assert_eq!(plain_text(&blocks), "See x\nhttps://b.example");
+        let found: Vec<String> = links([blocks.as_slice()])
+            .into_iter()
+            .map(|l| l.url)
+            .collect();
+        assert_eq!(found, ["https://a.example", "https://b.example"]);
+    }
+
+    /// P7: details openers by the hundred thousand, closed or not, keep
+    /// their nesting at the cap and their text.
+    #[test]
+    fn many_details_cost_bounded_work() {
+        for hostile in [
+            format!("{}tail", "<details>\n".repeat(100_000)),
+            format!("{}tail", "<details>\n</details>\n".repeat(50_000)),
+            format!(
+                "<details>{}\ntail",
+                "<details><details></details>".repeat(30_000)
+            ),
+        ] {
+            let plain = plain_text(&parse(&hostile, false));
+            assert!(plain.ends_with("tail"), "{}", &hostile[..12]);
+        }
     }
 
     /// Alerts: the kind in words, bold, over the body as a quote; a marker
