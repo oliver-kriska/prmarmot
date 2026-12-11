@@ -52,6 +52,8 @@ pub const MAX_PAUSE_MS: u64 = 900_000;
 pub const LOADING: &str = "Loading description…";
 pub const EMPTY: &str = "No description provided.";
 pub const FAILED: &str = "Couldn't load description.";
+/// Under a description kept while its newer version could not be read.
+pub const OUTDATED: &str = "Couldn't load the latest version. This may be out of date.";
 pub const TRY_AGAIN: &str = "Try again";
 pub const READ_OVERVIEW: &str = "Read overview";
 pub const DESCRIPTION: &str = "Description";
@@ -95,6 +97,7 @@ pub fn paused_line(provider: &str, left_ms: u64) -> String {
 pub fn standing_line(shown: &Shown, provider: &str) -> Option<String> {
     match shown {
         Shown::Idle | Shown::Ready(_) => None,
+        Shown::Outdated { .. } => Some(OUTDATED.to_owned()),
         Shown::Loading => Some(LOADING.to_owned()),
         Shown::Failed {
             why: Failure::GaveUp,
@@ -125,13 +128,89 @@ pub struct Description {
     /// The body was longer than that and was cut.
     pub truncated: bool,
     pub updated_at: Option<String>,
+    /// The body parsed once, when it arrived: drawing a frame (a scrolled
+    /// overview draws one per wheel step) never parses it again.
+    blocks: Vec<Block>,
 }
 
 impl Description {
-    /// The body as the renderer draws it.
-    pub fn blocks(&self) -> Vec<Block> {
-        comment::parse(&self.body, self.truncated)
+    pub fn new(body: String, truncated: bool, updated_at: Option<String>) -> Self {
+        let blocks = comment::parse(&body, truncated);
+        Self {
+            body,
+            truncated,
+            updated_at,
+            blocks,
+        }
     }
+
+    /// The body as the renderer draws it.
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    /// What it holds in memory, near enough: the body, and the parsed
+    /// blocks' text and nodes. The cache is bounded by this.
+    pub fn held_bytes(&self) -> usize {
+        self.body.len() + blocks_bytes(&self.blocks)
+    }
+}
+
+fn blocks_bytes(blocks: &[Block]) -> usize {
+    blocks.iter().map(block_bytes).sum()
+}
+
+fn inlines_bytes(inlines: &[comment::Inline]) -> usize {
+    inlines.iter().map(inline_bytes).sum()
+}
+
+fn cells_bytes(cells: &[Vec<comment::Inline>]) -> usize {
+    cells
+        .iter()
+        .map(|cell| std::mem::size_of::<Vec<comment::Inline>>() + inlines_bytes(cell))
+        .sum()
+}
+
+fn block_bytes(block: &Block) -> usize {
+    std::mem::size_of::<Block>()
+        + match block {
+            Block::Paragraph(inlines) | Block::Heading(inlines) => inlines_bytes(inlines),
+            Block::Quote(blocks) => blocks_bytes(blocks),
+            Block::List { items, .. } => items
+                .iter()
+                .map(|item| std::mem::size_of::<Vec<Block>>() + blocks_bytes(item))
+                .sum(),
+            Block::Code(text) | Block::Suggestion { text, .. } => text.len(),
+            Block::Rule => 0,
+            Block::Details { summary, blocks } => inlines_bytes(summary) + blocks_bytes(blocks),
+            Block::Table {
+                align,
+                header,
+                rows,
+                ..
+            } => {
+                std::mem::size_of_val(align.as_slice())
+                    + cells_bytes(header)
+                    + rows
+                        .iter()
+                        .map(|row| {
+                            std::mem::size_of::<Vec<Vec<comment::Inline>>>() + cells_bytes(row)
+                        })
+                        .sum::<usize>()
+            }
+        }
+}
+
+fn inline_bytes(inline: &comment::Inline) -> usize {
+    use comment::Inline;
+    std::mem::size_of::<Inline>()
+        + match inline {
+            Inline::Text(text) | Inline::Code(text) => text.len(),
+            Inline::Emphasis(inlines) | Inline::Strong(inlines) => inlines_bytes(inlines),
+            Inline::Link { label, url } => inlines_bytes(label) + url.len(),
+            Inline::Image { alt } => alt.len(),
+            Inline::Break => 0,
+        }
 }
 
 /// Fetch one pull request's description.
@@ -165,14 +244,13 @@ pub fn parse_answer(answer: &Value) -> Result<Description, GhError> {
         .map(|b| b.as_str().unwrap_or_default())
         .ok_or_else(|| GhError::Parse("description: no body".into()))?;
     let (body, truncated) = bounded(body);
-    Ok(Description {
+    Ok(Description::new(
         body,
         truncated,
-        updated_at: pull
-            .get("updatedAt")
+        pull.get("updatedAt")
             .and_then(Value::as_str)
             .map(str::to_owned),
-    })
+    ))
 }
 
 fn bounded(body: &str) -> (String, bool) {
@@ -186,15 +264,47 @@ fn bounded(body: &str) -> (String, bool) {
     (body[..end].to_owned(), true)
 }
 
-/// What Details previews: the first block that says something, a leading
-/// heading (or rule) skipped, so a template's "## Summary" gives way to the
-/// paragraph under it (a template's HTML comments are the parser's to drop). A body that is only a checklist, code or an image
-/// shows that; only headings, the first of them. `None` for nothing visible.
+/// What Details previews: the first block that says something. Leading
+/// headings and rules, blank blocks (a lone `<br>`) and pictures (a logo, a
+/// row of badges) are passed over while words follow, so a template's
+/// "## Summary" gives way to the paragraph under it (a template's HTML
+/// comments are the parser's to drop). A body that is only a checklist,
+/// code or an image shows that; only headings, the first of them. `None`
+/// for nothing visible.
 pub fn preview(blocks: &[Block]) -> Option<&Block> {
+    let says = |b: &&Block| {
+        !matches!(b, Block::Heading(_) | Block::Rule)
+            && !comment::plain_text(std::slice::from_ref(*b))
+                .trim()
+                .is_empty()
+    };
     blocks
         .iter()
-        .find(|b| !matches!(b, Block::Heading(_) | Block::Rule))
+        .find(|b| says(b) && !only_pictures(b))
+        .or_else(|| blocks.iter().find(says))
+        .or_else(|| {
+            blocks.iter().find(|b| {
+                !comment::plain_text(std::slice::from_ref(*b))
+                    .trim()
+                    .is_empty()
+            })
+        })
         .or_else(|| blocks.first())
+}
+
+/// A paragraph of nothing but images (and the spaces and breaks between
+/// them), linked or not.
+fn only_pictures(block: &Block) -> bool {
+    fn pictures(inlines: &[comment::Inline]) -> bool {
+        use comment::Inline;
+        inlines.iter().all(|inline| match inline {
+            Inline::Image { .. } | Inline::Break => true,
+            Inline::Text(text) => text.trim().is_empty(),
+            Inline::Link { label, .. } => pictures(label),
+            _ => false,
+        })
+    }
+    matches!(block, Block::Paragraph(inlines) if pictures(inlines))
 }
 
 /// The preview as Details draws it: the [`preview`] block as plain text, a
@@ -295,6 +405,12 @@ pub enum Shown {
     /// The request has started.
     Loading,
     Ready(Arc<Description>),
+    /// An older version of this pull request's description, kept while the
+    /// newer one could not be read: drawn as it was, with [`OUTDATED`].
+    Outdated {
+        found: Arc<Description>,
+        why: Failure,
+    },
     /// The last request failed, and why.
     Failed {
         why: Failure,
@@ -379,10 +495,13 @@ impl Loads {
             return Step::Nothing;
         }
         match self.current.clone() {
+            // A failed one is asked only when someone asked for it (an
+            // explicit open or Try again) and it waited for the budget or a
+            // pause: never by itself.
             Some(key)
                 if self.cached(&key).is_none()
                     && !self.in_flight.contains(&key)
-                    && self.failure(&key).is_none() =>
+                    && (self.failure(&key).is_none() || self.waiting.as_ref() == Some(&key)) =>
             {
                 self.start(key, now)
             }
@@ -412,13 +531,13 @@ impl Loads {
             Ok(description) => {
                 self.failed.retain(|(k, _)| k != key);
                 self.forget_pull(key);
-                self.cached_bytes += description.body.len();
+                self.cached_bytes += description.held_bytes();
                 self.cache.push_back((key.clone(), Arc::new(description)));
                 while self.cache.len() > MAX_CACHED_DESCRIPTIONS
                     || (self.cached_bytes > MAX_CACHED_BYTES && self.cache.len() > 1)
                 {
                     if let Some((_, gone)) = self.cache.pop_front() {
-                        self.cached_bytes -= gone.body.len();
+                        self.cached_bytes -= gone.held_bytes();
                     }
                 }
             }
@@ -451,16 +570,25 @@ impl Loads {
     }
 
     /// What to show for `key`, current or not (the overview's pull request).
+    /// While a newer version of a pull request is settling, loading, paused
+    /// or refused, the version already read stays as it was: an active pull
+    /// request changes on every comment, and its page must not blank.
     pub fn shown_for(&self, key: &Key) -> Shown {
         if let Some(found) = self.cached(key) {
             return Shown::Ready(found);
         }
-        if self.in_flight.contains(key) {
-            return Shown::Loading;
-        }
-        match self.failure(key) {
-            Some(why) => Shown::Failed { why },
-            None => Shown::Idle,
+        let older = self
+            .cache
+            .iter()
+            .rev()
+            .find(|(k, _)| k.same_pull(key))
+            .map(|(_, d)| Arc::clone(d));
+        match (older, self.in_flight.contains(key), self.failure(key)) {
+            (Some(found), false, Some(why)) => Shown::Outdated { found, why },
+            (Some(found), _, _) => Shown::Ready(found),
+            (None, true, _) => Shown::Loading,
+            (None, false, Some(why)) => Shown::Failed { why },
+            (None, false, None) => Shown::Idle,
         }
     }
 
@@ -490,6 +618,7 @@ impl Loads {
         // Rate limited: nothing goes until the reset; the current pull
         // request is looked at again then ([`Loads::due`]).
         if let Some(left) = self.pause.left(now) {
+            self.waiting = Some(key);
             return Step::Wait {
                 generation: self.generation,
                 after_ms: left,
@@ -522,7 +651,7 @@ impl Loads {
         self.cache.retain(|(k, d)| {
             let same = k.same_pull(key);
             if same {
-                freed += d.body.len();
+                freed += d.held_bytes();
             }
             !same
         });
@@ -560,11 +689,7 @@ mod tests {
     }
 
     fn described(body: &str) -> Description {
-        Description {
-            body: body.into(),
-            truncated: false,
-            updated_at: None,
-        }
+        Description::new(body.into(), false, None)
     }
 
     fn text(block: Option<&Block>) -> String {
@@ -573,12 +698,15 @@ mod tests {
 
     #[test]
     fn the_preview_is_the_first_paragraph_or_list_after_a_heading() {
-        let blocks =
-            described("## Summary\n\nDownloaded maps used to disappear.\n\n- one\n").blocks();
+        let blocks = described("## Summary\n\nDownloaded maps used to disappear.\n\n- one\n")
+            .blocks()
+            .to_vec();
         assert_eq!(text(preview(&blocks)), "Downloaded maps used to disappear.");
         // Headings with nothing under them give way to the next block, here
         // a list.
-        let blocks = described("## What\n\n## Why\n\n- because\n").blocks();
+        let blocks = described("## What\n\n## Why\n\n- because\n")
+            .blocks()
+            .to_vec();
         assert!(
             matches!(preview(&blocks), Some(Block::List { .. })),
             "{blocks:?}"
@@ -588,7 +716,7 @@ mod tests {
 
     #[test]
     fn a_body_that_is_only_a_checklist_code_or_an_image_shows_that() {
-        let list = described("- [ ] tests\n- [x] docs\n").blocks();
+        let list = described("- [ ] tests\n- [x] docs\n").blocks().to_vec();
         assert_eq!(
             text(preview(&list)),
             format!(
@@ -597,9 +725,11 @@ mod tests {
                 crate::reader::comment::TASK_DONE
             )
         );
-        let code = described("```\ncargo test\n```\n").blocks();
+        let code = described("```\ncargo test\n```\n").blocks().to_vec();
         assert!(matches!(preview(&code), Some(Block::Code(_))));
-        let image = described("![Offline trail map](https://example.com/a.png)").blocks();
+        let image = described("![Offline trail map](https://example.com/a.png)")
+            .blocks()
+            .to_vec();
         match preview(&image) {
             Some(Block::Paragraph(inlines)) => {
                 assert_eq!(
@@ -612,15 +742,15 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            text(preview(&described("## Only a heading").blocks())),
+            text(preview(described("## Only a heading").blocks())),
             "Only a heading"
         );
-        assert_eq!(preview(&described("").blocks()), None);
+        assert_eq!(preview(described("").blocks()), None);
     }
 
     #[test]
     fn the_preview_text_marks_list_items_and_names_images() {
-        let got = |body: &str| preview_text(&described(body).blocks());
+        let got = |body: &str| preview_text(described(body).blocks());
         assert_eq!(
             got("## Summary\n\n- Restore the last download.\n- Keep the saved map.\n"),
             Some(Preview {
@@ -1086,7 +1216,7 @@ mod tests {
         };
         fill(&mut loads, edited, "new");
         assert_eq!(loads.cache.len(), MAX_CACHED_DESCRIPTIONS);
-        assert_eq!(loads.shown_for(&key(last)), Shown::Idle);
+        assert!(loads.cached(&key(last)).is_none());
         // Bytes: 40 bodies of 256 KiB are 10 MiB, more than kept.
         let big = "b".repeat(MAX_DESCRIPTION_BYTES);
         for n in 500..540 {
@@ -1099,7 +1229,11 @@ mod tests {
         );
         assert_eq!(
             loads.cached_bytes,
-            loads.cache.iter().map(|(_, d)| d.body.len()).sum::<usize>()
+            loads
+                .cache
+                .iter()
+                .map(|(_, d)| d.held_bytes())
+                .sum::<usize>()
         );
         assert!(matches!(loads.shown_for(&key(539)), Shown::Ready(_)));
         assert_eq!(loads.shown_for(&key(500)), Shown::Idle);
@@ -1117,8 +1251,172 @@ mod tests {
     fn a_details_block_first_previews_its_summary_only() {
         let body = "<details>\n<summary>Why a steady connection</summary>\n\n\
                     A dropped link mid-sync left half a map.\n\n</details>\n\nAfter.";
-        let preview = preview_text(&described(body).blocks()).expect("a preview");
+        let preview = preview_text(described(body).blocks()).expect("a preview");
         assert_eq!(preview.text, "Why a steady connection");
         assert!(!preview.code);
+    }
+
+    /// Second-author read, 1: a blank block or a row of pictures first
+    /// gives way to the words after it; a body of only a picture shows it.
+    #[test]
+    fn a_blank_block_or_a_picture_first_gives_way_to_the_words_after_it() {
+        let previewed = |body: &str| {
+            preview_text(described(body).blocks())
+                .map(|p| p.text)
+                .unwrap_or_else(|| EMPTY.to_owned())
+        };
+        assert_eq!(previewed("<br>\n\nReal text"), "Real text");
+        assert_eq!(
+            previewed("<!-- hint -->\n\n<br>\n\n## Summary\n\nReal text"),
+            "Real text"
+        );
+        assert_eq!(
+            previewed("![logo](https://e.org/l.png)\n\nReal text"),
+            "Real text"
+        );
+        assert_eq!(
+            previewed(
+                "[![ci](https://e.org/ci.svg)](https://e.org/ci) ![v](https://e.org/v.svg)\n\nReal text"
+            ),
+            "Real text"
+        );
+        assert_eq!(
+            previewed("![logo](https://e.org/l.png)"),
+            crate::reader::copy::image_not_loaded("logo")
+        );
+        assert_eq!(previewed("<br>"), EMPTY);
+        assert_eq!(previewed("## Only\n\n## Headings"), "Only");
+    }
+
+    fn newer(number: u64) -> Key {
+        Key {
+            updated_at: Some("2026-12-11T10:00:00Z".into()),
+            ..key(number)
+        }
+    }
+
+    /// Second-author read, 2: a refresh that moves the open pull request's
+    /// `updated_at` keeps the version already read on screen while the new
+    /// one settles and loads, replaces it when it comes, and keeps it with
+    /// a quiet line when the new one is refused.
+    #[test]
+    fn a_newer_version_keeps_the_one_already_read_until_it_comes() {
+        let mut loads = Loads::default();
+        assert_eq!(loads.select(Some(key(1)), true, 0), Step::Fetch(key(1)));
+        loads.arrived(&key(1), Ok(described("old")), 0);
+        let body = |shown: Shown| match shown {
+            Shown::Ready(found) => format!("ready {}", found.body),
+            Shown::Outdated { found, .. } => format!("outdated {}", found.body),
+            other => format!("{other:?}"),
+        };
+        // Settling: the old body, no sentence.
+        let Step::Wait { generation, .. } = loads.select(Some(newer(1)), false, 100) else {
+            panic!("a resting selection waits")
+        };
+        assert_eq!(body(loads.shown_at(100)), "ready old");
+        assert_eq!(standing_line(&loads.shown_at(100), "GitHub"), None);
+        // Loading: still the old body.
+        assert_eq!(loads.due(generation, 600), Step::Fetch(newer(1)));
+        assert_eq!(body(loads.shown_at(600)), "ready old");
+        // Refused: the old body and one quiet line; Try again asks.
+        loads.arrived(&newer(1), Err(Failure::Refused), 700);
+        assert_eq!(body(loads.shown_at(700)), "outdated old");
+        assert_eq!(
+            standing_line(&loads.shown_at(700), "GitHub").as_deref(),
+            Some(OUTDATED)
+        );
+        // Rate limited: the old body stays, the pause does not replace it.
+        loads.pause.hit(700, 60_000);
+        assert_eq!(body(loads.shown_at(800)), "outdated old");
+        assert!(matches!(loads.retry(70_000), Step::Fetch(_)));
+        assert_eq!(body(loads.shown_at(70_000)), "ready old");
+        // Arrived: replaced in place.
+        loads.arrived(&newer(1), Ok(described("new")), 70_100);
+        assert_eq!(body(loads.shown_at(70_100)), "ready new");
+        // Another pull request never shows it.
+        assert_eq!(loads.shown_for(&key(2)), Shown::Idle);
+        let other_account = Key {
+            account: "github.com/other".into(),
+            ..newer(1)
+        };
+        assert_eq!(loads.shown_for(&other_account), Shown::Idle);
+    }
+
+    /// Second-author read, 3: an explicit open of a pull request whose
+    /// last read failed asks once the budget allows (or a pause ends), as
+    /// Try again does.
+    #[test]
+    fn an_explicit_open_of_a_failed_pull_request_asks_once_the_budget_allows() {
+        let mut loads = Loads::default();
+        for n in 1..=BURST {
+            assert_eq!(loads.select(Some(key(n)), true, 0), Step::Fetch(key(n)));
+            loads.arrived(&key(n), Ok(described("x")), 0);
+        }
+        // #9 failed earlier (its request is not counted here).
+        loads.failed.push_back((key(9), Failure::Refused));
+        let Step::Wait {
+            generation,
+            after_ms,
+        } = loads.select(Some(key(9)), true, 0)
+        else {
+            panic!("the budget is spent")
+        };
+        assert_eq!(loads.due(generation, after_ms), Step::Fetch(key(9)));
+        loads.arrived(&key(9), Ok(described("read")), after_ms);
+        assert!(matches!(loads.shown(), Shown::Ready(_)));
+        // The same through a rate limit's pause.
+        let now = after_ms + 1;
+        loads.failed.push_back((key(10), Failure::Refused));
+        loads.pause.hit(now, 60_000);
+        let Step::Wait {
+            generation,
+            after_ms,
+        } = loads.select(Some(key(10)), true, now)
+        else {
+            panic!("paused")
+        };
+        assert_eq!(loads.due(generation, now + after_ms), Step::Fetch(key(10)));
+        // A resting selection of a failed one still never asks by itself.
+        loads.arrived(&key(10), Err(Failure::Refused), now + after_ms);
+        let later = now + after_ms + 10 * INTERVAL_MS;
+        loads.select(Some(key(1)), false, later);
+        assert_eq!(loads.select(Some(key(10)), false, later), Step::Nothing);
+    }
+
+    /// Second-author read, 5: a description is parsed once, when it
+    /// arrives, and what the parse holds counts against the cache's byte
+    /// bound, also for a body of many tiny marks (its nodes outweigh its
+    /// text).
+    #[test]
+    fn the_parse_is_kept_and_counted_against_the_byte_bound() {
+        let marks = "*a* ".repeat(MAX_DESCRIPTION_BYTES / 4);
+        let found = described(&marks);
+        assert!(std::ptr::eq(found.blocks(), found.blocks()), "parsed once");
+        assert!(
+            found.held_bytes() > 2 * found.body.len(),
+            "{} held for a {}-byte body",
+            found.held_bytes(),
+            found.body.len()
+        );
+        let mut loads = Loads::default();
+        let mut now = 0;
+        for n in 0..40 {
+            now += INTERVAL_MS * BURST;
+            assert_eq!(loads.select(Some(key(n)), true, now), Step::Fetch(key(n)));
+            loads.arrived(&key(n), Ok(described(&marks)), now);
+        }
+        assert!(
+            loads.cached_bytes <= MAX_CACHED_BYTES,
+            "{}",
+            loads.cached_bytes
+        );
+        assert_eq!(
+            loads.cached_bytes,
+            loads
+                .cache
+                .iter()
+                .map(|(_, d)| d.held_bytes())
+                .sum::<usize>()
+        );
     }
 }

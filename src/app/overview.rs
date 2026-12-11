@@ -24,9 +24,10 @@ pub(super) struct OverviewPage {
 #[derive(Default)]
 pub(super) struct Descriptions {
     pub(super) loads: Loads,
-    /// The connection the loads belong to (its transport's address): a
-    /// sign-in to another account starts over.
-    transport: usize,
+    /// The connection the loads belong to (`AppState::connection`): every
+    /// sign-in starts over, so one account's descriptions never show to
+    /// another.
+    connection: u64,
     /// The wait before a resting selection asks; replacing it drops it.
     settle: Option<gpui::Task<()>>,
     /// The one request out. Never replaced while it runs (the load rule
@@ -126,10 +127,6 @@ impl Descriptions {
 /// line stays within about 80 characters at 13.5 px.
 const READING_COLUMN: f32 = 660.;
 
-fn transport_id(transport: &std::sync::Arc<dyn prmarmot_core::provider::Provider>) -> usize {
-    std::sync::Arc::as_ptr(transport) as *const () as usize
-}
-
 /// Which description a row is, for the signed-in account.
 pub(super) fn key_for(row: &BoardRow, me: Option<&str>) -> Key {
     let host = row
@@ -186,10 +183,10 @@ impl RootView {
     /// The selection, Details or the board changed: ask for the description
     /// now (`explicit`), after the selection rests, or not at all.
     pub(super) fn refresh_description(&mut self, explicit: bool, cx: &mut Context<Self>) {
-        let transport = transport_id(&self.state.read(cx).transport);
-        if self.descriptions.transport != transport {
+        let connection = self.state.read(cx).connection;
+        if self.descriptions.connection != connection {
             self.descriptions = Descriptions {
-                transport,
+                connection,
                 ..Descriptions::default()
             };
         }
@@ -230,7 +227,7 @@ impl RootView {
             }
             Step::Fetch(key) => {
                 let transport = self.state.read(cx).transport.clone();
-                let connection = self.descriptions.transport;
+                let connection = self.descriptions.connection;
                 // An answer for a row no longer shown is kept, not shown
                 // (core's rule).
                 self.descriptions.fetch = Some(cx.spawn(async move |this, cx| {
@@ -243,7 +240,7 @@ impl RootView {
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.descriptions.transport != connection {
+                        if this.descriptions.connection != connection {
                             return;
                         }
                         let now = this.descriptions.now(cx);
@@ -329,44 +326,50 @@ impl RootView {
             // The space stays reserved, saying nothing, while the selection
             // settles; "Loading description…" once the request went out.
             Shown::Idle => div().h(type_size::BODY * 1.4).into_any_element(),
-            Shown::Ready(found) => match description::preview_text(&found.blocks()) {
-                None => {
-                    #[cfg(all(test, feature = "shots"))]
-                    SHOTS_DRAWN_PREVIEW.with(|drawn| {
-                        drawn
-                            .borrow_mut()
-                            .insert(row.id.clone(), description::EMPTY.into())
-                    });
-                    quiet_line(description::EMPTY.into()).into_any_element()
+            Shown::Ready(found) | Shown::Outdated { found, .. } => {
+                match description::preview_text(found.blocks()) {
+                    None => {
+                        #[cfg(all(test, feature = "shots"))]
+                        SHOTS_DRAWN_PREVIEW.with(|drawn| {
+                            drawn
+                                .borrow_mut()
+                                .insert(row.id.clone(), description::EMPTY.into())
+                        });
+                        quiet_line(description::EMPTY.into()).into_any_element()
+                    }
+                    Some(preview) => {
+                        #[cfg(all(test, feature = "shots"))]
+                        SHOTS_DRAWN_PREVIEW.with(|drawn| {
+                            drawn
+                                .borrow_mut()
+                                .insert(row.id.clone(), preview.text.clone())
+                        });
+                        div()
+                            .id(SharedString::from(format!("detail-description-{}", row.id)))
+                            .role(gpui::Role::Paragraph)
+                            .aria_label(preview.text.clone())
+                            .text_size(type_size::BODY)
+                            .when(preview.code, |text| {
+                                text.font_family(theme.mono_font_family.clone())
+                                    .text_size(type_size::SMALL)
+                            })
+                            .text_ellipsis()
+                            .line_clamp(lines)
+                            .child(preview.text)
+                            .into_any_element()
+                    }
                 }
-                Some(preview) => {
-                    #[cfg(all(test, feature = "shots"))]
-                    SHOTS_DRAWN_PREVIEW.with(|drawn| {
-                        drawn
-                            .borrow_mut()
-                            .insert(row.id.clone(), preview.text.clone())
-                    });
-                    div()
-                        .id(SharedString::from(format!("detail-description-{}", row.id)))
-                        .role(gpui::Role::Paragraph)
-                        .aria_label(preview.text.clone())
-                        .text_size(type_size::BODY)
-                        .when(preview.code, |text| {
-                            text.font_family(theme.mono_font_family.clone())
-                                .text_size(type_size::SMALL)
-                        })
-                        .text_ellipsis()
-                        .line_clamp(lines)
-                        .child(preview.text)
-                        .into_any_element()
-                }
-            },
+            }
             standing => {
                 quiet_line(description::standing_line(standing, provider_name).unwrap_or_default())
                     .into_any_element()
             }
         };
-        let failed = matches!(shown, Shown::Failed { .. } | Shown::Paused { .. });
+        let failed = matches!(
+            shown,
+            Shown::Failed { .. } | Shown::Paused { .. } | Shown::Outdated { .. }
+        );
+        let outdated = matches!(shown, Shown::Outdated { .. });
         // Link-styled buttons: tab stops with visible focus that Enter and
         // Space activate, named by their words.
         // The kit's link: underlined at rest, never colour alone (design
@@ -426,6 +429,9 @@ impl RootView {
                 .border_color(theme.border)
                 .children(crate::app::shots_probe("detail-description"))
                 .child(body)
+                .when(outdated, |block| {
+                    block.child(quiet_line(description::OUTDATED.into()))
+                })
                 .child(actions)
                 .into_any_element(),
         )
@@ -740,6 +746,31 @@ impl RootView {
                     .into_any_element()
             }
             Shown::Ready(found) => render_description(&row.id, found, provider, cx),
+            // The version already read, as it was, under one quiet line.
+            Shown::Outdated { found, .. } => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .relative()
+                                .children(crate::app::shots_probe("overview-outdated"))
+                                .text_size(type_size::SMALL)
+                                .text_color(theme.muted_foreground)
+                                .child(description::OUTDATED),
+                        )
+                        .child(
+                            Button::new("overview-outdated-retry")
+                                .link()
+                                .small()
+                                .label(description::TRY_AGAIN)
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
+                        ),
+                )
+                .child(render_description(&row.id, found, provider, cx))
+                .into_any_element(),
         };
         let description_section = v_flex()
             .py(px(20.))
@@ -836,7 +867,7 @@ fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -
         *drawn.borrow_mut() = Some(if blocks.is_empty() {
             description::EMPTY.to_owned()
         } else {
-            prmarmot_core::reader::comment::plain_text(&blocks)
+            prmarmot_core::reader::comment::plain_text(blocks)
         })
     });
     if blocks.is_empty() {
@@ -853,7 +884,7 @@ fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -
         .line_height(px(21.6))
         .child(crate::reader::markdown::render_description(
             &format!("overview-md-{id}"),
-            &blocks,
+            blocks,
             cx,
         ))
         .when(found.truncated, |body| {

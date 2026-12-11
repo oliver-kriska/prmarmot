@@ -67,6 +67,7 @@ fn open(setup: Setup) -> Board {
     std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
     std::env::set_var("PRMARMOT_DEMO_GH_LOG", &log);
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
+    std::env::remove_var("PRMARMOT_DEMO_EDITED");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION_DELAY");
     let (file, warnings) = crate::config::ConfigWarnings::load();
@@ -297,6 +298,7 @@ impl Board {
     fn finish(self) {
         for var in [
             "PRMARMOT_DEMO_NOW",
+            "PRMARMOT_DEMO_EDITED",
             "PRMARMOT_DEMO_OVERVIEW",
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
@@ -1206,4 +1208,176 @@ fn a_details_block_and_a_table_read_as_prose() {
         );
         board.finish();
     }
+}
+
+impl Board {
+    /// Draw one frame and return the overview's description as drawn in
+    /// it, or `None` when this frame drew none (a loading or blank page).
+    fn drawn_overview(&mut self) -> Option<String> {
+        crate::app::overview::SHOTS_DRAWN_OVERVIEW.with(|drawn| drawn.borrow_mut().take());
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.update(cx, |_, cx| cx.notify());
+                window.refresh();
+                let arena = window.draw(cx);
+                arena.clear(cx);
+            })
+            .expect("draw");
+        crate::app::overview::SHOTS_DRAWN_OVERVIEW.with(|drawn| drawn.borrow().clone())
+    }
+
+    fn overview_scroll(&mut self) -> f32 {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.read(cx).shots_overview_scroll())
+            .expect("the overview is open")
+    }
+
+    /// The overview of #284, read, in a short window scrolled `down`.
+    fn overview_scrolled(&mut self, down: f32) -> String {
+        self.select(284);
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        assert!(matches!(self.wait_for(284), Shown::Ready(_)));
+        self.rest(Duration::from_millis(300));
+        self.cx
+            .update(|cx| root.update(cx, |app, cx| app.shots_scroll_overview(down, cx)));
+        let old = self.drawn_overview().expect("the description is drawn");
+        assert!(
+            (self.overview_scroll() - down).abs() < 0.5,
+            "the page scrolls to {down}: {}",
+            self.overview_scroll()
+        );
+        old
+    }
+
+    /// A board refresh, as the timer's; waits until its answer is in.
+    fn refresh_board(&mut self) {
+        let state = self.state.clone();
+        let before = self.cx.update(|cx| state.read(cx).last_synced);
+        self.cx
+            .update(|cx| state.update(cx, |board, cx| board.refresh(cx)));
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(20)
+            && self.cx.update(|cx| state.read(cx).last_synced) == before
+        {
+            self.rest(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Second-author read, 2: a refresh that moves the open pull request's
+/// `updated_at` (a comment, a push) leaves its page as it was, at the same
+/// place, while the newer description settles and loads, and replaces it
+/// in place when it comes: no frame without the description.
+#[test]
+fn an_edited_pull_request_keeps_its_page_while_it_is_read_again() {
+    let mut board = open(Setup {
+        height: 420.,
+        ..Setup::default()
+    });
+    let old = board.overview_scrolled(120.);
+    std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+    std::env::set_var("PRMARMOT_DEMO_DESCRIPTION_DELAY", "1");
+    board.refresh_board();
+    let mut frames = 0;
+    let start = std::time::Instant::now();
+    let new = loop {
+        let drawn = board.drawn_overview();
+        frames += 1;
+        assert!(
+            (board.overview_scroll() - 120.).abs() < 0.5,
+            "frame {frames}: the page stays where it was ({})",
+            board.overview_scroll()
+        );
+        match drawn {
+            Some(text) if text.contains("Edited since") => break text,
+            Some(text) => assert_eq!(text, old, "frame {frames}: the old description"),
+            None => panic!("frame {frames} drew no description"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the edit never came"
+        );
+        board.rest(Duration::from_millis(50));
+    };
+    assert!(frames > 5, "the re-read was watched ({frames} frames)");
+    assert!(new.starts_with(old.lines().next().unwrap_or_default()));
+    assert_eq!(
+        board.requests(),
+        vec!["description 284", "description 284"],
+        "read once, and once more for the edit"
+    );
+    board.shoot("overview-edited-replaced");
+    board.finish();
+}
+
+/// Second-author read, 2: when the newer version cannot be read, the page
+/// keeps the version it has, with one quiet line saying it may be out of
+/// date, and Try again.
+#[test]
+fn an_edited_pull_request_that_cannot_be_read_again_keeps_its_page() {
+    let mut board = open(Setup {
+        height: 420.,
+        ..Setup::default()
+    });
+    let old = board.overview_scrolled(120.);
+    std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+    std::env::set_var("PRMARMOT_DEMO_DESCRIPTION", "fail");
+    board.refresh_board();
+    let start = std::time::Instant::now();
+    while board.requests().len() < 2 && start.elapsed() < Duration::from_secs(20) {
+        assert_eq!(board.drawn_overview().as_deref(), Some(old.as_str()));
+        board.rest(Duration::from_millis(50));
+    }
+    board.rest(Duration::from_millis(200));
+    assert!(
+        matches!(board.shown(284), Shown::Outdated { .. }),
+        "{:?}",
+        board.shown(284)
+    );
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    assert_eq!(board.drawn_overview().as_deref(), Some(old.as_str()));
+    assert!(
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow().contains_key("overview-outdated")),
+        "the quiet line is drawn"
+    );
+    assert!((board.overview_scroll() - 120.).abs() < 0.5);
+    board.shoot("overview-edited-outdated");
+    board.finish();
+}
+
+/// Second-author read, 4: what was read for one connection is never shown
+/// on the next, even when the next one's provider sits at the same address
+/// as the last one did (a freed and reused allocation): the loads follow
+/// the board's connection count, not the provider's address.
+#[test]
+fn a_new_connection_reads_descriptions_again() {
+    let mut board = open(Setup::default());
+    board.select(284);
+    board.open_details();
+    assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+    // A sign-in that kept the very same provider object.
+    let state = board.state.clone();
+    board
+        .cx
+        .update(|cx| state.update(cx, |state, _| state.connection += 1));
+    board.close_details();
+    board.open_details_now();
+    assert!(
+        !matches!(board.shown(284), Shown::Ready(_)),
+        "the last connection's description is not shown"
+    );
+    assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+    assert_eq!(
+        board.requests(),
+        vec!["description 284", "description 284"],
+        "read again for the new connection"
+    );
+    board.finish();
 }

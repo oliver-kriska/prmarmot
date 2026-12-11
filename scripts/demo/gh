@@ -722,7 +722,10 @@ TEMPLATE_DESCRIPTIONS = {
 def description_of(number):
     if os.environ.get("PRMARMOT_DEMO_OVERVIEW") and number in TEMPLATE_DESCRIPTIONS:
         return TEMPLATE_DESCRIPTIONS[number]
-    return DESCRIPTIONS.get(number, "")
+    body = DESCRIPTIONS.get(number, "")
+    if os.environ.get("PRMARMOT_DEMO_EDITED") == str(number):
+        body += "\n\nEdited since: the restore also runs after an update.\n"
+    return body
 
 
 def description(query):
@@ -773,6 +776,15 @@ def graphql(args):
         authored = authored + STACKS_AUTHORED
         requested = requested + STACKS_REQUESTED
         available = available + STACKS_AVAILABLE
+    # PRMARMOT_DEMO_EDITED=<number>: that pull request changed since the
+    # board was first read (a comment, a push): a later updatedAt, and its
+    # description says so (description_of).
+    edited = os.environ.get("PRMARMOT_DEMO_EDITED")
+    if edited:
+        authored, requested, available = (
+            [dict(node, updatedAt="2026-12-10T11:59:00Z")
+             if node["number"] == int(edited) else node for node in nodes]
+            for nodes in (authored, requested, available))
     all_nodes = authored + requested + available
     if os.environ.get("PRMARMOT_DEMO_WAITING"):
         all_nodes = all_nodes + WAITING

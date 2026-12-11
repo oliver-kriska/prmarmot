@@ -707,6 +707,21 @@ impl RootView {
     }
 
     /// Whether the overview's facts are open.
+    /// How far down the overview page is scrolled, in points.
+    pub(crate) fn shots_overview_scroll(&self) -> Option<f32> {
+        self.overview
+            .as_ref()
+            .map(|page| -f32::from(page.scroll.offset().y))
+    }
+
+    /// Scroll the overview page `down` points, as the wheel does.
+    pub(crate) fn shots_scroll_overview(&mut self, down: f32, cx: &mut Context<Self>) {
+        if let Some(page) = self.overview.as_ref() {
+            page.scroll.set_offset(gpui::point(px(0.), px(-down)));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn shots_overview_facts_open(&self) -> Option<bool> {
         self.overview.as_ref().map(|page| page.facts_open)
     }
