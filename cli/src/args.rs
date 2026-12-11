@@ -189,7 +189,7 @@ Views: -f, --format table|markdown|json; --json; --no-color.
   --filter QUERY                        Words, label:, author:, repo:, is:, state: or ci:
 {filters}
   --sort wait|updated|smallest           Smallest first applies to the review queue
-  --pages N                             Load 1–5 pages per queue (default 1){authored}
+  --pages N                             Load 1–5 pages per queue (default 1)
 
 Watch: -f, --format text|json; --json; --no-color; --watched; --snoozed.
   --interval SECONDS                    Poll interval, at least 30 seconds
@@ -203,7 +203,6 @@ Exit codes: 0 ok, 1 provider/network/file error, 2 usage error, 3 sign-in error,
         provider.auth_mode_choices(),
         provider.token_env(),
         filters = served.filters,
-        authored = served.authored,
         until = served.until,
     )
 }
@@ -218,11 +217,12 @@ fn capabilities(provider: ProviderKind) -> prmarmot_core::provider::Capabilities
     }
 }
 
-/// The help's filter, `--authored` and `--until` lines, naming only the
-/// options and values the provider can serve.
+/// The help's filter and `--until` lines, naming only the options and
+/// values the provider can serve. `--authored` is left out: neither other
+/// provider has an Involving me view for it to narrow (GitLab's mine is
+/// always authored-only; Pushin has no all-repositories scope).
 struct ServedHelp {
     filters: String,
-    authored: String,
     until: &'static str,
 }
 
@@ -271,14 +271,6 @@ fn provider_filters(capabilities: prmarmot_core::provider::Capabilities, noun: &
     }
     ServedHelp {
         filters: lines.join("\n"),
-        authored: if capabilities.all_repositories {
-            format!(
-                "\n{}With mine: only {noun}s you authored",
-                pad("  --authored")
-            )
-        } else {
-            String::new()
-        },
         until: if capabilities.mergeability {
             "ci-pass, approved, mergeable or merged"
         } else {
@@ -1349,11 +1341,17 @@ mod tests {
             "is:human",
             "waiting",
             "ci-pass, approved, mergeable or merged",
-            "--authored",
         ] {
             assert!(gitlab.contains(word), "missing {word:?}:\n{gitlab}");
         }
-        for word in ["--stale", "is:stale", "requires agent_authors"] {
+        // mine is always authored-only on GitLab: --authored is accepted but
+        // changes nothing, so the help leaves it out.
+        for word in [
+            "--stale",
+            "is:stale",
+            "requires agent_authors",
+            "--authored",
+        ] {
             assert!(!gitlab.contains(word), "{word:?} offered:\n{gitlab}");
         }
     }
