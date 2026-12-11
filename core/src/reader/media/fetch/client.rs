@@ -1147,6 +1147,42 @@ mod tests {
         server.assert_clean();
     }
 
+    /// A private repository's upload through its signed address: loaded
+    /// with no credential of any kind (the address is the permission), and
+    /// a redirect from it to a host the reader has not accepted asks first.
+    #[test]
+    fn a_signed_address_loads_without_credentials() {
+        let path = format!("1/2-{UUID}.png?jwt=made-up");
+        let moved = format!("1/3-{UUID}.png?jwt=made-up");
+        let server = Server::start(vec![
+            (
+                &format!("private-user-images.githubusercontent.com/{path}"),
+                ok(picture(640, 360)),
+            ),
+            (
+                &format!("private-user-images.githubusercontent.com/{moved}"),
+                redirect("https://tracker.example/p.png"),
+            ),
+        ]);
+        let fetch = server.fetcher(&[]);
+        let at = Some(1_900_000_000);
+        let signed = |path: &str| {
+            LoadTicket::for_test(
+                &format!("https://private-user-images.githubusercontent.com/{path}"),
+                at,
+                None,
+            )
+        };
+        loaded(ImageKind::Png, 640, 360, &get(&fetch, &signed(&path)));
+        assert!(matches!(
+            get(&fetch, &signed(&moved)),
+            Fetched::AskHost { host, .. } if host == "tracker.example"
+        ));
+        assert_eq!(server.requests_to("tracker.example"), 0);
+        assert_eq!(server.seen().len(), 2);
+        server.assert_clean();
+    }
+
     /// Statuses: a signed address refused is expired (ask the body again);
     /// anything else failed, worth retrying only for 429 and 5xx.
     #[test]
