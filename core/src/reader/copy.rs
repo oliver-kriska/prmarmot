@@ -284,6 +284,12 @@ pub const CONVERSATION_EMPTY: &str = "No comments yet.";
 pub const CONVERSATION_FAILED: &str = "Couldn’t load the conversation.";
 pub const CONVERSATION_EARLIER_FAILED: &str = "Couldn’t load earlier comments.";
 pub const LOAD_EARLIER: &str = "Load earlier";
+/// Load earlier while its page is read: the button, disabled, says so.
+pub const LOADING_EARLIER: &str = "Loading earlier…";
+/// View inline thread could not find the review's thread among those the
+/// reader read: said where Read threads says what it opened.
+pub const INLINE_THREAD_NOT_LOADED: &str =
+    "That review’s thread isn’t among the threads loaded here.";
 pub const VIEW_INLINE_THREAD: &str = "View inline thread";
 pub const EDITED: &str = "edited";
 /// An entry whose author GitHub gives as null: a deleted account.

@@ -642,3 +642,26 @@ fn a_decision_has_the_board_reviewer_tone() {
         [Tone::Success, Tone::Danger, Tone::Muted, Tone::Muted]
     );
 }
+
+/// Load earlier is offered while the conversation on screen has a page
+/// before it, and not once the last one is in (where the keyboard goes
+/// then is the front end's).
+#[test]
+fn load_earlier_is_offered_while_a_page_before_is_left() {
+    let pause = description::Pause::default();
+    let mut loads = Loads::default();
+    let a = key("2026-12-11T09:00:00Z");
+    assert!(!loads.earlier_offered(), "nothing on screen");
+    loads.open(Some(a.clone()), &pause, 0);
+    assert!(!loads.earlier_offered(), "nothing read yet");
+    loads.arrived(&a, None, Ok(page(&["IC_3"], Some("c-2"))));
+    assert!(loads.earlier_offered());
+    loads.earlier(&pause, 10);
+    loads.arrived(&a, Some("c-2".into()), Ok(page(&["IC_2"], Some("c-1"))));
+    assert!(loads.earlier_offered(), "one more before");
+    loads.earlier(&pause, 20);
+    loads.arrived(&a, Some("c-1".into()), Ok(page(&["IC_1"], None)));
+    assert!(!loads.earlier_offered(), "the last page is in");
+    loads.open(None, &pause, 30);
+    assert!(!loads.earlier_offered(), "nothing on screen");
+}

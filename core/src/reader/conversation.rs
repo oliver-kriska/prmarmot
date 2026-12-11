@@ -678,6 +678,14 @@ impl Loads {
         }
     }
 
+    /// Whether Load earlier is offered for the conversation on screen.
+    pub fn earlier_offered(&self) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|key| self.find(key).or_else(|| self.older(key)))
+            .is_some_and(|conversation| conversation.earlier.is_some())
+    }
+
     /// After an answer: ask for the conversation on screen when it has
     /// nothing yet and nothing is out (it was opened while another page
     /// was being read). A failure waits for Try again.
