@@ -233,6 +233,32 @@ pub fn reader_media_header(prefix: Vec<u8>) -> ReaderMediaHeader {
     }
 }
 
+/// The words an image slot shows instead of its picture, as the desktop
+/// shows them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderMediaWords {
+    /// "Loading image…", while it is fetched and decoded.
+    pub loading: String,
+    /// "Couldn’t load image": with Try again when a retry may help, with
+    /// Open on GitHub when it will not.
+    pub failed: String,
+    /// "Image too large to preview", with Open on GitHub.
+    pub too_large: String,
+    /// "Try again".
+    pub try_again: String,
+}
+
+/// The image slot's words.
+#[uniffi::export]
+pub fn reader_media_words() -> ReaderMediaWords {
+    ReaderMediaWords {
+        loading: copy::IMAGE_LOADING.into(),
+        failed: copy::IMAGE_FAILED.into(),
+        too_large: copy::IMAGE_TOO_LARGE.into(),
+        try_again: copy::TRY_AGAIN.into(),
+    }
+}
+
 /// The bounds for a fetched picture, as the desktop applies them.
 #[uniffi::export]
 pub fn reader_media_limits() -> ReaderMediaLimits {
@@ -878,6 +904,15 @@ mod tests {
         assert_eq!(
             reader_media_header(b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2".to_vec()),
             ReaderMediaHeader::Video
+        );
+        assert_eq!(
+            reader_media_words(),
+            ReaderMediaWords {
+                loading: "Loading image\u{2026}".into(),
+                failed: "Couldn\u{2019}t load image".into(),
+                too_large: "Image too large to preview".into(),
+                try_again: "Try again".into(),
+            }
         );
         assert_eq!(
             reader_media_limits(),

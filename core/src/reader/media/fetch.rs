@@ -32,7 +32,8 @@ mod hop;
 use super::header::ImageKind;
 #[cfg(test)]
 use super::policy;
-use super::Decision;
+use super::{Decision, Refusal};
+use crate::reader::copy;
 
 /// Redirects followed for one picture (GitHub's attachments need one).
 pub const MAX_REDIRECTS: usize = 3;
@@ -180,6 +181,91 @@ pub enum Refused {
     TooManyRedirects,
 }
 
+/// What an image slot offers beside its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotAction {
+    /// Nothing to do.
+    None,
+    /// [`super::super::copy::TRY_AGAIN`]: a retry may help.
+    TryAgain,
+    /// The provider's "Open on …": the picture is there, not here.
+    OpenOnProvider,
+    /// "Load image from HOST": the reader decides, per item.
+    Load { host: String },
+}
+
+/// An image slot that shows words instead of a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    pub words: String,
+    pub action: SlotAction,
+}
+
+/// The slot for a decision made before any fetch: `None` for a load,
+/// which goes on to be fetched (and shows [`copy::IMAGE_LOADING`] while it
+/// is).
+pub fn decided_slot(decision: &Decision) -> Option<Slot> {
+    match decision {
+        Decision::Load { .. } | Decision::Renew => None,
+        Decision::Ask { host, .. } => Some(ask(host)),
+        Decision::Refuse { reason } => Some(Slot {
+            words: match reason {
+                Refusal::Insecure => copy::MEDIA_INSECURE,
+                Refusal::NotALink => copy::MEDIA_NOT_A_LINK,
+            }
+            .to_owned(),
+            action: SlotAction::OpenOnProvider,
+        }),
+    }
+}
+
+/// The slot for a finished fetch: `None` when the picture is drawn. `alt`
+/// is the image's own words, for what this version keeps as words (SVG).
+pub fn fetched_slot(result: &Fetched, alt: &str) -> Option<Slot> {
+    let failed = |action| {
+        Some(Slot {
+            words: copy::IMAGE_FAILED.to_owned(),
+            action,
+        })
+    };
+    match result {
+        Fetched::Loaded { .. } => None,
+        Fetched::TooLarge(_) => Some(Slot {
+            words: copy::IMAGE_TOO_LARGE.to_owned(),
+            action: SlotAction::OpenOnProvider,
+        }),
+        Fetched::Unsupported(Unsupported::Svg) => Some(Slot {
+            words: copy::image_not_loaded(alt),
+            action: SlotAction::OpenOnProvider,
+        }),
+        Fetched::Unsupported(_) => failed(SlotAction::OpenOnProvider),
+        Fetched::Refused(Refused::NotHttps) => Some(Slot {
+            words: copy::MEDIA_INSECURE.to_owned(),
+            action: SlotAction::OpenOnProvider,
+        }),
+        Fetched::Refused(Refused::NotALink) => Some(Slot {
+            words: copy::MEDIA_NOT_A_LINK.to_owned(),
+            action: SlotAction::OpenOnProvider,
+        }),
+        Fetched::Refused(_) => failed(SlotAction::OpenOnProvider),
+        Fetched::AskHost { host, .. } => Some(ask(host)),
+        Fetched::Failed { retry: true, .. } => failed(SlotAction::TryAgain),
+        // An expired address the second time round is an access problem.
+        Fetched::Failed { retry: false, .. } | Fetched::Expired => {
+            failed(SlotAction::OpenOnProvider)
+        }
+    }
+}
+
+fn ask(host: &str) -> Slot {
+    Slot {
+        words: copy::load_image_from(host),
+        action: SlotAction::Load {
+            host: host.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +289,100 @@ mod tests {
         let refuse = policy("http://img.example/a.png", None);
         assert_eq!((refuse.ticket(), refuse.accept()), (None, None));
         assert_eq!(Decision::Renew.ticket(), None);
+    }
+
+    /// Every result has words and an action the reader can act on, and a
+    /// limit that will not change is never offered a retry.
+    #[test]
+    fn each_result_words_its_slot() {
+        let slot = |words: &str, action| {
+            Some(Slot {
+                words: words.to_owned(),
+                action,
+            })
+        };
+        let loaded = Fetched::Loaded {
+            bytes: vec![1],
+            kind: ImageKind::Png,
+            width: 1,
+            height: 1,
+        };
+        let open = || SlotAction::OpenOnProvider;
+        for (result, want) in [
+            (loaded, None),
+            (
+                Fetched::TooLarge(TooLarge::Pixels),
+                slot("Image too large to preview", open()),
+            ),
+            (
+                Fetched::TooLarge(TooLarge::Bytes),
+                slot("Image too large to preview", open()),
+            ),
+            (
+                Fetched::Failed {
+                    status: None,
+                    retry: true,
+                },
+                slot("Couldn\u{2019}t load image", SlotAction::TryAgain),
+            ),
+            (
+                Fetched::Failed {
+                    status: Some(404),
+                    retry: false,
+                },
+                slot("Couldn\u{2019}t load image", open()),
+            ),
+            (Fetched::Expired, slot("Couldn\u{2019}t load image", open())),
+            (
+                Fetched::Unsupported(Unsupported::Html),
+                slot("Couldn\u{2019}t load image", open()),
+            ),
+            (
+                Fetched::Unsupported(Unsupported::Svg),
+                slot("Image not loaded: build passing", open()),
+            ),
+            (
+                Fetched::Refused(Refused::PrivateAddress),
+                slot("Couldn\u{2019}t load image", open()),
+            ),
+            (
+                Fetched::Refused(Refused::NotHttps),
+                slot("Not loaded: insecure address", open()),
+            ),
+            (
+                Fetched::AskHost {
+                    host: "b.example".into(),
+                    url: "https://b.example/y.png".into(),
+                },
+                slot(
+                    "Load image from b.example",
+                    SlotAction::Load {
+                        host: "b.example".into(),
+                    },
+                ),
+            ),
+        ] {
+            assert_eq!(fetched_slot(&result, "build passing"), want, "{result:?}");
+        }
+        assert_eq!(
+            decided_slot(&policy("https://img.example/a.png", None)),
+            slot(
+                "Load image from img.example",
+                SlotAction::Load {
+                    host: "img.example".into()
+                }
+            )
+        );
+        assert_eq!(
+            decided_slot(&policy("http://img.example/a.png", None)),
+            slot("Not loaded: insecure address", open())
+        );
+        assert_eq!(
+            decided_slot(&policy(
+                &format!("https://github.com/user-attachments/assets/{UUID}"),
+                None
+            )),
+            None
+        );
     }
 }
