@@ -59,6 +59,9 @@ pub(crate) struct PickerWords {
     pub unpin_first: &'static str,
     /// The pin bar's hint while nothing is pinned.
     pub frequent: &'static str,
+    /// The picker's prompt, and the board's button, while a provider that
+    /// shows one at a time waits for one to be chosen.
+    pub choose: &'static str,
 }
 
 impl PickerWords {
@@ -78,6 +81,7 @@ impl PickerWords {
         unpin_this: "Unpin this repository",
         unpin_first: "Unpin a repository first",
         frequent: "Pin your frequent repositories",
+        choose: "Choose a repository",
     };
 
     pub(crate) const PROJECT: Self = Self {
@@ -96,6 +100,7 @@ impl PickerWords {
         unpin_this: "Unpin this project",
         unpin_first: "Unpin a project first",
         frequent: "Pin your frequent projects",
+        choose: "Choose a project",
     };
 
     pub(crate) fn for_provider(provider: prmarmot_local::config::ProviderKind) -> Self {
@@ -201,6 +206,8 @@ pub(crate) struct RepoListInput<'a> {
     pub pinned: &'a [String],
     /// Every repository the picker knows: configured, discovered, current.
     pub repos: &'a [String],
+    /// Whether the provider can show every repository at once: the All row.
+    pub all: bool,
     /// "214 repositories · discovery limit reached", once discovery ran.
     pub count: &'a str,
     /// Whether this provider lists repositories (Refresh repositories).
@@ -223,7 +230,12 @@ pub(crate) struct RepoList {
 
 impl RepoList {
     pub(crate) fn new<'a>(input: &RepoListInput<'a>, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
-        let mut sections = vec![(None, vec![RepoChoice::repo(input.words.all)])];
+        // No All row where the provider shows one repository at a time
+        // (design ruling, 2026-12-11).
+        let mut sections = Vec::new();
+        if input.all {
+            sections.push((None, vec![RepoChoice::repo(input.words.all)]));
+        }
         let mut seen: Vec<&str> = vec![input.words.all];
         // Each repository once, in the first group that has it.
         let mut group = |names: &'a [String]| -> Vec<RepoChoice> {
@@ -471,6 +483,41 @@ mod tests {
         assert!(!PickerWords::is_all("group/All projects"));
     }
 
+    /// Design ruling (2026-12-11): a provider that shows one repository at
+    /// a time has no All row; its list starts with Pinned, if any, or the
+    /// repositories.
+    #[test]
+    fn a_provider_without_all_repositories_has_no_all_row() {
+        let repos = names(&["acme/api", "acme/web"]);
+        let outline = |pinned: &[String], all| {
+            RepoList::new(
+                &RepoListInput {
+                    words: PickerWords::REPOSITORY,
+                    pinned,
+                    repos: &repos,
+                    all,
+                    count: "2 repositories",
+                    discovery: true,
+                    current: None,
+                },
+                Rc::default(),
+            )
+            .outline()
+        };
+        assert_eq!(
+            outline(&[], false),
+            [
+                (None, names(&["acme/api", "acme/web"])),
+                (Some("2 repositories".into()), names(&[REFRESH_REPOS])),
+            ]
+        );
+        assert_eq!(
+            outline(&names(&["acme/web"]), false)[0],
+            (Some(PINNED.into()), names(&["acme/web"]))
+        );
+        assert_eq!(outline(&[], true)[0], (None, names(&["All repositories"])));
+    }
+
     /// The GitLab list: All projects first, then Refresh projects and the
     /// pin action under the project count.
     #[test]
@@ -482,6 +529,7 @@ mod tests {
                     words: PickerWords::PROJECT,
                     pinned: &[],
                     repos: &repos,
+                    all: true,
                     count: "2 projects",
                     discovery: true,
                     current: Some(("acme/api", pinned)),
@@ -538,6 +586,7 @@ mod tests {
                 words: PickerWords::REPOSITORY,
                 pinned: &[],
                 repos,
+                all: true,
                 count,
                 discovery,
                 current: None,
@@ -559,6 +608,7 @@ mod tests {
                     words: PickerWords::REPOSITORY,
                     pinned: &pinned,
                     repos: &repos,
+                    all: true,
                     count: "3 repositories",
                     discovery: true,
                     current,
@@ -590,6 +640,7 @@ mod tests {
                 words: PickerWords::REPOSITORY,
                 pinned: &pinned,
                 repos: &repos,
+                all: true,
                 count: "",
                 discovery: false,
                 current: Some(("acme/docs", false)),

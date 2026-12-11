@@ -650,6 +650,15 @@ impl AppState {
         self.setup == SetupStatus::Ready && self.fetched_this_run && !self.syncing()
     }
 
+    /// Every repository is open on a provider that shows one at a time:
+    /// the board asks for one to be chosen and fetches nothing (design
+    /// ruling, 2026-12-11). Read from the provider's capabilities.
+    pub fn awaits_repository(&self) -> bool {
+        self.setup == SetupStatus::Ready
+            && self.scope.is_all()
+            && !self.transport.capabilities().all_repositories
+    }
+
     /// The open queue has a refresh or Load more running.
     pub fn syncing(&self) -> bool {
         self.slot(&self.current_key()).in_flight
@@ -1245,6 +1254,9 @@ impl AppState {
         }
         if mode == Mode::AllOpen && self.scope.is_all() {
             return; // unreachable from the UI; the body says to pick one
+        }
+        if self.awaits_repository() {
+            return; // nothing to ask until one is chosen
         }
         let Some(me) = self.me.clone() else {
             return;

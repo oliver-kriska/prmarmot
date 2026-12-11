@@ -326,6 +326,11 @@ pub struct RootView {
     state: Entity<AppState>,
     table: Entity<TableState<BoardTableDelegate>>,
     repo_select: Entity<SelectState<RepoList>>,
+    /// The board's own picker while it waits for a repository to be
+    /// chosen; built the first time it does.
+    choose_select: Option<Entity<SelectState<RepoList>>>,
+    /// Whether the pickers' lists were last built with the All row.
+    picker_all: bool,
     /// The repositories the picker lists after All repositories:
     /// configured, discovered and current, in its order.
     repo_names: Vec<String>,
@@ -496,6 +501,30 @@ pub(crate) fn shots_probe(key: &'static str) -> Option<AnyElement> {
     }
 }
 
+/// Note that the control `key` was drawn this frame, for the headless
+/// shots; nothing in other builds.
+pub(crate) fn shots_drawn(key: &'static str) {
+    #[cfg(all(test, feature = "shots"))]
+    SHOTS_DRAWN.with(|drawn| {
+        drawn.borrow_mut().insert(key);
+    });
+    #[cfg(not(all(test, feature = "shots")))]
+    let _ = key;
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The controls drawn since the set was last cleared.
+    pub(crate) static SHOTS_DRAWN: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// The Details facts last drawn: label and value.
+    pub(crate) static SHOTS_DETAIL: std::cell::RefCell<Vec<(Option<&'static str>, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The shortcut sheet last opened: each line under its heading.
+    pub(crate) static SHOTS_SHEET: std::cell::RefCell<Vec<(Option<&'static str>, String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
     /// The board window's view, for the headless shots.
@@ -505,6 +534,11 @@ thread_local! {
 
 #[cfg(all(test, feature = "shots"))]
 impl RootView {
+    /// The value the header's repository picker holds.
+    pub(crate) fn shots_picker_value(&self, cx: &App) -> Option<String> {
+        self.repo_select.read(cx).selected_value().cloned()
+    }
+
     /// Point the board at another forge's configuration, as a config with
     /// that provider does: its noun and words follow.
     pub(crate) fn shots_set_provider(
@@ -878,6 +912,8 @@ impl RootView {
             state,
             table,
             repo_select,
+            choose_select: None,
+            picker_all: true,
             repo_names,
             repo_action,
             repo_error: None,
@@ -1064,6 +1100,9 @@ impl RootView {
             .get(view)
             .copied()
             .filter(|sort| sort.applies_to(state.mode))
+            // A saved Smallest first reads as the default order where the
+            // provider knows no size; the preference itself is kept.
+            .filter(|sort| *sort != Sort::Smallest || state.transport.capabilities().change_size)
             .unwrap_or_default()
     }
 
@@ -1689,6 +1728,11 @@ impl RootView {
         }
     }
 
+    /// What the filter row and the sheet offer on this board's provider.
+    pub(crate) fn offers(&self, cx: &App) -> chrome::Offers {
+        chrome::Offers::for_capabilities(self.state.read(cx).transport.capabilities())
+    }
+
     fn unavailable_filter_terms(&self, cx: &App) -> Vec<&'static str> {
         let capabilities = self.state.read(cx).transport.capabilities();
         if !self.filtering() || capabilities == prmarmot_core::provider::Capabilities::GITHUB {
@@ -1784,6 +1828,12 @@ impl RootView {
                 words: self.picker_words(cx),
                 pinned: &self.pinned_repos,
                 repos: &self.repo_names,
+                all: self
+                    .state
+                    .read(cx)
+                    .transport
+                    .capabilities()
+                    .all_repositories,
                 count: &self.repo_count,
                 discovery: self.discovery_can_run(cx),
                 current: self.state.read(cx).scope.repository().map(|repo| {
@@ -1801,13 +1851,15 @@ impl RootView {
     /// Puts [`Self::repo_list`] in the picker, which keeps naming the
     /// board's scope.
     fn sync_repo_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let list = self.repo_list(cx);
         let current = scope_label(&self.state.read(cx).scope, self.picker_words(cx));
-        self.repo_select.update(cx, |select, cx| {
-            select.set_items(list, window, cx);
-            select.set_selected_value(&current, window, cx);
-            cx.notify();
-        });
+        for select in std::iter::once(self.repo_select.clone()).chain(self.choose_select.clone()) {
+            let list = self.repo_list(cx);
+            select.update(cx, |select, cx| {
+                select.set_items(list, window, cx);
+                select.set_selected_value(&current, window, cx);
+                cx.notify();
+            });
+        }
     }
 
     fn start_refresh_loop(&mut self, cx: &mut Context<Self>) {
@@ -3502,6 +3554,8 @@ fn approved_chip() -> FilterChip {
 /// first-fetch failure never renders a contradictory "empty" or "Loading…".
 enum BodyState {
     Loaded,
+    /// Every repository on a provider that shows one at a time: choose one.
+    ChooseRepository,
     Setup(SetupStatus),
     Loading(String),
     Paused(String),
@@ -3594,6 +3648,7 @@ impl RootView {
                 words,
                 pinned: &[],
                 repos,
+                all: true,
                 count: "",
                 discovery: false,
                 current: None,
@@ -3729,9 +3784,37 @@ impl RootView {
                     input.set_placeholder(search_placeholder(mode, noun), window, cx)
                 });
             }
+            // The pickers drop or keep the All row as the connected
+            // provider can serve it.
+            let all = state.read(cx).transport.capabilities().all_repositories;
+            if all != this.picker_all {
+                this.picker_all = all;
+                this.sync_repo_list(window, cx);
+            }
+            // Waiting for a repository: the board offers its own picker.
+            let awaits = state.read(cx).awaits_repository();
+            if awaits && this.choose_select.is_none() {
+                let words = this.picker_words(cx);
+                let select = Self::build_repo_select(
+                    &state,
+                    words,
+                    &this.repo_names.clone(),
+                    this.repo_action.clone(),
+                    window,
+                    cx,
+                );
+                this.choose_select = Some(select);
+                this.sync_repo_list(window, cx);
+            } else if !awaits && this.choose_select.is_some() {
+                // A repository was chosen: the board's picker goes, and the
+                // header's names it.
+                this.choose_select = None;
+                this.sync_repo_list(window, cx);
+            }
             // Discovery waits for the first board (or for the picker to
-            // open) rather than competing with it for the connection.
-            if !this.repos_discovered && state.read(cx).first_fetch_done() {
+            // open) rather than competing with it for the connection; with
+            // no board until a repository is chosen, it runs at once.
+            if !this.repos_discovered && (state.read(cx).first_fetch_done() || awaits) {
                 this.discover_repos(window, cx);
             }
             let generation = state.read(cx).generation;
@@ -3784,6 +3867,7 @@ impl RootView {
                         .bordered(false),
                 ),
                 BodyState::Setup(setup) => this.child(self.render_setup(setup, cx)),
+                BodyState::ChooseRepository => this.child(self.render_choose_repository(cx)),
                 BodyState::Loading(text) | BodyState::Paused(text) => this.child(
                     h_flex()
                         .size_full()
@@ -3810,6 +3894,42 @@ impl RootView {
                         ),
                 ),
             })
+    }
+
+    /// The board while it waits for a repository on a provider that shows
+    /// one at a time: what it shows, and its own picker to choose one (design
+    /// ruling, 2026-12-11). No fetch, countdown or Retry: choosing is the
+    /// remedy.
+    fn render_choose_repository(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let words = self.picker_words(cx);
+        let name = self.state.read(cx).transport.display_name();
+        v_flex()
+            .size_full()
+            .gap_3()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{name} shows one {} at a time.", words.one)),
+            )
+            .children(self.choose_select.as_ref().map(|select| {
+                div()
+                    .id("choose-repository")
+                    .relative()
+                    .w(px(260.))
+                    .children(shots_probe("choose-repository"))
+                    .child(
+                        Select::new(select)
+                            .small()
+                            .menu_width(px(420.))
+                            .placeholder(words.choose)
+                            .search_placeholder(words.search)
+                            .accessibility_label(words.choose),
+                    )
+            }))
     }
 
     /// Glacier: the table and Details on one sheet, inset from the window
@@ -3973,6 +4093,8 @@ impl Render for RootView {
             let s = self.state.read(cx);
             if s.setup != SetupStatus::Ready {
                 BodyState::Setup(s.setup.clone())
+            } else if s.awaits_repository() {
+                BodyState::ChooseRepository
             } else if s.last_synced.is_some() || s.showing_preview() {
                 // Early rows of a first load stay up when its rest fails;
                 // the status line says why.
@@ -4525,6 +4647,70 @@ mod tests {
         assert!(reader.contains(&("Next / previous match (in Find)", "Enter / Shift+Enter")));
     }
 
+    /// Design ruling (2026-12-11): where the provider cannot serve them,
+    /// Stale, Agents and Smallest first are not offered, nor the sheet's
+    /// help for is:stale, is:agent, is:human and is:conflict; drafts keep
+    /// their half of the mixed row. Everything stays where it can be served.
+    #[test]
+    fn a_provider_is_offered_only_the_filters_and_orders_it_can_serve() {
+        use crate::app::QuickFilter;
+        use chrome::Offers;
+        use prmarmot_core::provider::{Capabilities, RequestNoun};
+        let pushin = Offers::for_capabilities(Capabilities::PUSHIN);
+        assert_eq!(
+            pushin,
+            Offers {
+                stale: false,
+                agents: false,
+                smallest: false,
+                conflict: false
+            }
+        );
+        assert_eq!(Offers::for_capabilities(Capabilities::GITHUB), Offers::ALL);
+        assert_eq!(pushin.quick_filters(), [QuickFilter::Approved]);
+        assert_eq!(
+            Offers::ALL.quick_filters(),
+            [
+                QuickFilter::Stale,
+                QuickFilter::Agent,
+                QuickFilter::Approved
+            ]
+        );
+        let orders = |offers| {
+            chrome::sort_choices(prmarmot_core::board::Mode::Review, offers)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(orders(pushin), ["Default order", "Recent first"]);
+        assert_eq!(
+            orders(Offers::ALL),
+            ["Default order", "Recent first", "Smallest first"]
+        );
+        let sheet = |offers: Offers| {
+            offers.sheet_lines(chrome::board_sheet_lines(
+                RequestNoun::Pull,
+                true,
+                "views",
+                false,
+            ))
+        };
+        let all = sheet(Offers::ALL);
+        assert_eq!(
+            all,
+            chrome::board_sheet_lines(RequestNoun::Pull, true, "views", false)
+        );
+        let served = sheet(pushin);
+        for gone in ["is:stale", "is:agent", "is:human", "is:conflict"] {
+            assert!(
+                !served.iter().any(|(_, keys)| keys.contains(gone)),
+                "{gone} in {served:?}"
+            );
+        }
+        assert!(served.contains(&("Search drafts", "is:draft")));
+        assert_eq!(served.len(), all.len() - 2);
+    }
+
     /// The sheet lists the reader's keys only where a reader can open: a
     /// provider without one (Pushin) gets the board's keys alone, as its
     /// board lines already leave out Read changes and Continue last read.
@@ -4895,7 +5081,7 @@ mod tests {
             0
         );
         let names = |mode| -> Vec<&str> {
-            sort_choices(mode)
+            sort_choices(mode, chrome::Offers::ALL)
                 .into_iter()
                 .map(|(_, name)| name)
                 .collect()

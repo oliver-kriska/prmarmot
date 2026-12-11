@@ -13,6 +13,7 @@ impl RootView {
         let noun = self.noun(cx);
         // The pill and the Snoozed header's chevron are one switch.
         let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
+        let offers = self.offers(cx);
         let sort = self.sort_here(state);
         let current_repo = state.scope.repository();
         let pinned = self
@@ -196,7 +197,8 @@ impl RootView {
                 bar.child(self.render_filters_menu(cx))
                     .child(self.render_sort_menu(fit.sort_named, cx))
             })
-            .when(!compact, |bar| bar.child({
+            .when(!compact && offers.stale, |bar| bar.child({
+                crate::app::shots_drawn("stale-filter");
                 let stale_on = self.stale_filtering();
                 view_toggle(
                     "stale-filter",
@@ -215,7 +217,8 @@ impl RootView {
                     this.toggle_stale_filter(window, cx);
                 }))
             }))
-            .when(!compact, |bar| bar.child({
+            .when(!compact && offers.agents, |bar| bar.child({
+                crate::app::shots_drawn("agent-filter");
                 let agent_on = self.agent_filtering();
                 view_toggle(
                     "agent-filter",
@@ -275,7 +278,8 @@ impl RootView {
                     this.table.focus_handle(cx).focus(window, cx);
                 })),
             ))
-            .when(state.mode == Mode::Review && !compact, |bar| {
+            .when(state.mode == Mode::Review && !compact && offers.smallest, |bar| {
+                crate::app::shots_drawn("smallest-first");
                 bar.child(
                     view_toggle(
                         "smallest-first",
@@ -444,6 +448,7 @@ impl RootView {
         let noun = self.noun(cx);
         let words = self.picker_words(cx);
         let theme = cx.theme();
+        let awaits = state.awaits_repository();
         // Just the total: the section headers already carry the per-category
         // breakdown, so repeating "N need action · N awaiting…" here is
         // redundant and truncates at narrow widths (design review). This frees
@@ -501,6 +506,9 @@ impl RootView {
                 .to_owned(),
                 theme.warning,
             )
+        } else if state.awaits_repository() {
+            // Nothing was asked, so nothing failed, waits or is synced.
+            (String::new(), theme.muted_foreground)
         } else if let Some(err) = state.error_text() {
             short_state = Some(prmarmot_core::status::REFRESH_FAILED_SHORT.to_owned());
             (err, theme.danger)
@@ -793,6 +801,12 @@ impl RootView {
                         Select::new(&self.repo_select)
                             .small()
                             .menu_width(px(420.))
+                            // Shown only with nothing chosen: where the
+                            // provider has no All row (design ruling,
+                            // 2026-12-11).
+                            .when(state.awaits_repository(), |select| {
+                                select.placeholder(words.choose)
+                            })
                             .search_placeholder(words.search)
                             .accessibility_label(if fit.picker < PICKER_WIDTH {
                                 format!("{}, {}", words.label, scope_label(&state.scope, words))
@@ -821,25 +835,35 @@ impl RootView {
                     .text_color(theme.muted_foreground)
                     .font_features(crate::design::tabular_numbers())
                     .children(crate::app::shots_probe("header-counts"))
-                    .child(counts_line(
-                        &drawn,
-                        needs_you_control(
-                            self.counts.needs_you,
-                            self.needs_you_only,
-                            self.needs_you_danger,
-                            noun,
-                            cx,
-                        )
-                        .relative()
-                        .children(crate::app::shots_probe("need-you"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.needs_you_only = !this.needs_you_only;
-                            this.sync_table(cx);
-                            this.table.focus_handle(cx).focus(window, cx);
-                        })),
-                        cx,
-                    ))
-                    .tooltip(move |window, cx| Tooltip::new(counts_tip.clone()).build(window, cx)),
+                    // Nothing is loaded or needs you before a repository is
+                    // chosen, so nothing is counted (design ruling,
+                    // 2026-12-11).
+                    .when(!awaits, |counts| {
+                        counts
+                            .child(counts_line(
+                                &drawn,
+                                needs_you_control(
+                                    self.counts.needs_you,
+                                    self.needs_you_only,
+                                    self.needs_you_danger,
+                                    noun,
+                                    cx,
+                                )
+                                .relative()
+                                .children(crate::app::shots_probe("need-you"))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.needs_you_only = !this.needs_you_only;
+                                        this.sync_table(cx);
+                                        this.table.focus_handle(cx).focus(window, cx);
+                                    },
+                                )),
+                                cx,
+                            ))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(counts_tip.clone()).build(window, cx)
+                            })
+                    }),
             )
             .when(!fit.status_below, |row| {
                 row.child(status_group.take().expect("the status"))
@@ -1658,28 +1682,34 @@ impl RootView {
         let snoozed_shown = !self.collapsed_here(state).contains(&SectionKind::Snoozed);
         let changed = pill("Changed", self.counts.changed, self.changed_only, true) + gap;
         let mut wide = sep + sep + paging + details + 8. + changed;
-        for (label, count, on) in [
+        let offers = self.offers(cx);
+        for (label, count, on, offered) in [
             (
                 STALE_TOGGLE_LABEL,
                 self.counts.stale,
                 self.stale_filtering(),
+                offers.stale,
             ),
             (
                 AGENT_TOGGLE_LABEL,
                 self.counts.agent,
                 self.agent_filtering(),
+                offers.agents,
             ),
             (
                 APPROVED_TOGGLE_LABEL,
                 self.counts.approved,
                 self.approved_filtering(),
+                true,
             ),
-            ("Snoozed", self.counts.snoozed, snoozed_shown),
+            ("Snoozed", self.counts.snoozed, snoozed_shown, true),
         ] {
-            wide += pill(label, count, on, false) + gap;
+            if offered {
+                wide += pill(label, count, on, false) + gap;
+            }
         }
         wide += pill(RECENT_FIRST_TOGGLE_LABEL, 0, sort == Sort::Updated, false) + gap;
-        if state.mode == Mode::Review {
+        if state.mode == Mode::Review && offers.smallest {
             wide += pill(SMALLEST_FIRST, 0, sort == Sort::Smallest, false) + gap;
         }
         // The row's controls without the first group, then with it: Search
@@ -1704,7 +1734,7 @@ impl RootView {
             + sep
             + details
             + 8.;
-        let sort_name = sort_choices(state.mode)
+        let sort_name = sort_choices(state.mode, offers)
             .into_iter()
             .find(|(choice, _)| *choice == sort && sort != Sort::Wait)
             .map_or(0., |(_, name)| sort_w(name) - sort_w(SORT));
@@ -1727,7 +1757,8 @@ impl RootView {
     /// trigger that counts those on (Amp, hub 1562 3b). The search's chips
     /// stay the one place they are removed from the row.
     fn render_filters_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let choices = [
+        let offered = self.offers(cx).quick_filters();
+        let choices: Vec<_> = [
             (
                 STALE_TOGGLE_LABEL,
                 self.counts.stale,
@@ -1746,7 +1777,10 @@ impl RootView {
                 self.approved_filtering(),
                 QuickFilter::Approved,
             ),
-        ];
+        ]
+        .into_iter()
+        .filter(|(.., filter)| offered.contains(filter))
+        .collect();
         let on = crate::app::quick_filters_on(&self.filter_chips);
         let label = filters_label(on);
         let view = cx.entity().downgrade();
@@ -1757,7 +1791,7 @@ impl RootView {
             .label(format!("{label}\u{2009}\u{25be}"))
             .accessibility_label(label)
             .dropdown_menu(move |mut menu, _, _| {
-                for (name, count, checked, filter) in choices {
+                for &(name, count, checked, filter) in &choices {
                     // As the pill's own accessible name: "Stale (3)".
                     let text = if count > 0 {
                         format!("{name} ({count})")
@@ -1784,7 +1818,7 @@ impl RootView {
     fn render_sort_menu(&self, named: bool, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let sort = self.sort_here(state);
-        let choices = sort_choices(state.mode);
+        let choices = sort_choices(state.mode, self.offers(cx));
         let name = choices
             .iter()
             .find(|(choice, _)| *choice == sort)
@@ -1929,6 +1963,7 @@ impl RootView {
         let reading = self.reader.is_some();
         let reads_changes = self.state.read(cx).transport.reads_changes();
         let opens_links = self.opens_links(cx);
+        let offers = self.offers(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Tall enough for the whole list on a laptop screen; the key
             // column keeps its width and the words give way.
@@ -1939,8 +1974,12 @@ impl RootView {
                 .gap_2()
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
-            let mut lines =
-                board_sheet_lines(noun, cfg!(target_os = "macos"), &views, reads_changes);
+            let mut lines = offers.sheet_lines(board_sheet_lines(
+                noun,
+                cfg!(target_os = "macos"),
+                &views,
+                reads_changes,
+            ));
             // The reader's keys have their own section, first while reading
             // (spec §4: the sheet takes focus ahead of the reader).
             let mut reader_lines =
@@ -1950,6 +1989,17 @@ impl RootView {
             lines.retain(|(what, _)| opens_links || *what != open_pr);
             reader_lines.retain(|(what, _)| opens_links || *what != open_pr);
             let sections = sheet_sections(reading, reads_changes, lines, reader_lines);
+            #[cfg(all(test, feature = "shots"))]
+            crate::app::SHOTS_SHEET.with(|sheet| {
+                *sheet.borrow_mut() = sections
+                    .iter()
+                    .flat_map(|(heading, lines)| {
+                        lines
+                            .iter()
+                            .map(move |(what, keys)| (*heading, what.to_string(), keys.to_string()))
+                    })
+                    .collect();
+            });
             for (heading, lines) in sections {
                 if let Some(heading) = heading {
                     rows = rows.child(
@@ -2705,14 +2755,76 @@ pub(crate) fn filters_label(on: usize) -> String {
     }
 }
 
+/// What the filter row, its compact menus and the shortcut sheet offer on
+/// the board's provider: only what it can serve (design ruling, 2026-12-11).
+/// Read from the provider's capabilities, never its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Offers {
+    /// Stale and `is:stale`: a review request's time.
+    pub stale: bool,
+    /// Agents and `is:agent` / `is:human`: who is a bot.
+    pub agents: bool,
+    /// Smallest first: the change's size.
+    pub smallest: bool,
+    /// `is:conflict`: mergeability.
+    pub conflict: bool,
+}
+
+impl Offers {
+    /// Everything, as on GitHub.
+    #[cfg(test)]
+    pub(crate) const ALL: Self = Self {
+        stale: true,
+        agents: true,
+        smallest: true,
+        conflict: true,
+    };
+
+    pub(crate) fn for_capabilities(capabilities: prmarmot_core::provider::Capabilities) -> Self {
+        Self {
+            stale: capabilities.review_request_times,
+            agents: capabilities.bot_identity,
+            smallest: capabilities.change_size,
+            conflict: capabilities.mergeability,
+        }
+    }
+
+    /// Filters' choices offered, in their order.
+    pub(crate) fn quick_filters(self) -> Vec<QuickFilter> {
+        [
+            (QuickFilter::Stale, self.stale),
+            (QuickFilter::Agent, self.agents),
+            (QuickFilter::Approved, true),
+        ]
+        .into_iter()
+        .filter_map(|(filter, offered)| offered.then_some(filter))
+        .collect()
+    }
+
+    /// The shortcut sheet's lines this provider can serve: the search
+    /// grammar it cannot is left out, and of the mixed drafts-or-conflict
+    /// row only drafts stays.
+    pub(crate) fn sheet_lines<'a>(self, lines: SheetLines<'a>) -> SheetLines<'a> {
+        lines
+            .into_iter()
+            .filter_map(|(what, keys)| match keys {
+                "is:stale" if !self.stale => None,
+                "is:agent is:human" if !self.agents => None,
+                "is:draft is:conflict" if !self.conflict => Some(("Search drafts", "is:draft")),
+                _ => Some((what, keys)),
+            })
+            .collect()
+    }
+}
+
 /// The Sort menu's choices for a view (Amp, hub 1562 3c): Smallest first
-/// in the Review queue only.
-pub(crate) fn sort_choices(mode: Mode) -> Vec<(Sort, &'static str)> {
+/// in the Review queue only, where the provider knows a change's size.
+pub(crate) fn sort_choices(mode: Mode, offers: Offers) -> Vec<(Sort, &'static str)> {
     let mut choices = vec![
         (Sort::Wait, DEFAULT_ORDER),
         (Sort::Updated, RECENT_FIRST_TOGGLE_LABEL),
     ];
-    if mode == Mode::Review {
+    if mode == Mode::Review && offers.smallest {
         choices.push((Sort::Smallest, SMALLEST_FIRST));
     }
     choices
