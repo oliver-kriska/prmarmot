@@ -587,7 +587,14 @@ mod tests {
     #[test]
     fn a_body_that_is_only_a_checklist_code_or_an_image_shows_that() {
         let list = described("- [ ] tests\n- [x] docs\n").blocks();
-        assert_eq!(text(preview(&list)), "[ ] tests\n[x] docs");
+        assert_eq!(
+            text(preview(&list)),
+            format!(
+                "{} tests\n{} docs",
+                crate::reader::comment::TASK_OPEN,
+                crate::reader::comment::TASK_DONE
+            )
+        );
         let code = described("```\ncargo test\n```\n").blocks();
         assert!(matches!(preview(&code), Some(Block::Code(_))));
         let image = described("![Offline trail map](https://example.com/a.png)").blocks();

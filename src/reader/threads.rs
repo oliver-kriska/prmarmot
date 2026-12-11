@@ -1045,7 +1045,7 @@ impl super::ReaderView {
         cx.notify();
     }
 
-    pub(crate) fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.review.toggle(id);
         self.review.current = Some(id.to_owned());
         if self.review.expanded.contains(id) {
@@ -1055,6 +1055,19 @@ impl super::ReaderView {
             self.schedule_checkpoint(cx);
         }
         cx.notify();
+    }
+
+    /// Open a card as its Show replies does (scenes only).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_open_card(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.review.expanded.contains(id) {
+            self.toggle_thread(id, window, cx);
+        }
     }
 
     /// Opening a card is a deliberate action: it reads the thread's first

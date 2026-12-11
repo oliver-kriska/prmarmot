@@ -213,6 +213,12 @@ pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// (spec §5: an empty replacement needs words).
 pub const SUGGESTED_CHANGE: &str = "Suggested change";
 pub const REMOVE_THESE_LINES: &str = "Remove these lines";
+/// An alert's kind, drawn in bold over its quote (`> [!NOTE]`).
+pub const ALERT_NOTE: &str = "Note";
+pub const ALERT_TIP: &str = "Tip";
+pub const ALERT_IMPORTANT: &str = "Important";
+pub const ALERT_WARNING: &str = "Warning";
+pub const ALERT_CAUTION: &str = "Caution";
 
 /// A thread card's accessible name: what it is, its state, whose turn,
 /// where, and who started it.

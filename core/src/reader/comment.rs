@@ -1,10 +1,17 @@
 //! A review comment's Markdown as inert blocks (spec R32, R33).
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
-//! breaks, emphasis, lists, quotes, headings, inline and fenced code,
-//! explicit HTTP(S) links and suggested changes. Everything else stays the
-//! literal text it was typed as, HTML included. Images become their alt
-//! text: nothing here, and nothing drawn from it, ever fetches a URL.
+//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes (an
+//! alert's kind in words), headings,
+//! inline and fenced code,
+//! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
+//! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
+//! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
+//! `<a href>`), and otherwise its tags are not shown and its text is; a
+//! tag's attributes never become anything but an `<a>`'s link and an
+//! `<img>`'s alt. Everything else stays the literal text it was typed as.
+//! Images become their alt text: nothing here, and nothing drawn from it,
+//! ever fetches a URL.
 //!
 //! Bounded: blocks and inline spans are capped, nesting is capped, and the
 //! search for a closing delimiter draws on one scan budget per comment, so
@@ -23,8 +30,95 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_INLINE_SCAN: usize = 1 << 20;
 /// Longest link kept as a link.
 pub const MAX_LINK_BYTES: usize = 2_048;
-/// The longest HTML image tag looked for.
+/// A task list item that is open, and one that is done: drawn before its
+/// words, never a control (nothing here changes a comment).
+pub const TASK_OPEN: char = '\u{2610}';
+pub const TASK_DONE: char = '\u{2611}';
+
+/// The longest HTML tag looked for (an image's, or any other).
 pub const MAX_HTML_TAG_BYTES: usize = 2_048;
+
+/// The HTML elements GitHub keeps in a comment: their tags are not shown.
+/// A name outside it (`<T>`, `<String>`) is text as typed.
+const HTML_ELEMENTS: &[&str] = &[
+    "a",
+    "abbr",
+    "b",
+    "bdi",
+    "bdo",
+    "big",
+    "blockquote",
+    "br",
+    "center",
+    "cite",
+    "code",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "picture",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "section",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+];
+
+/// One HTML tag at the start of a text: its element (from
+/// [`HTML_ELEMENTS`]), whether it closes one, an `<a>`'s `href` as typed,
+/// and the tag's length.
+struct HtmlTag {
+    name: &'static str,
+    closing: bool,
+    href: Option<String>,
+    len: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
@@ -84,6 +178,7 @@ pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
         budget: &mut budget,
         blocks: 0,
         truncated,
+        in_link: 0,
     };
     parser.blocks(&lines, 0)
 }
@@ -159,6 +254,9 @@ struct Parser<'b> {
     budget: &'b mut usize,
     blocks: usize,
     truncated: bool,
+    /// How many link labels are being read: an address typed inside one
+    /// is its words, not a second link.
+    in_link: usize,
 }
 
 /// A fence opener: its character, its length and its info word.
@@ -287,6 +385,9 @@ fn dedent(line: &str, columns: usize) -> &str {
 
 impl Parser<'_> {
     fn blocks(&mut self, lines: &[&str], depth: usize) -> Vec<Block> {
+        // Owned, so the text after an HTML comment's `-->` can take its
+        // line's place and be read as the start of a line.
+        let mut lines = lines.to_vec();
         let mut out = Vec::new();
         let mut i = 0;
         while i < lines.len() {
@@ -329,7 +430,36 @@ impl Parser<'_> {
                 i = if closed { j + 1 } else { j };
                 continue;
             }
+            if let Some(after) = comment_opener(line) {
+                // An HTML comment opening a line: none of it is shown, up
+                // to the first `-->` however many lines on, or to the end
+                // of the body (CommonMark's HTML block, kind 2). What
+                // follows the `-->` on its line is read as a line.
+                let mut j = i;
+                let mut hay = after;
+                let rest = loop {
+                    if let Some(at) = hay.find("-->") {
+                        break Some(&hay[at + 3..]);
+                    }
+                    j += 1;
+                    match lines.get(j) {
+                        Some(next) => hay = *next,
+                        None => break None,
+                    }
+                };
+                match rest {
+                    Some(rest) if !rest.trim().is_empty() => {
+                        lines[j] = rest;
+                        i = j;
+                    }
+                    Some(_) => i = j + 1,
+                    None => break,
+                }
+                continue;
+            }
             if let Some(text) = heading(line) {
+                let text = self.uncommented(&[text]);
+                let text = text.first().map_or("", |text| text.trim_end());
                 out.push(Block::Heading(self.inlines(text, 0)));
                 i += 1;
                 continue;
@@ -348,7 +478,19 @@ impl Parser<'_> {
                     }
                     i += 1;
                 }
-                let blocks = self.blocks(&inner, depth + 1);
+                // An alert (`> [!NOTE]` on a line of its own): its kind in
+                // words over the rest, read as a quote.
+                let alert = inner.first().and_then(|first| alert_label(first));
+                let body = if alert.is_some() {
+                    &inner[1..]
+                } else {
+                    &inner[..]
+                };
+                let mut blocks = self.blocks(body, depth + 1);
+                if let Some(label) = alert {
+                    let label = Inline::Strong(vec![Inline::Text(label.to_owned())]);
+                    blocks.insert(0, Block::Paragraph(vec![label]));
+                }
                 out.push(Block::Quote(blocks));
                 continue;
             }
@@ -395,7 +537,27 @@ impl Parser<'_> {
                     }
                     let items = items
                         .into_iter()
-                        .map(|item| self.blocks(&item, depth + 1))
+                        .map(|mut item| {
+                            // A task's box is drawn as a glyph, read-only.
+                            let task = item.first().and_then(|first| task_box(first));
+                            if let Some((_, rest)) = task {
+                                item[0] = rest;
+                            }
+                            let mut blocks = self.blocks(&item, depth + 1);
+                            if let Some((glyph, _)) = task {
+                                let mark = format!("{glyph} ");
+                                match blocks.first_mut() {
+                                    Some(Block::Paragraph(inlines)) => match inlines.first_mut() {
+                                        Some(Inline::Text(words)) => words.insert_str(0, &mark),
+                                        _ => inlines.insert(0, Inline::Text(mark)),
+                                    },
+                                    _ => {
+                                        blocks.insert(0, Block::Paragraph(vec![Inline::Text(mark)]))
+                                    }
+                                }
+                            }
+                            blocks
+                        })
                         .collect();
                     out.push(Block::List { start, items });
                     continue;
@@ -412,25 +574,114 @@ impl Parser<'_> {
                 text.push(next.trim_start());
                 i += 1;
             }
-            out.push(Block::Paragraph(self.paragraph(&text)));
+            let owned;
+            let text: Vec<&str> = if text.iter().any(|line| line.contains("<!--")) {
+                owned = self.uncommented(&text);
+                owned.iter().map(String::as_str).collect()
+            } else {
+                text
+            };
+            let inlines = self.paragraph(&text);
+            if !inlines.is_empty() {
+                out.push(Block::Paragraph(inlines));
+            }
+        }
+        out
+    }
+
+    /// A paragraph's lines without the HTML comments inside them, which
+    /// may run on across its lines: the text before and after one then
+    /// joins on one line. A `<!--` with no `-->` later in the paragraph is
+    /// text, as is one inside a code span on its line. Linear: once no
+    /// `-->` is left, no `<!--` after it looks again.
+    fn uncommented(&mut self, lines: &[&str]) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut open = false;
+        let mut unclosed = false;
+        for (n, line) in lines.iter().enumerate() {
+            if n > 0 && !open {
+                out.push(String::new());
+            }
+            let bytes = line.as_bytes();
+            let mut k = 0;
+            while k < line.len() {
+                if open {
+                    match line[k..].find("-->") {
+                        Some(at) => {
+                            k += at + 3;
+                            open = false;
+                            // Spaces on both sides read as one, as GitHub
+                            // shows them.
+                            let spaced = out.last().is_some_and(|l| l.ends_with(' '));
+                            if spaced && line[k..].starts_with(' ') {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                let current = out.last_mut().expect("a line");
+                if bytes[k] == b'`' {
+                    let run = bytes[k..].iter().take_while(|&&b| b == b'`').count();
+                    let end = self
+                        .find_run(line, k + run, b'`', run)
+                        .map_or(k + run, |e| e + run);
+                    current.push_str(&line[k..end]);
+                    k = end;
+                    continue;
+                }
+                if !unclosed && line[k..].starts_with("<!--") {
+                    if line[k + 4..].contains("-->")
+                        || lines[n + 1..].iter().any(|l| l.contains("-->"))
+                    {
+                        open = true;
+                        k += 4;
+                        continue;
+                    }
+                    unclosed = true;
+                }
+                let ch = line[k..].chars().next().unwrap_or(' ');
+                current.push(ch);
+                k += ch.len_utf8();
+            }
         }
         out
     }
 
     fn paragraph(&mut self, lines: &[&str]) -> Vec<Inline> {
         let mut out = Vec::new();
+        // Whether a line before this one is shown: a line holding only
+        // what GitHub does not show (an HTML comment, tags) is no line at
+        // all.
+        let mut shown = false;
         for (n, line) in lines.iter().enumerate() {
-            if n > 0 {
-                // A comment's line breaks are kept, as GitHub shows them.
-                out.push(Inline::Break);
-            }
             if out.len() >= MAX_INLINES {
                 // Past the cap the rest reads as typed, never cut off.
+                out.push(Inline::Break);
                 out.push(Inline::Text(lines[n..].join("\n")));
                 break;
             }
+            if line.trim().is_empty() {
+                // Only possible where an HTML comment was the whole line.
+                continue;
+            }
             let line = hard_break_trimmed(line, n + 1 == lines.len());
-            out.extend(self.inlines(line, 0));
+            // A line shaped like a reference definition names an address
+            // something (often an image) pointed at: it is never a link.
+            let reference = reference_shaped(line);
+            self.in_link += usize::from(reference);
+            let inlines = self.inlines(line, 0);
+            self.in_link -= usize::from(reference);
+            if inlines.is_empty() && !line.is_empty() {
+                continue;
+            }
+            if n > 0 && shown {
+                // A comment's line breaks are kept, as GitHub shows them.
+                out.push(Inline::Break);
+            }
+            shown = true;
+            out.extend(inlines);
         }
         out
     }
@@ -497,7 +748,9 @@ impl Parser<'_> {
             }
             if c == b'[' && depth < MAX_DEPTH {
                 if let Some((label, url, end)) = self.link_parts(text, i) {
+                    self.in_link += 1;
                     let label = self.inlines(label, depth + 1);
+                    self.in_link -= 1;
                     if holds_link(&label) {
                         // A link never holds a link: the inner one wins and
                         // this bracket is text (CommonMark; review nit).
@@ -524,6 +777,29 @@ impl Parser<'_> {
                     i += len;
                     continue;
                 }
+                if let Some(tag) = self.html_tag(&text[i..]) {
+                    i += tag.len;
+                    if tag.name == "br" {
+                        flush(&mut plain, &mut out);
+                        out.push(Inline::Break);
+                    } else if !tag.closing && depth < MAX_DEPTH {
+                        if let Some((read, after)) = self.html_element(text, i, &tag, depth) {
+                            i = after;
+                            for inline in read {
+                                match inline {
+                                    Inline::Text(words) => plain.push_str(&words),
+                                    other => {
+                                        flush(&mut plain, &mut out);
+                                        out.push(other);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Any other tag, and a closing one met alone, is not
+                    // shown; the text around it is.
+                    continue;
+                }
                 // An autolink is short: look no further than a link can be.
                 let window = (i + 2 + MAX_LINK_BYTES).min(bytes.len());
                 let found = self.scan_for(&bytes[i + 1..window], b'>');
@@ -541,6 +817,23 @@ impl Parser<'_> {
                         }
                     }
                 }
+            }
+            if (c == b'h' || c == b'H') && self.in_link == 0 && bare_link_starts(text, i) {
+                // A bare address is a link, as GitHub makes it one, through
+                // the same rule as a typed link; its words are the address.
+                let (typed, len) = self.bare_link(&text[i..]);
+                match typed.and_then(|typed| Some((typed, safe_link(typed)?))) {
+                    Some((typed, url)) => {
+                        flush(&mut plain, &mut out);
+                        out.push(Inline::Link {
+                            label: vec![Inline::Text(typed.to_owned())],
+                            url,
+                        });
+                    }
+                    None => plain.push_str(&text[i..i + len]),
+                }
+                i += len;
+                continue;
             }
             if (c == b'*' || c == b'_') && depth < MAX_DEPTH {
                 let run = bytes[i..].iter().take_while(|&&b| b == c).count();
@@ -572,6 +865,42 @@ impl Parser<'_> {
         out
     }
 
+    /// A bare address at the start of `text` (it starts with `http://` or
+    /// `https://`): up to whitespace or `<`, without the punctuation that
+    /// ends a sentence or closes a bracket it did not open, as GitHub
+    /// reads it. `None` past `MAX_LINK_BYTES`; either way, how many bytes
+    /// were read. The bytes looked at are charged to the scan budget.
+    fn bare_link<'t>(&mut self, text: &'t str) -> (Option<&'t str>, usize) {
+        let window = text.len().min(MAX_LINK_BYTES + 1);
+        let run = text.as_bytes()[..window]
+            .iter()
+            .position(|b| b.is_ascii_whitespace() || *b == b'<')
+            .unwrap_or(window);
+        // Never cut a character in half.
+        let run = (0..=run)
+            .rev()
+            .find(|&n| text.is_char_boundary(n))
+            .unwrap_or(0);
+        if !self.spend(run) || run > MAX_LINK_BYTES {
+            return (None, run);
+        }
+        let mut typed = &text[..run];
+        while let Some(last) = typed.chars().last() {
+            let opened = |open: char| typed.matches(open).count();
+            let trim = match last {
+                '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' => true,
+                ')' => opened('(') < opened(')'),
+                ']' => opened('[') < opened(']'),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            typed = &typed[..typed.len() - last.len_utf8()];
+        }
+        (Some(typed), typed.len())
+    }
+
     /// `<img ...>` at the start of `text`: its alt text and the tag's
     /// length. The tag is looked for no further than `MAX_HTML_TAG_BYTES`.
     fn html_image(&mut self, text: &str) -> Option<(String, usize)> {
@@ -582,7 +911,108 @@ impl Parser<'_> {
         }
         let window = text.len().min(MAX_HTML_TAG_BYTES);
         let close = self.scan_for(&text.as_bytes()[..window], b'>')?;
-        Some((html_alt(&text[4..close]), close + 1))
+        Some((html_attribute(&text[4..close], "alt"), close + 1))
+    }
+
+    /// A tag of one of [`HTML_ELEMENTS`] at the start of `text`: `<name`,
+    /// `</name`, then whitespace, `/` or `>`, the `>` looked for no further
+    /// than `MAX_HTML_TAG_BYTES`.
+    fn html_tag(&mut self, text: &str) -> Option<HtmlTag> {
+        let bytes = text.as_bytes();
+        let closing = bytes.get(1) == Some(&b'/');
+        let from = if closing { 2 } else { 1 };
+        let len = bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if len == 0 || !bytes[from].is_ascii_alphabetic() {
+            return None;
+        }
+        let after = *bytes.get(from + len)?;
+        if !(after.is_ascii_whitespace() || after == b'/' || after == b'>') {
+            return None;
+        }
+        let typed = text[from..from + len].to_ascii_lowercase();
+        let name = *HTML_ELEMENTS.iter().find(|name| **name == typed)?;
+        let window = text.len().min(MAX_HTML_TAG_BYTES);
+        let close = self.scan_for(&bytes[..window], b'>')?;
+        let attributes = &text[from + len..close];
+        Some(HtmlTag {
+            name,
+            closing,
+            href: (name == "a" && !closing)
+                .then(|| html_attribute(attributes, "href"))
+                .filter(|href| !href.is_empty()),
+            len: close + 1,
+        })
+    }
+
+    /// An opened element whose meaning this subset has, read up to its
+    /// closing tag later in `text` (from `from`): bold, emphasis, code (a
+    /// `<kbd>` too) or a link through [`safe_link`]. `None` for any other
+    /// element, or when it is never closed: then only its tags go.
+    fn html_element(
+        &mut self,
+        text: &str,
+        from: usize,
+        tag: &HtmlTag,
+        depth: usize,
+    ) -> Option<(Vec<Inline>, usize)> {
+        if !matches!(
+            tag.name,
+            "b" | "strong" | "i" | "em" | "code" | "kbd" | "tt" | "samp" | "a"
+        ) {
+            return None;
+        }
+        let (end, after) = self.closing_tag(text, from, tag.name)?;
+        let label = tag.name == "a";
+        self.in_link += usize::from(label);
+        let inner = self.inlines(&text[from..end], depth + 1);
+        self.in_link -= usize::from(label);
+        let read = match tag.name {
+            "b" | "strong" => vec![Inline::Strong(inner)],
+            "i" | "em" => vec![Inline::Emphasis(inner)],
+            "a" => match tag.href.as_deref().and_then(safe_link) {
+                // A link never holds a link: the inner one wins.
+                Some(url) if !holds_link(&inner) && !inner.is_empty() => {
+                    vec![Inline::Link { label: inner, url }]
+                }
+                _ => inner,
+            },
+            _ => {
+                let code = plain_inlines(&inner);
+                if code.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Inline::Code(code)]
+                }
+            }
+        };
+        Some((read, after))
+    }
+
+    /// The first `</name>` in `text` after `from`, any case, spaces allowed
+    /// before its `>`: where it starts and where it ends. The bytes looked
+    /// at are charged to the scan budget.
+    fn closing_tag(&mut self, text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+        let bytes = text.as_bytes();
+        let mut j = from;
+        while j < bytes.len() {
+            let at = j + self.scan_for(&bytes[j..], b'<')?;
+            let rest = &text[at..];
+            let named = rest.len() >= 2 + name.len()
+                && rest.as_bytes()[1] == b'/'
+                && rest[2..2 + name.len()].eq_ignore_ascii_case(name);
+            if named {
+                let tail = &rest[2 + name.len()..];
+                let spaces = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+                if tail.as_bytes().get(spaces) == Some(&b'>') {
+                    return Some((at, at + 2 + name.len() + spaces + 1));
+                }
+            }
+            j = at + 1;
+        }
+        None
     }
 
     /// Look for `byte` in `hay`: the bytes looked at are charged to the
@@ -711,9 +1141,77 @@ fn holds_link(inlines: &[Inline]) -> bool {
     })
 }
 
+/// The words for an alert's marker line (`[!NOTE]`, `[!TIP]`,
+/// `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`, any case, alone on it).
+fn alert_label(line: &str) -> Option<&'static str> {
+    let kind = line.trim().strip_prefix("[!")?.strip_suffix(']')?;
+    use crate::reader::copy;
+    Some(match kind.to_ascii_uppercase().as_str() {
+        "NOTE" => copy::ALERT_NOTE,
+        "TIP" => copy::ALERT_TIP,
+        "IMPORTANT" => copy::ALERT_IMPORTANT,
+        "WARNING" => copy::ALERT_WARNING,
+        "CAUTION" => copy::ALERT_CAUTION,
+        _ => return None,
+    })
+}
+
+/// A task list item's box opening an item's first line (`[ ]`, `[x]` or
+/// `[X]`, then a space or nothing): its glyph and the rest of the line.
+fn task_box(line: &str) -> Option<(char, &str)> {
+    let glyph = match line.get(..3)? {
+        "[ ]" => TASK_OPEN,
+        "[x]" | "[X]" => TASK_DONE,
+        _ => return None,
+    };
+    let rest = &line[3..];
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some((glyph, rest.trim_start_matches([' ', '\t'])))
+}
+
+/// A line shaped like a reference definition, valid or not: up to three
+/// spaces, then `[label]:`.
+fn reference_shaped(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let Some(label) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    label
+        .find(']')
+        .is_some_and(|end| end > 0 && label[end + 1..].starts_with(':'))
+}
+
+/// Whether a bare address starts at `at`: `http://` or `https://`, any
+/// case, at the start of the text or after a space or one of `(*_~"'[`.
+fn bare_link_starts(text: &str, at: usize) -> bool {
+    let rest = &text.as_bytes()[at..];
+    let scheme = |s: &[u8]| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s);
+    let after = at
+        .checked_sub(1)
+        .map(|before| text.as_bytes()[before])
+        .is_none_or(|b| b.is_ascii_whitespace() || b"(*_~\"'[".contains(&b));
+    after && (scheme(b"https://") || scheme(b"http://"))
+}
+
+/// An HTML comment opening a line (up to three spaces in): what follows
+/// its `<!--`.
+fn comment_opener(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    trimmed.strip_prefix("<!--")
+}
+
 /// A line that starts a block of its own, ending a paragraph.
 fn starts_block(line: &str) -> bool {
     fence(line).is_some()
+        || comment_opener(line).is_some()
         || heading(line).is_some()
         || quote(line).is_some()
         || rule(line)
@@ -723,16 +1221,16 @@ fn starts_block(line: &str) -> bool {
             .is_some_and(|(start, column)| column < line.len() && matches!(start, None | Some(1)))
 }
 
-/// The `alt` attribute of an HTML tag's attribute text, quoted or bare;
-/// empty when there is none.
-fn html_alt(attributes: &str) -> String {
+/// The attribute `name` (lowercase) of an HTML tag's attribute text,
+/// quoted or bare; empty when there is none.
+fn html_attribute(attributes: &str, name: &str) -> String {
     let lower = attributes.to_ascii_lowercase();
     let mut from = 0;
-    while let Some(found) = lower[from..].find("alt") {
+    while let Some(found) = lower[from..].find(name) {
         let at = from + found;
-        from = at + 3;
+        from = at + name.len();
         let starts_word = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
-        let rest = attributes[at + 3..].trim_start();
+        let rest = attributes[at + name.len()..].trim_start();
         let Some(value) = rest.strip_prefix('=').filter(|_| starts_word) else {
             continue;
         };
@@ -1004,7 +1502,9 @@ mod tests {
     }
 
     /// Review nit: a link never holds a link. The inner one wins and the
-    /// outer brackets read as text, so no two click ranges overlap.
+    /// outer brackets read as text, so no two click ranges overlap; the
+    /// outer address is then a bare one, a link of its own beside it, as
+    /// on GitHub.
     #[test]
     fn a_link_inside_a_link_leaves_the_outer_as_text() {
         assert_eq!(
@@ -1015,7 +1515,12 @@ mod tests {
                     label: vec![text("b")],
                     url: "https://one.example".into(),
                 },
-                text("](https://two.example)"),
+                text("]("),
+                Inline::Link {
+                    label: vec![text("https://two.example")],
+                    url: "https://two.example".into(),
+                },
+                text(")"),
             ])]
         );
     }
@@ -1058,13 +1563,224 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(links, ["https://example.com/a?b#c", "https://e.org"]);
-        // Refused links keep their words; a bare URL is text.
+        assert_eq!(
+            links,
+            [
+                "https://example.com/a?b#c",
+                "https://e.org",
+                "https://bare.example"
+            ]
+        );
+        // Refused links keep their words.
         let plain = plain_text(&blocks);
         assert!(
             plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
         );
         assert!(!plain.contains("javascript"));
+    }
+
+    /// Alerts: the kind in words, bold, over the body as a quote; a marker
+    /// not alone on its line, or of another kind, stays as typed.
+    #[test]
+    fn alerts_name_their_kind_over_a_quote() {
+        let label = |s: &str| Block::Paragraph(vec![Inline::Strong(vec![text(s)])]);
+        let para = |s: &str| Block::Paragraph(vec![text(s)]);
+        assert_eq!(
+            parse("> [!NOTE]\n> Running checks stay here.", false),
+            vec![Block::Quote(vec![
+                label("Note"),
+                para("Running checks stay here.")
+            ])]
+        );
+        assert_eq!(
+            parse("> [!warning]  \n> Careful.\n>\n> - one", false),
+            vec![Block::Quote(vec![
+                label("Warning"),
+                para("Careful."),
+                Block::List {
+                    start: None,
+                    items: vec![vec![para("one")]]
+                }
+            ])]
+        );
+        for (kind, words) in [
+            ("TIP", "Tip"),
+            ("IMPORTANT", "Important"),
+            ("CAUTION", "Caution"),
+        ] {
+            assert_eq!(
+                parse(&format!("> [!{kind}]\n> x"), false),
+                vec![Block::Quote(vec![label(words), para("x")])]
+            );
+        }
+        assert_eq!(
+            parse("> [!NOTE] inline\n\n> [!OTHER]\n> y", false),
+            vec![
+                Block::Quote(vec![para("[!NOTE] inline")]),
+                Block::Quote(vec![Block::Paragraph(vec![
+                    text("[!OTHER]"),
+                    Inline::Break,
+                    text("y")
+                ])])
+            ]
+        );
+    }
+
+    /// Task list items draw their box as a glyph before their words, open
+    /// or done; nothing else that looks like one does.
+    #[test]
+    fn task_list_items_show_whether_they_are_done() {
+        let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        assert_eq!(
+            parse(
+                "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain",
+                false
+            ),
+            vec![Block::List {
+                start: None,
+                items: vec![
+                    para("\u{2610} write tests"),
+                    para("\u{2611} ship it"),
+                    vec![Block::Paragraph(vec![
+                        text("\u{2611} "),
+                        Inline::Strong(vec![text("done")])
+                    ])],
+                    para("plain"),
+                ]
+            }]
+        );
+        assert_eq!(
+            parse("1. [ ]\n2. [x] two", false),
+            vec![Block::List {
+                start: Some(1),
+                items: vec![para("\u{2610} "), para("\u{2611} two")]
+            }]
+        );
+        // Not a box: no space after it, another letter, or not in a list.
+        assert_eq!(
+            parse("- [x](https://a.example) - [y] no\n\n[ ] not a list", false),
+            vec![
+                Block::List {
+                    start: None,
+                    items: vec![vec![Block::Paragraph(vec![
+                        Inline::Link {
+                            label: vec![text("x")],
+                            url: "https://a.example".into()
+                        },
+                        text(" - [y] no")
+                    ])]]
+                },
+                Block::Paragraph(vec![text("[ ] not a list")])
+            ]
+        );
+    }
+
+    /// Bare addresses are links, as on GitHub, through the same safe-link
+    /// rule: their words are the address as typed, so the host is the one
+    /// shown. Punctuation ending a sentence and a bracket the address did
+    /// not open stay outside; an address inside a link's words, in code,
+    /// mid-word or refused by the rule stays text.
+    #[test]
+    fn bare_addresses_become_links_to_the_host_they_show() {
+        let bare = |url: &str| Inline::Link {
+            label: vec![text(url)],
+            url: url.into(),
+        };
+        let para = |inlines: Vec<Inline>| vec![Block::Paragraph(inlines)];
+        assert_eq!(
+            parse("See https://docs.example/a?b=1#c.", false),
+            para(vec![
+                text("See "),
+                bare("https://docs.example/a?b=1#c"),
+                text(".")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "(see http://x.example/wiki/A_(b)), and https://y.example/z!",
+                false
+            ),
+            para(vec![
+                text("(see "),
+                bare("http://x.example/wiki/A_(b)"),
+                text("), and "),
+                bare("https://y.example/z"),
+                text("!")
+            ])
+        );
+        assert_eq!(
+            parse("**https://bold.example** [https://in.example/]", false),
+            para(vec![
+                Inline::Strong(vec![bare("https://bold.example")]),
+                text(" ["),
+                bare("https://in.example/"),
+                text("]")
+            ])
+        );
+        // Inside a link's words, the link wins.
+        assert_eq!(
+            parse("[https://a.example](https://a.example)", false),
+            para(vec![bare("https://a.example")])
+        );
+        assert_eq!(
+            parse("<a href=\"https://b.example\">https://b.example</a>", false),
+            para(vec![bare("https://b.example")])
+        );
+        // Code, mid-word, other schemes and refused hosts stay text.
+        assert_eq!(
+            parse(
+                "`https://code.example` xhttps://no.example ftp://f.example",
+                false
+            ),
+            para(vec![
+                Inline::Code("https://code.example".into()),
+                text(" xhttps://no.example ftp://f.example")
+            ])
+        );
+        assert_eq!(
+            parse("https://user@evil.example https:// http://", false),
+            para(vec![text("https://user@evil.example https:// http://")])
+        );
+        // A line shaped like a reference definition, valid or not, keeps
+        // its address as text: what an image pointed at is never a link.
+        assert_eq!(
+            parse(
+                "[logo]: https://img.example/r.svg\n  [x]: https://img.example/s.svg \"t\"",
+                false
+            ),
+            para(vec![
+                text("[logo]: https://img.example/r.svg"),
+                Inline::Break,
+                text("[x]: https://img.example/s.svg \"t\"")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "> - [ref]: https://img.example/r.svg [after](https://ok.example)",
+                false
+            ),
+            vec![Block::Quote(vec![Block::List {
+                start: None,
+                items: vec![para(vec![
+                    text("[ref]: https://img.example/r.svg "),
+                    Inline::Link {
+                        label: vec![text("after")],
+                        url: "https://ok.example".into()
+                    }
+                ])]
+            }])]
+        );
+        // Longer than a link can be: text, as typed.
+        let long = format!("https://x.example/{}", "a".repeat(MAX_LINK_BYTES));
+        assert_eq!(parse(&long, false), para(vec![text(&long)]));
+        // P7: addresses by the hundred thousand, run together or not.
+        for hostile in [
+            "(https://x.example".repeat(100_000),
+            "https://x.example ".repeat(100_000),
+        ] {
+            let plain = plain_text(&parse(&hostile, false));
+            assert!(plain.ends_with("https://x.example"), "{}", &hostile[..10]);
+        }
     }
 
     #[test]
@@ -1238,11 +1954,145 @@ mod tests {
     #[test]
     fn escapes_and_unsupported_markup_stay_literal() {
         assert_eq!(
-            parse("\\*not\\* ~~struck~~ <b>bold</b> | a | table |", false),
+            parse("\\*not\\* ~~struck~~ <T> | a | table |", false),
             vec![Block::Paragraph(vec![text(
-                "*not* ~~struck~~ <b>bold</b> | a | table |"
+                "*not* ~~struck~~ <T> | a | table |"
             )])]
         );
+    }
+
+    /// Raw HTML GitHub allows: `<br>` is a break, `<b>`/`<strong>` bold,
+    /// `<i>`/`<em>` emphasis, `<code>`/`<kbd>` code, `<a href>` a link
+    /// through the safe-link rule, `<img>` its alt; every other allowed
+    /// tag goes and its text stays. No other attribute becomes anything;
+    /// a name GitHub does not allow, and a tag never closed, is handled
+    /// as typed or loses only its tags.
+    #[test]
+    fn raw_html_is_read_for_what_it_means_and_its_tags_are_not_shown() {
+        let para = |inlines: Vec<Inline>| vec![Block::Paragraph(inlines)];
+        assert_eq!(
+            parse("one<br>two<BR/>three<br />four", false),
+            para(vec![
+                text("one"),
+                Inline::Break,
+                text("two"),
+                Inline::Break,
+                text("three"),
+                Inline::Break,
+                text("four")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "<b>bold</b> <strong>strong</strong> <i>it</i> <EM>em</EM>",
+                false
+            ),
+            para(vec![
+                Inline::Strong(vec![text("bold")]),
+                text(" "),
+                Inline::Strong(vec![text("strong")]),
+                text(" "),
+                Inline::Emphasis(vec![text("it")]),
+                text(" "),
+                Inline::Emphasis(vec![text("em")]),
+            ])
+        );
+        assert_eq!(
+            parse(
+                "Press <kbd>Ctrl</kbd>+<kbd>K</kbd> or <code>run *it*</code>",
+                false
+            ),
+            para(vec![
+                text("Press "),
+                Inline::Code("Ctrl".into()),
+                text("+"),
+                Inline::Code("K".into()),
+                text(" or "),
+                Inline::Code("run it".into()),
+            ])
+        );
+        assert_eq!(
+            parse(
+                "<a href=\"https://docs.example/x\">the docs</a>, \
+                 <a href='javascript:alert(1)'>refused</a>, <a name=top></a>.",
+                false
+            ),
+            para(vec![
+                Inline::Link {
+                    label: vec![text("the docs")],
+                    url: "https://docs.example/x".into()
+                },
+                text(", refused, .")
+            ])
+        );
+        assert_eq!(
+            parse(
+                "H<sub>2</sub>O and x<sup>2</sup> <span title=\"t\">plain</span>",
+                false
+            ),
+            para(vec![text("H2O and x2 plain")])
+        );
+        // Block-like tags on lines of their own are no lines at all.
+        assert_eq!(
+            parse(
+                "<p align=\"center\">\n<img width=\"200\" alt=\"Logo\" src=\"x.png\">\n</p>",
+                false
+            ),
+            para(vec![Inline::Image { alt: "Logo".into() }])
+        );
+        assert!(parse("<div>\n</div>", false).is_empty());
+        // Not an allowed element, or no tag at all: as typed.
+        assert_eq!(
+            parse("Vec<String> and a < b > c and <T>", false),
+            para(vec![text("Vec<String> and a < b > c and <T>")])
+        );
+        // Never closed: only the tag goes; a closing tag alone goes too.
+        assert_eq!(
+            parse("<b>not bold and</b no> stray</i>", false),
+            para(vec![text("not bold and stray")])
+        );
+        // An attribute never becomes a link except an `<a>`'s href.
+        assert_eq!(
+            parse("<span data-url=\"https://x.example\">t</span>", false),
+            para(vec![text("t")])
+        );
+        // A link inside a link: the inner one wins.
+        assert_eq!(
+            parse(
+                "<a href=\"https://a.example\">[in](https://b.example)</a>",
+                false
+            ),
+            para(vec![Inline::Link {
+                label: vec![text("in")],
+                url: "https://b.example".into()
+            }])
+        );
+        // Code keeps tags as typed.
+        assert_eq!(
+            parse("`<b>x</b>`", false),
+            para(vec![Inline::Code("<b>x</b>".into())])
+        );
+    }
+
+    /// P7: unclosed tags by the hundred thousand charge their search for a
+    /// closing tag to the scan budget and keep the text after them.
+    #[test]
+    fn unclosed_html_tags_spend_the_scan_budget() {
+        for hostile in [
+            format!("{}tail", "<b>x ".repeat(100_000)),
+            format!("{}tail", "<a href=y>x ".repeat(50_000)),
+            format!("{}tail", "<span ".repeat(100_000)),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            let plain = plain_text(&parse(&hostile, false));
+            let scanned = SCANNED.with(std::cell::Cell::get);
+            assert!(
+                scanned <= MAX_INLINE_SCAN,
+                "{} scanned {scanned}",
+                &hostile[..6]
+            );
+            assert!(plain.ends_with("tail"), "{}", &hostile[..6]);
+        }
     }
 
     /// P8: image alt text nests no deeper than links and emphasis do.
@@ -1313,6 +2163,109 @@ mod tests {
         // Block count is capped; the rest is one literal paragraph.
         let many = "x\n\n".repeat(MAX_BLOCKS + 50);
         assert_eq!(parse(&many, false).len(), MAX_BLOCKS + 1);
+    }
+
+    /// HTML comments are not shown, as GitHub shows none: a template's
+    /// comment on its own lines, one running across lines, one inside a
+    /// paragraph, a quote, a list item or a heading. Code keeps them. A
+    /// `<!--` with no `-->` later in its paragraph is text; one opening a
+    /// line with no `-->` anywhere hides the rest, as on GitHub.
+    #[test]
+    fn html_comments_are_not_shown() {
+        let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        assert_eq!(
+            parse("<!-- Describe your change -->\nReal text", false),
+            para("Real text")
+        );
+        assert_eq!(
+            parse(
+                "<!--\nTemplate line one\n\nTemplate line two\n-->\n\nReal text",
+                false
+            ),
+            para("Real text")
+        );
+        assert_eq!(
+            parse("<!-- note --> shown after", false),
+            para("shown after")
+        );
+        assert_eq!(
+            parse("before <!-- hidden --> after", false),
+            para("before after")
+        );
+        assert_eq!(
+            parse("one <!-- runs\nacross --> two\nthree", false),
+            vec![Block::Paragraph(vec![
+                text("one two"),
+                Inline::Break,
+                text("three")
+            ])]
+        );
+        assert_eq!(
+            parse(
+                "first line\n    <!-- indented, inside the paragraph -->\nlast",
+                false
+            ),
+            vec![Block::Paragraph(vec![
+                text("first line"),
+                Inline::Break,
+                text("last")
+            ])]
+        );
+        assert_eq!(
+            parse("> <!-- quoted template -->\n> quoted", false),
+            vec![Block::Quote(para("quoted"))]
+        );
+        assert_eq!(
+            parse("- item <!-- why -->\n- next", false),
+            vec![Block::List {
+                start: None,
+                items: vec![para("item"), para("next")]
+            }]
+        );
+        assert_eq!(
+            parse("## Title <!-- keep short -->", false),
+            vec![Block::Heading(vec![text("Title")])]
+        );
+        // Code shows what was typed.
+        assert_eq!(
+            parse("```\n<!-- kept -->\n```", false),
+            vec![Block::Code("<!-- kept -->".into())]
+        );
+        assert_eq!(
+            parse("`<!-- kept -->` and <!-- gone -->text", false),
+            vec![Block::Paragraph(vec![
+                Inline::Code("<!-- kept -->".into()),
+                text(" and text")
+            ])]
+        );
+        // Never closed inside its paragraph: text.
+        assert_eq!(
+            parse("a <!-- never closed\nstill text", false),
+            vec![Block::Paragraph(vec![
+                text("a <!-- never closed"),
+                Inline::Break,
+                text("still text")
+            ])]
+        );
+        // Never closed at the start of a line: the rest is the comment.
+        assert_eq!(parse("shown\n\n<!-- open\n\nhidden", false), para("shown"));
+        // A body that is only a comment shows nothing.
+        assert!(parse("<!-- only a template -->", false).is_empty());
+    }
+
+    /// P7: comment openers by the hundred thousand, closed or not, keep
+    /// the text around them (each `-->` is looked for once per paragraph).
+    #[test]
+    fn many_html_comment_openers_cost_bounded_work() {
+        for hostile in [
+            format!("x {}tail", "<!-- ".repeat(200_000)),
+            format!("x {}tail", "<!-- a --> ".repeat(100_000)),
+            format!("x {}tail", "`` <!-- ".repeat(100_000)),
+            format!("x\n{}tail", "a <!--\n".repeat(50_000)),
+        ] {
+            let plain = plain_text(&parse(&hostile, false));
+            assert!(plain.ends_with("tail"), "{}", &hostile[..12]);
+        }
     }
 
     #[test]

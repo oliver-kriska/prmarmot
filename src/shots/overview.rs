@@ -989,7 +989,7 @@ fn inline_code_stands_out_on_a_card() {
             split: false,
             comments: crate::reader::Comments::Expanded,
             // Tall enough for the whole diff, the thread's card open.
-            act: super::Act::Open("PRRT_turns"),
+            act: super::Act::Open("src/turns.rs", &["PRRT_turns"]),
             width: 1120.,
             height: 2400.,
             name: format!("overview-inline-code-card-{theme}"),
