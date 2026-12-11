@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use super::comment::{self, Block, Inline};
 use super::copy;
+use super::media::{MediaKind, MediaRef};
 use super::review_state::first_line;
 
 /// How one stretch of a paragraph is drawn.
@@ -32,6 +33,29 @@ pub struct Flat {
     pub text: String,
     pub spans: Vec<(Range<usize>, Marks)>,
     pub links: Vec<(Range<usize>, String)>,
+    /// The images with an address, over the words that stand in for each.
+    pub media: Vec<FlatMedia>,
+}
+
+/// An image or other media in a flattened paragraph: the range of the
+/// words drawn in its place, and what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatMedia {
+    pub range: Range<usize>,
+    pub media: MediaRef,
+    pub kind: MediaKind,
+}
+
+/// A media block flattened as the paragraph it reads as
+/// ([`comment::media_inlines`]), with one media entry over all its words.
+pub fn flatten_media(media: &MediaRef, kind: MediaKind) -> Flat {
+    let mut flat = flatten(&comment::media_inlines(media, kind), Marks::default());
+    flat.media = vec![FlatMedia {
+        range: 0..flat.text.len(),
+        media: media.clone(),
+        kind,
+    }];
+    flat
 }
 
 pub fn flatten(inlines: &[Inline], base: Marks) -> Flat {
@@ -103,14 +127,24 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
                     }
                 }
             }
-            Inline::Image { alt } => push(
-                flat,
-                &copy::image_not_loaded(alt),
-                Marks {
-                    image: true,
-                    ..marks
-                },
-            ),
+            Inline::Image { alt, src } => {
+                let start = flat.text.len();
+                push(
+                    flat,
+                    &copy::image_not_loaded(alt),
+                    Marks {
+                        image: true,
+                        ..marks
+                    },
+                );
+                if let Some(media) = src {
+                    flat.media.push(FlatMedia {
+                        range: start..flat.text.len(),
+                        media: media.clone(),
+                        kind: MediaKind::Image,
+                    });
+                }
+            }
             Inline::Break => push(flat, "\n", Marks::default()),
             Inline::Task { done } => push(flat, &comment::task_mark(*done), marks),
         }

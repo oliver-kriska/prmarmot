@@ -262,7 +262,19 @@ pub fn links_description(urls: &[&str]) -> String {
     format!("Links open in the browser: {}", urls.join(", "))
 }
 
-/// An image in a comment is never fetched; its alt text stands in.
+/// An external image waits to be asked for: loading it shows the reader's
+/// address to `host`.
+pub fn load_image_from(host: &str) -> String {
+    format!("Load image from {host}")
+}
+
+/// Why an `http://` image with no proxy is not loaded.
+pub const MEDIA_INSECURE: &str = "Not loaded: insecure address";
+
+/// Why an image whose address is not a web address is not loaded.
+pub const MEDIA_NOT_A_LINK: &str = "Not loaded: not a web address";
+
+/// An image whose picture is not drawn; its alt text stands in.
 pub fn image_not_loaded(alt: &str) -> String {
     let alt = alt.trim();
     if alt.is_empty() {

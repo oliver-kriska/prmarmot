@@ -171,6 +171,18 @@ fn cells_bytes(cells: &[Vec<comment::Inline>]) -> usize {
         .sum()
 }
 
+/// A media address's heap: its address, words and who serves it.
+fn media_bytes(media: &crate::reader::media::MediaRef) -> usize {
+    use crate::reader::media::MediaOrigin;
+    media.url.len()
+        + media.alt.len()
+        + match &media.origin {
+            MediaOrigin::GithubAttachment { uuid } => uuid.len(),
+            MediaOrigin::External { host } => host.len(),
+            _ => 0,
+        }
+}
+
 fn block_bytes(block: &Block) -> usize {
     std::mem::size_of::<Block>()
         + match block {
@@ -182,6 +194,7 @@ fn block_bytes(block: &Block) -> usize {
                 .sum(),
             Block::Code(text) | Block::Suggestion { text, .. } => text.len(),
             Block::Rule => 0,
+            Block::Media { media, .. } => media_bytes(media),
             Block::Details { summary, blocks } => inlines_bytes(summary) + blocks_bytes(blocks),
             Block::Table {
                 align,
@@ -208,7 +221,7 @@ fn inline_bytes(inline: &comment::Inline) -> usize {
             Inline::Text(text) | Inline::Code(text) => text.len(),
             Inline::Emphasis(inlines) | Inline::Strong(inlines) => inlines_bytes(inlines),
             Inline::Link { label, url } => inlines_bytes(label) + url.len(),
-            Inline::Image { alt } => alt.len(),
+            Inline::Image { alt, src } => alt.len() + src.as_ref().map_or(0, media_bytes),
             Inline::Break | Inline::Task { .. } => 0,
         }
 }
@@ -293,7 +306,8 @@ pub fn preview(blocks: &[Block]) -> Option<&Block> {
 }
 
 /// A paragraph of nothing but images (and the spaces and breaks between
-/// them), linked or not.
+/// them), linked or not, or a media block (an image, a video, an
+/// attachment standing on its own).
 fn only_pictures(block: &Block) -> bool {
     fn pictures(inlines: &[comment::Inline]) -> bool {
         use comment::Inline;
@@ -304,7 +318,11 @@ fn only_pictures(block: &Block) -> bool {
             _ => false,
         })
     }
-    matches!(block, Block::Paragraph(inlines) if pictures(inlines))
+    match block {
+        Block::Paragraph(inlines) => pictures(inlines),
+        Block::Media { .. } => true,
+        _ => false,
+    }
 }
 
 /// The preview as Details draws it: the [`preview`] block as plain text, a
@@ -677,7 +695,6 @@ impl Loads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader::comment::Inline;
 
     fn key(number: u64) -> Key {
         Key {
@@ -732,13 +749,9 @@ mod tests {
             .blocks()
             .to_vec();
         match preview(&image) {
-            Some(Block::Paragraph(inlines)) => {
-                assert_eq!(
-                    inlines,
-                    &vec![Inline::Image {
-                        alt: "Offline trail map".into()
-                    }]
-                )
+            Some(Block::Media { media, kind }) => {
+                assert_eq!(media.alt, "Offline trail map");
+                assert_eq!(*kind, crate::reader::media::MediaKind::Image);
             }
             other => panic!("{other:?}"),
         }
@@ -1294,6 +1307,14 @@ mod tests {
         );
         assert_eq!(previewed("<br>"), EMPTY);
         assert_eq!(previewed("## Only\n\n## Headings"), "Only");
+        // An attachment or a video standing on its own is passed over too.
+        let upload =
+            "https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+        assert_eq!(previewed(&format!("{upload}\n\nReal text")), "Real text");
+        assert_eq!(
+            previewed(&format!("<video src=\"{upload}\"></video>\n\nReal text")),
+            "Real text"
+        );
     }
 
     fn newer(number: u64) -> Key {
