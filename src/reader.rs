@@ -1458,7 +1458,16 @@ impl ReaderView {
                 });
                 own_scroll(ready);
             }
-            places::Toggle::Unmarked => {
+            places::Toggle::Unmarked | places::Toggle::UnmarkedThisVisit => {
+                if toggle == places::Toggle::UnmarkedThisVisit {
+                    self.notice = Some(Notice {
+                        text: copy::viewed_untick_not_kept(
+                            prmarmot_core::reader::viewed::MAX_VIEWED_FILES,
+                        )
+                        .into(),
+                        action: None,
+                    });
+                }
                 if entry.note().is_none() {
                     ready
                         .state

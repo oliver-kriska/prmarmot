@@ -422,6 +422,14 @@ pub fn viewed_limit(max: usize) -> String {
     format!("Viewed marks are kept for up to {max} files.")
 }
 
+/// Unticking a file at that bound when the untick has no room to be
+/// kept: it holds for this visit only.
+pub fn viewed_untick_not_kept(max: usize) -> String {
+    format!(
+        "Unmarked for this visit only: Viewed marks are kept for up to {max} files, so it shows as viewed again next time."
+    )
+}
+
 /// Settings, under syntax colouring: the bound, from its own limits (N7).
 pub fn syntax_bound() -> String {
     use super::admission::{MAX_SYNTAX_FILE_BYTES, MAX_SYNTAX_FILE_LINES};

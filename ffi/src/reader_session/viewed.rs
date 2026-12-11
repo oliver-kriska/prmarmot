@@ -245,7 +245,9 @@ impl ReaderSession {
                 m.changed.remove(&path);
                 ReaderToggle::Marked
             }
-            marks::Toggle::Unmarked => ReaderToggle::Unmarked,
+            // The iPad's enum has no case for an untick kept for this
+            // visit only; it unticks all the same.
+            marks::Toggle::Unmarked | marks::Toggle::UnmarkedThisVisit => ReaderToggle::Unmarked,
             marks::Toggle::Refused => ReaderToggle::Refused {
                 sentence: copy::viewed_limit(MAX_VIEWED_FILES),
             },

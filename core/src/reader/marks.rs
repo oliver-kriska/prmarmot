@@ -17,6 +17,10 @@ use super::viewed;
 pub enum Toggle {
     Marked,
     Unmarked,
+    /// Unticked, but at [`viewed::MAX_VIEWED_FILES`] there is no room to
+    /// remember it: the untick holds for this visit and the reader is told
+    /// it will not be kept ([`super::copy::viewed_untick_not_kept`]).
+    UnmarkedThisVisit,
     /// Over [`viewed::MAX_VIEWED_FILES`]: nothing changed; the reader says
     /// why ([`super::copy::viewed_limit`]).
     Refused,
@@ -43,7 +47,14 @@ pub fn toggle_mark(
         unmark(marks);
         // Remembered at this version, so GitHub's mark never re-checks it.
         unmark(unviewed);
-        unviewed.extend(viewed::mark(&entry.path, entry.version.as_deref()));
+        if let Some(uncheck) = viewed::mark(&entry.path, entry.version.as_deref()) {
+            // Only an untick of the forge's mark adds an entry; at the cap
+            // it is not saved (never dropped later at the save).
+            if marks.len() + unviewed.len() >= viewed::MAX_VIEWED_FILES {
+                return Toggle::UnmarkedThisVisit;
+            }
+            unviewed.push(uncheck);
+        }
         return Toggle::Unmarked;
     }
     // What is saved, marks and unchecks together, stays within the cap:
@@ -123,6 +134,9 @@ pub struct Batch {
     pub already: usize,
     /// Files left unticked: no room under [`viewed::MAX_VIEWED_FILES`].
     pub refused: usize,
+    /// Of `changed`, files unticked for this visit only: no room to
+    /// remember the untick ([`Toggle::UnmarkedThisVisit`]).
+    pub not_kept: usize,
 }
 
 /// Mark (`on`) or unmark the entries `files` in one step: the same ticks,
@@ -178,7 +192,11 @@ pub fn mark_many(
                 if !seeded.contains(&entry.path) {
                     own -= 1;
                 }
-                let uncheck = viewed::mark(&entry.path, entry.version.as_deref());
+                let mut uncheck = viewed::mark(&entry.path, entry.version.as_deref());
+                if uncheck.is_some() && saved - had >= viewed::MAX_VIEWED_FILES {
+                    uncheck = None;
+                    batch.not_kept += 1;
+                }
                 saved = saved - had + usize::from(uncheck.is_some());
                 new_unchecks.extend(uncheck);
             }
@@ -523,6 +541,10 @@ mod tests {
                 }
                 match toggle_mark(&mut v1, &mut m1, &mut u1, &seeded, e) {
                     Toggle::Refused => want.refused += 1,
+                    Toggle::UnmarkedThisVisit => {
+                        want.changed += 1;
+                        want.not_kept += 1;
+                    }
                     _ => want.changed += 1,
                 }
             }
@@ -531,6 +553,54 @@ mod tests {
             assert_eq!(got, want, "round {round}");
             assert_eq!((v2, m2, u2), (v1, m1, u1), "round {round}");
         }
+    }
+
+    /// At the bound, unticking a file only the forge marked has no room
+    /// to be remembered: it is unticked for this visit, said, and what is
+    /// saved stays within the bound instead of losing the untick at the
+    /// save. A file with its own mark trades it for the untick as before.
+    #[test]
+    fn an_untick_at_the_bound_holds_for_the_visit_and_says_so() {
+        let max = viewed::MAX_VIEWED_FILES;
+        let entries: Vec<FileEntry> = (0..max as u64 + 2)
+            .map(|n| entry(&format!("f/{n}.rs"), Some(blob(n))))
+            .collect();
+        let forge = &entries[max];
+        let seeded: HashSet<String> = [forge.path.clone()].into();
+        let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
+        let all: Vec<usize> = (0..max).collect();
+        mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &seeded,
+            &entries,
+            &all,
+            true,
+        );
+        assert_eq!(marks.len(), max);
+        viewed.insert(forge.path.clone());
+        let (v, m, u) = (viewed.clone(), marks.clone(), unviewed.clone());
+        assert_eq!(
+            toggle_mark(&mut viewed, &mut marks, &mut unviewed, &seeded, forge),
+            Toggle::UnmarkedThisVisit
+        );
+        assert!(!viewed.contains(&forge.path), "unticked for this visit");
+        assert_eq!(marks.len() + unviewed.len(), max, "nothing over the bound");
+        // The same through a batch.
+        let (mut viewed, mut marks, mut unviewed) = (v, m, u);
+        let batch = mark_many(
+            &mut viewed,
+            &mut marks,
+            &mut unviewed,
+            &seeded,
+            &entries,
+            &[max, 0],
+            false,
+        );
+        assert_eq!((batch.changed, batch.not_kept), (2, 1));
+        assert_eq!(marks.len() + unviewed.len(), max);
+        assert_eq!(unviewed, [viewed::mark("f/0.rs", Some(&blob(0))).unwrap()]);
     }
 
     /// Undo of a batch puts back its files' ticks, marks, unchecks and
@@ -623,7 +693,8 @@ mod tests {
             Batch {
                 changed: max,
                 already: 0,
-                refused: 300 - max
+                refused: 300 - max,
+                not_kept: 0,
             }
         );
         assert_eq!((viewed.len(), marks.len()), (max, max));
