@@ -1,7 +1,8 @@
 //! A review comment's Markdown as inert blocks (spec R32, R33).
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
-//! breaks, emphasis, lists, quotes, headings, inline and fenced code,
+//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes, headings,
+//! inline and fenced code,
 //! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
 //! means where this subset has it (`<br>`, `<b>`, `<i>`, `<code>`, `<kbd>`,
@@ -28,6 +29,11 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_INLINE_SCAN: usize = 1 << 20;
 /// Longest link kept as a link.
 pub const MAX_LINK_BYTES: usize = 2_048;
+/// A task list item that is open, and one that is done: drawn before its
+/// words, never a control (nothing here changes a comment).
+pub const TASK_OPEN: char = '\u{2610}';
+pub const TASK_DONE: char = '\u{2611}';
+
 /// The longest HTML tag looked for (an image's, or any other).
 pub const MAX_HTML_TAG_BYTES: usize = 2_048;
 
@@ -518,7 +524,27 @@ impl Parser<'_> {
                     }
                     let items = items
                         .into_iter()
-                        .map(|item| self.blocks(&item, depth + 1))
+                        .map(|mut item| {
+                            // A task's box is drawn as a glyph, read-only.
+                            let task = item.first().and_then(|first| task_box(first));
+                            if let Some((_, rest)) = task {
+                                item[0] = rest;
+                            }
+                            let mut blocks = self.blocks(&item, depth + 1);
+                            if let Some((glyph, _)) = task {
+                                let mark = format!("{glyph} ");
+                                match blocks.first_mut() {
+                                    Some(Block::Paragraph(inlines)) => match inlines.first_mut() {
+                                        Some(Inline::Text(words)) => words.insert_str(0, &mark),
+                                        _ => inlines.insert(0, Inline::Text(mark)),
+                                    },
+                                    _ => {
+                                        blocks.insert(0, Block::Paragraph(vec![Inline::Text(mark)]))
+                                    }
+                                }
+                            }
+                            blocks
+                        })
                         .collect();
                     out.push(Block::List { start, items });
                     continue;
@@ -1097,6 +1123,21 @@ fn holds_link(inlines: &[Inline]) -> bool {
     })
 }
 
+/// A task list item's box opening an item's first line (`[ ]`, `[x]` or
+/// `[X]`, then a space or nothing): its glyph and the rest of the line.
+fn task_box(line: &str) -> Option<(char, &str)> {
+    let glyph = match line.get(..3)? {
+        "[ ]" => TASK_OPEN,
+        "[x]" | "[X]" => TASK_DONE,
+        _ => return None,
+    };
+    let rest = &line[3..];
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some((glyph, rest.trim_start_matches([' ', '\t'])))
+}
+
 /// Whether a bare address starts at `at`: `http://` or `https://`, any
 /// case, at the start of the text or after a space or one of `(*_~"'[`.
 fn bare_link_starts(text: &str, at: usize) -> bool {
@@ -1488,6 +1529,55 @@ mod tests {
             plain.contains("x") && plain.contains("rel") && plain.contains("https://bare.example")
         );
         assert!(!plain.contains("javascript"));
+    }
+
+    /// Task list items draw their box as a glyph before their words, open
+    /// or done; nothing else that looks like one does.
+    #[test]
+    fn task_list_items_show_whether_they_are_done() {
+        let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        assert_eq!(
+            parse(
+                "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain",
+                false
+            ),
+            vec![Block::List {
+                start: None,
+                items: vec![
+                    para("\u{2610} write tests"),
+                    para("\u{2611} ship it"),
+                    vec![Block::Paragraph(vec![
+                        text("\u{2611} "),
+                        Inline::Strong(vec![text("done")])
+                    ])],
+                    para("plain"),
+                ]
+            }]
+        );
+        assert_eq!(
+            parse("1. [ ]\n2. [x] two", false),
+            vec![Block::List {
+                start: Some(1),
+                items: vec![para("\u{2610} "), para("\u{2611} two")]
+            }]
+        );
+        // Not a box: no space after it, another letter, or not in a list.
+        assert_eq!(
+            parse("- [x](https://a.example) - [y] no\n\n[ ] not a list", false),
+            vec![
+                Block::List {
+                    start: None,
+                    items: vec![vec![Block::Paragraph(vec![
+                        Inline::Link {
+                            label: vec![text("x")],
+                            url: "https://a.example".into()
+                        },
+                        text(" - [y] no")
+                    ])]]
+                },
+                Block::Paragraph(vec![text("[ ] not a list")])
+            ]
+        );
     }
 
     /// Bare addresses are links, as on GitHub, through the same safe-link
