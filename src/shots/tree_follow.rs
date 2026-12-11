@@ -1302,8 +1302,9 @@ fn folder_row_keys_and_more() {
 /// The footer's review progress on the demo's six files: one quiet 84 × 4
 /// bar beside the count, "2 of 6 viewed" and Done reading; every file
 /// viewed, "All 6 files viewed" and a full bar. Both appearances, both
-/// skins; at the narrow width the line count goes first; below 760 pt the
-/// track and the inline Done go and the count is said "2/6 viewed".
+/// skins; at the narrow width the line count goes first; then, as the room
+/// measured runs out, the track, then the count is said "2/6 viewed" with
+/// Done reading still beside it (470 pt here).
 const FOOTER: &[Follow] = &[
     Follow::Do(TreeOp::Jump("src/turns.rs")),
     Follow::Do(TreeOp::View("src/lib.rs")),
@@ -1327,11 +1328,14 @@ fn footer_review_progress() {
     }
     folder_scene("light", "classic", 900., FOOTER, "footer-900");
     folder_scene("light", "classic", 740., FOOTER, "footer-740");
+    folder_scene("light", "classic", 470., FOOTER, "footer-470");
 }
 
 /// Done reading beside the count finishes the visit at partial progress,
-/// with no confirmation; below 760 pt it is not drawn there, and More
-/// offers it at every width.
+/// with no confirmation; it stays beside the count while it fits (740 and
+/// 470 pt here) and leaves only when it would crowd the steps (460 pt,
+/// the widest where it does on this pull request); More offers it at
+/// every width.
 #[test]
 fn done_reading_from_the_footer_and_from_more() {
     const FOOTER_DONE: &[Follow] = &[
@@ -1342,11 +1346,13 @@ fn done_reading_from_the_footer_and_from_more() {
         Follow::Finished(true),
     ];
     folder_scene("light", "classic", 1200., FOOTER_DONE, "done-footer");
+    folder_scene("light", "classic", 740., FOOTER_DONE, "done-footer-740");
+    folder_scene("light", "classic", 470., FOOTER_DONE, "done-footer-470");
     const MORE_DONE: &[Follow] = &[
         Follow::DoneShown(false),
         Follow::Finished(false),
         Follow::MoreDone,
         Follow::Finished(true),
     ];
-    folder_scene("light", "classic", 740., MORE_DONE, "done-more");
+    folder_scene("light", "classic", 460., MORE_DONE, "done-more");
 }

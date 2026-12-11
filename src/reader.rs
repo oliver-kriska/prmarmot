@@ -151,6 +151,22 @@ fn is_narrow(width: f32) -> bool {
 const RAIL_WIDTH: f32 = 280.;
 /// The footer's review progress track, width × height (design).
 const PROGRESS_TRACK: (f32, f32) = (84., 4.);
+/// The footer's height: one row of xsmall buttons and its padding, the
+/// same with or without its notice, so nothing above it moves.
+const FOOTER_HEIGHT: f32 = 29.;
+/// The footer's side padding, its gap between parts, an xsmall ghost
+/// button's own padding and border, and the progress group's lead and
+/// inner gap (`ml_2`, `gap_2`), for measuring what fits.
+const FOOTER_PAD_X: f32 = 12.;
+const FOOTER_GAP: f32 = 4.;
+const FOOTER_BUTTON_PAD: f32 = 10.;
+const FOOTER_PROGRESS_LEAD: f32 = 8.;
+const FOOTER_PROGRESS_GAP: f32 = 8.;
+/// The extra room before Done reading, so it does not read as part of
+/// the count (design: about 8 pt).
+const FOOTER_DONE_GAP: f32 = 8.;
+/// Rounding between measured text and laid-out text.
+const FOOTER_SAFETY: f32 = 8.;
 
 enum Body {
     Loading,
@@ -4202,7 +4218,7 @@ impl ReaderView {
     fn render_status(
         &self,
         narrow: bool,
-        compact: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let Body::Ready(ready) = &self.body else {
@@ -4223,16 +4239,68 @@ impl ReaderView {
             lines: ready.used.lines,
         };
         let shown_text = more::footer_shown(footer);
-        let fit = more::footer_fit(narrow, compact);
-        let (progress_text, fill) = more::footer_progress(&progress, fit);
-        let mut rest = more::footer_rest(footer, narrow);
+        let lines = more::footer_rest(footer, narrow);
+        let mut notes = Vec::new();
         // What the last Load remaining files did, where it was asked for.
         if let Some(note) = &ready.bulk_note {
-            rest.insert(0, note.to_string());
+            notes.push(note.to_string());
         }
         // The provider's marks could not be read: local marks only (1166).
         if self.seed_refused {
-            rest.push(copy::viewed_seed_refused(self.provider.display_name()));
+            notes.push(copy::viewed_seed_refused(self.provider.display_name()));
+        }
+        let remaining = self.remaining_button("reader-footer-load-remaining", cx);
+        let remaining_label = self.remaining_label().filter(|_| !narrow);
+        let bounds = self.more_bounds(cx);
+        let threads = self.nav == threads::Nav::Threads;
+        let step_items = more::footer_items(threads, narrow);
+        let hidden = self.review.folds.mode == Comments::Hidden;
+        // Measured with the footer's own font: what gives way is decided by
+        // the room there is, not by a fixed window width (design).
+        let fit = {
+            let style = window.text_style();
+            let size = gpui::rems(0.75).to_pixels(window.rem_size());
+            let measure = |text: &str| {
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(text, size, &[style.to_run(text.len())], None)
+                        .width,
+                )
+            };
+            let button = |label: &str| measure(label) + FOOTER_BUTTON_PAD + FOOTER_GAP;
+            let mut fixed = button(&shown_text) + FOOTER_SAFETY;
+            if let Some((label, _)) = &remaining_label {
+                fixed += button(label);
+            }
+            if hidden {
+                fixed += measure(copy::COMMENTS_HIDDEN_STATE) + FOOTER_GAP + button(copy::SHOW);
+            }
+            fixed += step_items
+                .iter()
+                .map(|item| button(item.label()))
+                .sum::<f32>();
+            if !notes.is_empty() {
+                fixed += FOOTER_GAP;
+            }
+            let dotted = |text: &str| measure(&format!("\u{b7} {text}")) + FOOTER_GAP;
+            more::footer_fit(more::FooterWidths {
+                available: f32::from(window.viewport_size().width) - FOOTER_PAD_X * 2.,
+                fixed,
+                lines: lines.first().map_or(0., |text| dotted(text)),
+                bar: progress
+                    .fraction()
+                    .map_or(0., |_| PROGRESS_TRACK.0 + FOOTER_PROGRESS_GAP),
+                count: measure(&progress.viewed_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
+                count_short: measure(&progress.short_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
+                done: button(copy::DONE_READING) + FOOTER_DONE_GAP,
+                notice: None,
+            })
+        };
+        let (progress_text, fill) = more::footer_progress(&progress, fit);
+        let mut rest: Vec<String> = notes;
+        if fit.lines {
+            rest.splice(0..0, lines);
         }
         let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
         // Review progress: one quiet determinate bar, 84 × 4, its fill and
@@ -4246,7 +4314,7 @@ impl ReaderView {
                 .aria_min_numeric_value(0.)
                 .aria_max_numeric_value(progress.total as f64)
                 .aria_numeric_value(progress.viewed.min(progress.total) as f64)
-                .aria_value(progress_text.clone())
+                .aria_value(progress_text.clone().unwrap_or_default())
                 .flex_none()
                 .w(px(PROGRESS_TRACK.0))
                 .h(px(PROGRESS_TRACK.1))
@@ -4263,7 +4331,7 @@ impl ReaderView {
         #[cfg(all(test, feature = "shots"))]
         SHOTS_DONE_AT.with(|at| at.set(None));
         let done = fit.done.then(|| {
-            let done = div().flex_none().relative().child(
+            let done = div().flex_none().relative().ml_2().child(
                 Button::new("reader-footer-done")
                     .xsmall()
                     .ghost()
@@ -4285,7 +4353,6 @@ impl ReaderView {
         });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).
-        let remaining = self.remaining_button("reader-footer-load-remaining", cx);
         let shown: AnyElement = if narrow && remaining.is_some() {
             Button::new("reader-footer-shown")
                 .xsmall()
@@ -4305,9 +4372,7 @@ impl ReaderView {
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.
-        let bounds = self.more_bounds(cx);
-        let threads = self.nav == threads::Nav::Threads;
-        let steps = more::footer_items(threads, narrow).iter().map(|&item| {
+        let steps = step_items.iter().map(|&item| {
             Button::new(SharedString::from(format!(
                 "reader-footer-{}",
                 item.label()
@@ -4321,9 +4386,10 @@ impl ReaderView {
         Some(
             h_flex()
                 .w_full()
+                .h(px(FOOTER_HEIGHT))
+                .flex_none()
                 .gap_1()
-                .px_3()
-                .py_1()
+                .px(px(FOOTER_PAD_X))
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .border_t_1()
@@ -4331,19 +4397,23 @@ impl ReaderView {
                 .child(shown)
                 .children(remaining)
                 .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .ml_2()
-                        .children(bar)
-                        .child(progress_text),
-                )
+                .when(progress_text.is_some(), |row| {
+                    row.child(
+                        h_flex()
+                            .relative()
+                            .flex_none()
+                            .gap_2()
+                            .ml_2()
+                            .children(bar)
+                            .children(progress_text)
+                            .children(crate::app::shots_probe("reader-footer-count")),
+                    )
+                })
                 .children(done)
                 .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
                 // (hub 1219 A): it returns to the mode before.
-                .when(self.review.folds.mode == Comments::Hidden, |row| {
+                .when(hidden, |row| {
                     row.child(div().flex_none().child(copy::COMMENTS_HIDDEN_STATE))
                         .child(
                             Button::new("reader-show-comments")
@@ -4356,7 +4426,14 @@ impl ReaderView {
                                 })),
                         )
                 })
-                .children(steps),
+                .child(
+                    h_flex()
+                        .relative()
+                        .flex_none()
+                        .gap_1()
+                        .children(steps)
+                        .children(crate::app::shots_probe("reader-footer-steps")),
+                ),
         )
     }
 
@@ -4643,9 +4720,15 @@ impl ReaderView {
                     }))
             };
         let tabs = h_flex()
+            .relative()
             .px_2()
             .pt_1()
             .gap_1()
+            .children(
+                (!picker)
+                    .then(|| crate::app::shots_probe("reader-tabs"))
+                    .flatten(),
+            )
             .child(tab(
                 "reader-nav-files",
                 copy::FILES,
@@ -5522,8 +5605,7 @@ impl Render for ReaderView {
                 .children(threads_button)
         });
         let notice = self.render_notice(cx);
-        let compact = f32::from(window.viewport_size().width) < more::FOOTER_COMPACT;
-        let status = self.render_status(narrow, compact, cx);
+        let status = self.render_status(narrow, window, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")
@@ -5581,7 +5663,9 @@ impl Render for ReaderView {
                                     this.follow_viewport(cx);
                                 }),
                             )
-                            .child(body),
+                            .relative()
+                            .child(body)
+                            .children(crate::app::shots_probe("reader-code")),
                     )
                     .children(
                         picker.map(|picker| {
