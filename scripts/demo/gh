@@ -705,7 +705,8 @@ DESCRIPTIONS = {
 
 
 def description(query):
-    """PRMARMOT_DEMO_DESCRIPTION=fail answers with GitHub's time-limit error;
+    """PRMARMOT_DEMO_DESCRIPTION=fail answers with GitHub's time-limit error,
+    =ratelimit with its RATE_LIMITED error;
     PRMARMOT_DEMO_DESCRIPTION_DELAY=<seconds> answers that much later."""
     number = int(query.split("pullRequest(number:", 1)[1].split(")", 1)[0])
     # PRMARMOT_DEMO_GH_LOG FILE: one line per read, to count them.
@@ -716,6 +717,10 @@ def description(query):
     delay = float(os.environ.get("PRMARMOT_DEMO_DESCRIPTION_DELAY") or 0)
     if delay > 0:
         time.sleep(min(delay, 60))
+    if os.environ.get("PRMARMOT_DEMO_DESCRIPTION") == "ratelimit":
+        return {"data": None, "errors": [{
+            "type": "RATE_LIMITED",
+            "message": "API rate limit exceeded for user ID 1."}]}
     if os.environ.get("PRMARMOT_DEMO_DESCRIPTION") == "fail":
         return {"data": None, "errors": [{
             "message": "Something went wrong while executing your query. This may be "

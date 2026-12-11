@@ -33,11 +33,52 @@ pub(super) struct Descriptions {
     /// keeps one in flight); dropped with the connection's loads. The `gh`
     /// it started finishes either way and its answer is dropped.
     fetch: Option<gpui::Task<()>>,
+    /// Redraws a rate limit's countdown; dropped with the loads.
+    pause_tick: Option<gpui::Task<()>>,
     /// The clock the load rule's budget is counted on.
     origin: Option<std::time::Instant>,
 }
 
+/// How often a rate limit's countdown is redrawn.
+const PAUSE_TICK_MS: u64 = 30_000;
+
+/// Why a description request failed, and how long a rate limit asks to wait
+/// (GitHub's retry-after or reset, clamped by core).
+fn failure_of(
+    transport: &dyn prmarmot_core::provider::Provider,
+    error: &prmarmot_core::github::GhError,
+) -> (description::Failure, Option<u64>) {
+    use prmarmot_core::github::{rate_limit::rate_limited_wait_secs, GhError};
+    match error {
+        GhError::RateLimited {
+            reset_epoch,
+            retry_after_secs,
+        }
+        | GhError::ProviderRateLimited {
+            reset_epoch,
+            retry_after_secs,
+            ..
+        } => {
+            let now = chrono::Local::now().timestamp().max(0) as u64;
+            (
+                description::Failure::RateLimited,
+                Some(rate_limited_wait_secs(*reset_epoch, *retry_after_secs, now)),
+            )
+        }
+        error if transport.gave_up(error) => (description::Failure::GaveUp, None),
+        _ => (description::Failure::Refused, None),
+    }
+}
+
 impl Descriptions {
+    /// [`Descriptions::now`] without starting the clock (0 before it starts).
+    fn peek(&self, cx: &App) -> u64 {
+        self.origin.map_or(0, |origin| {
+            let now = cx.background_executor().now();
+            u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
     /// Milliseconds on the executor's clock, the one its timers run on.
     fn now(&mut self, cx: &App) -> u64 {
         let now = cx.background_executor().now();
@@ -166,7 +207,7 @@ impl RootView {
                         .background_spawn(async move {
                             transport
                                 .description(&repo, number)
-                                .map_err(|e| transport.gave_up(&e))
+                                .map_err(|e| failure_of(transport.as_ref(), &e))
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
@@ -174,7 +215,14 @@ impl RootView {
                             return;
                         }
                         let now = this.descriptions.now(cx);
+                        let answer = answer.map_err(|(why, wait_secs)| {
+                            if let Some(secs) = wait_secs {
+                                this.descriptions.loads.pause.hit(now, secs * 1000);
+                            }
+                            why
+                        });
                         let step = this.descriptions.loads.arrived(&key, answer, now);
+                        this.tick_while_paused(cx);
                         this.run_description_step(step, cx);
                         // GPUI Fast keeps the last frame of a view until
                         // something it read changes: the loads are read in
@@ -186,11 +234,41 @@ impl RootView {
         }
     }
 
-    fn description_shown(&self, row: &BoardRow, cx: &App) -> Shown {
+    pub(super) fn description_shown(&self, row: &BoardRow, cx: &App) -> Shown {
         let me = self.state.read(cx).me.clone();
+        let now = self.descriptions.peek(cx);
         self.descriptions
             .loads
-            .shown_for(&key_for(row, me.as_deref()))
+            .shown_for_at(&key_for(row, me.as_deref()), now)
+    }
+
+    /// While a rate limit pauses requests, its line counts down: the view
+    /// that reads the clock in render is told every half minute, and once
+    /// more at the end (GPUI Fast keeps a frame until told). One task.
+    fn tick_while_paused(&mut self, cx: &mut Context<Self>) {
+        let now = self.descriptions.now(cx);
+        if self.descriptions.loads.pause.left(now).is_none() {
+            return;
+        }
+        self.descriptions.pause_tick = Some(cx.spawn(async move |this, cx| loop {
+            let left = this
+                .update(cx, |this, cx| {
+                    let now = this.descriptions.now(cx);
+                    this.descriptions.loads.pause.left(now)
+                })
+                .ok()
+                .flatten();
+            let Some(left) = left else {
+                let _ = this.update(cx, |_, cx| cx.notify());
+                break;
+            };
+            cx.background_executor()
+                .timer(Duration::from_millis(left.min(PAUSE_TICK_MS)))
+                .await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }));
     }
 
     /// Details' description: up to four lines of its first meaningful block
@@ -207,28 +285,20 @@ impl RootView {
         }
         let theme = cx.theme();
         let shown = self.description_shown(row, cx);
-        let quiet = |text: &'static str| {
+        let quiet_line = |text: String| {
             div()
                 .text_size(type_size::SMALL)
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
         let lines = if right { description::PREVIEW_LINES } else { 2 };
+        let provider_name = self.state.read(cx).transport.display_name();
         let body: AnyElement = match &shown {
-            // The space stays reserved while nothing is asked yet.
-            Shown::Idle | Shown::Loading => quiet(description::LOADING).into_any_element(),
-            Shown::Failed { gave_up: false } => quiet(description::FAILED).into_any_element(),
-            Shown::Failed { gave_up: true } => div()
-                .text_size(type_size::SMALL)
-                .text_color(theme.muted_foreground)
-                .child(format!(
-                    "{} {}",
-                    description::FAILED,
-                    prmarmot_core::status::query_timeout_text()
-                ))
-                .into_any_element(),
+            // The space stays reserved, saying nothing, while the selection
+            // settles; "Loading description…" once the request went out.
+            Shown::Idle => div().h(type_size::BODY * 1.4).into_any_element(),
             Shown::Ready(found) => match description::preview_text(&found.blocks()) {
-                None => quiet(description::EMPTY).into_any_element(),
+                None => quiet_line(description::EMPTY.into()).into_any_element(),
                 Some(preview) => div()
                     .id(SharedString::from(format!("detail-description-{}", row.id)))
                     .role(gpui::Role::Paragraph)
@@ -243,8 +313,12 @@ impl RootView {
                     .child(preview.text)
                     .into_any_element(),
             },
+            standing => {
+                quiet_line(description::standing_line(standing, provider_name).unwrap_or_default())
+                    .into_any_element()
+            }
         };
-        let failed = matches!(shown, Shown::Failed { .. });
+        let failed = matches!(shown, Shown::Failed { .. } | Shown::Paused { .. });
         let link = |id: &'static str, label: &'static str| {
             div()
                 .id(SharedString::from(format!("{id}-{}", row.id)))
@@ -571,20 +645,17 @@ impl RootView {
                 .child(text)
         };
         let description_body: AnyElement = match &shown {
-            Shown::Idle | Shown::Loading => quiet(description::LOADING.into()).into_any_element(),
-            Shown::Failed { gave_up } => {
+            Shown::Idle | Shown::Loading => {
+                quiet(description::standing_line(&shown, provider).unwrap_or_default())
+                    .into_any_element()
+            }
+            Shown::Failed { .. } | Shown::Paused { .. } => {
                 let url = url.clone();
                 v_flex()
                     .gap_2()
-                    .child(quiet(if *gave_up {
-                        format!(
-                            "{} {}",
-                            description::FAILED,
-                            prmarmot_core::status::query_timeout_text()
-                        )
-                    } else {
-                        description::FAILED.into()
-                    }))
+                    .child(quiet(
+                        description::standing_line(&shown, provider).unwrap_or_default(),
+                    ))
                     .child(
                         h_flex()
                             .gap_2()

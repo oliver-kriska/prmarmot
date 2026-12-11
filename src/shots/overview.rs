@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{px, size, AnyWindowHandle, Entity, HeadlessAppContext};
-use prmarmot_core::reader::description::Shown;
+use prmarmot_core::reader::description::{Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
 use crate::app::RootView;
@@ -188,7 +188,7 @@ impl Board {
             let done = self.cx.update(|cx| {
                 matches!(
                     root.read(cx).shots_description(&id, cx),
-                    Shown::Ready(_) | Shown::Failed { .. }
+                    Shown::Ready(_) | Shown::Failed { .. } | Shown::Paused { .. }
                 )
             });
             if done {
@@ -197,6 +197,12 @@ impl Board {
             self.rest(Duration::from_millis(20));
         }
         self.shown(number)
+    }
+
+    /// Time passing on the app's clock only (a rate limit's pause).
+    fn advance(&mut self, time: Duration) {
+        self.cx.advance_clock(time);
+        self.cx.run_until_parked();
     }
 
     /// Time passing, on the app's clock (its timers: the selection's rest,
@@ -306,7 +312,12 @@ fn details_show_the_description_and_the_exact_title() {
             std::env::set_var("PRMARMOT_DEMO_DESCRIPTION", "fail");
             board.select(415);
             board.rest(Duration::from_millis(600));
-            assert_eq!(board.wait_for(415), Shown::Failed { gave_up: true });
+            assert_eq!(
+                board.wait_for(415),
+                Shown::Failed {
+                    why: Failure::GaveUp
+                }
+            );
             board.shoot(&format!("overview-details-failed-{place}-{theme}"));
             std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
             // Not asked again by itself; Try again asks.
@@ -321,6 +332,37 @@ fn details_show_the_description_and_the_exact_title() {
                 })
                 .expect("try again");
             assert!(matches!(board.wait_for(415), Shown::Ready(_)));
+            assert_eq!(board.requests().len(), asked + 1);
+
+            // Rate limited: every description request stops until the reset
+            // (no reset sent: the one-minute floor), and the line says so.
+            std::env::set_var("PRMARMOT_DEMO_DESCRIPTION", "ratelimit");
+            board.select(413);
+            board.rest(Duration::from_millis(600));
+            let Shown::Paused { left_ms } = board.wait_for(413) else {
+                panic!("{:?}", board.shown(413));
+            };
+            assert!((58_000..=60_000).contains(&left_ms), "{left_ms}");
+            board.shoot(&format!("overview-details-ratelimited-{place}-{theme}"));
+            std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
+            let asked = board.requests().len();
+            board.select(412);
+            board.rest(Duration::from_millis(600));
+            assert!(matches!(board.shown(412), Shown::Paused { .. }));
+            assert_eq!(board.requests().len(), asked, "nothing asked while paused");
+            // At the reset the row resting there is read; the rate-limited
+            // one keeps its failure until Try again.
+            board.advance(Duration::from_secs(61));
+            assert!(matches!(board.wait_for(412), Shown::Ready(_)));
+            assert_eq!(board.requests()[asked..], [String::from("description 412")]);
+            board.select(413);
+            board.rest(Duration::from_millis(600));
+            assert_eq!(
+                board.shown(413),
+                Shown::Failed {
+                    why: Failure::RateLimited
+                }
+            );
             assert_eq!(board.requests().len(), asked + 1);
             board.finish();
         }

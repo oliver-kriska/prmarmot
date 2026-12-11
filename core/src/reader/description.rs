@@ -44,6 +44,10 @@ pub const BURST: u64 = 5;
 pub const MAX_FAILED: usize = 16;
 /// Rendered lines of the preview in Details.
 pub const PREVIEW_LINES: usize = 4;
+/// The shortest and longest pause after a rate-limited answer, as for every
+/// other request (`rate_limit::backoff_secs`).
+pub const MIN_PAUSE_MS: u64 = 60_000;
+pub const MAX_PAUSE_MS: u64 = 900_000;
 
 pub const LOADING: &str = "Loading description…";
 pub const EMPTY: &str = "No description provided.";
@@ -71,6 +75,32 @@ pub fn state_line(draft: bool, author: Option<&str>) -> String {
     match author {
         Some(author) if !author.is_empty() => format!("{state} \u{b7} {author}"),
         _ => state.to_owned(),
+    }
+}
+
+/// Said while a rate-limited answer stops these requests: the board's own
+/// "{provider} rate limited", and when Try again can ask, since nothing here
+/// retries by itself.
+pub fn paused_line(provider: &str, left_ms: u64) -> String {
+    format!(
+        "{provider} rate limited \u{2014} try again in {}",
+        crate::status::human_duration(left_ms.div_ceil(1000))
+    )
+}
+
+/// The line standing in for a description not shown: loading (once a
+/// request went out), failed or paused. `None` for [`Shown::Ready`] and for
+/// [`Shown::Idle`], whose reserved space says nothing while the selection
+/// settles. A request GitHub gave up on adds the query-timeout sentence.
+pub fn standing_line(shown: &Shown, provider: &str) -> Option<String> {
+    match shown {
+        Shown::Idle | Shown::Ready(_) => None,
+        Shown::Loading => Some(LOADING.to_owned()),
+        Shown::Failed {
+            why: Failure::GaveUp,
+        } => Some(format!("{FAILED} {}", crate::status::query_timeout_text())),
+        Shown::Failed { .. } => Some(FAILED.to_owned()),
+        Shown::Paused { left_ms } => Some(paused_line(provider, *left_ms)),
     }
 }
 
@@ -220,6 +250,41 @@ impl Key {
     }
 }
 
+/// Why a request failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Refused or unreadable: "Couldn't load description."
+    Refused,
+    /// GitHub stopped answering in time: the query-timeout sentence too.
+    GaveUp,
+    /// Rate limited: every request here waits for the reset ([`Pause`]).
+    RateLimited,
+}
+
+/// After a rate-limited answer no description or conversation request is
+/// sent until the reset, clamped to [`MIN_PAUSE_MS`]..[`MAX_PAUSE_MS`].
+/// Milliseconds on the front end's monotonic clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pause {
+    until: Option<u64>,
+}
+
+impl Pause {
+    /// A rate-limited answer: wait `wait_ms` (the provider's reset or
+    /// retry-after) from `now`, clamped; a longer pause already set stays.
+    pub fn hit(&mut self, now: u64, wait_ms: u64) {
+        let until = now.saturating_add(wait_ms.clamp(MIN_PAUSE_MS, MAX_PAUSE_MS));
+        self.until = Some(self.until.map_or(until, |old| old.max(until)));
+    }
+
+    /// How long the pause still lasts, or `None` when requests may go.
+    pub fn left(&self, now: u64) -> Option<u64> {
+        self.until
+            .filter(|&until| now < until)
+            .map(|until| until - now)
+    }
+}
+
 /// What to show for the current pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shown {
@@ -228,10 +293,14 @@ pub enum Shown {
     /// The request has started.
     Loading,
     Ready(Arc<Description>),
-    /// The last request failed; `gave_up` when GitHub stopped answering in
-    /// time, worded with the query-timeout sentence.
+    /// The last request failed, and why.
     Failed {
-        gave_up: bool,
+        why: Failure,
+    },
+    /// Not read, and requests wait for a rate limit's reset for `left_ms`
+    /// ([`paused_line`]).
+    Paused {
+        left_ms: u64,
     },
 }
 
@@ -266,7 +335,9 @@ pub struct Loads {
     generation: u64,
     in_flight: Vec<Key>,
     waiting: Option<Key>,
-    failed: VecDeque<(Key, bool)>,
+    failed: VecDeque<(Key, Failure)>,
+    /// Shared with the conversation's requests: one rate limit stops both.
+    pub pause: Pause,
     /// When the budget would be back to empty (a generic cell rate):
     /// a request may go while this is within the burst of now.
     budget_at: u64,
@@ -317,7 +388,8 @@ impl Loads {
         }
     }
 
-    /// Try again, for the current pull request.
+    /// Try again, for the current pull request. During a rate limit's pause
+    /// it asks once the pause is over (a [`Step::Wait`] until then).
     pub fn retry(&mut self, now: u64) -> Step {
         match self.current.clone() {
             Some(key) if !self.in_flight.contains(&key) && self.cached(&key).is_none() => {
@@ -329,9 +401,10 @@ impl Loads {
     }
 
     /// An answer for `key`: kept (also for a pull request no longer
-    /// current), or remembered as failed (`Err(gave_up)`), never as empty.
+    /// current), or remembered as failed (`Err(why)`), never as empty. For
+    /// a rate-limited answer the front end calls [`Pause::hit`] first.
     /// Returns the next request, when the current one was waiting for it.
-    pub fn arrived(&mut self, key: &Key, answer: Result<Description, bool>, now: u64) -> Step {
+    pub fn arrived(&mut self, key: &Key, answer: Result<Description, Failure>, now: u64) -> Step {
         self.in_flight.retain(|k| k != key);
         match answer {
             Ok(description) => {
@@ -347,9 +420,9 @@ impl Loads {
                     }
                 }
             }
-            Err(gave_up) => {
+            Err(why) => {
                 self.failed.retain(|(k, _)| k != key);
-                self.failed.push_back((key.clone(), gave_up));
+                self.failed.push_back((key.clone(), why));
                 while self.failed.len() > MAX_FAILED {
                     self.failed.pop_front();
                 }
@@ -384,8 +457,26 @@ impl Loads {
             return Shown::Loading;
         }
         match self.failure(key) {
-            Some(gave_up) => Shown::Failed { gave_up },
+            Some(why) => Shown::Failed { why },
             None => Shown::Idle,
+        }
+    }
+
+    /// [`Loads::shown`] at `now`: a pull request not read yet, or not read
+    /// because of the rate limit, says the pause while it lasts.
+    pub fn shown_at(&self, now: u64) -> Shown {
+        match &self.current {
+            Some(key) => self.shown_for_at(key, now),
+            None => Shown::Idle,
+        }
+    }
+
+    /// [`Loads::shown_for`] at `now`, the pause said as in [`Loads::shown_at`].
+    pub fn shown_for_at(&self, key: &Key, now: u64) -> Shown {
+        let shown = self.shown_for(key);
+        match (&shown, self.pause.left(now)) {
+            (Shown::Idle | Shown::Failed { .. }, Some(left_ms)) => Shown::Paused { left_ms },
+            _ => shown,
         }
     }
 
@@ -394,6 +485,14 @@ impl Loads {
     }
 
     fn start(&mut self, key: Key, now: u64) -> Step {
+        // Rate limited: nothing goes until the reset; the current pull
+        // request is looked at again then ([`Loads::due`]).
+        if let Some(left) = self.pause.left(now) {
+            return Step::Wait {
+                generation: self.generation,
+                after_ms: left,
+            };
+        }
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             self.waiting = Some(key);
             return Step::Nothing;
@@ -435,11 +534,11 @@ impl Loads {
             .map(|(_, d)| d.clone())
     }
 
-    fn failure(&self, key: &Key) -> Option<bool> {
+    fn failure(&self, key: &Key) -> Option<Failure> {
         self.failed
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, gave_up)| *gave_up)
+            .map(|(_, why)| *why)
     }
 }
 
@@ -793,8 +892,16 @@ mod tests {
             } => {
                 let now = now + after_ms;
                 assert_eq!(loads.due(generation, now), Step::Fetch(key(7)));
-                assert_eq!(loads.arrived(&key(7), Err(false), now), Step::Nothing);
-                assert_eq!(loads.shown(), Shown::Failed { gave_up: false });
+                assert_eq!(
+                    loads.arrived(&key(7), Err(Failure::Refused), now),
+                    Step::Nothing
+                );
+                assert_eq!(
+                    loads.shown(),
+                    Shown::Failed {
+                        why: Failure::Refused
+                    }
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -804,17 +911,142 @@ mod tests {
     fn a_failure_is_shown_never_kept_as_empty_and_asked_again_only_on_try_again() {
         let mut loads = Loads::default();
         loads.select(Some(key(1)), true, 0);
-        assert_eq!(loads.arrived(&key(1), Err(true), 100), REST);
-        assert_eq!(loads.shown(), Shown::Failed { gave_up: true });
+        assert_eq!(loads.arrived(&key(1), Err(Failure::GaveUp), 100), REST);
+        assert_eq!(
+            loads.shown(),
+            Shown::Failed {
+                why: Failure::GaveUp
+            }
+        );
         assert!(loads.cache.is_empty());
         // Selecting it again does not ask by itself.
         loads.select(Some(key(2)), false, 200);
         assert_eq!(loads.select(Some(key(1)), false, 300), REST);
-        assert_eq!(loads.shown(), Shown::Failed { gave_up: true });
+        assert_eq!(
+            loads.shown(),
+            Shown::Failed {
+                why: Failure::GaveUp
+            }
+        );
         assert_eq!(loads.retry(400), Step::Fetch(key(1)));
         assert_eq!(loads.shown(), Shown::Loading);
         loads.arrived(&key(1), Ok(described("ok")), 500);
         assert!(matches!(loads.shown(), Shown::Ready(_)));
+    }
+
+    #[test]
+    fn nothing_is_said_until_a_request_goes_out() {
+        assert_eq!(standing_line(&Shown::Idle, "GitHub"), None);
+        assert_eq!(
+            standing_line(&Shown::Loading, "GitHub").as_deref(),
+            Some(LOADING)
+        );
+        assert_eq!(
+            standing_line(
+                &Shown::Failed {
+                    why: Failure::Refused
+                },
+                "GitHub"
+            )
+            .as_deref(),
+            Some(FAILED)
+        );
+        let gave_up = standing_line(
+            &Shown::Failed {
+                why: Failure::GaveUp,
+            },
+            "GitHub",
+        )
+        .unwrap();
+        assert!(
+            gave_up.starts_with(FAILED) && gave_up.ends_with(crate::status::query_timeout_text())
+        );
+        assert_eq!(
+            standing_line(&Shown::Paused { left_ms: 240_000 }, "GitHub").as_deref(),
+            Some("GitHub rate limited \u{2014} try again in 4m")
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_answer_reads_as_a_rate_limit() {
+        let answer = serde_json::json!({"data": null, "errors": [{
+            "type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]});
+        assert!(
+            matches!(parse_answer(&answer), Err(GhError::RateLimited { .. })),
+            "{:?}",
+            parse_answer(&answer)
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_stops_every_request_until_the_reset_and_says_so() {
+        let mut loads = Loads::default();
+        assert_eq!(loads.select(Some(key(1)), true, 0), Step::Fetch(key(1)));
+        loads.pause.hit(0, 120_000);
+        assert_eq!(
+            loads.arrived(&key(1), Err(Failure::RateLimited), 0),
+            Step::Nothing
+        );
+        assert_eq!(loads.shown_at(1_000), Shown::Paused { left_ms: 119_000 });
+        assert_eq!(
+            paused_line("GitHub", 119_000),
+            "GitHub rate limited \u{2014} try again in 1m"
+        );
+        // A resting selection, an explicit open and Try again all wait for
+        // the reset; none is sent before it.
+        let Step::Wait { generation, .. } = loads.select(Some(key(2)), false, 1_000) else {
+            panic!("rest");
+        };
+        assert_eq!(
+            loads.due(generation, 1_400),
+            Step::Wait {
+                generation,
+                after_ms: 118_600
+            }
+        );
+        assert_eq!(loads.shown_at(1_400), Shown::Paused { left_ms: 118_600 });
+        assert!(matches!(
+            loads.select(Some(key(3)), true, 2_000),
+            Step::Wait {
+                after_ms: 118_000,
+                ..
+            }
+        ));
+        loads.select(Some(key(1)), true, 3_000);
+        assert!(matches!(
+            loads.retry(3_000),
+            Step::Wait {
+                after_ms: 117_000,
+                ..
+            }
+        ));
+        // At the reset the row still selected is asked for.
+        let Step::Wait { generation, .. } = loads.select(Some(key(2)), false, 4_000) else {
+            panic!("rest");
+        };
+        assert_eq!(loads.due(generation, 120_000), Step::Fetch(key(2)));
+        // The rate-limited row, after the reset: its failure, Try again asks.
+        loads.arrived(&key(2), Ok(described("two")), 120_000);
+        let mut loads2 = Loads::default();
+        loads2.select(Some(key(1)), true, 0);
+        loads2.pause.hit(0, 60_000);
+        loads2.arrived(&key(1), Err(Failure::RateLimited), 0);
+        assert_eq!(
+            loads2.shown_at(60_000),
+            Shown::Failed {
+                why: Failure::RateLimited
+            }
+        );
+        assert_eq!(loads2.select(Some(key(1)), false, 60_000), Step::Nothing);
+        assert_eq!(loads2.retry(60_000), Step::Fetch(key(1)));
+        // Clamped to one to fifteen minutes, as every other wait.
+        let mut pause = Pause::default();
+        pause.hit(0, 5_000);
+        assert_eq!(pause.left(0), Some(MIN_PAUSE_MS));
+        pause.hit(0, 10_000_000);
+        assert_eq!(pause.left(0), Some(MAX_PAUSE_MS));
+        pause.hit(0, 1);
+        assert_eq!(pause.left(0), Some(MAX_PAUSE_MS), "a longer pause stays");
     }
 
     #[test]
@@ -865,7 +1097,7 @@ mod tests {
         for n in 0..(MAX_FAILED as u64 + 3) {
             now += INTERVAL_MS * BURST;
             loads.select(Some(key(1000 + n)), true, now);
-            loads.arrived(&key(1000 + n), Err(false), now);
+            loads.arrived(&key(1000 + n), Err(Failure::Refused), now);
         }
         assert_eq!(loads.failed.len(), MAX_FAILED);
     }

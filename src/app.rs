@@ -658,10 +658,8 @@ impl RootView {
     ) -> prmarmot_core::reader::description::Shown {
         let state = self.state.read(cx);
         match state.rows.iter().find(|row| row.id == row_id) {
-            Some(row) => self
-                .descriptions
-                .loads
-                .shown_for(&overview::key_for(row, state.me.as_deref())),
+            // What the person sees: the pause said while it lasts.
+            Some(row) => self.description_shown(row, cx),
             None => prmarmot_core::reader::description::Shown::Idle,
         }
     }
