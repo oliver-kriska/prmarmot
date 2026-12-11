@@ -2,7 +2,13 @@
 //! the app's own connector: `[auth] provider = "gitlab"` with the host set to
 //! a fixture server on loopback (GitLab's transport already speaks plain HTTP
 //! to a `127.0.0.1:<port>` host), and a made-up token set only in this
-//! process, so the session is the token path, not `glab`. The server answers
+//! process, so the session is the token path. The same steps run again with
+//! no token, `[auth] store = "file"` (so no keychain is read) and auto mode,
+//! which picks the signed-in `glab`: a stand-in this scene writes into its
+//! own directory, the only `glab` on a PATH of that directory and the system
+//! directories. The stand-in turns each `glab` call into a request to the
+//! same fixture, marked with this run's nonce, so every request is proved to
+//! come from it and never from a real `glab`. The server answers
 //! hand-written, fictional demo-labs data in the shape of GitLab's GraphQL
 //! and REST answers (the reader's merge request, diff and threads are the
 //! existing demo files under scripts/demo/reader), reads each whole request
@@ -14,6 +20,11 @@
 //! The fixture's `webUrl`s name the configured host, as a GitLab server's
 //! own answers name its external URL, so a link a row opens and a link Open
 //! MR… builds can be compared.
+//!
+//! The refusals a person can meet through `glab` are drawn too: not signed
+//! in, `glab` missing (auto mode and `mode = "glab"`), a 401 while the board
+//! is up, GitLab's time limit (the board steps down to 30 rows and keeps
+//! that step), and a project the account cannot read.
 //!
 //! Drawn, light and dark at 1440×860: My MRs, Details, Review queue and All
 //! open for one project; the reader opened from a row by keyboard; Open MR…
@@ -44,42 +55,98 @@ const ATLAS: &str = "demo-labs/platform/atlas";
 const DOCS: &str = "demo-labs/docs";
 /// What project discovery lists, newest activity first.
 const PROJECTS: [&str; 3] = [ATLAS, DOCS, "demo-labs/mobile"];
+/// A project this account cannot read: GitLab answers a null project.
+const SECRET: &str = "demo-labs/secret";
 
 // --- The fixture -----------------------------------------------------------
 
 /// One request as the fixture read it.
 #[derive(Debug, Clone)]
 struct Seen {
+    /// `GLAB` for the stand-in's own sign-in check, else the HTTP method.
     method: String,
     /// The path, or for GraphQL the operation's first words.
     what: String,
     fault: Option<String>,
+    /// Sent by this run's `glab` stand-in (its nonce in a header).
+    marked: bool,
+    status: u16,
+    /// A search's page size (`first: N`).
+    first: Option<u32>,
+}
+
+/// Which way the app reaches the fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Token,
+    Glab,
+}
+
+/// What the fixture answers besides its data.
+#[derive(Debug, Default)]
+struct Control {
+    /// `glab auth status` fails.
+    signed_out: bool,
+    /// The next API request is answered 401.
+    refuse_next: bool,
+    /// My MRs searches of 60 rows get GitLab's time-limit answer (504).
+    time_limit_at_60: bool,
 }
 
 struct Fixture {
     port: u16,
+    via: Via,
+    nonce: String,
     seen: Arc<Mutex<Vec<Seen>>>,
+    control: Arc<Mutex<Control>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Fixture {
-    fn start() -> Self {
+    fn start(via: Via) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let control = Arc::new(Mutex::new(Control::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (log, halt) = (seen.clone(), stop.clone());
+        let nonce = format!(
+            "scene-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let (log, halt, ctl, mark) = (seen.clone(), stop.clone(), control.clone(), nonce.clone());
         std::thread::spawn(move || {
             for socket in listener.incoming() {
                 if halt.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(socket) = socket else { continue };
-                let log = log.clone();
-                std::thread::spawn(move || serve(socket, port, &log));
+                let (log, ctl, mark) = (log.clone(), ctl.clone(), mark.clone());
+                std::thread::spawn(move || serve(socket, port, via, &mark, &log, &ctl));
             }
         });
-        Self { port, seen, stop }
+        Self {
+            port,
+            via,
+            nonce,
+            seen,
+            control,
+            stop,
+        }
+    }
+
+    fn control(&self) -> std::sync::MutexGuard<'_, Control> {
+        self.control.lock().unwrap()
+    }
+
+    /// API requests only, not the stand-in's sign-in checks.
+    fn api(&self) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| s.method != "GLAB")
+            .collect()
     }
 
     fn host(&self) -> String {
@@ -143,7 +210,14 @@ enum Answer {
     Text(String),
 }
 
-fn serve(mut socket: TcpStream, port: u16, log: &Mutex<Vec<Seen>>) {
+fn serve(
+    mut socket: TcpStream,
+    port: u16,
+    via: Via,
+    nonce: &str,
+    log: &Mutex<Vec<Seen>>,
+    control: &Mutex<Control>,
+) {
     let Some((request_line, headers, body)) = read_request(&socket) else {
         return;
     };
@@ -159,11 +233,47 @@ fn serve(mut socket: TcpStream, port: u16, log: &Mutex<Vec<Seen>>) {
             (key.to_owned(), value.to_owned())
         })
         .collect();
-    let token = headers
-        .iter()
-        .find(|(key, _)| key == "authorization")
-        .map(|(_, value)| value.clone());
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let token = header("authorization");
+    let marked = header("x-scene-glab").as_deref() == Some(nonce);
+    let mut first = None;
     let (what, answer, fault) = match (method.as_str(), path) {
+        // The stand-in's own calls: its sign-in check, and a report of an
+        // argument list it does not know (always a fault).
+        ("GET", "/__glab/auth-status") => {
+            let signed_out = control.lock().unwrap().signed_out;
+            let status = if signed_out { 401 } else { 200 };
+            let fault = (via != Via::Glab || !marked)
+                .then(|| "a sign-in check not from this run's glab".to_owned());
+            respond(&mut socket, status, "application/json", "{}");
+            log.lock().unwrap().push(Seen {
+                method: "GLAB".into(),
+                what: "auth status".into(),
+                fault,
+                marked,
+                status,
+                first: None,
+            });
+            return;
+        }
+        ("POST", "/__glab/unknown") => {
+            let why = String::from_utf8_lossy(&body).into_owned();
+            respond(&mut socket, 200, "application/json", "{}");
+            log.lock().unwrap().push(Seen {
+                method: "GLAB".into(),
+                what: "refused".into(),
+                fault: Some(format!("glab was asked for something else: {why}")),
+                marked,
+                status: 200,
+                first: None,
+            });
+            return;
+        }
         ("POST", "/api/graphql") => {
             let request: Option<Value> = serde_json::from_slice(&body).ok();
             let text = request
@@ -181,6 +291,10 @@ fn serve(mut socket: TcpStream, port: u16, log: &Mutex<Vec<Seen>>) {
                 .unwrap_or("")
                 .trim()
                 .to_owned();
+            first = text
+                .split_once("sort: UPDATED_DESC, first: ")
+                .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok());
             let fault = if !text.trim_start().starts_with("query") {
                 Some(format!("not a query: {what}"))
             } else if text.contains("mutation") {
@@ -207,29 +321,68 @@ fn serve(mut socket: TcpStream, port: u16, log: &Mutex<Vec<Seen>>) {
             )),
         ),
     };
+    let credential = match via {
+        Via::Token => token.as_deref() == Some(&format!("Bearer {TOKEN}")) && !marked,
+        // glab keeps its own credential; the stand-in sends none, only the
+        // nonce that proves which binary ran.
+        Via::Glab => marked && token.is_none(),
+    };
     let fault = fault
-        .or_else(|| {
-            (token.as_deref() != Some(&format!("Bearer {TOKEN}")))
-                .then(|| "missing or wrong token".to_owned())
-        })
+        .or_else(|| (!credential).then(|| format!("not sent the {via:?} way")))
         .or_else(|| answer.is_none().then(|| format!("unknown request {what}")));
-    log.lock().unwrap().push(Seen {
-        method: method.clone(),
-        what,
-        fault: fault.clone(),
-    });
-    let (status, kind, body) = match (fault, answer) {
-        (None, Some(Answer::Json(body))) => ("200 OK", "application/json", body.to_string()),
-        (None, Some(Answer::Text(text))) => ("200 OK", "text/plain", text),
-        (Some(fault), _) => (
-            "404 Not Found",
+    // Refusals the scene asked for: not faults.
+    let refusal = if fault.is_some() {
+        None
+    } else {
+        let mut control = control.lock().unwrap();
+        if std::mem::take(&mut control.refuse_next) {
+            Some(401)
+        } else if control.time_limit_at_60 && what == "query GitlabAuthored" && first == Some(60) {
+            Some(504)
+        } else {
+            None
+        }
+    };
+    let (status, kind, body) = match (&fault, refusal, answer) {
+        (Some(fault), _, _) => (
+            404,
             "application/json",
             json!({ "message": fault }).to_string(),
         ),
-        (None, None) => unreachable!(),
+        (None, Some(401), _) => (
+            401,
+            "application/json",
+            r#"{"message":"401 Unauthorized"}"#.into(),
+        ),
+        (None, Some(status), _) => (
+            status,
+            "application/json",
+            r#"{"message":"the request did not finish in time"}"#.into(),
+        ),
+        (None, None, Some(Answer::Json(body))) => (200, "application/json", body.to_string()),
+        (None, None, Some(Answer::Text(text))) => (200, "text/plain", text),
+        (None, None, None) => unreachable!(),
+    };
+    log.lock().unwrap().push(Seen {
+        method: method.clone(),
+        what,
+        fault,
+        marked,
+        status,
+        first,
+    });
+    respond(&mut socket, status, kind, &body);
+}
+
+fn respond(socket: &mut TcpStream, status: u16, kind: &str, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Gateway Timeout",
     };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
          X-Next-Page: \r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
@@ -452,6 +605,9 @@ fn graphql(text: &str, vars: &Value, port: u16) -> Option<Value> {
                 return None; // one page holds every row
             }
             let path = var("path");
+            if path == Some(SECRET) {
+                return Some(json!({ "data": { "scope": null } }));
+            }
             if path.is_some_and(|p| !PROJECTS.contains(&p)) {
                 return None;
             }
@@ -566,9 +722,9 @@ struct Board {
     home: PathBuf,
 }
 
-fn config(theme: &str, host: &str) -> String {
+fn config(theme: &str, host: &str, repo: &str, auth: &str) -> String {
     format!(
-        r#"repo = "{ATLAS}"
+        r#"repo = "{repo}"
 scope = "repo"
 refresh_secs = 300
 theme = "{theme}"
@@ -580,12 +736,149 @@ automatic_update_checks = false
 [auth]
 provider = "gitlab"
 host = "{host}"
+store = "file"
+{auth}
 "#
     )
 }
 
+/// The `glab` this scene runs: it answers `auth status` and `api` calls
+/// from the fixture, with this run's nonce on every request, and reports
+/// anything else to the fixture as a fault. It never runs another `glab`.
+fn stand_in(fixture: &Fixture) -> String {
+    format!(
+        r##"#!/usr/bin/python3
+import json, sys, urllib.request, urllib.error
+MARK = "{nonce}"
+HOST = "{host}"
+BASE = "http://" + HOST
+args = sys.argv[1:]
+
+def call(method, url, body=None, headers=None):
+    req = urllib.request.Request(url, data=body, method=method)
+    req.add_header("X-Scene-Glab", MARK)
+    for k, v in (headers or {{}}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.reason, list(r.headers.items()), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.reason, list(e.headers.items()), e.read()
+
+def refuse(why):
+    call("POST", BASE + "/__glab/unknown", json.dumps({{"why": why, "args": args}}).encode())
+    sys.stderr.write("scene glab: refused\n")
+    sys.exit(2)
+
+def opt(name):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else None
+    return None
+
+if args[:2] == ["auth", "status"]:
+    if opt("--hostname") != HOST:
+        refuse("auth status for another host")
+    status = call("GET", BASE + "/__glab/auth-status")[0]
+    if status == 200:
+        sys.exit(0)
+    sys.stderr.write(HOST + ": not logged in\n")
+    sys.exit(1)
+if args[:1] != ["api"]:
+    refuse("not an api call")
+if opt("--hostname") != HOST:
+    refuse("api for another host")
+if "--include" not in args:
+    refuse("without --include")
+if len(args) > 1 and args[1] == "graphql":
+    fields = {{}}
+    i = 2
+    while i < len(args):
+        a = args[i]
+        if a in ("-f", "-F") and i + 1 < len(args):
+            k, _, v = args[i + 1].partition("=")
+            fields[k] = json.loads(v) if a == "-F" else v
+            i += 2
+        elif a == "--hostname":
+            i += 2
+        elif a == "--include":
+            i += 1
+        else:
+            refuse("unknown graphql argument " + a)
+    query = fields.pop("query", None)
+    if query is None:
+        refuse("graphql without a query")
+    body = json.dumps({{"query": query, "variables": fields}}).encode()
+    out = call("POST", BASE + "/api/graphql", body, {{"Content-Type": "application/json"}})
+else:
+    method = opt("--method") or "GET"
+    target = None
+    headers = {{}}
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a in ("--hostname", "--method"):
+            i += 2
+        elif a == "--header" and i + 1 < len(args):
+            k, _, v = args[i + 1].partition(":")
+            headers[k.strip()] = v.strip()
+            i += 2
+        elif a == "--include":
+            i += 1
+        elif a.startswith("-") or target is not None:
+            refuse("unknown api argument " + a)
+        else:
+            target = a
+            i += 1
+    if target is None:
+        refuse("api without a path")
+    out = call(method, BASE + "/api/v4/" + target, None, headers)
+status, reason, headers, body = out
+sys.stdout.buffer.write(("HTTP/1.1 %d %s\r\n" % (status, reason)).encode())
+for k, v in headers:
+    sys.stdout.buffer.write(("%s: %s\r\n" % (k, v)).encode())
+sys.stdout.buffer.write(b"\r\n" + body)
+sys.exit(0 if status < 400 else 1)
+"##,
+        nonce = fixture.nonce,
+        host = fixture.host(),
+    )
+}
+
+/// How a scene's app finds `glab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glab {
+    /// The stand-in, first on PATH.
+    StandIn,
+    /// No `glab` anywhere on PATH.
+    Missing,
+}
+
 fn boot(theme: &str, fixture: &Fixture) -> Board {
-    let home = isolate(&config(theme, &fixture.host()));
+    boot_with(theme, fixture, ATLAS, "", Glab::StandIn)
+}
+
+/// The app on `repo`, with `auth` lines under `[auth]` and `glab` as given.
+/// PATH is the stand-in's directory (or an empty one) and the system's own
+/// directories, none of which holds a `glab`: a slip cannot reach a real one.
+fn boot_with(theme: &str, fixture: &Fixture, repo: &str, auth: &str, glab: Glab) -> Board {
+    let home = isolate(&config(theme, &fixture.host(), repo, auth));
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    if glab == Glab::StandIn && fixture.via == Via::Glab {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = bin.join("glab");
+        std::fs::write(&script, stand_in(fixture)).expect("stand-in");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+    }
+    let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+    for dir in system {
+        assert!(!Path::new(dir).join("glab").exists(), "a glab in {dir}");
+    }
+    let mut paths = vec![bin];
+    paths.extend(system.iter().map(PathBuf::from));
+    std::env::set_var("PATH", std::env::join_paths(paths).expect("PATH"));
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     for key in [
         "PRMARMOT_HOST",
@@ -595,8 +888,11 @@ fn boot(theme: &str, fixture: &Fixture) -> Board {
     ] {
         std::env::remove_var(key);
     }
-    // Made up, set only in this process; never a real token.
-    std::env::set_var("PRMARMOT_GITLAB_TOKEN", TOKEN);
+    match fixture.via {
+        // Made up, set only in this process; never a real token.
+        Via::Token => std::env::set_var("PRMARMOT_GITLAB_TOKEN", TOKEN),
+        Via::Glab => std::env::remove_var("PRMARMOT_GITLAB_TOKEN"),
+    }
     crate::open::SHOTS_OPENED.with(|opened| opened.borrow_mut().clear());
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
@@ -873,27 +1169,36 @@ fn atlas(ns: &[u64]) -> Vec<(String, u64)> {
     v
 }
 
-fn gitlab_whole_path(theme: &str) {
-    let fixture = Fixture::start();
+/// One step's requests: its name, API requests, and `glab auth status` runs.
+type Count = (&'static str, usize, usize);
+
+fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
+    let fixture = Fixture::start(via);
+    let prefix = match via {
+        Via::Token => "gitlab-path",
+        Via::Glab => "gitlab-glab-path",
+    };
     let base = web(fixture.port);
     let mut board = boot(theme, &fixture);
-    let mut requests: Vec<(&str, usize)> = Vec::new();
+    let mut requests: Vec<Count> = Vec::new();
     let mut mark = 0;
-    let mut step = |name: &'static str, fixture: &Fixture, requests: &mut Vec<(&str, usize)>| {
+    let mut step = |name: &'static str, fixture: &Fixture, requests: &mut Vec<Count>| {
         let now = fixture.count();
-        let sent: Vec<String> = fixture.seen()[mark..now]
+        let slice = fixture.seen()[mark..now].to_vec();
+        let sent: Vec<String> = slice
             .iter()
             .map(|s| format!("{} {}", s.method, s.what))
             .collect();
-        println!("shots: gitlab step {name}: {sent:?}");
-        requests.push((name, now - mark));
+        println!("shots: gitlab {via:?} step {name}: {sent:?}");
+        let checks = slice.iter().filter(|s| s.method == "GLAB").count();
+        requests.push((name, slice.len() - checks, checks));
         mark = now;
     };
     board.loaded(Mode::Authored);
     step("boot and My MRs, one project", &fixture, &mut requests);
 
-    // Connected through the configured host, as GitLab, on a token.
-    let (name, noun, setup, me, host, error) = board.cx.update(|cx| {
+    // Connected through the configured host, as GitLab, the way asked.
+    let (name, noun, setup, me, host, error, signed_in) = board.cx.update(|cx| {
         let state = board.state.read(cx);
         (
             state.transport.display_name(),
@@ -905,8 +1210,11 @@ fn gitlab_whole_path(theme: &str) {
                 .as_ref()
                 .map(|reading| reading.namespace().host.clone()),
             state.error.clone(),
+            format!("{:?}", state.signed_in_via),
         )
     });
+    println!("shots: gitlab {via:?} signed in via {signed_in}");
+    assert_eq!(signed_in, format!("Some({via:?})"));
     println!("shots: gitlab whole path reading host {host:?}");
     assert_eq!(name, "GitLab");
     assert_eq!(noun.short(), "MR");
@@ -929,11 +1237,7 @@ fn gitlab_whole_path(theme: &str) {
     assert!(failing.2.contains(&format!("{base}/{ATLAS}/-/jobs/812")));
     assert!(words.iter().any(|w| w == "MR"), "{words:?}");
     assert!(!words.iter().any(|w| github_shaped(w)), "{words:?}");
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-path-mine-{theme}"),
-    );
+    shoot(&mut board.cx, board.any, &format!("{prefix}-mine-{theme}"));
 
     // o opens the selected row in the browser; y copies the same link.
     board.select(12);
@@ -958,7 +1262,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-details-{theme}"),
+        &format!("{prefix}-details-{theme}"),
     );
     let _ = board.act(Box::new(crate::app::CloseDetails));
 
@@ -975,7 +1279,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-review-{theme}"),
+        &format!("{prefix}-review-{theme}"),
     );
 
     // The reader from a row, by keyboard: `d` on the focused row.
@@ -988,7 +1292,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-reader-{theme}"),
+        &format!("{prefix}-reader-{theme}"),
     );
     board.key("escape");
     if board.reader_open() {
@@ -1006,11 +1310,7 @@ fn gitlab_whole_path(theme: &str) {
     assert_eq!(numbers(&rows), atlas(&[7, 8, 9, 10, 12]));
     assert_gitlab_links(&base, &rows);
     assert!(!words.iter().any(|w| github_shaped(w)), "{words:?}");
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-path-all-{theme}"),
-    );
+    shoot(&mut board.cx, board.any, &format!("{prefix}-all-{theme}"));
 
     // Open MR… with a link on this host.
     assert!(
@@ -1025,7 +1325,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-open-link-{theme}"),
+        &format!("{prefix}-open-link-{theme}"),
     );
     board.press_open();
     let (repo, number, url) = board.reader_shown();
@@ -1049,7 +1349,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-open-reference-{theme}"),
+        &format!("{prefix}-open-reference-{theme}"),
     );
     board.press_open();
     let (repo, number, url) = board.reader_shown();
@@ -1059,7 +1359,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-open-reader-{theme}"),
+        &format!("{prefix}-open-reader-{theme}"),
     );
     board.key("escape");
     if board.reader_open() {
@@ -1098,7 +1398,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-picker-{theme}"),
+        &format!("{prefix}-picker-{theme}"),
     );
     step("picker opened", &fixture, &mut requests);
 
@@ -1141,7 +1441,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-all-projects-mine-{theme}"),
+        &format!("{prefix}-all-projects-mine-{theme}"),
     );
 
     // Review queue across all projects: the two that ask the viewer.
@@ -1160,7 +1460,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-all-projects-review-{theme}"),
+        &format!("{prefix}-all-projects-review-{theme}"),
     );
 
     // All open across all projects, asked for directly.
@@ -1181,7 +1481,7 @@ fn gitlab_whole_path(theme: &str) {
     shoot(
         &mut board.cx,
         board.any,
-        &format!("gitlab-path-all-projects-all-{theme}"),
+        &format!("{prefix}-all-projects-all-{theme}"),
     );
 
     // Every link the app handed to the browser was this host's.
@@ -1196,10 +1496,18 @@ fn gitlab_whole_path(theme: &str) {
         );
     }
 
-    // Only reads the fixture knows, each with the made-up token.
-    let seen = fixture.seen();
-    let faults: Vec<_> = seen.iter().filter(|s| s.fault.is_some()).collect();
+    // Only reads the fixture knows, each sent the way asked: with the
+    // made-up token, or by this run's glab stand-in and nothing else.
+    let all = fixture.seen();
+    let faults: Vec<_> = all.iter().filter(|s| s.fault.is_some()).collect();
     assert!(faults.is_empty(), "{faults:#?}");
+    let seen = fixture.api();
+    let checks = all.len() - seen.len();
+    match via {
+        Via::Token => assert!(checks == 0 && seen.iter().all(|s| !s.marked)),
+        Via::Glab => assert!(checks >= 1 && all.iter().all(|s| s.marked)),
+    }
+    assert!(seen.iter().all(|s| s.status == 200));
     assert!(seen
         .iter()
         .all(|s| s.method == "POST" && s.what.starts_with("query")
@@ -1211,18 +1519,243 @@ fn gitlab_whole_path(theme: &str) {
     kinds.sort();
     kinds.dedup();
     println!(
-        "shots: gitlab requests {} {requests:?} {kinds:?}",
+        "shots: gitlab {via:?} requests {} and {checks} sign-in checks {kinds:?}",
         seen.len()
     );
     board.finish();
     fixture.stop();
     std::env::remove_var("PRMARMOT_GITLAB_TOKEN");
+    requests
 }
 
 #[test]
 fn gitlab_whole_path_scene() {
     for theme in ["light", "dark"] {
-        gitlab_whole_path(theme);
+        let token = gitlab_whole_path(Via::Token, theme);
+        let glab = gitlab_whole_path(Via::Glab, theme);
+        println!("shots: gitlab counts {theme}: step | token API | glab API | glab auth status");
+        for ((name, http, _), (_, api, checks)) in token.iter().zip(&glab) {
+            println!("shots: gitlab counts {theme}: {name} | {http} | {api} | {checks}");
+        }
+        // The same reads either way; glab adds only its sign-in check.
+        let api = |counts: &[Count]| counts.iter().map(|(n, a, _)| (*n, *a)).collect::<Vec<_>>();
+        assert_eq!(api(&token), api(&glab));
+        assert_eq!(glab.iter().map(|(_, _, c)| c).sum::<usize>(), 1);
+    }
+}
+
+// --- Refusals through glab ------------------------------------------------
+
+impl Board {
+    /// Waits for the connection to end, one way or the other.
+    fn connected(&mut self) -> SetupStatus {
+        let state = self.state.clone();
+        settle(&mut self.cx, Duration::from_secs(20), |cx| {
+            state.read(cx).setup != SetupStatus::Checking
+        });
+        for _ in 0..5 {
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        self.draw();
+        self.cx.update(|cx| self.state.read(cx).setup.clone())
+    }
+}
+
+/// The fixture saw no fault, and `api` API requests and `checks` runs of
+/// `glab auth status`, all from this run's stand-in.
+fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
+    let all = fixture.seen();
+    let faults: Vec<_> = all.iter().filter(|s| s.fault.is_some()).collect();
+    assert!(faults.is_empty(), "{faults:#?}");
+    assert!(all.iter().all(|s| s.marked), "{all:#?}");
+    assert_eq!(
+        (fixture.api().len(), all.len() - fixture.api().len()),
+        (api, checks),
+        "{all:#?}"
+    );
+}
+
+fn glab_refusals(theme: &str) {
+    let gitlab = |s: &str| s.to_owned();
+    // Not signed in: `glab auth status` fails, so auto mode has no way in
+    // and nothing else is asked.
+    let fixture = Fixture::start(Via::Glab);
+    fixture.control().signed_out = true;
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::StandIn);
+    let setup = board.connected();
+    println!("shots: gitlab glab signed out {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::NotAuthenticated(gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED))
+    );
+    assert_sent(&fixture, 0, 1);
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-signed-out-{theme}"),
+    );
+    board.finish();
+    fixture.stop();
+
+    // No glab on PATH, auto mode: the same sign-in screen, nothing sent.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::Missing);
+    let setup = board.connected();
+    println!("shots: gitlab glab missing (auto) {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::NotAuthenticated(gitlab(prmarmot_core::gitlab::SIGN_IN_NOT_AUTHENTICATED))
+    );
+    assert_sent(&fixture, 0, 0);
+    board.finish();
+    fixture.stop();
+
+    // No glab on PATH, `mode = "glab"`: the app says glab could not run.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, ATLAS, r#"mode = "glab""#, Glab::Missing);
+    let setup = board.connected();
+    println!("shots: gitlab glab missing (glab mode) {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::Network(gitlab("Could not run glab; check it is installed on PATH"))
+    );
+    assert_sent(&fixture, 0, 0);
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-missing-{theme}"),
+    );
+    board.finish();
+    fixture.stop();
+
+    // A 401 for one request while the board is up: the sign-in screen,
+    // with glab's own step for this host.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot(theme, &fixture);
+    board.loaded(Mode::Authored);
+    let before = fixture.api().len();
+    fixture.control().refuse_next = true;
+    let _ = board.act(Box::new(crate::app::RefreshBoard));
+    let state = board.state.clone();
+    settle(&mut board.cx, Duration::from_secs(20), |cx| {
+        state.read(cx).setup != SetupStatus::Ready
+    });
+    board.draw();
+    let setup = board.cx.update(|cx| board.state.read(cx).setup.clone());
+    println!("shots: gitlab glab 401 while up {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::NotAuthenticated(prmarmot_core::gitlab::sign_in_glab(&fixture.host()))
+    );
+    let refused: Vec<_> = fixture.api()[before..].to_vec();
+    assert_eq!(
+        refused.iter().filter(|s| s.status == 401).count(),
+        1,
+        "{refused:#?}"
+    );
+    assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-401-{theme}"),
+    );
+    board.finish();
+    fixture.stop();
+
+    // GitLab's time limit on a 60-row page: the board steps down to 30,
+    // loads, and the next refresh asks for 30 again.
+    let fixture = Fixture::start(Via::Glab);
+    fixture.control().time_limit_at_60 = true;
+    let mut board = boot(theme, &fixture);
+    board.loaded(Mode::Authored);
+    let authored = |fixture: &Fixture| -> Vec<(Option<u32>, u16)> {
+        fixture
+            .api()
+            .iter()
+            .filter(|s| s.what == "query GitlabAuthored")
+            .map(|s| (s.first, s.status))
+            .collect()
+    };
+    let (rows, error) = (
+        board.rows().len(),
+        board.cx.update(|cx| board.state.read(cx).error_text()),
+    );
+    println!(
+        "shots: gitlab glab time limit {:?} rows {rows} {error:?}",
+        authored(&fixture)
+    );
+    assert_eq!(authored(&fixture), [(Some(60), 504), (Some(30), 200)]);
+    assert_eq!((rows, error), (3, None));
+    let _ = board.act(Box::new(crate::app::RefreshBoard));
+    let state = board.state.clone();
+    settle(&mut board.cx, Duration::from_secs(20), |cx| {
+        let board = state.read(cx);
+        !board.syncing()
+    });
+    for _ in 0..5 {
+        board.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    println!(
+        "shots: gitlab glab time limit after refresh {:?}",
+        authored(&fixture)
+    );
+    assert_eq!(authored(&fixture).last(), Some(&(Some(30), 200)));
+    assert_eq!(authored(&fixture).len(), 3);
+    assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
+    board.draw();
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-time-limit-{theme}"),
+    );
+    board.finish();
+    fixture.stop();
+
+    // A project this account cannot read: GitLab answers a null project.
+    let fixture = Fixture::start(Via::Glab);
+    let mut board = boot_with(theme, &fixture, SECRET, "", Glab::StandIn);
+    assert_eq!(board.connected(), SetupStatus::Ready);
+    let state = board.state.clone();
+    settle(&mut board.cx, Duration::from_secs(20), |cx| {
+        let board = state.read(cx);
+        board.error.is_some() && !board.syncing()
+    });
+    board.draw();
+    let (setup, error) = board.cx.update(|cx| {
+        let state = board.state.read(cx);
+        (state.setup.clone(), state.error_text())
+    });
+    let words = board.words();
+    println!("shots: gitlab glab no access {setup:?} {error:?} {words:?}");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("gitlab-glab-no-access-{theme}"),
+    );
+    assert_eq!(setup, SetupStatus::Ready);
+    assert_eq!(
+        error.as_deref(),
+        Some("GitLab project demo-labs/secret was not found or is inaccessible.")
+    );
+    // A failed board draws the error and Retry in place of the empty
+    // board's sentence, which keeps the table's first (GitHub) words until
+    // a load succeeds: not drawn, so not asserted here.
+    let (empty, _) = board
+        .cx
+        .update(|cx| board.table.read(cx).delegate().shots_empty());
+    let drawn: Vec<_> = words.iter().filter(|w| **w != empty).collect();
+    assert!(!drawn.iter().any(|w| github_shaped(w)), "{drawn:?}");
+    assert!(fixture.seen().iter().all(|s| s.fault.is_none() && s.marked));
+    board.finish();
+    fixture.stop();
+}
+
+#[test]
+fn gitlab_whole_path_glab_refusals() {
+    for theme in ["light", "dark"] {
+        glab_refusals(theme);
     }
 }
 
