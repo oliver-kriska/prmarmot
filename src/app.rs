@@ -97,7 +97,8 @@ pub struct OpenRecentRead {
     pub index: usize,
 }
 
-/// View → Recent reads → Forget this place: forget the one at this position.
+/// View → Recent reads → Forget reading position and viewed marks: forget
+/// the one at this position.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = prmarmot, no_json)]
 pub struct ForgetRecentRead {
@@ -3413,7 +3414,8 @@ impl RootView {
         cx.notify();
     }
 
-    /// View → Recent reads → Forget this place, by position.
+    /// View → Recent reads → Forget reading position and viewed marks, by
+    /// position.
     fn forget_recent(&mut self, index: usize, cx: &mut Context<Self>) {
         let id = self
             .state

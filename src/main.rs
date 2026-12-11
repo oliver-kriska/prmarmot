@@ -592,7 +592,8 @@ fn view_menu_items(
     items
 }
 
-/// View → Recent reads: every saved place, then Forget this place and Clear
+/// View → Recent reads: every saved place, then Forget reading position and
+/// viewed marks, and Clear
 /// reading history for this account (R36, R45).
 fn recent_reads_items(recent: &[String]) -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = recent
@@ -602,7 +603,7 @@ fn recent_reads_items(recent: &[String]) -> Vec<MenuItem> {
         .collect();
     items.push(MenuItem::separator());
     items.push(MenuItem::submenu(Menu {
-        name: "Forget this place".into(),
+        name: prmarmot_core::reader::copy::FORGET_READING_POSITION.into(),
         items: recent
             .iter()
             .enumerate()
@@ -641,7 +642,10 @@ mod cli_tests {
         let MenuItem::Submenu(forget) = &items[3] else {
             panic!("no Forget submenu");
         };
-        assert_eq!(forget.name.as_ref(), "Forget this place");
+        assert_eq!(
+            forget.name.as_ref(),
+            "Forget reading position and viewed marks"
+        );
         assert!(is(
             &forget.items[1],
             &recent[1],

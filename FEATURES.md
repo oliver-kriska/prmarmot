@@ -995,7 +995,10 @@ values in the code. New features get the next free number in their area.
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
   change in …"). `Shift+D` (View → **Continue Last Read**, _since v0.24.0_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
-  closed PR's place is forgotten. _since v0.23.0_
+  closed PR's place is forgotten. _since v0.23.0_ The submenu is now **Forget reading position and viewed marks**,
+  in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
+  each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
+  viewed marks for owner/repo#N on this computer." _unreleased_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
   (default), **Review**, **Blue/orange** (added in blue, removed in orange, for red–green colour vision), or your own
   scheme, `reader_colors` = `app` | `review` | `blue-orange` | `user:<file name>`. A scheme is a JSON file in
@@ -1103,8 +1106,9 @@ values in the code. New features get the next free number in their area.
   the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
-  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
-  sent to GitHub. _unreleased_
+  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
+  itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
+  the footer button's tooltip and accessible description. Nothing is sent to GitHub. _unreleased_
 
 ## Platform notes
 

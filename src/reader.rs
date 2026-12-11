@@ -4385,6 +4385,10 @@ impl ReaderView {
                     .xsmall()
                     .ghost()
                     .label(copy::DONE_READING)
+                    // What it does and keeps (design), as the tooltip and
+                    // the accessible description both: Button speaks its
+                    // tooltip as the description.
+                    .tooltip(copy::done_reading_description(self.provider.noun()))
                     .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
             );
             #[cfg(all(test, feature = "shots"))]
