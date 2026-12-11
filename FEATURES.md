@@ -102,6 +102,9 @@ values in the code. New features get the next free number in their area.
   text ("Author: demo-user"), its label and run chips as buttons and links, and every toolbar and Settings control
   has a name (the pinned repositories, Search, Details, Needs you, the section-order arrows, the On/Off switches by
   their setting). On macOS these are the names VoiceOver reads; screen readers on Linux are untested.
+  The menu also offers **Read overview** and **Read changes** (**Continue reading** on a row with a saved place)
+  after **Show details**, for the right-clicked PR even when another row is selected; the selection and Details
+  stay as they were for Back. With several rows selected the menu is the selection's, without these. _unreleased_
   _since v0.21.1_
 - **F-board-10** **Details** (`Space` or the Details button) shows the selected PR's loaded data:
   - labels, Note, author, CI, and size;

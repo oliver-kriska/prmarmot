@@ -777,6 +777,22 @@ fn detail_text_at(row: &BoardRow, mode: Mode, now: chrono::DateTime<Utc>) -> Str
     prmarmot_core::detail::detail_text(row, mode, now, waiting_offset_secs(row))
 }
 
+/// The keys the scenes find the first display rows' bounds under.
+const SHOTS_ROW_KEYS: [&str; 12] = [
+    "board-row-0",
+    "board-row-1",
+    "board-row-2",
+    "board-row-3",
+    "board-row-4",
+    "board-row-5",
+    "board-row-6",
+    "board-row-7",
+    "board-row-8",
+    "board-row-9",
+    "board-row-10",
+    "board-row-11",
+];
+
 #[derive(Clone)]
 pub enum RowAction {
     Open,
@@ -784,6 +800,8 @@ pub enum RowAction {
     Read,
     Copy(String),
     Details,
+    /// Read this row's overview: its description and conversation.
+    Overview,
     Watch,
     Snooze,
     CancelSnooze,
@@ -976,6 +994,8 @@ pub struct BoardTableDelegate {
     pub noun: RequestNoun,
     /// The provider reads changes: rows get the inline Diff action.
     pub reads_changes: bool,
+    /// The provider reads descriptions: a row's menu offers its overview.
+    pub reads_descriptions: bool,
     /// The PR row under the pointer, for the inline action (hub 1241).
     hovered: Option<usize>,
     rows: Vec<BoardRow>,
@@ -1061,6 +1081,7 @@ impl BoardTableDelegate {
         );
         Self {
             reads_changes: false,
+            reads_descriptions: false,
             hovered: None,
             provider: prmarmot_core::provider::GITHUB_NAME,
             noun: RequestNoun::Pull,
@@ -1350,18 +1371,35 @@ impl BoardTableDelegate {
     /// The selection's menu: the right-click menu of a row that is part of
     /// it, and the footer's "N selected" button (Amp, hub 1406). Every item
     /// acts on all of it, and says how many that is.
-    /// One row's menu in order, and where Done reading starts its own
-    /// group, if the row offers it.
-    pub(crate) fn row_actions(&self, row: &BoardRow) -> (Vec<(String, RowAction)>, Option<usize>) {
+    /// One row's menu in order, and where each group after the first
+    /// starts: what opens or shows the PR (the browser, Details, its
+    /// overview and its changes where the provider reads them), the copy
+    /// formats, Watch and Snooze, then Done reading on a resumable row.
+    pub(crate) fn row_actions(&self, row: &BoardRow) -> (Vec<(String, RowAction)>, Vec<usize>) {
+        let resumable = self.reading.contains(&row.id);
         let mut actions = vec![
             (format!("Open on {}", self.provider), RowAction::Open),
             ("Show details".to_owned(), RowAction::Details),
         ];
+        if self.reads_descriptions {
+            actions.push((
+                prmarmot_core::reader::description::READ_OVERVIEW.to_owned(),
+                RowAction::Overview,
+            ));
+        }
+        if self.reads_changes {
+            actions.push((
+                prmarmot_core::reader::entry::footer_action(resumable).to_owned(),
+                RowAction::Read,
+            ));
+        }
+        let mut groups = vec![actions.len()];
         actions.extend(
             row_copy_items(row, self.mode, self.noun)
                 .into_iter()
                 .map(|(label, value)| (label.to_owned(), RowAction::Copy(value))),
         );
+        groups.push(actions.len());
         actions.push((
             if self.watched.contains(&row.id) {
                 self.noun.choose("Unwatch PR", "Unwatch MR")
@@ -1380,15 +1418,14 @@ impl BoardTableDelegate {
         }
         // A resumable row can be finished from here: someone who approved
         // on the web need not open the reader to do it.
-        let resumable = self.reading.contains(&row.id);
         if resumable {
+            groups.push(actions.len());
             actions.push((
                 prmarmot_core::reader::copy::DONE_READING.to_owned(),
                 RowAction::DoneReading,
             ));
         }
-        let done_at = resumable.then(|| actions.len() - 1);
-        (actions, done_at)
+        (actions, groups)
     }
 
     pub(crate) fn selection_menu(&self, mut menu: PopupMenu) -> PopupMenu {
@@ -3118,9 +3155,9 @@ impl TableDelegate for BoardTableDelegate {
         let Some(handler) = self.on_row_action.clone() else {
             return menu;
         };
-        let (actions, done_at) = self.row_actions(&row);
+        let (actions, groups) = self.row_actions(&row);
         for (index, (label, action)) in actions.into_iter().enumerate() {
-            if index == 2 || index == 7 || Some(index) == done_at {
+            if groups.contains(&index) {
                 menu = menu.separator();
             }
             let pr_id = row.id.clone();
@@ -3398,7 +3435,14 @@ impl TableDelegate for BoardTableDelegate {
                         self.noun.choose("Pull request", "Merge request"),
                         self.noun.prefix()
                     ))
-                    .when(glacier, |row| row.relative())
+                    // Positioned in both skins: Glacier's selection is drawn
+                    // over it, and the scenes probe a row's bounds.
+                    .relative()
+                    .children(
+                        SHOTS_ROW_KEYS
+                            .get(row_ix)
+                            .and_then(|key| crate::app::shots_probe(key)),
+                    )
                     // Built-in striping generates filler rows below the data.
                     // Style real PRs here instead; headers keep their own bands.
                     // Glacier parts its rows with a rule, not zebra.
@@ -3633,6 +3677,82 @@ mod tests {
             ("Not requested".to_owned(), "Not requested".to_owned())
         );
         assert!(!spoken_differs(&github));
+    }
+
+    /// Part B: a row's menu opens or shows the PR first (the browser,
+    /// Details, then its overview and its changes, each only where the
+    /// provider reads them), then the copy formats, then Watch and Snooze,
+    /// then Done reading on a resumable row; each group after the first
+    /// starts after a separator. A saved place turns Read changes into
+    /// Continue reading.
+    #[test]
+    fn the_row_menu_offers_overview_and_changes_where_they_are_read() {
+        use prmarmot_core::reader::{copy::DONE_READING, description::READ_OVERVIEW};
+        let labels = |d: &BoardTableDelegate, r: &BoardRow| {
+            let (actions, groups) = d.row_actions(r);
+            let labels: Vec<String> = actions.into_iter().map(|(label, _)| label).collect();
+            (labels, groups)
+        };
+        let a = row(1, Category::Action);
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        d.set_rows_and_attention(vec![a.clone()], RowAttention::default());
+        let copies = row_copy_items(&a, Mode::Authored, RequestNoun::Pull).len();
+
+        // Neither read: Open and Show details alone head the menu.
+        let (plain, groups) = labels(&d, &a);
+        assert_eq!(plain[..2], ["Open on GitHub", "Show details"]);
+        assert!(!plain
+            .iter()
+            .any(|l| l == READ_OVERVIEW || l == "Read changes"));
+        assert_eq!(groups, vec![2, 2 + copies]);
+
+        // Both read: overview, then changes, in the first group.
+        d.reads_descriptions = true;
+        d.reads_changes = true;
+        let (both, groups) = labels(&d, &a);
+        assert_eq!(
+            both[..4],
+            [
+                "Open on GitHub",
+                "Show details",
+                READ_OVERVIEW,
+                "Read changes"
+            ]
+        );
+        assert_eq!(groups, vec![4, 4 + copies]);
+        assert_eq!(both[4 + copies], "Watch PR");
+        assert_eq!(both[5 + copies], "Snooze…");
+
+        // Changes only (Pushin has neither; a provider with a reader and no
+        // descriptions has this).
+        d.reads_descriptions = false;
+        let (changes, groups) = labels(&d, &a);
+        assert_eq!(changes[2], "Read changes");
+        assert!(!changes.iter().any(|l| l == READ_OVERVIEW));
+        assert_eq!(groups[0], 3);
+
+        // Descriptions only.
+        d.reads_descriptions = true;
+        d.reads_changes = false;
+        let (overview, groups) = labels(&d, &a);
+        assert_eq!(overview[2], READ_OVERVIEW);
+        assert!(!overview.iter().any(|l| l == "Read changes"));
+        assert_eq!(groups[0], 3);
+
+        // A saved place: Continue reading in the first group, Done reading
+        // last in its own.
+        d.reads_changes = true;
+        d.set_rows_and_attention(
+            vec![a.clone()],
+            RowAttention {
+                reading: [a.id.clone()].into(),
+                ..RowAttention::default()
+            },
+        );
+        let (resumable, groups) = labels(&d, &a);
+        assert_eq!(resumable[3], "Continue reading");
+        assert_eq!(resumable.last().map(String::as_str), Some(DONE_READING));
+        assert_eq!(groups, vec![4, 4 + copies, resumable.len() - 1]);
     }
 
     fn row(number: u64, category: Category) -> BoardRow {

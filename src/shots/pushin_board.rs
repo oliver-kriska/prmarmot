@@ -814,6 +814,32 @@ fn pushin_board(theme: &str) {
         .cx
         .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied, Some(format!("{WEB}/{REPO}/pulls/12")));
+    // The same row's menu: Pushin reads neither changes nor descriptions,
+    // so neither Read changes nor Read overview is offered.
+    let table = board.table.clone();
+    let menu: Vec<String> = board.cx.update(|cx| {
+        let delegate = table.read(cx).delegate();
+        let row = delegate
+            .shots_pr_rows()
+            .into_iter()
+            .filter_map(|ix| delegate.row(ix))
+            .find(|row| row.number == 12)
+            .expect("#12")
+            .clone();
+        delegate
+            .row_actions(&row)
+            .0
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    assert!(menu.iter().any(|l| l == "Show details"), "{menu:?}");
+    assert!(
+        !menu
+            .iter()
+            .any(|l| l == "Read changes" || l == prmarmot_core::reader::description::READ_OVERVIEW),
+        "{menu:?}"
+    );
 
     // Details for the failing row.
     let root = board.root.clone();

@@ -44,6 +44,7 @@ mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
 mod review_host_port;
+mod row_menu;
 mod shortcuts_sheet;
 mod tree_follow;
 
@@ -513,11 +514,13 @@ fn done_reading_on_the_board(
         let (id, other_id) = (delegate.shots_pr_id(n), delegate.shots_pr_id(other));
         let offers = |id: &str| {
             let row = delegate.row_by_id(id).expect("the row").clone();
-            let (actions, done_at) = delegate.row_actions(&row);
+            let (actions, groups) = delegate.row_actions(&row);
             let done = actions
                 .iter()
                 .position(|(_, action)| matches!(action, crate::table::RowAction::DoneReading));
-            assert_eq!(done, done_at, "Done reading heads its own group");
+            if let Some(at) = done {
+                assert!(groups.contains(&at), "Done reading heads its own group");
+            }
             done.map(|at| actions[at].0.clone())
         };
         (id.clone(), other_id.clone(), offers(&id), offers(&other_id))
