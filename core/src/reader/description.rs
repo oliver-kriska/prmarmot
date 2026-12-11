@@ -63,6 +63,13 @@ pub const UPDATING: &str = "Updating description…";
 /// taken this long; a fast answer says nothing.
 pub const UPDATING_AFTER_MS: u64 = 1_000;
 pub const TRY_AGAIN: &str = "Try again";
+/// The preview of a description that opens with nothing but a picture.
+pub fn image_named(alt: &str) -> String {
+    match alt.trim() {
+        "" => "Image attachment".to_owned(),
+        alt => format!("Image: {alt}"),
+    }
+}
 pub const READ_OVERVIEW: &str = "Read overview";
 pub const DESCRIPTION: &str = "Description";
 pub const CONVERSATION: &str = "Conversation";
@@ -316,10 +323,27 @@ fn only_pictures(block: &Block) -> bool {
     matches!(block, Block::Paragraph(inlines) if pictures(inlines))
 }
 
+/// The alt text of a paragraph's first picture, linked or not.
+fn first_alt(block: &Block) -> Option<String> {
+    fn find(inlines: &[comment::Inline]) -> Option<String> {
+        use comment::Inline;
+        inlines.iter().find_map(|inline| match inline {
+            Inline::Image { alt } => Some(alt.clone()),
+            Inline::Link { label, .. } => find(label),
+            _ => None,
+        })
+    }
+    match block {
+        Block::Paragraph(inlines) => find(inlines),
+        _ => None,
+    }
+}
+
 /// The preview as Details draws it: the [`preview`] block as plain text, a
-/// list's items each on their own line after their marker, an image as
-/// "Image not loaded: ALT". `code` when the block is code, drawn in the
-/// code face. Details clamps it to [`PREVIEW_LINES`] lines.
+/// list's items each on their own line after their marker, a description
+/// that is only pictures as its first one, named ([`image_named`]): the
+/// preview stays text, and never says a picture failed. `code` when the
+/// block is code, drawn in the code face. Details clamps it to [`PREVIEW_LINES`] lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preview {
     pub text: String,
@@ -339,6 +363,9 @@ pub fn preview_text(blocks: &[Block]) -> Option<Preview> {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        _ if only_pictures(block) && first_alt(block).is_some() => {
+            image_named(&first_alt(block).unwrap_or_default())
+        }
         // A folded block previews as it is drawn: its summary only.
         Block::Details { summary, .. } => comment::plain_text(&[Block::Paragraph(summary.clone())]),
         other => comment::plain_text(std::slice::from_ref(other)),
@@ -814,7 +841,7 @@ mod tests {
         assert_eq!(got("3. three\n4. four").unwrap().text, "3. three\n4. four");
         assert_eq!(
             got("![Offline trail map](x.png)").unwrap().text,
-            "Image not loaded: Offline trail map"
+            "Image: Offline trail map"
         );
         assert_eq!(
             got("Uses **bold** and `code` and [a link](https://example.com).").unwrap(),
@@ -1333,9 +1360,12 @@ mod tests {
             ),
             "Real text"
         );
+        // Only pictures: the first one, named (design answer on media).
+        assert_eq!(previewed("![logo](https://e.org/l.png)"), "Image: logo");
+        assert_eq!(previewed("![](https://e.org/l.png)\n"), "Image attachment");
         assert_eq!(
-            previewed("![logo](https://e.org/l.png)"),
-            crate::reader::copy::image_not_loaded("logo")
+            previewed("[![ci](https://e.org/ci.svg)](https://e.org/ci) ![v](https://e.org/v.svg)"),
+            "Image: ci"
         );
         assert_eq!(previewed("<br>"), EMPTY);
         assert_eq!(previewed("## Only\n\n## Headings"), "Only");
