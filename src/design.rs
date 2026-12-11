@@ -1144,6 +1144,52 @@ pub(crate) fn over_surface(fill: Hsla, surface: Hsla) -> u32 {
     prmarmot_local::themes::blend(hex(fill), hex(surface), f64::from(fill.a))
 }
 
+/// WCAG 1.4.11's floor for the shortcuts sheet's standing thumb against
+/// the sheet (design, hub 2004: "at least 3:1 in both").
+pub(crate) const SHEET_THUMB_CONTRAST: f64 = 3.0;
+
+/// The shortcuts sheet's thumb at rest: the colour set's own thumb as it
+/// shows on the sheet (`thumb`, already over `background`), moved toward
+/// the text ink in twentieths, only as far as it needs to stand at
+/// [`SHEET_THUMB_CONTRAST`] against the sheet. The app's other scrollbars
+/// keep the set's thumb; this one is the cue that the list goes on.
+pub(crate) fn sheet_thumb_rest(thumb: u32, foreground: u32, background: u32) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    (0..=20)
+        .map(|step| blend(foreground, thumb, f64::from(step) / 20.))
+        .find(|ink| contrast_ratio(*ink, background) >= SHEET_THUMB_CONTRAST)
+        .unwrap_or(foreground)
+}
+
+/// The same thumb under the pointer or dragged: the set's own hover ink
+/// (`hover`, opaque), as every other thumb, where that is stronger than
+/// the rest; otherwise a step past the rest toward the text ink, so it
+/// still answers the pointer.
+pub(crate) fn sheet_thumb_hover(rest: u32, hover: u32, foreground: u32, background: u32) -> u32 {
+    use prmarmot_local::themes::{blend, contrast_ratio};
+    if contrast_ratio(hover, background) > contrast_ratio(rest, background) {
+        hover
+    } else {
+        blend(foreground, rest, 0.3)
+    }
+}
+
+/// [`sheet_thumb_rest`] and [`sheet_thumb_hover`] for the colours in force.
+pub(crate) fn sheet_thumb(t: &gpui_component::theme::ThemeColor) -> (Hsla, Hsla) {
+    let rest = sheet_thumb_rest(
+        over_surface(t.scrollbar_thumb, t.background),
+        hex(t.foreground),
+        hex(t.background),
+    );
+    let hover = sheet_thumb_hover(
+        rest,
+        hex(t.scrollbar_thumb_hover),
+        hex(t.foreground),
+        hex(t.background),
+    );
+    (c(rest), c(hover))
+}
+
 /// A colour as `0xRRGGBB`, its own alpha dropped.
 pub(crate) fn hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
@@ -1402,6 +1448,40 @@ mod contrast {
             "below WCAG AA (4.5:1):\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Design (hub 2004): the shortcuts sheet's standing thumb at rest
+    /// reaches 3:1 against the sheet in every built-in set, light and dark,
+    /// under both skins, read from the colours the app draws; under the
+    /// pointer it is stronger still.
+    #[test]
+    fn the_sheet_thumb_stands_at_three_to_one() {
+        let mut failures = Vec::new();
+        for (name, set) in BUILT_IN {
+            for (mode, p) in [("dark", set.dark), ("light", set.light)] {
+                for skin in [Skin::Classic, Skin::Glacier] {
+                    let mut t = gpui_component::theme::ThemeColor::default();
+                    paint(&mut t, p);
+                    skin_colors(&mut t, skin);
+                    let sheet = hex(t.background);
+                    let before = over_surface(t.scrollbar_thumb, t.background);
+                    let (rest, hover) = sheet_thumb(&t);
+                    let (rest, hover) = (ratio(hex(rest), sheet), ratio(hex(hover), sheet));
+                    println!(
+                        "{name} {mode} {skin:?}: thumb at rest {rest:.2}:1 (was {:.2}:1), under the pointer {hover:.2}:1",
+                        ratio(before, sheet)
+                    );
+                    if rest < SHEET_THUMB_CONTRAST {
+                        failures.push(format!("{name} {mode} {skin:?}: {rest:.2}:1"));
+                    }
+                    assert!(
+                        hover > rest,
+                        "{name} {mode} {skin:?}: the pointer strengthens it"
+                    );
+                }
+            }
+        }
+        assert!(failures.is_empty(), "under 3:1:\n{}", failures.join("\n"));
     }
 
     /// A state has to be told by more than a hue: the selected segment's
