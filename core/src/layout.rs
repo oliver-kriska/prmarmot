@@ -659,7 +659,34 @@ impl RequestNoun {
         capabilities: crate::provider::Capabilities,
         provider: &str,
     ) -> Option<String> {
-        let _ = provider;
+        // Without mergeability or reviewer requests (Pushin), a row is
+        // blocked only by a failed check, requested changes or an open
+        // thread: no conflict and no missing reviewer is ever named.
+        if !capabilities.mergeability && !capabilities.reviewer_requests {
+            match (mode, kind) {
+                (Mode::Authored, SectionKind::Category(Category::Action)) => {
+                    return Some(
+                        "A check failed, a reviewer requested changes, or an open comment needs \
+                         your reply."
+                            .into(),
+                    )
+                }
+                (Mode::AllOpen, SectionKind::Category(Category::Action)) => {
+                    return Some(
+                        "A check failed, a reviewer requested changes, or an open thread needs \
+                         attention. The Note says what happened."
+                            .into(),
+                    )
+                }
+                (Mode::Authored | Mode::AllOpen, SectionKind::Category(Category::Await)) => {
+                    return Some(format!(
+                        "The checks, reviews and comments {provider} reports show no action for \
+                         you right now."
+                    ))
+                }
+                _ => {}
+            }
+        }
         match kind {
             // Direct requests only; in the Review queue the turns follow-up
             // also returns a reviewed one whose author answered your thread.
@@ -1018,6 +1045,40 @@ Some("You snoozed these. Each comes back when its snooze ends, and counts toward
         );
         for mode in [Mode::AllOpen, Mode::Authored] {
             assert_eq!(help(mode), "Someone requested your review directly.");
+        }
+    }
+
+    /// Pushin's Needs action and Awaiting review name only the causes its
+    /// rows carry: no conflict, no reviewer asked.
+    #[cfg(feature = "providers")]
+    #[test]
+    fn pushin_help_names_only_the_causes_its_rows_carry() {
+        let pushin = crate::provider::Capabilities::PUSHIN;
+        let help = |mode, category| {
+            RequestNoun::Pull
+                .section_explanation_for(
+                    mode,
+                    SectionKind::Category(category),
+                    false,
+                    pushin,
+                    "Pushin",
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            help(Mode::Authored, Category::Action),
+            "A check failed, a reviewer requested changes, or an open comment needs your reply."
+        );
+        assert_eq!(
+            help(Mode::AllOpen, Category::Action),
+            "A check failed, a reviewer requested changes, or an open thread needs attention. \
+             The Note says what happened."
+        );
+        for mode in [Mode::Authored, Mode::AllOpen] {
+            assert_eq!(
+                help(mode, Category::Await),
+                "The checks, reviews and comments Pushin reports show no action for you right now."
+            );
         }
     }
 
