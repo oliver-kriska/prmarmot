@@ -749,7 +749,7 @@ mod tests {
             .blocks()
             .to_vec();
         match preview(&image) {
-            Some(Block::Media { media, kind }) => {
+            Some(Block::Media { media, kind, .. }) => {
                 assert_eq!(media.alt, "Offline trail map");
                 assert_eq!(*kind, crate::reader::media::MediaKind::Image);
             }

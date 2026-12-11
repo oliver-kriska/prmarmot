@@ -279,10 +279,39 @@ pub const IMAGE_FAILED: &str = "Couldn’t load image";
 /// on … beside it, never a retry.
 pub const IMAGE_TOO_LARGE: &str = "Image too large to preview";
 
-/// Said with "Load image from HOST": what loading it tells that host.
-/// Wording awaits design.
-pub fn load_image_disclosure(host: &str) -> String {
-    format!("{host} will receive your IP address.")
+/// Said under "Load image from HOST": what loading it tells that site.
+pub const LOAD_IMAGE_DISCLOSURE: &str = "Loading this image shares your IP address with that site.";
+
+/// An SVG image, kept as words: its alt text and why.
+pub fn svg_unavailable(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "SVG preview unavailable".to_owned()
+    } else {
+        format!("{alt} (SVG preview unavailable)")
+    }
+}
+
+/// A drawn picture inside the author's link: its words, then where the
+/// link goes, as a link whose words name another place says it (P9).
+pub fn linked_image(alt: &str, host: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        format!("Link to {host}")
+    } else {
+        format!("{alt} ({host})")
+    }
+}
+
+/// A drawn picture's name for assistive technology: what a click on it
+/// does, "Open on GitHub: ALT", or "Open image on GitHub" without alt.
+pub fn open_image_on(provider: &str, alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        format!("Open image on {provider}")
+    } else {
+        format!("Open on {provider}: {alt}")
+    }
 }
 
 /// Why an `http://` image with no proxy is not loaded.

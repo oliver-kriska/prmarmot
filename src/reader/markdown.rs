@@ -194,6 +194,7 @@ pub fn image_alts(block: &Block) -> Option<Vec<String>> {
         Block::Media {
             media,
             kind: MediaKind::Image,
+            ..
         } => return Some(vec![media.alt.clone()]),
         _ => return None,
     };
@@ -239,7 +240,7 @@ fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
     match block {
         Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), prose, cx),
         // Drawn as the paragraph it reads as until media are drawn.
-        Block::Media { media, kind } => paragraph(
+        Block::Media { media, kind, .. } => paragraph(
             id,
             &comment::media_inlines(media, *kind),
             Marks::default(),
@@ -776,7 +777,7 @@ mod tests {
         for block in blocks {
             match block {
                 Block::Paragraph(i) => out.push((i.clone(), false)),
-                Block::Media { media, kind } => out.push((
+                Block::Media { media, kind, .. } => out.push((
                     prmarmot_core::reader::comment::media_inlines(media, *kind),
                     false,
                 )),

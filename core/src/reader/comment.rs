@@ -215,6 +215,11 @@ pub enum Block {
     Media {
         media: MediaRef,
         kind: MediaKind,
+        /// It continues the paragraph of the media block just before it:
+        /// both stood in one paragraph of the body, so a front end that
+        /// draws media may set them side by side. `false` for the first of
+        /// a paragraph and for a video on its own line.
+        joined: bool,
     },
 }
 
@@ -737,6 +742,7 @@ impl Parser<'_> {
                 out.push(Block::Media {
                     media,
                     kind: MediaKind::Video,
+                    joined: false,
                 });
                 i += used;
                 continue;
@@ -1293,7 +1299,7 @@ impl Parser<'_> {
         }
         // What is not media stays together, in order, as one paragraph
         // between the media blocks: at most one more block per media item.
-        let mut out = Vec::new();
+        let mut out: Vec<Block> = Vec::new();
         let mut rest: Vec<Inline> = Vec::new();
         let flush = |rest: &mut Vec<Inline>, out: &mut Vec<Block>| {
             while matches!(rest.last(), Some(Inline::Break | Inline::Text(_))) {
@@ -1327,7 +1333,14 @@ impl Parser<'_> {
             };
             if let Some((media, kind)) = media {
                 flush(&mut rest, &mut out);
-                out.push(Block::Media { media, kind });
+                // Joined to a media block of this same paragraph, not to
+                // words between them or to the body's paragraph before.
+                let joined = matches!(out.last(), Some(Block::Media { .. }));
+                out.push(Block::Media {
+                    media,
+                    kind,
+                    joined,
+                });
             }
         }
         flush(&mut rest, &mut out);
@@ -1953,7 +1966,7 @@ fn block_text(block: &Block, out: &mut String) {
             }
         }
         Block::Rule => {}
-        Block::Media { media, kind } => inline_text(&media_inlines(media, *kind), out),
+        Block::Media { media, kind, .. } => inline_text(&media_inlines(media, *kind), out),
         Block::Details { summary, blocks } => {
             inline_text(summary, out);
             if !blocks.is_empty() {
@@ -2039,7 +2052,7 @@ pub fn links<'a>(comments: impl IntoIterator<Item = &'a [Block]>) -> Vec<LinkRef
                         inlines(cell, out);
                     }
                 }
-                Block::Media { media, kind } => inlines(&media_inlines(media, *kind), out),
+                Block::Media { media, kind, .. } => inlines(&media_inlines(media, *kind), out),
                 _ => {}
             }
         }
@@ -2754,6 +2767,19 @@ mod tests {
         Block::Media {
             media: media::media_ref(url, alt.into(), None, None).expect("valid"),
             kind,
+            joined: false,
+        }
+    }
+
+    /// A media block continuing the paragraph of the one before it.
+    fn joined_block(url: &str, alt: &str, kind: MediaKind) -> Block {
+        match media_block(url, alt, kind) {
+            Block::Media { media, kind, .. } => Block::Media {
+                media,
+                kind,
+                joined: true,
+            },
+            other => other,
         }
     }
 
@@ -2795,6 +2821,7 @@ mod tests {
                 media: media::media_ref("https://t.example/x.gif", String::new(), Some(1600), None)
                     .expect("valid"),
                 kind: MediaKind::Image,
+                joined: false,
             }]
         );
         assert_eq!(
@@ -2855,6 +2882,86 @@ mod tests {
         }
     }
 
+    /// Media blocks remember the paragraph they stood in: the second of a
+    /// paragraph and on are `joined`, the first of the next paragraph is
+    /// not, so a front end sets one paragraph's pictures side by side and
+    /// stacks paragraphs as GitHub draws them.
+    #[test]
+    fn media_blocks_know_their_paragraph() {
+        let joined = |blocks: Vec<Block>| -> Vec<bool> {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Media { joined, .. } => *joined,
+                    other => panic!("not media: {other:?}"),
+                })
+                .collect()
+        };
+        let upload = |n: char| UPLOAD.replace('7', &n.to_string());
+        // One paragraph of two.
+        assert_eq!(
+            joined(parse(
+                &format!("![a]({}) ![b]({})", upload('1'), upload('2')),
+                false
+            )),
+            [false, true]
+        );
+        // Two paragraphs of one.
+        assert_eq!(
+            joined(parse(
+                &format!("![a]({})\n\n![b]({})", upload('1'), upload('2')),
+                false
+            )),
+            [false, false]
+        );
+        // One paragraph of three, whatever fits on a line where drawn.
+        assert_eq!(
+            joined(parse(
+                &format!(
+                    "![a]({}) ![b]({})\n![c]({})",
+                    upload('1'),
+                    upload('2'),
+                    upload('3')
+                ),
+                false
+            )),
+            [false, true, true]
+        );
+        // An image-only paragraph, then a bare attachment line after a
+        // blank line: two paragraphs; on the very next line, one.
+        assert_eq!(
+            joined(parse(
+                &format!("![a]({})\n\n{}", upload('1'), upload('2')),
+                false
+            )),
+            [false, false]
+        );
+        assert_eq!(
+            joined(parse(
+                &format!("![a]({})\n{}", upload('1'), upload('2')),
+                false
+            )),
+            [false, true]
+        );
+        // A refused image's words between two pictures part them.
+        let parted = parse(
+            &format!(
+                "![a]({}) ![bad](javascript:x) ![b]({})",
+                upload('1'),
+                upload('2')
+            ),
+            false,
+        );
+        assert!(matches!(
+            parted.as_slice(),
+            [
+                Block::Media { joined: false, .. },
+                Block::Paragraph(_),
+                Block::Media { joined: false, .. }
+            ]
+        ));
+    }
+
     /// A paragraph of images only, or of attachment addresses only, is one
     /// media block per item in reading order; an image in running text, a
     /// linked image and a refused address stay in their paragraph.
@@ -2868,8 +2975,8 @@ mod tests {
             ),
             vec![
                 media_block(UPLOAD, "one", MediaKind::Image),
-                media_block("https://img.shields.io/b", "two", MediaKind::Image),
-                media_block(&upload_b, "three", MediaKind::Image),
+                joined_block("https://img.shields.io/b", "two", MediaKind::Image),
+                joined_block(&upload_b, "three", MediaKind::Image),
             ]
         );
         // A bare attachment line, or a link to one: kind unknown until
@@ -2932,6 +3039,7 @@ mod tests {
         let video = |alt: &str, width| Block::Media {
             media: media::media_ref(UPLOAD, alt.into(), width, None).expect("valid"),
             kind: MediaKind::Video,
+            joined: false,
         };
         assert_eq!(
             parse(

@@ -235,7 +235,7 @@ pub fn fetched_slot(result: &Fetched, alt: &str) -> Option<Slot> {
             action: SlotAction::OpenOnProvider,
         }),
         Fetched::Unsupported(Unsupported::Svg) => Some(Slot {
-            words: copy::image_not_loaded(alt),
+            words: copy::svg_unavailable(alt),
             action: SlotAction::OpenOnProvider,
         }),
         Fetched::Unsupported(_) => failed(SlotAction::OpenOnProvider),
@@ -339,7 +339,7 @@ mod tests {
             ),
             (
                 Fetched::Unsupported(Unsupported::Svg),
-                slot("Image not loaded: build passing", open()),
+                slot("build passing (SVG preview unavailable)", open()),
             ),
             (
                 Fetched::Refused(Refused::PrivateAddress),

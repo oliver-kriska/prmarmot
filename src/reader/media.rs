@@ -820,6 +820,7 @@ pub fn image_refs(block: &Block) -> Option<Vec<(String, Option<MediaRef>)>> {
         Block::Media {
             media,
             kind: MediaKind::Image,
+            ..
         } => return Some(vec![(media.alt.clone(), Some(media.clone()))]),
         _ => return None,
     };
@@ -974,7 +975,7 @@ fn said(slot: &Slot) -> Option<&str> {
 
 fn disclosure(slot: &Slot) -> Option<String> {
     match &slot.action {
-        SlotAction::Load { host } => Some(copy::load_image_disclosure(host)),
+        SlotAction::Load { .. } => Some(copy::LOAD_IMAGE_DISCLOSURE.to_owned()),
         _ => None,
     }
 }
