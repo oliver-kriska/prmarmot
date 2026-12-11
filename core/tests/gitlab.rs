@@ -714,6 +714,157 @@ fn a_watched_merge_request_being_merged_reads_as_open() {
     assert_eq!(statuses, [TrackedPrStatus::Open, TrackedPrStatus::Open]);
 }
 
+/// A mock whose watched-row reads answer `answer(iid, full)` per alias,
+/// or fail the whole batch with `fail(first iid of the batch, full)`.
+fn watched_provider(
+    answer: impl Fn(u64, bool) -> Option<Value> + Send + Sync + 'static,
+    fail: impl Fn(u64, bool) -> Option<GhError> + Send + Sync + 'static,
+) -> GitlabProvider {
+    provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            let full = q.contains("...Facts");
+            let first = vars.iter().find(|(k, _)| *k == "id0").unwrap().1;
+            let first = first.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+            if let Some(error) = fail(first, full) {
+                return Err(error);
+            }
+            let mut body =
+                tracked_aliases(vars, |iid| answer(iid, full).unwrap_or(json!("omitted")));
+            // An alias the answer leaves out is missing, not null.
+            let data = body["data"].as_object_mut().unwrap();
+            data.retain(|_, mr| *mr != json!("omitted"));
+            body
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    })
+}
+
+fn left(b: &BoardFetch) -> Vec<(String, TrackedPrStatus, bool)> {
+    b.tracked
+        .iter()
+        .map(|t| {
+            let iid = t.pr_id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 100;
+            (iid.to_string(), t.status, t.row.is_some())
+        })
+        .collect()
+}
+
+/// One watched-row batch GitLab fails (two rows a request; twenty states)
+/// no longer fails the refresh: its ids are left out of the results, and
+/// the board and the other watched rows come back. Before, the refresh
+/// failed after its board pages had been read.
+#[test]
+fn a_watched_batch_gitlab_fails_is_left_out_of_the_refresh() {
+    let p = watched_provider(
+        |iid, _| Some(project_mr(iid)),
+        |first, full| match (first, full) {
+            (13, true) => Some(timed_out()),
+            (14, false) => Some(GhError::Http {
+                status: 500,
+                message: "GitLab answered 500".into(),
+            }),
+            _ => None,
+        },
+    );
+    let b = watching(&p, &watched_ids(&[11, 12, 13]), &watched_ids(&[14])).unwrap();
+    assert_eq!(b.rows.len(), 1);
+    use TrackedPrStatus::Open;
+    assert_eq!(
+        left(&b),
+        [("11".into(), Open, true), ("12".into(), Open, true)]
+    );
+}
+
+/// An alias the code rejects (a state it does not know, another merge
+/// request's id, or no alias at all) is left out of the refresh, and the
+/// other alias of its batch is kept. Never read as closed or merged.
+#[test]
+fn a_watched_alias_the_code_rejects_is_left_out_of_the_refresh() {
+    let p = watched_provider(
+        |iid, _| {
+            let mut mr = project_mr(iid);
+            match iid {
+                21 => mr["state"] = json!("all"),
+                23 => mr["id"] = json!("gid://gitlab/MergeRequest/999"),
+                24 => return None,
+                25 => mr["state"] = json!("archived"),
+                _ => {}
+            }
+            Some(mr)
+        },
+        |_, _| None,
+    );
+    let b = watching(&p, &watched_ids(&[21, 22, 23, 24]), &watched_ids(&[25, 26])).unwrap();
+    use TrackedPrStatus::Open;
+    assert_eq!(
+        left(&b),
+        [("22".into(), Open, true), ("26".into(), Open, false)]
+    );
+}
+
+/// A refused sign-in or a rate limit is not one row's doing: it still ends
+/// the refresh, from a row batch or a state batch.
+#[test]
+fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
+    let limited = || GhError::ProviderRateLimited {
+        provider: "GitLab",
+        reset_epoch: None,
+        retry_after_secs: Some(60),
+    };
+    for (full, error) in [
+        (true, GhError::GitlabNotAuthenticated),
+        (
+            true,
+            GhError::GlabNotAuthenticated("gitlab.example.test".into()),
+        ),
+        (true, limited()),
+        (false, GhError::GitlabNotAuthenticated),
+        (false, limited()),
+    ] {
+        let expected = error.clone();
+        let p = watched_provider(
+            |iid, _| Some(project_mr(iid)),
+            move |_, asked_full| (asked_full == full).then(|| error.clone()),
+        );
+        let refreshed = watching(&p, &watched_ids(&[31]), &watched_ids(&[32]));
+        assert_eq!(refreshed.unwrap_err(), expected, "full {full}");
+    }
+}
+
+/// Read alone (`pr`, each `watch --pr` poll), a failed or rejected watched
+/// read is still the answer, as before: there is no board to keep.
+#[test]
+fn a_watched_merge_request_read_alone_still_returns_its_error() {
+    let p = watched_provider(
+        |iid, _| {
+            let mut mr = project_mr(iid);
+            if iid == 41 {
+                mr["state"] = json!("all");
+            }
+            Some(mr)
+        },
+        |first, _| (first == 43).then(timed_out),
+    );
+    assert!(p
+        .fetch_tracked(&watched_ids(&[41]), "robin", &Default::default())
+        .is_err());
+    assert!(p.fetch_tracked_status(&watched_ids(&[41])).is_err());
+    assert_eq!(
+        p.fetch_tracked(&watched_ids(&[43]), "robin", &Default::default())
+            .unwrap_err(),
+        timed_out()
+    );
+    assert_eq!(
+        p.fetch_tracked_status(&watched_ids(&[43])).unwrap_err(),
+        timed_out()
+    );
+}
+
 #[test]
 fn only_an_explicit_null_identifies_an_inaccessible_scope() {
     for (data, inaccessible) in [(json!({"scope": null}), true), (json!({}), false)] {
