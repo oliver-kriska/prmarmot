@@ -33,6 +33,7 @@ mod gitlab_board;
 mod gitlab_connecting;
 mod gitlab_picker;
 mod gitlab_reader;
+mod gitlab_whole_path;
 mod languages;
 mod more_menu;
 mod polish;
