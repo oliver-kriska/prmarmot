@@ -587,7 +587,7 @@ impl RootView {
             self.reader.is_none() && self.overview.is_none(),
             self.selected_row(cx).is_some(),
             self.multi_selection_active(cx),
-            self.state.read(cx).transport.reads_descriptions(),
+            self.reads_descriptions(cx),
         )
     }
 

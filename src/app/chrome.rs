@@ -1962,7 +1962,7 @@ impl RootView {
         let noun = self.noun(cx);
         let reading = self.reader.is_some();
         let reads_changes = self.state.read(cx).transport.reads_changes();
-        let reads_descriptions = self.state.read(cx).transport.reads_descriptions();
+        let reads_descriptions = self.reads_descriptions(cx);
         let opens_links = self.opens_links(cx);
         let offers = self.offers(cx);
         window.open_dialog(cx, move |dialog, window, cx| {
