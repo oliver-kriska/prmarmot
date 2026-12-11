@@ -307,7 +307,7 @@ pub(super) fn folder_row(
     let count = (!open).then(|| {
         (
             tree::folder_closed_count(folder.files, tally, look.filtered, look.partial),
-            tree::folder_closed_count_short(folder.files, tally, look.filtered, look.partial),
+            tree::folder_closed_count_files(folder.files, tally, look.filtered, look.partial),
         )
     });
     let tip: SharedString = match &count {
@@ -443,9 +443,9 @@ const MORE_ICON: &str = "icons/ellipsis.svg";
 const COUNT_GAP: f32 = 6.;
 
 /// A folder's name and, when closed, its count after it, measured with the
-/// row's own fonts at the width the cell gets: the long count while both
-/// fit (`tree::fit_folder_count`), else the short one, and only then is
-/// the name cut, at its end (`files::fit_name`).
+/// row's own fonts at the width the cell gets: "3 files · 1 viewed" while
+/// both fit, else "3 files", else no count (`tree::fit_folder_count`), and
+/// only then is the name cut, at its end (`files::fit_name`).
 fn folder_cell(label: &str, count: Option<(String, String)>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let label = SharedString::from(label.to_owned());
@@ -472,17 +472,20 @@ fn folder_cell(label: &str, count: Option<(String, String)>, cx: &App) -> impl I
                         )
                     };
                     let available = f32::from(bounds.size.width);
-                    let count = count.as_ref().map(|(long, short)| {
+                    let count = count.as_ref().and_then(|(long, files)| {
                         let name = f32::from(shape(&label, size).width);
                         let long_line = shape(long, small);
+                        let files_line = shape(files, small);
                         match tree::fit_folder_count(
                             available,
                             name,
                             f32::from(long_line.width),
+                            f32::from(files_line.width),
                             COUNT_GAP,
                         ) {
-                            tree::CountFit::Long => long_line,
-                            tree::CountFit::Short => shape(short, small),
+                            tree::CountFit::Long => Some(long_line),
+                            tree::CountFit::Files => Some(files_line),
+                            tree::CountFit::None => None,
                         }
                     });
                     let room = available

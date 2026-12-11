@@ -719,9 +719,10 @@ pub fn folder_closed_count(files: usize, tally: Tally, filtered: bool, partial: 
     }
 }
 
-/// The same when the row's width runs out: "1/3" (the full counts stay in
-/// the row's spoken name and tooltip). Under a filter, unchanged.
-pub fn folder_closed_count_short(
+/// The same when the row's width runs out: the files alone, "3 files"
+/// (the full counts stay in the row's spoken name and tooltip). Under a
+/// filter, its matches as before.
+pub fn folder_closed_count_files(
     files: usize,
     tally: Tally,
     filtered: bool,
@@ -730,25 +731,32 @@ pub fn folder_closed_count_short(
     if filtered {
         folder_count(files, true, partial)
     } else {
-        format!("{}/{}", tally.viewed, tally.files)
+        folder_count(tally.files, false, partial)
     }
 }
 
 /// Which of a closed folder's counts its row draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountFit {
+    /// "3 files · 1 viewed".
     Long,
-    Short,
+    /// "3 files".
+    Files,
+    /// No count: the name keeps the row.
+    None,
 }
 
-/// The long count while the whole name and it fit in `available` (with
-/// `gap` between them); otherwise the short one: the name gives way to
-/// nothing but the count's own length, and "Reading" is never part of it.
-pub fn fit_folder_count(available: f32, name: f32, long: f32, gap: f32) -> CountFit {
+/// What gives way on a tight row (design): first "· 1 viewed", then the
+/// count, and only then the folder's name; "Reading" is never part of it.
+/// `long` and `files` are the two counts' widths, `gap` the room between
+/// the name and a count.
+pub fn fit_folder_count(available: f32, name: f32, long: f32, files: f32, gap: f32) -> CountFit {
     if name + gap + long <= available {
         CountFit::Long
+    } else if name + gap + files <= available {
+        CountFit::Files
     } else {
-        CountFit::Short
+        CountFit::None
     }
 }
 
@@ -1737,14 +1745,19 @@ mod tests {
         );
         // Under a filter: its matches, as before.
         assert_eq!(folder_closed_count(2, tally, true, false), "2 matches");
-        assert_eq!(folder_closed_count_short(3, tally, false, true), "1/3");
         assert_eq!(
-            folder_closed_count_short(2, tally, true, false),
+            folder_closed_count_files(3, tally, false, true),
+            "3 files loaded"
+        );
+        assert_eq!(folder_closed_count_files(3, tally, false, false), "3 files");
+        assert_eq!(
+            folder_closed_count_files(2, tally, true, false),
             "2 matches"
         );
-        // The name keeps its room; the count gives way.
-        assert_eq!(fit_folder_count(200., 60., 90., 4.), CountFit::Long);
-        assert_eq!(fit_folder_count(140., 60., 90., 4.), CountFit::Short);
+        // Design: "· 1 viewed" goes first, then the count; the name last.
+        assert_eq!(fit_folder_count(200., 60., 90., 40., 4.), CountFit::Long);
+        assert_eq!(fit_folder_count(140., 60., 90., 40., 4.), CountFit::Files);
+        assert_eq!(fit_folder_count(90., 60., 90., 40., 4.), CountFit::None);
         // One glyph family: none, some, all; changed is not viewed.
         assert_eq!(tally.mark(), FolderMark::Some);
         assert_eq!(
