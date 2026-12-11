@@ -44,6 +44,19 @@ impl Condition {
     }
 }
 
+/// Why `--until` asks for something the provider can never report, so the
+/// wait is refused before it starts; `None` when every condition can be met.
+/// PLACEHOLDER wording: the final sentence is the design session's to give.
+pub fn refusal(
+    conditions: &[Condition],
+    capabilities: prmarmot_core::provider::Capabilities,
+    provider: &str,
+) -> Option<String> {
+    (conditions.contains(&Condition::Mergeable) && !capabilities.mergeability).then(|| {
+        format!("{provider} does not report mergeability; --until mergeable is unavailable")
+    })
+}
+
 /// Why a condition can no longer be met.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
@@ -229,6 +242,35 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
         return Err(invalid());
     }
     Ok(Duration::from_secs(total))
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use prmarmot_core::provider::Capabilities;
+
+    #[test]
+    fn mergeable_is_refused_where_the_provider_cannot_report_mergeability() {
+        let all = [
+            Condition::CiPass,
+            Condition::Approved,
+            Condition::Mergeable,
+            Condition::Merged,
+        ];
+        let refused = refusal(&[Condition::Mergeable], Capabilities::PUSHIN, "Pushin")
+            .expect("mergeable is refused on Pushin");
+        assert!(refused.starts_with("Pushin "), "{refused}");
+        assert!(refused.contains("mergeable"), "{refused}");
+        // Among others it is still refused: it could never be met.
+        assert!(refusal(&all, Capabilities::PUSHIN, "Pushin").is_some());
+        // Everything else waits as before, and nothing is refused where
+        // mergeability is reported.
+        let rest = [Condition::CiPass, Condition::Approved, Condition::Merged];
+        assert_eq!(refusal(&rest, Capabilities::PUSHIN, "Pushin"), None);
+        assert_eq!(refusal(&all, Capabilities::GITHUB, "GitHub"), None);
+        assert_eq!(refusal(&all, Capabilities::GITLAB, "GitLab"), None);
+        assert_eq!(refusal(&[], Capabilities::PUSHIN, "Pushin"), None);
+    }
 }
 
 #[cfg(test)]
