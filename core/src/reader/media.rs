@@ -10,6 +10,7 @@
 //! through GitHub's proxy, which keeps the reader's address from its host.
 
 pub mod header;
+pub mod network;
 
 use super::comment::{html_attribute_of, safe_link, MAX_INLINE_SCAN};
 
