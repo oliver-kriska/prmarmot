@@ -322,9 +322,14 @@ fn runnable(path: &Path) -> bool {
     }
 }
 
+/// A glab request that could not run: no glab was found, or the one found
+/// could not be started. Shown as it is by the app and printed by the CLI.
 fn not_runnable() -> GhError {
-    GhError::Network("Could not run glab; check it is installed on PATH".into())
+    GhError::Network(NOT_RUNNABLE.into())
 }
+
+const NOT_RUNNABLE: &str = "Couldn't run glab, the GitLab CLI. Check that it's installed and \
+                            that glab --version runs in your terminal.";
 
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
@@ -928,6 +933,20 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(broken.login(), GlabLogin::CouldNotStart);
         let _ = std::fs::remove_dir_all(dir);
+        // Found by the lookup (it has an execute bit, for others) but this
+        // user may not run it: starting it fails with a permission error,
+        // which is "couldn't start", never "couldn't find".
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-not-mine", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let theirs = stand_in(&root, "bin", "exit 0", 0o011);
+        let path = std::env::join_paths([theirs.parent().unwrap()]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(theirs.clone()));
+        let refused = GlabTransport::new("gitlab.example")
+            .unwrap()
+            .with_program(theirs);
+        assert_eq!(refused.login(), GlabLogin::CouldNotStart);
+        let _ = std::fs::remove_dir_all(root);
         for (code, expected) in [(1, GlabLogin::SignedOut), (0, GlabLogin::SignedIn)] {
             let (transport, dir) = fake_glab(&format!("status-{code}"), b"");
             let script = dir.join("glab");
@@ -1313,5 +1332,83 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("authorization:"));
+    }
+
+    /// A glab request that cannot run says so in the same words in the
+    /// app and the CLI, for a glab that is missing and one that cannot
+    /// start, over GraphQL and REST alike. It stays a network error, so the
+    /// CLI's exit code (by variant: a network error is the "GitHub, network
+    /// or file" code) and the retry rules are what they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_glab_request_that_cannot_run_names_glab_and_how_to_check_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let expected = "Couldn't run glab, the GitLab CLI. Check that it's installed and that \
+                        glab --version runs in your terminal.";
+        let missing = GlabTransport::with_lookup("gitlab.example", None, CHECK_TIMEOUT).unwrap();
+        let (broken, dir) = fake_glab("cannot-start", b"");
+        let script = dir.join("glab");
+        std::fs::write(&script, "#!/nonexistent/prmarmot-interpreter\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (case, transport) in [("missing", &missing), ("cannot start", &broken)] {
+            let errors = [
+                transport
+                    .graphql("query { currentUser { username } }", &[])
+                    .unwrap_err(),
+                transport
+                    .rest_text("projects/a%2Fb", &[], "text/plain", 64)
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error, GhError::Network(expected.into()), "{case}");
+                assert_eq!(error.message_for("GitLab"), expected, "{case}");
+                assert_eq!(error.stream_message_for("GitLab"), expected, "{case}");
+                assert!(!error.is_query_timeout() && error.is_transient(), "{case}");
+                for word in ["PATH", "sign", "token", "Retry"] {
+                    assert!(!expected.contains(word), "{word}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review: the PATH shapes a person's machine has. Homebrew's bin entries
+    /// are symlinks; an earlier entry may hold a directory, a dangling link
+    /// or a file without the execute bit; entries may end in a slash or be
+    /// empty. The lookup takes the first runnable glab, as a shell would,
+    /// and never one relative to the working directory.
+    #[cfg(unix)]
+    #[test]
+    fn glab_lookup_on_the_path_shapes_a_machine_has() {
+        let root =
+            std::env::temp_dir().join(format!("prmarmot-glab-{}-shapes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = stand_in(&root, "Cellar/glab/1.0/bin", "exit 0", 0o755);
+        // A Homebrew-style symlink to it, found by the link's own path.
+        let brew = root.join("brew/bin");
+        std::fs::create_dir_all(&brew).unwrap();
+        std::os::unix::fs::symlink(&real, brew.join("glab")).unwrap();
+        // Earlier entries that hold something called glab that cannot run.
+        let dangling = root.join("dangling");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere/glab"), dangling.join("glab")).unwrap();
+        let directory = root.join("directory");
+        std::fs::create_dir_all(directory.join("glab")).unwrap();
+        let locked = stand_in(&root, "locked", "exit 0", 0o644);
+        let locked = locked.parent().unwrap().to_path_buf();
+        let path = std::env::join_paths([&dangling, &directory, &locked, &brew]).unwrap();
+        assert_eq!(find_glab(Some(&path), &[]), Some(brew.join("glab")));
+        // A trailing slash and an empty entry (which a shell reads as the
+        // working directory) are both fine; the empty one is never used.
+        let slashed = std::ffi::OsString::from(format!(":{}/:", brew.display()));
+        assert_eq!(find_glab(Some(&slashed), &[]), Some(brew.join("glab")));
+        assert_eq!(find_glab(Some(std::ffi::OsStr::new("::")), &[]), None);
+        // A symlink at a standard install location counts too.
+        let empty = std::ffi::OsString::new();
+        assert_eq!(
+            find_glab(Some(&empty), &[dangling.join("glab"), brew.join("glab")]),
+            Some(brew.join("glab"))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

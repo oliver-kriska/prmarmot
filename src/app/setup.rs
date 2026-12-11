@@ -94,8 +94,18 @@ impl RootView {
             SetupStatus::Failed(error) => ("GitHub setup failed".to_owned(), error.to_string()),
             SetupStatus::Ready => (String::new(), String::new()),
         };
+        // Retry cannot pick up a new value of the environment variable a
+        // rejected token came from: that screen asks for a relaunch and
+        // offers no button. (r and View > Refresh still retry there.)
+        let retry = setup != SetupStatus::Checking
+            && (github
+                || !matches!(setup, SetupStatus::NotAuthenticated(_))
+                || crate::state::sign_in_retries(&self.state.read(cx).gitlab_sign_in));
         #[cfg(all(test, feature = "shots"))]
-        SHOTS_TITLE.with(|drawn| *drawn.borrow_mut() = title.clone());
+        {
+            SHOTS_TITLE.with(|drawn| *drawn.borrow_mut() = title.clone());
+            SHOTS_RETRY.with(|drawn| drawn.set(retry));
+        }
         v_flex()
             .size_full()
             .items_center()
@@ -118,7 +128,7 @@ impl RootView {
                     .max_w(px(560.))
                     .text_color(theme.muted_foreground)
             })
-            .when(setup != SetupStatus::Checking, |view| {
+            .when(retry, |view| {
                 view.child(
                     Button::new("retry-setup")
                         .primary()
@@ -139,9 +149,10 @@ const WHOLE_WORD: usize = 40;
 /// Commands a step names, kept on one line when the line has room for the
 /// whole command; on a narrower screen they break between arguments. Each
 /// with the number of words after it that belong to it (glab's host).
-const COMMANDS: [(&str, usize); 2] = [
+const COMMANDS: [(&str, usize); 3] = [
     ("prmarmot-cli auth login --with-token", 0),
     ("glab auth login --hostname", 1),
+    ("glab --version", 0),
 ];
 
 /// `detail` laid out word by word, so a line only breaks between words.
@@ -210,6 +221,8 @@ thread_local! {
     /// The title the last frame's setup screen drew, for the headless shots.
     pub(crate) static SHOTS_TITLE: std::cell::RefCell<String> =
         const { std::cell::RefCell::new(String::new()) };
+    /// Whether the last frame's setup screen offered Retry.
+    pub(crate) static SHOTS_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, feature = "shots"))]
@@ -255,6 +268,22 @@ mod tests {
             units("prmarmot-cli auth status"),
             [["prmarmot-cli"], ["auth"], ["status"]]
         );
+        // glab's version check is one command too, in the sign-in step and
+        // the request error alike.
+        for detail in [
+            prmarmot_core::gitlab::sign_in_glab_could_not_start(),
+            "Couldn't run glab, the GitLab CLI. Check that it's installed and that glab \
+             --version runs in your terminal."
+                .to_owned(),
+        ] {
+            let split = units(&detail);
+            assert!(split.contains(&vec!["glab", "--version"]), "{split:?}");
+            assert_eq!(
+                split.concat(),
+                detail.split_whitespace().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(units("glab --help"), [["glab"], ["--help"]]);
     }
 
     /// glab's login for a host is kept whole with the host it names, in

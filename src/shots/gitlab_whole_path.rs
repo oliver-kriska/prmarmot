@@ -1654,8 +1654,9 @@ fn assert_sent(fixture: &Fixture, api: usize, checks: usize) {
     );
 }
 
-/// The sign-in screen as drawn: its title, and its sentence word by word.
-fn assert_screen(board: &mut Board, title: &str, sentence: &str, case: &str) {
+/// The sign-in screen as drawn: its title, its sentence word by word, and
+/// whether it offers Retry.
+fn assert_screen(board: &mut Board, title: &str, sentence: &str, retry: bool, case: &str) {
     crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
     crate::app::SHOTS_TITLE.with(|title| title.borrow_mut().clear());
     board.draw();
@@ -1665,11 +1666,13 @@ fn assert_screen(board: &mut Board, title: &str, sentence: &str, case: &str) {
     assert_eq!(shown, expected, "{case}");
     let drawn = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
     assert_eq!(drawn, title, "{case}");
+    let offered = crate::app::SHOTS_RETRY.with(std::cell::Cell::get);
+    assert_eq!(offered, retry, "{case}: Retry drawn");
 }
 
-/// One refused sign-in, drawn: the status, the title and sentence on the
-/// screen, then the picture.
-fn assert_refused(board: &mut Board, title: &str, sentence: &str, picture: &str) {
+/// One refused sign-in, drawn: the status, the title, sentence and Retry
+/// button on the screen, then the picture.
+fn assert_refused(board: &mut Board, title: &str, sentence: &str, retry: bool, picture: &str) {
     let setup = board.connected();
     println!("shots: {picture} {setup:?}");
     assert_eq!(
@@ -1677,7 +1680,7 @@ fn assert_refused(board: &mut Board, title: &str, sentence: &str, picture: &str)
         SetupStatus::NotAuthenticated(sentence.to_owned()),
         "{picture}"
     );
-    assert_screen(board, title, sentence, picture);
+    assert_screen(board, title, sentence, retry, picture);
     shoot(&mut board.cx, board.any, picture);
 }
 
@@ -1701,6 +1704,7 @@ fn glab_refusals(theme: &str) {
         &mut board,
         REQUIRED,
         &sign_in_glab_signed_out(&fixture.host()),
+        true,
         "signed out",
     );
     assert_sent(&fixture, 0, 1);
@@ -1726,6 +1730,7 @@ fn glab_refusals(theme: &str) {
         &mut board,
         REQUIRED,
         &sign_in_glab_missing(&fixture.host()),
+        true,
         "missing",
     );
     assert_sent(&fixture, 0, 0);
@@ -1746,6 +1751,7 @@ fn glab_refusals(theme: &str) {
         &mut board,
         REQUIRED,
         &sentence,
+        true,
         &format!("gitlab-glab-could-not-start-{theme}"),
     );
     assert_sent(&fixture, 0, 0);
@@ -1784,6 +1790,7 @@ fn glab_refusals(theme: &str) {
         &mut board,
         "Couldn't check sign-in",
         &sentence,
+        true,
         &format!("gitlab-glab-no-answer-{theme}"),
     );
     let glab = board
@@ -1823,7 +1830,13 @@ fn glab_refusals(theme: &str) {
         } else {
             prmarmot_core::gitlab::sign_in_environment_token_rejected(&host)
         };
-        assert_refused(&mut board, REQUIRED, &sentence, &format!("{name}-{theme}"));
+        assert_refused(
+            &mut board,
+            REQUIRED,
+            &sentence,
+            saved,
+            &format!("{name}-{theme}"),
+        );
         let sign_in = board
             .cx
             .update(|cx| board.state.read(cx).gitlab_sign_in.clone());
@@ -1856,29 +1869,39 @@ fn glab_refusals(theme: &str) {
         &mut board,
         REQUIRED,
         &sentence,
+        true,
         &format!("gitlab-token-mode-no-token-{theme}"),
     );
     assert_sent(&fixture, 0, 0);
     board.finish();
     fixture.stop();
 
-    // No glab on PATH, `mode = "glab"`: the app says glab could not run.
-    let fixture = Fixture::start(Via::Glab);
-    let mut board = boot_with(theme, &fixture, ATLAS, r#"mode = "glab""#, Glab::Missing);
-    let setup = board.connected();
-    println!("shots: gitlab glab missing (glab mode) {setup:?}");
-    assert_eq!(
-        setup,
-        SetupStatus::Network(gitlab("Could not run glab; check it is installed on PATH"))
-    );
-    assert_sent(&fixture, 0, 0);
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-glab-missing-{theme}"),
-    );
-    board.finish();
-    fixture.stop();
+    // `mode = "glab"` with no glab, or one that cannot start: the board's
+    // first request cannot run, and the screen says so in the words the
+    // CLI prints, with Retry; nothing is sent.
+    let cannot_run = "Couldn't run glab, the GitLab CLI. Check that it's installed and that \
+                      glab --version runs in your terminal.";
+    for (glab, name) in [
+        (Glab::Missing, "gitlab-glab-missing"),
+        (Glab::Broken, "gitlab-glab-mode-could-not-start"),
+    ] {
+        let fixture = Fixture::start(Via::Glab);
+        let mut board = boot_with(theme, &fixture, ATLAS, r#"mode = "glab""#, glab);
+        let setup = board.connected();
+        println!("shots: {name} (glab mode) {setup:?}");
+        assert_eq!(setup, SetupStatus::Network(gitlab(cannot_run)), "{name}");
+        assert_screen(
+            &mut board,
+            "Could not open the board",
+            cannot_run,
+            true,
+            name,
+        );
+        assert_sent(&fixture, 0, 0);
+        shoot(&mut board.cx, board.any, &format!("{name}-{theme}"));
+        board.finish();
+        fixture.stop();
+    }
 
     // A 401 for one request while the board is up, in auto mode and with
     // `mode = "glab"`: the sign-in screen with glab's own step for this

@@ -54,6 +54,8 @@ struct Board {
 
 fn boot(theme: &str, auth: &str) -> Board {
     let home = isolate(&config(theme, auth));
+    // No token from an earlier scene: token mode must find none.
+    std::env::remove_var("PRMARMOT_GITLAB_TOKEN");
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let settings = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     assert_eq!(
@@ -199,11 +201,26 @@ fn gitlab_open_mr_waits_for_the_connection() {
             state.read(cx).setup != SetupStatus::Checking
         });
         board.open_search();
+        crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
         board.draw();
         let (setup, offered, menu) = board.offers();
+        // Token mode with no token: the sentence and title it draws, exactly,
+        // so a wording change cannot move this picture unnoticed.
+        let sentence = prmarmot_core::gitlab::sign_in_no_token("gitlab.com");
+        assert_eq!(
+            sentence,
+            "To sign in to gitlab.com, pass a read_api token to prmarmot-cli auth login \
+             --with-token on standard input, then choose Retry."
+        );
+        assert_eq!(setup, SetupStatus::NotAuthenticated(sentence.clone()));
+        let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+        let words: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+        assert_eq!(words, sentence.split_whitespace().collect::<Vec<_>>());
+        let title = crate::app::SHOTS_TITLE.with(|title| title.borrow().clone());
+        assert_eq!(title, "Sign-in required");
         assert!(
-            matches!(setup, SetupStatus::NotAuthenticated(_)),
-            "{setup:?}"
+            crate::app::SHOTS_RETRY.with(std::cell::Cell::get),
+            "Retry offered"
         );
         assert!(!offered);
         assert_eq!(menu, Some(false));

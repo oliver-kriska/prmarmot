@@ -113,9 +113,9 @@ pub fn sign_in_glab_missing(host: &str) -> String {
 /// install, an interpreter it names that is missing).
 #[cfg(feature = "providers")]
 pub fn sign_in_glab_could_not_start() -> String {
-    "PR Marmot couldn't start glab, the GitLab CLI. Check that glab runs in Terminal, or pass \
-     a read_api token to prmarmot-cli auth login --with-token on standard input. Then choose \
-     Retry."
+    "PR Marmot couldn't start glab, the GitLab CLI. Check that glab --version runs in \
+     Terminal, or pass a read_api token to prmarmot-cli auth login --with-token on standard \
+     input. Then choose Retry."
         .to_owned()
 }
 
