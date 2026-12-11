@@ -92,6 +92,9 @@ pub(super) struct Control {
     /// The next GraphQL query is answered as nobody: a null user and a
     /// null scope, as GitLab answers a request sent with no credential.
     nobody_next: bool,
+    /// The API host glab's login reports (`config get api_host`); `None`
+    /// is this fixture's own host and port.
+    api_host: Option<String>,
     /// My MRs searches of 60 rows get GitLab's time-limit answer (504).
     time_limit_at_60: bool,
     /// The next My MRs search fails with a server error (500), once.
@@ -262,6 +265,26 @@ fn serve(
                 fault,
                 marked,
                 status,
+                first: None,
+            });
+            return;
+        }
+        ("GET", "/__glab/api-host") => {
+            let api_host = control
+                .lock()
+                .unwrap()
+                .api_host
+                .clone()
+                .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            let fault = (via != Via::Glab || !marked)
+                .then(|| "an API host read not from this run's glab".to_owned());
+            respond(&mut socket, 200, "text/plain", &api_host);
+            log.lock().unwrap().push(Seen {
+                method: "GLAB".into(),
+                what: "config api_host".into(),
+                fault,
+                marked,
+                status: 200,
                 first: None,
             });
             return;
@@ -760,8 +783,8 @@ store = "file"
     )
 }
 
-/// The `glab` this scene runs: it answers `auth status` and `api` calls
-/// from the fixture, with this run's nonce on every request, and reports
+/// The `glab` this scene runs: it answers `auth status`, `config get
+/// api_host` and `api` calls from the fixture, with this run's nonce on every request, and reports
 /// anything else to the fixture as a fault. It never runs another `glab`.
 fn stand_in(fixture: &Fixture) -> String {
     format!(
@@ -807,6 +830,11 @@ if args[:2] == ["auth", "status"]:
         sys.exit(0)
     sys.stderr.write(HOST + ": not logged in\n")
     sys.exit(1)
+if args[:3] == ["config", "get", "api_host"]:
+    if args[3:] != ["--host", NAME]:
+        refuse("api_host for another host")
+    sys.stdout.write(call("GET", BASE + "/__glab/api-host")[3].decode())
+    sys.exit(0)
 if args[:1] != ["api"]:
     refuse("not an api call")
 if opt("--hostname") != NAME:
@@ -1628,14 +1656,15 @@ fn gitlab_whole_path_scene() {
     for theme in ["light", "dark"] {
         let token = gitlab_whole_path(Via::Token, theme);
         let glab = gitlab_whole_path(Via::Glab, theme);
-        println!("shots: gitlab counts {theme}: step | token API | glab API | glab auth status");
+        println!("shots: gitlab counts {theme}: step | token API | glab API | glab sign-in check");
         for ((name, http, _), (_, api, checks)) in token.iter().zip(&glab) {
             println!("shots: gitlab counts {theme}: {name} | {http} | {api} | {checks}");
         }
-        // The same reads either way; glab adds only its sign-in check.
+        // The same reads either way; glab adds only its sign-in check: its
+        // status, and (the fixture is on a port) its login's API host.
         let api = |counts: &[Count]| counts.iter().map(|(n, a, _)| (*n, *a)).collect::<Vec<_>>();
         assert_eq!(api(&token), api(&glab));
-        assert_eq!(glab.iter().map(|(_, _, c)| c).sum::<usize>(), 1);
+        assert_eq!(glab.iter().map(|(_, _, c)| c).sum::<usize>(), 2);
     }
 }
 
@@ -1730,6 +1759,22 @@ fn glab_refusals(theme: &str) {
         board.any,
         &format!("gitlab-glab-signed-out-{theme}"),
     );
+    board.finish();
+    fixture.stop();
+
+    // glab signed in to the name, but its login sends to another port (a
+    // second GitLab on the same name): not a sign-in to this host. The
+    // screen is the signed-out one, and nothing is sent to either.
+    let fixture = Fixture::start(Via::Glab);
+    fixture.control().api_host = Some("127.0.0.1:1".into());
+    let mut board = boot_with(theme, &fixture, ATLAS, "", Glab::StandIn);
+    let setup = board.connected();
+    println!("shots: gitlab glab login for another port {setup:?}");
+    assert_eq!(
+        setup,
+        SetupStatus::NotAuthenticated(sign_in_glab_signed_out(&fixture.host()))
+    );
+    assert_sent(&fixture, 0, 2);
     board.finish();
     fixture.stop();
 

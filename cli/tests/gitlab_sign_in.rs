@@ -333,11 +333,28 @@ fn a_glab_refusal_names_its_step() {
     // request: 401, the host didn't accept glab's sign-in; as nobody (a
     // null user, what glab without a login for the host gets), glab isn't
     // signed in. `mode = "glab"` names no token; automatic mode does.
+    // Its login is for this host and port (`config get api_host`).
     let refused = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\n\
+                   [ \"$1\" = config ] && printf 127.0.0.1:9 && exit 0\n\
                    printf 'HTTP/2.0 401 Unauthorized\\r\\n\\r\\n{}'\nexit 1\n";
     let nobody = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\n\
+                  [ \"$1\" = config ] && printf 127.0.0.1:9 && exit 0\n\
                   printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{\"data\":{\"currentUser\":null}}'\n";
+    // A login for the name on another port passes `auth status` but is
+    // not a sign-in to this host: automatic mode says glab isn't signed in
+    // to it, with the documented command.
+    let elsewhere = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\n\
+                     [ \"$1\" = config ] && printf 127.0.0.1:10 && exit 0\n\
+                     printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{}'\n";
     for (mode, script, line) in [
+        (
+            "",
+            elsewhere,
+            format!(
+                "prmarmot-cli: glab isn't signed in to {host}. Run `{login}`, or pass a \
+                 read_api token to {save} on standard input.\n"
+            ),
+        ),
         (
             "glab",
             refused,

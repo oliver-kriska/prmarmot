@@ -402,6 +402,24 @@ fn not_runnable() -> GhError {
 const NOT_RUNNABLE: &str = "Couldn't run glab, the GitLab CLI. Check that it's installed and \
                             that glab --version runs in your terminal.";
 
+/// The most of `glab config get api_host` read: one host and port.
+const API_HOST_BYTES: usize = 512;
+
+/// Whether glab's `api_host` value, as printed, is `host`: the same name and
+/// port, case aside, with an optional scheme and trailing `/` allowed.
+fn same_api_host(printed: &[u8], host: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(printed) else {
+        return false;
+    };
+    let text = text.trim();
+    let text = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
+    let text = text.strip_suffix('/').unwrap_or(text);
+    !text.is_empty() && text.eq_ignore_ascii_case(host)
+}
+
 /// `glab` keeps and refreshes its own host-specific credential. Never ask for
 /// it, inherit a different CLI's token, or consult the current repository.
 pub struct GlabTransport {
@@ -477,7 +495,35 @@ impl GlabTransport {
             Err(_) if !self.program.as_deref().is_some_and(Path::exists) => GlabLogin::Missing,
             Err(_) => GlabLogin::CouldNotStart,
             Ok(None) => GlabLogin::NoAnswer,
-            Ok(Some(output)) if output.status.success() => GlabLogin::SignedIn,
+            Ok(Some(output)) if output.status.success() => self.login_sends_here(),
+            Ok(Some(_)) => GlabLogin::SignedOut,
+        }
+    }
+
+    /// For a host on a port, whether glab's login for its name sends to
+    /// that port: glab files every login under a name, and two GitLab
+    /// instances on one name (a default-port one and this one) share it.
+    /// A login whose API host is another one (another port, a path, none,
+    /// which is the name on the default port) is not a sign-in to this
+    /// host. A host without a port asks nothing more. Read with `glab
+    /// config get`, which prints only that key (nothing when unset).
+    fn login_sends_here(&self) -> GlabLogin {
+        if super::host_name(&self.host) == self.host {
+            return GlabLogin::SignedIn;
+        }
+        let Some(mut cmd) = self.command() else {
+            return GlabLogin::Missing;
+        };
+        cmd.args(["config", "get", "api_host", "--host", self.glab_hostname()]);
+        match crate::process::run_bounded(&mut cmd, self.check_timeout, API_HOST_BYTES, true) {
+            Err(_) if !self.program.as_deref().is_some_and(Path::exists) => GlabLogin::Missing,
+            Err(_) => GlabLogin::CouldNotStart,
+            Ok(None) => GlabLogin::NoAnswer,
+            Ok(Some(output))
+                if output.status.success() && same_api_host(&output.stdout, &self.host) =>
+            {
+                GlabLogin::SignedIn
+            }
             Ok(Some(_)) => GlabLogin::SignedOut,
         }
     }
@@ -1007,14 +1053,19 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}/args'\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}/calls'\n\
+                 [ \"$1\" = config ] && echo gitlab.example:8443\nexit 0\n",
                 dir.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(transport.login(), GlabLogin::SignedIn);
-        assert_eq!(read(), "auth\nstatus\n--hostname\ngitlab.example\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calls")).unwrap(),
+            "auth\nstatus\n--hostname\ngitlab.example\n\
+             config\nget\napi_host\n--host\ngitlab.example\n"
+        );
         std::fs::write(dir.join("out"), "HTTP/2.0 401 Unauthorized\r\n\r\n{}").unwrap();
         std::fs::write(
             &script,
@@ -1028,6 +1079,67 @@ mod tests {
             transport.graphql("query { x }", &[]).unwrap_err(),
             GhError::GlabNotAuthenticated("gitlab.example:8443".into())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// glab files a login under a host's name, so a login for the name on
+    /// another port (another GitLab on the same name) passes `auth status`
+    /// and sends elsewhere. For a host on a port the sign-in check also reads
+    /// the login's API host, and anything but this host and port is not a
+    /// sign-in to it. A host without a port asks nothing more.
+    #[cfg(unix)]
+    #[test]
+    fn a_glab_login_for_another_port_is_not_a_sign_in_to_this_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, dir) = fake_glab("api-host", b"");
+        let script = dir.join("glab");
+        let answer = |api_host: &str, wait: bool| {
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}/calls'\n\
+                     [ \"$1\" = config ] || exit 0\n{}printf '%s' '{api_host}'\n",
+                    dir.display(),
+                    if wait { "sleep 5\n" } else { "" }
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_file(dir.join("calls"));
+        };
+        let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let port = |host: &str| {
+            GlabTransport::with_lookup(host, Some(script.clone()), Duration::from_millis(1500))
+                .unwrap()
+        };
+        let on_port = port("gitlab.example:8443");
+        for (api_host, expected) in [
+            ("gitlab.example:8443\n", GlabLogin::SignedIn),
+            ("https://GitLab.example:8443/", GlabLogin::SignedIn),
+            ("http://gitlab.example:8443", GlabLogin::SignedIn),
+            // The default port's instance, another port, a path, unset.
+            ("gitlab.example", GlabLogin::SignedOut),
+            ("gitlab.example:443", GlabLogin::SignedOut),
+            ("gitlab.example:9443", GlabLogin::SignedOut),
+            ("gitlab.example:8443/gitlab", GlabLogin::SignedOut),
+            ("", GlabLogin::SignedOut),
+        ] {
+            answer(api_host, false);
+            assert_eq!(on_port.login(), expected, "{api_host:?}");
+            assert_eq!(
+                calls(),
+                "auth\nstatus\n--hostname\ngitlab.example\n\
+                 config\nget\napi_host\n--host\ngitlab.example\n",
+                "{api_host:?}"
+            );
+        }
+        // The read is bounded like the status check.
+        answer("gitlab.example:8443", true);
+        assert_eq!(on_port.login(), GlabLogin::NoAnswer);
+        // No port: the status check alone, as before.
+        answer("elsewhere.example:1", false);
+        assert_eq!(port("gitlab.example").login(), GlabLogin::SignedIn);
+        assert_eq!(calls(), "auth\nstatus\n--hostname\ngitlab.example\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
