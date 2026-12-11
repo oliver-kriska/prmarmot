@@ -199,6 +199,95 @@ pub fn mark_many(
     batch
 }
 
+/// How the files of a batch were before it: their ticks, saved marks,
+/// unchecks and "changed since viewed" notes, so Undo puts back exactly
+/// those and touches no other file ([`undo_point`], [`undo`]). Taken
+/// before the batch; good until the next tick or batch, which the front
+/// end makes drop it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Undo {
+    files: Vec<Before>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Before {
+    path: String,
+    digest: String,
+    ticked: bool,
+    changed: bool,
+    marks: Vec<String>,
+    unchecks: Vec<String>,
+}
+
+impl Undo {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Note how the entries `files` stand now, before a batch changes them.
+pub fn undo_point(
+    viewed: &HashSet<String>,
+    changed: &HashSet<String>,
+    marks: &[String],
+    unviewed: &[String],
+    entries: &[FileEntry],
+    files: &[usize],
+) -> Undo {
+    let mut seen = HashSet::new();
+    let files = files
+        .iter()
+        .filter_map(|&at| entries.get(at).filter(|_| seen.insert(at)))
+        .map(|entry| {
+            let digest = viewed::digest(&entry.path);
+            let own = |list: &[String]| -> Vec<String> {
+                list.iter()
+                    .filter(|m| digest_of(m) == Some(digest.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            Before {
+                path: entry.path.clone(),
+                ticked: viewed.contains(&entry.path),
+                changed: changed.contains(&entry.path),
+                marks: own(marks),
+                unchecks: own(unviewed),
+                digest,
+            }
+        })
+        .collect();
+    Undo { files }
+}
+
+/// Put the files of `point` back as they were; every other file stays as
+/// it is. Each mark list is rewritten once.
+pub fn undo(
+    viewed: &mut HashSet<String>,
+    changed: &mut HashSet<String>,
+    marks: &mut Vec<String>,
+    unviewed: &mut Vec<String>,
+    point: &Undo,
+) {
+    let gone: HashSet<&str> = point.files.iter().map(|b| b.digest.as_str()).collect();
+    let kept = |m: &String| digest_of(m).is_none_or(|d| !gone.contains(d));
+    marks.retain(kept);
+    unviewed.retain(kept);
+    for before in &point.files {
+        if before.ticked {
+            viewed.insert(before.path.clone());
+        } else {
+            viewed.remove(&before.path);
+        }
+        if before.changed {
+            changed.insert(before.path.clone());
+        } else {
+            changed.remove(&before.path);
+        }
+        marks.extend(before.marks.iter().cloned());
+        unviewed.extend(before.unchecks.iter().cloned());
+    }
+}
+
 /// Saved marks against the files now listed: the paths that stay viewed
 /// and the paths whose mark was lost because the file may have changed
 /// (their marks are removed). A visit-only mark on a file still without a
@@ -442,6 +531,72 @@ mod tests {
             assert_eq!(got, want, "round {round}");
             assert_eq!((v2, m2, u2), (v1, m1, u1), "round {round}");
         }
+    }
+
+    /// Undo of a batch puts back its files' ticks, marks, unchecks and
+    /// notes, and leaves a file outside the batch as it is.
+    #[test]
+    fn a_batch_undoes_in_one_step() {
+        let entries: Vec<FileEntry> = (0..6)
+            .map(|n| entry(&format!("src/{n}.rs"), Some(blob(n))))
+            .chain([
+                entry("src/none.rs", None),
+                entry("lib/out.rs", Some(blob(9))),
+            ])
+            .collect();
+        let none = HashSet::new();
+        let (mut viewed, mut marks, mut unviewed) = (HashSet::new(), Vec::new(), Vec::new());
+        // Before: one marked, one unchecked over the forge's mark, one
+        // changed since viewed, and a file outside the folder marked.
+        let mut seeded = HashSet::new();
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &none, &entries[1]);
+        viewed.insert("src/2.rs".into());
+        seeded.insert("src/2.rs".to_owned());
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &seeded, &entries[2]);
+        toggle_mark(&mut viewed, &mut marks, &mut unviewed, &none, &entries[7]);
+        let mut changed: HashSet<String> = ["src/3.rs".to_owned()].into();
+        let before = (
+            viewed.clone(),
+            changed.clone(),
+            marks.clone(),
+            unviewed.clone(),
+        );
+        let files = cover(&entries, "src", true)
+            .files
+            .iter()
+            .map(|&(at, _)| at)
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 7);
+        for on in [true, false] {
+            let point = undo_point(&viewed, &changed, &marks, &unviewed, &entries, &files);
+            mark_many(
+                &mut viewed,
+                &mut marks,
+                &mut unviewed,
+                &seeded,
+                &entries,
+                &files,
+                on,
+            );
+            for &at in &files {
+                changed.remove(&entries[at].path);
+            }
+            assert_ne!((&viewed, &marks), (&before.0, &before.2));
+            undo(&mut viewed, &mut changed, &mut marks, &mut unviewed, &point);
+            let sorted = |v: &Vec<String>| {
+                let mut v = v.clone();
+                v.sort();
+                v
+            };
+            assert_eq!(viewed, before.0, "on {on}");
+            assert_eq!(changed, before.1, "on {on}");
+            assert_eq!(sorted(&marks), sorted(&before.2), "on {on}");
+            assert_eq!(sorted(&unviewed), sorted(&before.3), "on {on}");
+        }
+        assert!(
+            viewed.contains("lib/out.rs"),
+            "outside the batch, untouched"
+        );
     }
 
     /// A folder of 300 files under today's bound: the first files that fit
