@@ -6,7 +6,9 @@
 use prmarmot_core::reader::comment::{self, Block};
 use prmarmot_core::reader::comment_view::{self, Flat, Marks, HEADING};
 use prmarmot_core::reader::copy;
-use prmarmot_core::reader::media::{self, Access, Decision, MediaKind, MediaOrigin, SignedKey};
+use prmarmot_core::reader::media::{
+    self, Access, Decision, MediaKind, MediaOrigin, Refusal, SignedKey,
+};
 
 use super::ReaderTextRange;
 
@@ -119,12 +121,35 @@ pub struct ReaderSignedMedia {
 /// Whether and from where to load one media item.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ReaderMediaDecision {
-    /// Load from `url`: GitHub-served, signed, or GitHub's proxy.
-    Load { url: String },
-    /// Load only when asked; `label` is the button's words.
-    Ask { host: String, label: String },
-    /// Not loaded; `label` says why. Open on GitHub stays.
-    Refuse { label: String },
+    /// Load from `url`: GitHub-served, signed, or GitHub's proxy. A signed
+    /// address is good until `expires_at` (seconds since the Unix epoch).
+    Load {
+        url: String,
+        expires_at: Option<u64>,
+    },
+    /// Load `url` only when asked; `label` is the button's words.
+    Ask {
+        host: String,
+        url: String,
+        label: String,
+    },
+    /// Not loaded, for `reason`; `label` says why. Open on GitHub stays.
+    Refuse {
+        reason: ReaderMediaRefusal,
+        label: String,
+    },
+    /// The signed address has expired or is about to: read the rendered
+    /// body again ([`reader_signed_media`]) and decide again. Never a token.
+    Renew,
+}
+
+/// Why a media item is not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReaderMediaRefusal {
+    /// `http://` with no proxy from GitHub.
+    Insecure,
+    /// Not an address a link may have.
+    NotALink,
 }
 
 fn origin(origin: &MediaOrigin) -> ReaderMediaOrigin {
@@ -359,9 +384,15 @@ pub fn reader_signed_media(body_html: String) -> Vec<ReaderSignedMedia> {
 /// Whether and from where to load the body's `url`, given what
 /// [`reader_signed_media`] read from the rendered body (empty when there
 /// is none): GitHub-served media and GitHub's proxy load, another host
-/// asks first, `http://` is never fetched directly.
+/// asks first, `http://` is never fetched directly. `now` (seconds since
+/// the Unix epoch, `None` when unknown) turns an expired signed address
+/// into `Renew`.
 #[uniffi::export]
-pub fn reader_media_policy(url: String, signed: Vec<ReaderSignedMedia>) -> ReaderMediaDecision {
+pub fn reader_media_policy(
+    url: String,
+    signed: Vec<ReaderSignedMedia>,
+    now: Option<u64>,
+) -> ReaderMediaDecision {
     let signed: Vec<media::SignedMedia> = signed
         .into_iter()
         .filter_map(|s| {
@@ -385,15 +416,25 @@ pub fn reader_media_policy(url: String, signed: Vec<ReaderSignedMedia>) -> Reade
             })
         })
         .collect();
-    match media::decide(&url, &signed) {
-        Decision::Load { url } => ReaderMediaDecision::Load { url },
-        Decision::Ask { host } => ReaderMediaDecision::Ask {
+    match media::decide(&url, &signed, now) {
+        Decision::Load { url, expires_at } => ReaderMediaDecision::Load { url, expires_at },
+        Decision::Ask { host, url } => ReaderMediaDecision::Ask {
             label: copy::load_image_from(&host),
             host,
+            url,
         },
-        Decision::Refuse => ReaderMediaDecision::Refuse {
-            label: copy::MEDIA_INSECURE.to_owned(),
+        Decision::Refuse { reason } => ReaderMediaDecision::Refuse {
+            label: match reason {
+                Refusal::Insecure => copy::MEDIA_INSECURE,
+                Refusal::NotALink => copy::MEDIA_NOT_A_LINK,
+            }
+            .to_owned(),
+            reason: match reason {
+                Refusal::Insecure => ReaderMediaRefusal::Insecure,
+                Refusal::NotALink => ReaderMediaRefusal::NotALink,
+            },
         },
+        Decision::Renew => ReaderMediaDecision::Renew,
     }
 }
 
@@ -727,33 +768,53 @@ mod tests {
             Some("http://img.example/p.gif")
         );
         assert_eq!(
-            reader_media_policy(UPLOAD.into(), signed.clone()),
+            reader_media_policy(UPLOAD.into(), signed.clone(), None),
             ReaderMediaDecision::Load {
-                url: signed[0].url.clone()
+                url: signed[0].url.clone(),
+                expires_at: Some(1_765_000_300)
             }
         );
         assert_eq!(
-            reader_media_policy("http://img.example/p.gif".into(), signed.clone()),
+            reader_media_policy("http://img.example/p.gif".into(), signed.clone(), None),
             ReaderMediaDecision::Load {
-                url: "https://camo.githubusercontent.com/abc/def".into()
+                url: "https://camo.githubusercontent.com/abc/def".into(),
+                expires_at: None
             }
         );
         assert_eq!(
-            reader_media_policy("http://img.example/p.gif".into(), Vec::new()),
+            reader_media_policy("http://img.example/p.gif".into(), Vec::new(), None),
             ReaderMediaDecision::Refuse {
+                reason: ReaderMediaRefusal::Insecure,
                 label: "Not loaded: insecure address".into()
             }
         );
         assert_eq!(
-            reader_media_policy("https://img.example/q.png".into(), Vec::new()),
+            reader_media_policy("https://img.example/q.png".into(), Vec::new(), None),
             ReaderMediaDecision::Ask {
                 host: "img.example".into(),
+                url: "https://img.example/q.png".into(),
                 label: "Load image from img.example".into()
             }
         );
         assert_eq!(
-            reader_media_policy(UPLOAD.into(), Vec::new()),
-            ReaderMediaDecision::Load { url: UPLOAD.into() }
+            reader_media_policy(UPLOAD.into(), Vec::new(), None),
+            ReaderMediaDecision::Load {
+                url: UPLOAD.into(),
+                expires_at: None
+            }
+        );
+        // Past its expiry the signed address is renewed, never sent with a
+        // token; a non-link is refused with its own reason.
+        assert_eq!(
+            reader_media_policy(UPLOAD.into(), signed.clone(), Some(1_765_000_400)),
+            ReaderMediaDecision::Renew
+        );
+        assert_eq!(
+            reader_media_policy("javascript:alert(1)".into(), Vec::new(), None),
+            ReaderMediaDecision::Refuse {
+                reason: ReaderMediaRefusal::NotALink,
+                label: "Not loaded: not a web address".into()
+            }
         );
     }
 }

@@ -76,7 +76,7 @@ pub enum MediaKind {
 }
 
 /// What an address needs to load: nothing, or to be used before it
-/// expires. Never a token.
+/// expires. Never a token. The same for an image and a video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     None,
@@ -203,7 +203,9 @@ pub fn attachment_uuid(url: &str) -> Option<String> {
 /// loads until GitHub refuses it.
 pub fn access(url: &str) -> Access {
     let (host, _) = host_and_path(url);
-    if host != "private-user-images.githubusercontent.com" {
+    // Signed access is for an upload named by its uuid; a signed address
+    // without one still loads (it is GitHub's), with no expiry kept.
+    if host != "private-user-images.githubusercontent.com" || attachment_uuid(url).is_none() {
         return Access::None;
     }
     let query = url.split_once('?').map_or("", |(_, q)| q);
@@ -369,9 +371,25 @@ pub fn signed_for<'a>(url: &str, signed: &'a [SignedMedia]) -> Option<&'a Signed
 
 /// [`policy`] for the body's `url`, with the signed or proxied address the
 /// rendered body gave for it, if any.
-pub fn decide(url: &str, signed: &[SignedMedia]) -> Decision {
-    policy(url, signed_for(url, signed).map(|s| s.url.as_str()))
+///
+/// `now` (seconds since the Unix epoch, from the front end: core reads no
+/// clock) turns a signed address that has expired, or will within
+/// [`RENEW_MARGIN`], into [`Decision::Renew`].
+pub fn decide(url: &str, signed: &[SignedMedia], now: Option<u64>) -> Decision {
+    match policy(url, signed_for(url, signed).map(|s| s.url.as_str())) {
+        Decision::Load {
+            expires_at: Some(expires_at),
+            ..
+        } if now.is_some_and(|now| now.saturating_add(RENEW_MARGIN) >= expires_at) => {
+            Decision::Renew
+        }
+        decision => decision,
+    }
 }
+
+/// How long before a signed address expires it is asked for again, in
+/// seconds: a fetch started at the last moment would be refused.
+pub const RENEW_MARGIN: u64 = 30;
 
 #[cfg(test)]
 thread_local! {
@@ -419,14 +437,30 @@ fn unescape(value: &str) -> String {
 /// address. One rule for both front ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Load from `url`: GitHub-served, signed, or GitHub's proxy.
-    Load { url: String },
-    /// An external host would see the reader: load only when asked, per
-    /// item ([`super::copy::load_image_from`]).
-    Ask { host: String },
-    /// Not loaded at all: an address that is no link, or `http://` with no
-    /// proxy ([`super::copy::MEDIA_INSECURE`]). Open on GitHub stays.
-    Refuse,
+    /// Load from `url`: GitHub-served, signed, or GitHub's proxy. A signed
+    /// address is good until `expires_at` (seconds since the Unix epoch):
+    /// keep what was loaded, but ask for the address again after it.
+    Load {
+        url: String,
+        expires_at: Option<u64>,
+    },
+    /// An external host would see the reader: load `url` only when asked,
+    /// per item ([`super::copy::load_image_from`]).
+    Ask { host: String, url: String },
+    /// Not loaded at all, for `reason`. Open on GitHub stays.
+    Refuse { reason: Refusal },
+    /// The signed address has expired (or is about to): read the rendered
+    /// body again for a fresh one, then decide again. Never a token.
+    Renew,
+}
+
+/// Why a media item is not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `http://` with no proxy ([`super::copy::MEDIA_INSECURE`]).
+    Insecure,
+    /// Not an address a link may have ([`super::copy::MEDIA_NOT_A_LINK`]).
+    NotALink,
 }
 
 /// The rule: GitHub-served addresses and GitHub's proxy load; an external
@@ -444,18 +478,30 @@ pub fn policy(url: &str, proxy: Option<&str>) -> Decision {
         .and_then(safe_link)
         .filter(|p| p.starts_with("https://") && classify(p).github_served())
     {
-        return Decision::Load { url: proxy };
+        return load(proxy);
     }
     let Some(url) = safe_link(url) else {
-        return Decision::Refuse;
+        return Decision::Refuse {
+            reason: Refusal::NotALink,
+        };
     };
     if !url.starts_with("https://") {
-        return Decision::Refuse;
+        return Decision::Refuse {
+            reason: Refusal::Insecure,
+        };
     }
     match classify(&url) {
-        MediaOrigin::External { host } => Decision::Ask { host },
-        _ => Decision::Load { url },
+        MediaOrigin::External { host } => Decision::Ask { host, url },
+        _ => load(url),
     }
+}
+
+fn load(url: String) -> Decision {
+    let expires_at = match access(&url) {
+        Access::Signed { expires_at } => Some(expires_at),
+        Access::None => None,
+    };
+    Decision::Load { url, expires_at }
 }
 
 #[cfg(test)]
@@ -802,9 +848,16 @@ mod tests {
             policy("http://img.example/a.png", None),
         ] {
             match decision {
-                Decision::Load { url } => assert_eq!(url, raw),
-                Decision::Ask { host } => assert_eq!(host, "img.example"),
-                Decision::Refuse => {}
+                Decision::Load { url, expires_at } => {
+                    assert_eq!(url, raw);
+                    assert_eq!(expires_at, None);
+                }
+                Decision::Ask { host, url } => {
+                    assert_eq!(host, "img.example");
+                    assert_eq!(url, "https://img.example/a.png");
+                }
+                Decision::Refuse { reason } => assert_eq!(reason, Refusal::Insecure),
+                Decision::Renew => unreachable!("no signed address here"),
             }
         }
     }
@@ -814,45 +867,100 @@ mod tests {
     /// GitHub's.
     #[test]
     fn the_policy_loads_github_served_media_and_asks_for_others() {
+        let load = |url: &str| Decision::Load {
+            url: url.into(),
+            expires_at: None,
+        };
+        let ask = Decision::Ask {
+            host: "img.shields.io".into(),
+            url: "https://img.shields.io/b".into(),
+        };
         let upload = format!("https://github.com/user-attachments/assets/{UUID}");
-        assert_eq!(
-            policy(&upload, None),
-            Decision::Load {
-                url: upload.clone()
-            }
-        );
+        assert_eq!(policy(&upload, None), load(&upload));
         let camo = "https://camo.githubusercontent.com/abc/def";
+        assert_eq!(policy("https://img.shields.io/b", Some(camo)), load(camo));
+        assert_eq!(policy("https://img.shields.io/b", None), ask);
         assert_eq!(
-            policy("https://img.shields.io/b", Some(camo)),
-            Decision::Load { url: camo.into() }
-        );
-        assert_eq!(
-            policy("https://img.shields.io/b", None),
-            Decision::Ask {
-                host: "img.shields.io".into()
+            policy("http://t.example/p.gif", None),
+            Decision::Refuse {
+                reason: Refusal::Insecure
             }
         );
-        assert_eq!(policy("http://t.example/p.gif", None), Decision::Refuse);
-        assert_eq!(
-            policy("http://t.example/p.gif", Some(camo)),
-            Decision::Load { url: camo.into() }
-        );
+        assert_eq!(policy("http://t.example/p.gif", Some(camo)), load(camo));
         // A proxy that is not GitHub's, or not https, is ignored.
         assert_eq!(
             policy("https://img.shields.io/b", Some("https://evil.example/p")),
-            Decision::Ask {
-                host: "img.shields.io".into()
-            }
+            ask
         );
         assert_eq!(
             policy(
                 "https://img.shields.io/b",
                 Some("http://camo.githubusercontent.com/a")
             ),
-            Decision::Ask {
-                host: "img.shields.io".into()
+            ask
+        );
+        // Not a link at all, a userinfo trick among them.
+        for refused in [
+            "javascript:alert(1)",
+            "https://github.com@evil.example/a.png",
+            "https://avatars.githubusercontent.com:x@evil.example/a.png",
+        ] {
+            assert_eq!(
+                policy(refused, None),
+                Decision::Refuse {
+                    reason: Refusal::NotALink
+                },
+                "{refused}"
+            );
+        }
+    }
+
+    /// A signed address loads with its expiry; past it (or within the
+    /// margin) the front end is told to read the rendered body again, never
+    /// to add a token. A signed address without a uuid loads with no
+    /// expiry kept.
+    #[test]
+    fn signed_addresses_load_until_they_must_be_renewed() {
+        let token = jwt(r#"{"exp":1765000300}"#);
+        let signed_url =
+            format!("https://private-user-images.githubusercontent.com/1/9-{UUID}.png?jwt={token}");
+        let html = format!("<img src=\"{signed_url}\">");
+        let signed = signed_urls(&html);
+        let upload = format!("https://github.com/user-attachments/assets/{UUID}");
+        let fresh = Decision::Load {
+            url: signed_url.clone(),
+            expires_at: Some(1_765_000_300),
+        };
+        assert_eq!(decide(&upload, &signed, None), fresh);
+        assert_eq!(decide(&upload, &signed, Some(1_765_000_000)), fresh);
+        assert_eq!(
+            decide(&upload, &signed, Some(1_765_000_270)),
+            Decision::Renew
+        );
+        assert_eq!(
+            decide(&upload, &signed, Some(1_765_000_400)),
+            Decision::Renew
+        );
+        assert_eq!(decide(&upload, &signed, Some(u64::MAX)), Decision::Renew);
+        // No rendered body: the upload's own address, nothing to renew.
+        assert_eq!(
+            decide(&upload, &[], Some(u64::MAX)),
+            Decision::Load {
+                url: upload.clone(),
+                expires_at: None
             }
         );
-        assert_eq!(policy("javascript:alert(1)", None), Decision::Refuse);
+        // Without a uuid: GitHub's, so it loads, with no signed access.
+        let no_uuid =
+            format!("https://private-user-images.githubusercontent.com/1/9-shot.png?jwt={token}");
+        assert_eq!(classify(&no_uuid), MediaOrigin::GithubOther);
+        assert_eq!(access(&no_uuid), Access::None);
+        assert_eq!(
+            decide(&no_uuid, &[], Some(u64::MAX)),
+            Decision::Load {
+                url: no_uuid.clone(),
+                expires_at: None
+            }
+        );
     }
 }

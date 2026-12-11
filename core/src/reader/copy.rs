@@ -271,6 +271,9 @@ pub fn load_image_from(host: &str) -> String {
 /// Why an `http://` image with no proxy is not loaded.
 pub const MEDIA_INSECURE: &str = "Not loaded: insecure address";
 
+/// Why an image whose address is not a web address is not loaded.
+pub const MEDIA_NOT_A_LINK: &str = "Not loaded: not a web address";
+
 /// An image whose picture is not drawn; its alt text stands in.
 pub fn image_not_loaded(alt: &str) -> String {
     let alt = alt.trim();
