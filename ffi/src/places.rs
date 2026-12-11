@@ -110,6 +110,15 @@ pub fn reading_done_copy() -> ReadingDoneCopy {
     }
 }
 
+/// What Done reading does, under it in a menu and as its button's hint:
+/// "Removes this PR from Continue and Recent reads. Keeps your viewed
+/// marks." A function beside `reading_done_copy`, not a new field of it,
+/// so Swift code that builds a `ReadingDoneCopy` keeps compiling.
+#[uniffi::export]
+pub fn reading_done_description() -> String {
+    copy::done_reading_description(prmarmot_core::provider::RequestNoun::Pull)
+}
+
 /// The board's notice after Done reading finished a place: "Removed #128
 /// from Continue and Recent reads."
 #[uniffi::export]
@@ -518,6 +527,10 @@ mod tests {
         );
         assert_eq!(reading_done_notice_in(None, 128), reading_done_notice(128));
         assert_eq!(reading_done_copy().done_reading, "Done reading");
+        assert_eq!(
+            reading_done_description(),
+            "Removes this PR from Continue and Recent reads. Keeps your viewed marks."
+        );
     }
 
     #[test]

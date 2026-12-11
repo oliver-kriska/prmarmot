@@ -5,8 +5,9 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use gpui::{px, App, Context, Window};
+use gpui::{px, App, Context, ParentElement, Styled, Window};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::ActiveTheme;
 use prmarmot_core::reader::{copy, files};
 
 use super::{threads, Body, Comments, ReaderEvent, ReaderView};
@@ -56,9 +57,13 @@ pub(crate) fn fill_menu(
             continue;
         }
         let choose = choose.clone();
+        let entry = if item == MoreItem::DoneReading {
+            done_reading_item(noun)
+        } else {
+            PopupMenuItem::new(item.label_for(noun)).checked(checked)
+        };
         menu = menu.item(
-            PopupMenuItem::new(item.label_for(noun))
-                .checked(checked)
+            entry
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| choose(item, window, cx)),
         );
@@ -66,8 +71,39 @@ pub(crate) fn fill_menu(
     // The headings add two lines: at the window's least height the menu
     // scrolls to its last item rather than run off the window.
     let room = window.viewport_size().height - px(MORE_MARGIN);
-    menu.scrollable(true).max_h(room)
+    menu.scrollable(true).max_h(room).min_w(px(MORE_MIN_WIDTH))
 }
+
+/// Done reading in More: the command, and under it in small muted type
+/// what it does and keeps (design). The row is named "Done reading".
+fn done_reading_item(noun: prmarmot_core::provider::RequestNoun) -> PopupMenuItem {
+    let description = gpui::SharedString::from(copy::done_reading_description(noun));
+    PopupMenuItem::element(move |_, cx| {
+        // The description wraps inside the width the other commands give
+        // the menu and never widens it: no width of its own, the row's
+        // at least.
+        gpui_component::v_flex()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .py_1()
+            .children(crate::app::shots_probe("more-done-reading"))
+            .child(copy::DONE_READING)
+            .child(
+                gpui::div()
+                    .w(px(0.))
+                    .min_w_full()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(description.clone()),
+            )
+    })
+    .accessibility_label(copy::DONE_READING)
+}
+
+/// More's least width: Done reading's description takes two lines under
+/// it rather than four, the commands' own width being about 190 pt.
+pub(crate) const MORE_MIN_WIDTH: f32 = 272.;
 
 /// What More leaves of the window's height: the toolbar above it and the
 /// menu's margins.
