@@ -1111,18 +1111,28 @@ values in the code. New features get the next free number in their area.
   the footer button's tooltip and accessible description. Nothing is sent to GitHub. _unreleased_
 - **F-reader-27** The overview's description shows its pictures: GitHub's own uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
-  at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit
-  and otherwise wrap in their order; pictures in separate paragraphs stack. A tall, narrow picture has its words and
+  at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
+  otherwise wrap in their order; pictures in separate paragraphs stack. A tall, narrow picture has its words and
   **Open on GitHub** beside it. A click, or Return or Space once Tab reaches it, opens a picture on GitHub, or opens
   the link the author put around it. A picture from any other site asks first with **Load image from** its site and
   says what loading it tells that site; the answer holds for that picture until the overview closes and is never
-  saved. A GIF shows its first frame. A video, or an image that turns out to be one, says "video preview
-  unavailable" and an SVG "SVG preview unavailable", each with **Open on GitHub**; videos are not played here. A
-  picture over 10 MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". In this
-  build pictures load from public repositories: a private repository's upload says "Couldn't load image" with **Open
-  on GitHub**, and a failure that may pass offers **Try again** and is otherwise asked again only when the board
-  refreshes. While a picture loads its place is kept, and one that takes its size above the part being read does not
-  move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
+  saved. A GIF shows its first frame. A video, or an image that turns out to be one, says "video preview unavailable"
+  and an SVG "SVG preview unavailable", each with **Open on GitHub**; videos are not played here. A picture over 10
+  MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
+  uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
+  when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
+  read does not move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
+- **F-reader-28** A private repository's uploads show in the overview's description too. GitHub gives them only to a
+  signed-in browser, so when an upload's own address is refused, the overview asks GitHub once for the description as
+  GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
+  public repository never sends that request. The addresses are kept in memory only, are dropped when the overview
+  closes, and carry no sign-in: nothing is sent to the picture's host but the address. An address is used only while
+  it lasts (five minutes); a picture still wanted after that, or one whose address is refused, asks GitHub once more,
+  at most 12 times per visit. While GitHub is asked the picture says "Loading image…"; if the request fails it says
+  "Couldn't load image" with **Try again**. An upload GitHub draws as a video says "video preview unavailable", and
+  one it does not draw as a picture (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as
+  a link stays a link. A private repository's own files (not uploads) still say "Couldn't load image". GitHub only.
+  _unreleased_
 
 ## Platform notes
 

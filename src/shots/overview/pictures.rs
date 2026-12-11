@@ -741,3 +741,278 @@ fn a_picture_keeps_its_shape_in_a_narrow_column() {
     board.shoot("overview-pictures-narrow");
     board.finish();
 }
+
+/// The scenes' pinned moment (`PRMARMOT_DEMO_NOW`, 2026-12-10 12:00 UTC),
+/// in seconds since the Unix epoch.
+const PINNED: u64 = 1_796_904_000;
+
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (k, b)| n | u32::from(*b) << (16 - 8 * k));
+        for k in 0..=chunk.len() {
+            out.push(ALPHABET[(n >> (18 - 6 * k) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// A made-up signed address for picture `n`, good until `exp`.
+fn signed(n: u32, ext: &str, exp: u64) -> String {
+    let uuid = upload(n).rsplit('/').next().unwrap().to_owned();
+    let claims = format!(r#"{{"exp":{exp},"nbf":{}}}"#, exp - 300);
+    format!(
+        "https://private-user-images.githubusercontent.com/7/9-{uuid}.{ext}?jwt={}.{}.made-up",
+        base64url(br#"{"alg":"HS256"}"#),
+        base64url(claims.as_bytes())
+    )
+}
+
+/// A hand-written GraphQL answer whose rendered body draws `tags`.
+fn rendered_answer(tags: &[String]) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "rateLimit": { "limit": 5000, "cost": 1, "remaining": 4990, "resetAt": "2026-12-10T13:00:00Z" },
+            "repository": { "pullRequest": { "bodyHTML": tags.concat() } }
+        }
+    })
+}
+
+fn img(src: &str) -> String {
+    format!(
+        "<p><img src=\"{}\" alt=\"\"></p>",
+        src.replace('&', "&amp;")
+    )
+}
+
+/// Answers the rendered-body request in turn (the last again), counting
+/// the requests and keeping what each asked.
+struct Bodies {
+    answers: Mutex<Vec<Option<serde_json::Value>>>,
+    asked: Mutex<Vec<Asked>>,
+}
+
+/// One request: its query and variables.
+type Asked = (String, Vec<(String, String)>);
+
+impl Bodies {
+    /// Installed for the scene; removed when the guard goes.
+    fn install(answers: Vec<Option<serde_json::Value>>) -> (Arc<Bodies>, BodiesGuard) {
+        let bodies = Arc::new(Bodies {
+            answers: Mutex::new(answers),
+            asked: Mutex::new(Vec::new()),
+        });
+        let serving = bodies.clone();
+        crate::reader::media::set_shots_rendered(Some(Arc::new(move |query, vars| {
+            let mut asked = serving.asked.lock().unwrap();
+            asked.push((
+                query.to_owned(),
+                vars.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ));
+            let answers = serving.answers.lock().unwrap();
+            match answers.get(asked.len() - 1).or(answers.last()).cloned() {
+                Some(Some(answer)) => Ok(Some(answer)),
+                _ => Err(prmarmot_core::github::GhError::Parse("refused".into())),
+            }
+        })));
+        (bodies, BodiesGuard)
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+struct BodiesGuard;
+
+impl Drop for BodiesGuard {
+    fn drop(&mut self) {
+        crate::reader::media::set_shots_rendered(None);
+    }
+}
+
+impl Board {
+    fn stats(&mut self) -> crate::reader::media::Stats {
+        let media = self.media();
+        self.cx.update(|cx| media.read(cx).stats())
+    }
+
+    fn ended_slot(&mut self, url: &str, alt: &str) -> prmarmot_core::reader::media::fetch::Slot {
+        let media = self.media();
+        self.cx
+            .update(|cx| media.read(cx).shots_ended(url, alt))
+            .unwrap_or_else(|| panic!("{url} ended"))
+    }
+
+    fn reopen_overview(&mut self) {
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.shots_close_overview(window, cx);
+                    app.shots_open_overview(window, cx);
+                })
+            })
+            .expect("reopen");
+        self.rest(Duration::from_millis(200));
+    }
+}
+
+fn private_body() -> String {
+    format!(
+        "Screens from the private build.\n\n\
+         ![Library after restart]({})\n\n\
+         ![Map]({})\n\n\
+         ![Recording]({})\n\n\
+         ![Notes]({})\n",
+        upload(21),
+        upload(22),
+        upload(23),
+        upload(24),
+    )
+}
+
+/// A private repository: each upload's own address answers 404 (the
+/// mock's default), the Overview reads its rendered body once, and the
+/// pictures load through their signed addresses with nothing but the
+/// address. An upload drawn as a video reads as a video; one the rendered
+/// body does not draw ends with Open on GitHub. A second visit reads it
+/// once more.
+#[test]
+fn a_private_upload_loads_through_its_signed_address() {
+    let fresh = PINNED + 300;
+    let (a, b) = (signed(21, "png", fresh), signed(22, "png", fresh));
+    let (bodies, _guard) = Bodies::install(vec![Some(rendered_answer(&[
+        img(&a),
+        img(&b),
+        format!("<video src=\"{}\"></video>", signed(23, "mp4", fresh)),
+    ]))]);
+    let mock = Mock::new(vec![
+        (a.clone(), picture(1600, 900, [72, 120, 200])),
+        (b.clone(), picture(640, 360, [90, 170, 110])),
+    ]);
+    let mut board = overview(&private_body(), "light", &mock, 1600.);
+    board.settle_pictures();
+    assert!(board.ready(&upload(21)));
+    assert!(board.ready(&upload(22)));
+    assert_eq!(bodies.asked(), 1, "one request for the visit");
+    assert_eq!(board.stats().rendered_asks, 1);
+    let (query, vars) = bodies.asked.lock().unwrap()[0].clone();
+    assert!(query.contains("pullRequest(number:284){ bodyHTML }"));
+    assert_eq!(
+        vars,
+        vec![
+            ("owner".to_string(), "demo-labs".to_string()),
+            ("name".to_string(), "atlas".to_string())
+        ]
+    );
+    // Each signed address once, nothing accepted; the video never; an
+    // upload's own address at most once.
+    let seen = mock.seen();
+    for address in [&a, &b] {
+        assert_eq!(seen.iter().filter(|(u, _)| u == address).count(), 1);
+    }
+    assert!(seen.iter().all(|(_, host)| host.is_none()));
+    assert!(!seen
+        .iter()
+        .any(|(u, _)| u.ends_with(".mp4") || u.contains(".mp4?")));
+    for n in 21..=24 {
+        assert!(seen.iter().filter(|(u, _)| *u == upload(n)).count() <= 1);
+    }
+    let recording = board.ended_slot(&upload(23), "Recording");
+    assert_eq!(recording.words, "Recording (video preview unavailable)");
+    assert_eq!(recording.action, SlotAction::OpenOnProvider);
+    let notes = board.ended_slot(&upload(24), "Notes");
+    assert_eq!(notes.words, "Couldn\u{2019}t load image");
+    assert_eq!(notes.action, SlotAction::OpenOnProvider);
+    board.shoot("overview-pictures-private");
+
+    // Another visit: its own request, once.
+    board.reopen_overview();
+    board.settle_pictures();
+    assert!(board.ready(&upload(21)));
+    assert_eq!(bodies.asked(), 2);
+    board.finish();
+}
+
+/// A signed address at its end is never fetched: the rendered body is read
+/// again and the fresh address loads. One refused by its host is read
+/// again once.
+#[test]
+fn an_expired_signed_address_is_asked_for_again() {
+    let (old, fresh) = (
+        signed(21, "png", PINNED - 10),
+        signed(21, "png", PINNED + 300),
+    );
+    let (bodies, _guard) = Bodies::install(vec![
+        Some(rendered_answer(&[img(&old)])),
+        Some(rendered_answer(&[img(&fresh)])),
+    ]);
+    let mock = Mock::new(vec![(fresh.clone(), picture(1600, 900, [150, 110, 190]))]);
+    let body = format!("The map after restart:\n\n![Map]({})\n", upload(21));
+    let mut board = overview(&body, "light", &mock, 1000.);
+    board.settle_pictures();
+    assert!(board.ready(&upload(21)));
+    assert_eq!(bodies.asked(), 2, "asked again for the expired address");
+    let seen = mock.seen();
+    assert!(
+        !seen.iter().any(|(u, _)| *u == old),
+        "the expired address is not fetched"
+    );
+    assert_eq!(seen.iter().filter(|(u, _)| *u == fresh).count(), 1);
+    board.shoot("overview-pictures-private-renewed");
+    board.finish();
+
+    // Refused by its host (GitHub's answer for a used-up address): read
+    // again once, and the next address loads.
+    let (refused, next) = (
+        signed(22, "png", PINNED + 300),
+        signed(22, "png", PINNED + 290),
+    );
+    let (bodies, _guard) = Bodies::install(vec![
+        Some(rendered_answer(&[img(&refused)])),
+        Some(rendered_answer(&[img(&next)])),
+    ]);
+    let mock = Mock::new(vec![
+        (refused.clone(), Fetched::Expired),
+        (next.clone(), picture(640, 360, [90, 170, 110])),
+    ]);
+    let body = format!("The map after restart:\n\n![Map]({})\n", upload(22));
+    let mut board = overview(&body, "light", &mock, 1000.);
+    board.settle_pictures();
+    assert!(board.ready(&upload(22)));
+    assert_eq!(bodies.asked(), 2);
+    board.finish();
+}
+
+/// The rendered body could not be read: the upload says Couldn't load
+/// image with Try again, which reads it once more and loads the picture.
+#[test]
+fn a_failed_rendered_body_offers_try_again() {
+    let fresh = signed(21, "png", PINNED + 300);
+    let (bodies, _guard) = Bodies::install(vec![None, Some(rendered_answer(&[img(&fresh)]))]);
+    let mock = Mock::new(vec![(fresh.clone(), picture(1600, 900, [72, 120, 200]))]);
+    let body = format!("The map after restart:\n\n![Map]({})\n", upload(21));
+    let mut board = overview(&body, "light", &mock, 1000.);
+    board.settle_pictures();
+    assert_eq!(bodies.asked(), 1);
+    let failed = board.ended_slot(&upload(21), "Map");
+    assert_eq!(failed.words, "Couldn\u{2019}t load image");
+    assert_eq!(failed.action, SlotAction::TryAgain);
+    assert!(!mock.seen().iter().any(|(u, _)| *u == fresh));
+    board.shoot("overview-pictures-private-failed");
+    let media = board.media();
+    board
+        .cx
+        .update(|cx| media.update(cx, |m, cx| m.try_again(&upload(21), cx)));
+    board.settle_pictures();
+    assert!(board.ready(&upload(21)));
+    assert_eq!(bodies.asked(), 2);
+    board.finish();
+}
