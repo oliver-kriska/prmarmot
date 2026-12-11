@@ -14,6 +14,7 @@ use prmarmot_core::reader::description::{self, Failure, Shown};
 use super::{demo_config, headless, isolate, settle, shoot};
 
 mod pictures;
+mod readme;
 use crate::app::RootView;
 use crate::state::AppState;
 use crate::table::BoardTableDelegate;
