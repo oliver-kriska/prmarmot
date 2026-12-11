@@ -189,6 +189,10 @@ fn gitlab_open_mr_waits_for_the_connection() {
             "the sheet"
         );
         board.draw();
+        // The placeholder reads descriptions; the configured provider does
+        // not, so the sheet teaches no `i`.
+        let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
+        assert!(!sheet.iter().any(|(_, _, keys)| keys == "i"), "{sheet:?}");
         shoot(
             &mut board.cx,
             board.any,
