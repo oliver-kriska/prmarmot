@@ -1943,8 +1943,10 @@ mod tests {
                 Ok(json!({"data": {"project": {"mergeRequest": {"id": id}}}})),
                 Ok(json!({"data": {"metadata": null}})),
                 Ok(mr("first")),
+                Ok(json!({"data": {}})), // optional stack read
                 Ok(json!({"data": {}})), // optional size enrichment
                 Ok(mr("second")),
+                Ok(json!({"data": {}})), // optional stack read
                 Ok(json!({"data": {}})),
                 Ok(json!({"data": {"mr0": {"id": id, "state": "closed"}}})),
             ]);
