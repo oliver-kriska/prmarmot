@@ -16,7 +16,8 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
-use prmarmot_core::reader::comment::{Align, Block, Inline};
+use prmarmot_core::reader::comment::{self, Align, Block, Inline};
+use prmarmot_core::reader::comment_view;
 use prmarmot_core::reader::copy;
 
 /// How one stretch of a paragraph is drawn.
@@ -117,6 +118,7 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
                 },
             ),
             Inline::Break => push(flat, "\n", Marks::default()),
+            Inline::Task { done } => push(flat, &comment::task_mark(*done), marks),
         }
     }
 }
@@ -220,10 +222,8 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
         Block::List { start, items } => v_flex()
             .gap_0p5()
             .children(items.iter().enumerate().map(|(n, item)| {
-                let marker = match start {
-                    Some(first) => format!("{}.", first.saturating_add(n as u64)),
-                    None => "\u{2022}".to_owned(),
-                };
+                // An unordered task's box stands where the bullet would.
+                let (marker, item) = comment_view::list_item(*start, n, item);
                 h_flex()
                     .items_start()
                     .gap_1p5()
@@ -237,7 +237,7 @@ fn render_block(id: &str, block: &Block, cx: &App) -> AnyElement {
                     )
                     .child(div().flex_1().min_w_0().child(render_blocks(
                         &format!("{id}-{n}"),
-                        item,
+                        &item,
                         cx,
                     )))
             }))
@@ -690,6 +690,7 @@ mod tests {
         "ü*é*ñ **日本** `語`",
         "**bold  \nbroken** and _em\\\nbreak_",
         "[link  \nover two lines](https://e.org/l)",
+        "- [ ] open **task**\n- [x] done\n\n3. [ ] Docs",
     ];
 
     fn core_marks(m: prmarmot_core::reader::comment_view::Marks) -> Marks {

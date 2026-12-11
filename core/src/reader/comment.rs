@@ -1,8 +1,8 @@
 //! A review comment's Markdown as inert blocks (spec R32, R33).
 //!
 //! The subset GitHub review comments use most: paragraphs with their line
-//! breaks, emphasis, lists (task boxes drawn as glyphs), quotes (an
-//! alert's kind in words), headings,
+//! breaks, emphasis, lists (task boxes read-only, in the bullet's place),
+//! quotes (an alert's kind in words), headings,
 //! inline and fenced code,
 //! HTTP(S) links, typed or bare, and suggested changes. HTML comments are not
 //! shown, as GitHub shows none. Raw HTML GitHub allows is read for what it
@@ -141,6 +141,13 @@ pub enum Inline {
         alt: String,
     },
     Break,
+    /// A task list item's read-only box, open or done: only ever first in
+    /// its item's first paragraph. Its text is the box's glyph and a space
+    /// ([`TASK_OPEN`], [`TASK_DONE`]); an unordered list draws it where
+    /// the bullet would be ([`task`], [`without_task`]).
+    Task {
+        done: bool,
+    },
 }
 
 /// How a table column's cells sit, from its delimiter row's colons.
@@ -608,15 +615,12 @@ impl Parser<'_> {
                             }
                             let mut blocks = self.blocks(&item, depth + 1);
                             if let Some((glyph, _)) = task {
-                                let mark = format!("{glyph} ");
+                                let mark = Inline::Task {
+                                    done: glyph == TASK_DONE,
+                                };
                                 match blocks.first_mut() {
-                                    Some(Block::Paragraph(inlines)) => match inlines.first_mut() {
-                                        Some(Inline::Text(words)) => words.insert_str(0, &mark),
-                                        _ => inlines.insert(0, Inline::Text(mark)),
-                                    },
-                                    _ => {
-                                        blocks.insert(0, Block::Paragraph(vec![Inline::Text(mark)]))
-                                    }
+                                    Some(Block::Paragraph(inlines)) => inlines.insert(0, mark),
+                                    _ => blocks.insert(0, Block::Paragraph(vec![mark])),
                                 }
                             }
                             blocks
@@ -1379,6 +1383,40 @@ fn alert_label(line: &str) -> Option<&'static str> {
     })
 }
 
+/// A task box as text: its glyph and a space.
+pub fn task_mark(done: bool) -> String {
+    format!("{} ", if done { TASK_DONE } else { TASK_OPEN })
+}
+
+/// Whether a list item is a task, and if so whether it is done: its first
+/// paragraph opens with [`Inline::Task`].
+pub fn task(item: &[Block]) -> Option<bool> {
+    match item.first() {
+        Some(Block::Paragraph(inlines)) => match inlines.first() {
+            Some(Inline::Task { done }) => Some(*done),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A task item without its box, for a list that draws the box in the
+/// bullet's place; any other item as it is. A paragraph that held only the
+/// box is left out.
+pub fn without_task(item: &[Block]) -> std::borrow::Cow<'_, [Block]> {
+    if task(item).is_none() {
+        return std::borrow::Cow::Borrowed(item);
+    }
+    let mut owned = item.to_vec();
+    if let Some(Block::Paragraph(inlines)) = owned.first_mut() {
+        inlines.remove(0);
+        if inlines.is_empty() {
+            owned.remove(0);
+        }
+    }
+    std::borrow::Cow::Owned(owned)
+}
+
 /// A task list item's box opening an item's first line (`[ ]`, `[x]` or
 /// `[X]`, then a space or nothing): its glyph and the rest of the line.
 fn task_box(line: &str) -> Option<(char, &str)> {
@@ -1580,6 +1618,7 @@ fn inline_text(inlines: &[Inline], out: &mut String) {
             Inline::Link { label, .. } => inline_text(label, out),
             Inline::Image { alt } => out.push_str(&crate::reader::copy::image_not_loaded(alt)),
             Inline::Break => out.push('\n'),
+            Inline::Task { done } => out.push_str(&task_mark(*done)),
         }
     }
 }
@@ -2192,34 +2231,39 @@ mod tests {
         );
     }
 
-    /// Task list items draw their box as a glyph before their words, open
-    /// or done; nothing else that looks like one does.
+    /// Task list items say whether they are done with a read-only box
+    /// before their words, open or done; nothing else that looks like one
+    /// does. Their plain text keeps the box, with no bullet.
     #[test]
     fn task_list_items_show_whether_they_are_done() {
         let para = |s: &str| vec![Block::Paragraph(vec![text(s)])];
+        let task = |done: bool, rest: Vec<Inline>| {
+            let mut inlines = vec![Inline::Task { done }];
+            inlines.extend(rest);
+            vec![Block::Paragraph(inlines)]
+        };
+        let body = "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain";
         assert_eq!(
-            parse(
-                "- [ ] write tests\n- [x] ship it\n* [X] **done**\n- plain",
-                false
-            ),
+            parse(body, false),
             vec![Block::List {
                 start: None,
                 items: vec![
-                    para("\u{2610} write tests"),
-                    para("\u{2611} ship it"),
-                    vec![Block::Paragraph(vec![
-                        text("\u{2611} "),
-                        Inline::Strong(vec![text("done")])
-                    ])],
+                    task(false, vec![text("write tests")]),
+                    task(true, vec![text("ship it")]),
+                    task(true, vec![Inline::Strong(vec![text("done")])]),
                     para("plain"),
                 ]
             }]
         );
         assert_eq!(
+            plain_text(&parse(body, false)),
+            "\u{2610} write tests\n\u{2611} ship it\n\u{2611} done\nplain"
+        );
+        assert_eq!(
             parse("1. [ ]\n2. [x] two", false),
             vec![Block::List {
                 start: Some(1),
-                items: vec![para("\u{2610} "), para("\u{2611} two")]
+                items: vec![task(false, vec![]), task(true, vec![text("two")])]
             }]
         );
         // Not a box: no space after it, another letter, or not in a list.
@@ -2659,6 +2703,60 @@ mod tests {
             );
             assert!(plain.ends_with("tail"), "{}", &hostile[..6]);
         }
+    }
+
+    /// An unordered task's box stands where the bullet would, and its words
+    /// follow without it, so wrapped lines sit under the words; an ordered
+    /// task keeps its number and shows the box before its words.
+    #[test]
+    fn an_unordered_task_box_replaces_the_bullet_and_an_ordered_one_keeps_its_number() {
+        use crate::reader::comment_view::{flatten, list_item, Marks};
+        let shown = |body: &str| -> Vec<(String, String)> {
+            let Some(Block::List { start, items }) = parse(body, false).into_iter().next() else {
+                panic!("{body:?} is not a list");
+            };
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| {
+                    let (marker, rest) = list_item(start, n, item);
+                    let words = match rest.first() {
+                        Some(Block::Paragraph(inlines)) => flatten(inlines, Marks::default()).text,
+                        _ => String::new(),
+                    };
+                    (marker, words)
+                })
+                .collect()
+        };
+        let pair = |m: &str, w: &str| (m.to_owned(), w.to_owned());
+        assert_eq!(
+            shown("- [ ] tests\n- [x] docs\n- plain\n- [ ]"),
+            vec![
+                pair("\u{2610}", "tests"),
+                pair("\u{2611}", "docs"),
+                pair("\u{2022}", "plain"),
+                pair("\u{2610}", ""),
+            ]
+        );
+        assert_eq!(
+            shown("3. [ ] Docs\n4. [x] Ship\n5. plain"),
+            vec![
+                pair("3.", "\u{2610} Docs"),
+                pair("4.", "\u{2611} Ship"),
+                pair("5.", "plain"),
+            ]
+        );
+        // A box-only item keeps nothing after its box; a task's later
+        // paragraphs stay.
+        let Some(Block::List { items, .. }) = parse("- [x]\n\n  more", false).into_iter().next()
+        else {
+            panic!("not a list");
+        };
+        assert_eq!(task(&items[0]), Some(true));
+        assert_eq!(
+            without_task(&items[0]).as_ref(),
+            &[Block::Paragraph(vec![text("more")])][..]
+        );
     }
 
     /// P8: image alt text nests no deeper than links and emphasis do.
