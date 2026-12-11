@@ -1524,15 +1524,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gh_release_source_uses_a_bounded_fake_command() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write as _;
         let dir = temp_dir("fake-gh");
         let gh = dir.join("gh fake");
-        fs::write(
-            &gh,
-            "#!/bin/sh\nprintf 'v1.2.3\\thttps://github.com/owner/product/releases/tag/v1.2.3\\tfalse\\tfalse\\n'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written through a child process: a file this process holds open
+        // for writing can be inherited by a child another test starts in
+        // that moment, and starting the script then fails on Linux with
+        // "Text file busy".
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&gh)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin
+            .write_all(
+                b"#!/bin/sh\nprintf 'v1.2.3\\thttps://github.com/owner/product/releases/tag/v1.2.3\\tfalse\\tfalse\\n'\n",
+            )
+            .unwrap();
+        drop(stdin);
+        assert!(writer.wait().unwrap().success());
         let release = GhReleaseSource::new(&gh)
             .latest_stable(&identity())
             .unwrap();
