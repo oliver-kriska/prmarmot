@@ -1026,7 +1026,7 @@ values in the code. New features get the next free number in their area.
   GitHub**, is never kept as an empty description, and is not asked again by itself. **Read overview** opens the
   pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
   changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
-  660-pixel column. Images are not loaded; each says "Image not loaded:" with its description in a dashed box.
+  660-pixel column, its pictures drawn as F-reader-22 says.
   **Conversation** links to GitHub. **Back to board** (or Esc) returns to the same row, filters and scroll.
   GitHub only. _unreleased_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
@@ -1038,8 +1038,19 @@ values in the code. New features get the next free number in their area.
   sits inside it as a nested list. Superscripts and subscripts read in line as `^` and `_` (2^10, H_2O), a raised
   footnote mark stays on its word (rows*), and small print set that way reads as its plain words. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
-  cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images are still
-  never loaded. _unreleased_
+  cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images load only in
+  the overview's description (F-reader-22); elsewhere they read as their words. _unreleased_
+- **F-reader-22** The overview's description shows its pictures: GitHub's own uploads and repository images
+  load by themselves once they are near the part of the page being read (never inside a folded section until it
+  opens), each at most 660 × 360 points and never enlarged, two that fit side by side on one line. A picture from
+  any other site asks first with **Load image from** its site and says what loading it tells that site; the answer
+  holds for that picture until the overview closes and is never saved. A GIF shows its first frame; SVG and video
+  read as words with **Open on GitHub**. A picture over 10 MB, over 24 megapixels or over 12,000 pixels on a side
+  says "Image too large to preview". In this build pictures load from public repositories: a private
+  repository's upload says "Couldn't load image" with **Open on GitHub**, and a failure that may pass offers
+  **Try again** and is otherwise asked again only when the board refreshes. While a picture loads its place is
+  kept, and one that takes its size above the part being read does not move the page. Comments and Details'
+  preview keep images as words. GitHub only. _unreleased_
 
 ## Platform notes
 
