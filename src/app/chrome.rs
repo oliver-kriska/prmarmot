@@ -228,11 +228,7 @@ impl RootView {
                     None,
                     cx,
                 )
-                .tooltip(if offers.humans {
-                    noun.agent_toggle_tooltip(agent_on, self.counts.agent)
-                } else {
-                    noun.agent_authors_toggle_tooltip(agent_on)
-                })
+                .tooltip(self.agent_tooltip(offers, noun))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_agent_filter(window, cx);
                 }))
@@ -2756,6 +2752,19 @@ pub(crate) fn filters_label(on: usize) -> String {
         "Filters".to_owned()
     } else {
         format!("Filters {on}")
+    }
+}
+
+impl RootView {
+    /// The Agents pill's tooltip: where only `agent_authors` names agents,
+    /// what the setting matches; otherwise who opened the PRs it shows.
+    pub(crate) fn agent_tooltip(&self, offers: Offers, noun: RequestNoun) -> String {
+        let on = self.agent_filtering();
+        if offers.humans {
+            noun.agent_toggle_tooltip(on, self.counts.agent)
+        } else {
+            noun.agent_authors_toggle_tooltip(on)
+        }
     }
 }
 

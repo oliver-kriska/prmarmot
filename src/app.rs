@@ -610,6 +610,16 @@ impl RootView {
         cx.notify();
     }
 
+    /// The Agents pill's tooltip as the filter row draws it.
+    pub(crate) fn shots_agent_tooltip(&self, cx: &App) -> String {
+        self.agent_tooltip(self.offers(cx), self.noun(cx))
+    }
+
+    /// The search terms the board calls unavailable on this provider.
+    pub(crate) fn shots_unavailable_terms(&self, cx: &App) -> Vec<&'static str> {
+        self.unavailable_filter_terms(cx)
+    }
+
     /// How many of Filters' choices are on.
     pub(crate) fn shots_filters_on(&self) -> usize {
         quick_filters_on(&self.filter_chips)
