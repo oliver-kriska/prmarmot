@@ -861,6 +861,7 @@ impl RootView {
                             .gap_3()
                             .flex_wrap()
                             .child(
+                                // Announce a Try again's result here once GPUI Fast has an announcement (live region) API; 0.1.22 has none.
                                 div()
                                     .id("overview-kept-line")
                                     .relative()
