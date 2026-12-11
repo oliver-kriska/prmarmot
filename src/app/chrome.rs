@@ -2022,13 +2022,27 @@ impl RootView {
         let reads_descriptions = self.reads_descriptions(cx);
         let opens_links = self.opens_links(cx);
         let offers = self.offers(cx);
+        // The list's place, kept between the dialog's frames: its standing
+        // thumb and the keys read and move it.
+        let scroll = gpui::ScrollHandle::new();
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_SHEET_SCROLL.with(|slot| *slot.borrow_mut() = Some(scroll.clone()));
         window.open_dialog(cx, move |dialog, window, cx| {
-            // Tall enough for the whole list on a laptop screen; the key
-            // column keeps its width and the words give way.
+            // As tall as the window allows: the whole list (about 1,140 pt)
+            // fits a tall window, and the smallest one (560 pt) keeps 320 pt
+            // of it with the thumb and the keys for the rest. The key column
+            // keeps its width and the words give way.
+            let max_h = (window.viewport_size().height - px(240.)).max(px(320.));
             let mut rows = v_flex()
                 .id("shortcut-list")
+                .role(gpui::Role::ScrollView)
+                .aria_label("Keyboard shortcuts list")
+                .track_scroll(&scroll)
                 .overflow_y_scroll()
-                .max_h((window.viewport_size().height - px(240.)).min(px(600.)))
+                .max_h(max_h)
+                // The thumb's own lane (gpui-base: 6 pt, 8 pt while dragged,
+                // 4 pt from the edge), so it never covers a keycap.
+                .pr(px(14.))
                 .gap_2()
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
@@ -2094,11 +2108,30 @@ impl RootView {
                 }
             }
             let focus = focus.clone();
-            dialog
-                .title("Keyboard shortcuts")
-                .w(px(460.))
-                .close_button(false)
+            // A thumb that stands while the list is longer than the sheet,
+            // so a cut line reads as more below; none when it all fits.
+            let list = div()
+                .relative()
                 .child(rows)
+                .child(
+                    gpui_component::scroll::Scrollbar::vertical(&scroll)
+                        .mode(gpui_component::scroll::ScrollbarMode::Always),
+                )
+                .children(crate::app::shots_probe("shortcut-list"));
+            let keys = scroll.clone();
+            // The keys scroll the list wherever focus is in the sheet (Done
+            // has it on opening, inside this column); Tab, Enter and Esc are
+            // left to the sheet.
+            let body = v_flex()
+                .on_key_down(move |event, window, cx| {
+                    if sheet_scroll_key(&keys, &event.keystroke) {
+                        cx.stop_propagation();
+                        // The handle is read by the dialog's frame, not a view
+                        // that is told: draw the window again.
+                        window.refresh();
+                    }
+                })
+                .child(list)
                 .child(
                     div()
                         .mt_3()
@@ -2119,7 +2152,12 @@ impl RootView {
                             .label("Done")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
-                )
+                );
+            dialog
+                .title("Keyboard shortcuts")
+                .w(px(460.))
+                .close_button(false)
+                .child(body)
                 .on_close(move |_, window, cx| focus.focus(window, cx))
         });
     }
@@ -3175,6 +3213,40 @@ pub(crate) type SheetLines<'a> = Vec<(&'a str, &'a str)>;
 /// the board's own when it comes first): the reader's keys first while
 /// reading, after the board's otherwise, and not at all where the provider
 /// has no reader (its board lines already leave out the ways in).
+/// The shortcut sheet's list scrolled by a key: a line with ↑ and ↓, a
+/// page with Page Up and Page Down, the ends with Home and End. True when
+/// the key is one of them (even at an end, so it does nothing else).
+pub(crate) fn sheet_scroll_key(scroll: &gpui::ScrollHandle, key: &gpui::Keystroke) -> bool {
+    if key.modifiers.modified() {
+        return false;
+    }
+    let max = f32::from(scroll.max_offset().y).max(0.);
+    let page = (f32::from(scroll.bounds().size.height) - SHEET_LINE).max(SHEET_LINE);
+    let down = -f32::from(scroll.offset().y);
+    let to = match key.key.as_str() {
+        "up" => down - SHEET_LINE,
+        "down" => down + SHEET_LINE,
+        "pageup" => down - page,
+        "pagedown" => down + page,
+        "home" => 0.,
+        "end" => max,
+        _ => return false,
+    };
+    let offset = scroll.offset();
+    scroll.set_offset(gpui::point(offset.x, px(-to.clamp(0., max))));
+    true
+}
+
+/// One step of the sheet's keys: about one line and its gap.
+const SHEET_LINE: f32 = 32.;
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The open shortcut sheet's list, for the scenes.
+    pub(crate) static SHOTS_SHEET_SCROLL: std::cell::RefCell<Option<gpui::ScrollHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn sheet_sections<'a>(
     reading: bool,
     reads_changes: bool,

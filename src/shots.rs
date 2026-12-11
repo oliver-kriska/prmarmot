@@ -44,6 +44,7 @@ mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
 mod review_host_port;
+mod shortcuts_sheet;
 mod tree_follow;
 
 /// Where the PNGs go.
