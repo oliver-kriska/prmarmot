@@ -50,6 +50,9 @@ thread_local! {
     /// was drawn, not the answer it came from.
     pub(crate) static SHOTS_DRAWN_CONVERSATION: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Each folded line's accessible name as drawn, by entry id.
+    pub(crate) static SHOTS_FOLDED_NAMES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// How often Load earlier's action ran (a disabled button runs none).
     pub(crate) static SHOTS_EARLIER_PRESSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -555,12 +558,7 @@ impl RootView {
                     .then_some(&self.overview_keys.arrived_entry);
                 let section = match folded {
                     Some(fold) => {
-                        let line = format!(
-                            "{} · {} · {}",
-                            entry.author.name(),
-                            fold.words(),
-                            entry.first_line()
-                        );
+                        let line = entry.folded_line(&fold);
                         drawn.push(format!("folded: {line}"));
                         folded_line(entry, line, &theme, cx)
                             .when_some(arrived, |line, handle| {
@@ -769,6 +767,8 @@ fn folded_line(
 ) -> gpui::Stateful<Div> {
     let id = entry.id.clone();
     let key_id = entry.id.clone();
+    #[cfg(all(test, feature = "shots"))]
+    SHOTS_FOLDED_NAMES.with(|names| names.borrow_mut().push((entry.id.clone(), line.clone())));
     h_flex()
         .id(SharedString::from(format!(
             "conversation-fold-{}",

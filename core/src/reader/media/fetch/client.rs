@@ -465,7 +465,7 @@ mod tests {
 
     /// A loopback HTTP server, written for these tests: it answers by host
     /// and path, records every request head, and counts the most requests
-    /// it served at once.
+    /// it held unanswered at once.
     struct Server {
         port: u16,
         seen: Arc<Mutex<Vec<Seen>>>,
@@ -499,10 +499,11 @@ mod tests {
                         let (seen, peak, active, routes) =
                             (seen.clone(), peak.clone(), active.clone(), routes.clone());
                         std::thread::spawn(move || {
-                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(now, Ordering::SeqCst);
-                            serve(stream, &seen, &routes);
-                            active.fetch_sub(1, Ordering::SeqCst);
+                            let held = Held {
+                                now: &active,
+                                peak: &peak,
+                            };
+                            serve(stream, &seen, &routes, &held);
                         });
                     }
                 });
@@ -619,7 +620,18 @@ mod tests {
         }
     }
 
-    fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, routes: &Routes) {
+    /// The requests the server holds unanswered. A request is counted from
+    /// the moment its pause starts until just before its answer is written:
+    /// the fetch that sent it cannot have finished inside that span, so the
+    /// count never runs ahead of the fetches in flight. Counting until the
+    /// serving thread ended did: a fetch could finish and the next one be
+    /// accepted before the first thread had counted itself out.
+    struct Held<'a> {
+        now: &'a AtomicUsize,
+        peak: &'a AtomicUsize,
+    }
+
+    fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, routes: &Routes, held: &Held) {
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
@@ -685,7 +697,10 @@ mod tests {
                 })
             }
             Reply::Slow(pause, body) => {
+                let now = held.now.fetch_add(1, Ordering::SeqCst) + 1;
+                held.peak.fetch_max(now, Ordering::SeqCst);
                 std::thread::sleep(pause);
+                held.now.fetch_sub(1, Ordering::SeqCst);
                 let out = format!(
                     "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     body.len()
@@ -1184,6 +1199,7 @@ mod tests {
         for thread in threads {
             loaded(ImageKind::Png, 8, 8, &thread.join().unwrap());
         }
+        // No fifth request reaches the server while it holds four.
         let peak = server.peak.load(Ordering::SeqCst);
         assert!((1..=MAX_CONCURRENT_FETCHES).contains(&peak), "{peak}");
         // A turn is waited for within the limit, never longer.

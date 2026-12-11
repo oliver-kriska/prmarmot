@@ -665,3 +665,58 @@ fn load_earlier_is_offered_while_a_page_before_is_left() {
     loads.open(None, &pause, 30);
     assert!(!loads.earlier_offered(), "nothing on screen");
 }
+
+/// A comment GitHub hid says who and why only: none of its words are in
+/// the folded line until it is opened. A bot's post keeps its first words,
+/// unless GitHub hid it too, when the hidden rule wins. No reason from
+/// GitHub reads "hidden on GitHub".
+#[test]
+fn a_hidden_comment_folds_to_who_and_why_only() {
+    let body = "Purchase discounted chronometers immediately";
+    let hidden = |login: &str, typename: &str, reason: Value| {
+        let mut node = comment("h", login, body);
+        node["author"]["__typename"] = json!(typename);
+        node["isMinimized"] = json!(true);
+        node["minimizedReason"] = reason;
+        first(node)
+    };
+    let says_none_of_the_body = |line: &str| {
+        for word in body.split_whitespace() {
+            assert!(!line.contains(word), "{line:?} says {word:?}");
+        }
+    };
+
+    let spam = hidden("ivo", "User", json!("SPAM"));
+    let line = spam.folded_line(&spam.fold(false).expect("folds"));
+    assert_eq!(line, "ivo · hidden as spam");
+    says_none_of_the_body(&line);
+
+    let no_reason = hidden("ivo", "User", Value::Null);
+    let line = no_reason.folded_line(&no_reason.fold(false).expect("folds"));
+    assert_eq!(line, format!("ivo · {}", copy::HIDDEN_ON_GITHUB));
+    says_none_of_the_body(&line);
+
+    // A bot GitHub also hid: the hidden rule wins.
+    let bot_hidden = hidden("atlas-build", "Bot", json!("OUTDATED"));
+    let fold = bot_hidden.fold(false).expect("folds");
+    assert_eq!(fold, Fold::Hidden("OUTDATED".into()));
+    let line = bot_hidden.folded_line(&fold);
+    assert_eq!(line, "atlas-build · hidden as outdated");
+    says_none_of_the_body(&line);
+
+    // An agent's post GitHub hid: the same.
+    let agent_hidden = hidden("mira-agent", "User", json!("off_topic"));
+    let line = agent_hidden.folded_line(&agent_hidden.fold(true).expect("folds"));
+    assert_eq!(line, "mira-agent · hidden as off-topic");
+
+    // A bot's post nobody hid keeps its first words.
+    let mut node = comment(
+        "b",
+        "atlas-build",
+        "Offline fixture passed.\n\nDetails below.",
+    );
+    node["author"]["__typename"] = json!("Bot");
+    let bot = first(node);
+    let line = bot.folded_line(&bot.fold(false).expect("folds"));
+    assert_eq!(line, "atlas-build · bot · Offline fixture passed.");
+}
