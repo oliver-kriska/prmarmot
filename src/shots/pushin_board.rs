@@ -1313,6 +1313,67 @@ fn pushin_whole_path() {
     }
 }
 
+/// A saved filter with a term Pushin cannot answer is drawn unavailable and
+/// applies nothing, not even its other terms; the footer says why. One
+/// whose terms Pushin answers applies as on GitHub.
+#[test]
+fn pushin_saved_filter_with_an_unavailable_term() {
+    const SAVED: &str = r#"saved_filters = [
+  { name = "Stale bugs", query = "is:stale label:bug" },
+  { name = "Ready to merge", query = "state:approved" },
+]"#;
+    for theme in ["light", "dark"] {
+        let fixture = Fixture::start();
+        let mut board = boot_with(theme, &fixture, "repo", SAVED);
+        board.loaded(Mode::Authored);
+        let root = board.root.clone();
+        let buttons = board.cx.update(|cx| root.read(cx).shots_saved_buttons(cx));
+        assert_eq!(buttons.len(), 2, "{buttons:?}");
+        assert_eq!(buttons[0].unavailable, vec!["is:stale"]);
+        assert!(buttons[1].unavailable.is_empty(), "{buttons:?}");
+        let reason = prmarmot_core::saved_filter::unavailable_text(&buttons[0].unavailable)
+            .expect("a reason");
+        assert!(buttons[0].description.contains(&reason), "{buttons:?}");
+        let before = board.cx.update(|cx| root.read(cx).shots_search_terms());
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_apply_saved(0, window, cx))
+            })
+            .expect("apply");
+        board.draw();
+        let (terms, feedback, applied) = board.cx.update(|cx| {
+            let app = root.read(cx);
+            (
+                app.shots_search_terms(),
+                app.shots_feedback(),
+                app.shots_saved_buttons(cx).iter().any(|b| b.applied),
+            )
+        });
+        assert_eq!(terms, before, "nothing applied, label:bug included");
+        assert!(!applied);
+        assert_eq!(feedback.as_deref(), Some(reason.as_str()));
+        shoot(
+            &mut board.cx,
+            board.any,
+            &format!("pushin-saved-unavailable-{theme}"),
+        );
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_apply_saved(1, window, cx))
+            })
+            .expect("apply");
+        board.draw();
+        let terms = board.cx.update(|cx| root.read(cx).shots_search_terms());
+        assert_eq!(terms.1, vec!["state:approved".to_owned()]);
+        assert!(fixture.seen().iter().all(|s| s.method == "GET"));
+        board.finish();
+        fixture.stop();
+    }
+    std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
+}
+
 fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui::Pixels>) {
     for input in [
         gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {

@@ -125,6 +125,13 @@ pub struct FileConfig {
     /// `[auth]`: which GitHub host to talk to and how to sign in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthSection>,
+    /// `[[saved_filters]]`: up to three searches kept as buttons, each a
+    /// table with `name` and `query` (the search grammar's text), in the
+    /// order the buttons show. Read as any value, so a mistake here is
+    /// reported and skipped instead of making the whole file unreadable;
+    /// see [`saved_filters`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_filters: Option<toml::Value>,
 }
 
 fn default_true() -> bool {
@@ -164,6 +171,7 @@ impl Default for FileConfig {
             colors: None,
             skin: None,
             auth: None,
+            saved_filters: None,
         }
     }
 }
@@ -363,8 +371,49 @@ pub fn ignored_values(file: &FileConfig) -> Vec<String> {
     warnings.extend(diff_scheme_warnings(file));
     warnings.extend(look_warnings(file));
     auth_settings(file, None, None, &mut warnings);
+    warnings.extend(saved_filters_read(file).1);
     warnings
 }
+
+/// The saved filters the file holds, in order; what could not be used is in
+/// [`ignored_values`].
+pub fn saved_filters(file: &FileConfig) -> Vec<prmarmot_core::saved_filter::SavedFilter> {
+    saved_filters_read(file).0
+}
+
+fn saved_filters_read(
+    file: &FileConfig,
+) -> (Vec<prmarmot_core::saved_filter::SavedFilter>, Vec<String>) {
+    use prmarmot_core::saved_filter::{from_entries, NOT_A_LIST_WARNING};
+    let Some(value) = &file.saved_filters else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(entries) = value.as_array() else {
+        return (Vec::new(), vec![NOT_A_LIST_WARNING.to_owned()]);
+    };
+    // Bounded: a file with thousands of entries is read, and reported on,
+    // only this far.
+    let field = |table: &toml::Table, key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+    };
+    from_entries(
+        entries
+            .iter()
+            .take(MAX_SAVED_FILTER_ENTRIES)
+            .map(|entry| {
+                entry
+                    .as_table()
+                    .map(|table| (field(table, "name"), field(table, "query")))
+            })
+            .collect(),
+    )
+}
+
+/// Entries of `[[saved_filters]]` looked at; more are not read or reported.
+const MAX_SAVED_FILTER_ENTRIES: usize = 20;
 
 /// The section order the file asks for, whatever of it could be used; what
 /// could not is in [`ignored_values`].
@@ -1939,5 +1988,43 @@ store = "file"
     fn nonsense_is_an_error_and_not_a_default_config() {
         assert!(FileConfig::from_toml_str("this is not toml = = =").is_err());
         assert!(FileConfig::from_toml_str("refresh_secs = \"soon\"").is_err());
+    }
+
+    /// A mistake in `saved_filters` is reported and skipped; the rest of the
+    /// file, and the good entries, are kept. More than three: the first
+    /// three. The key is unknown to older builds, which ignore it.
+    #[test]
+    fn saved_filters_problems_are_reported_not_fatal() {
+        let file: FileConfig =
+            toml::from_str("repo = 'acme/api'\nsaved_filters = 'state:requested'\n").unwrap();
+        assert_eq!(file.repo.as_deref(), Some("acme/api"));
+        assert!(saved_filters(&file).is_empty());
+        assert!(ignored_values(&file)
+            .contains(&prmarmot_core::saved_filter::NOT_A_LIST_WARNING.to_owned()));
+
+        let mut text = String::from("repo = 'acme/api'\n");
+        for (name, query) in [
+            ("A", "label:a"),
+            ("", "label:b"),
+            ("C", "label:c"),
+            ("D", "label:d"),
+            ("E", "label:e"),
+        ] {
+            text.push_str(&format!(
+                "[[saved_filters]]\nname = '{name}'\nquery = '{query}'\n"
+            ));
+        }
+        text.push_str("[[saved_filters]]\nname = 7\n");
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        let names: Vec<_> = saved_filters(&file).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["A", "C", "D"]);
+        let warnings = ignored_values(&file);
+        for line in [
+            "ignoring saved_filters entry 2: its name is blank",
+            "ignoring saved_filters entry 5: at most 3 are kept",
+            "ignoring saved_filters entry 6: write it as a [[saved_filters]] table with a name and a query",
+        ] {
+            assert!(warnings.contains(&line.to_owned()), "{line:?} in {warnings:?}");
+        }
     }
 }

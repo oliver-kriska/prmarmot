@@ -103,6 +103,10 @@ async-channel = "2"
 # RenderImage takes, so a second copy fails the build. Written as gpui-fast
 # writes it, and it moves only with the four GPUI pins.
 image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Saved-filter buttons shortened to fit the row count characters as a reader
+# sees them (already in the tree through GPUI and gpui-component; the app
+# only, never core, local, the CLI or ffi).
+unicode-segmentation = "1.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # UNUserNotificationCenter, used directly for its droppable async response

@@ -26,6 +26,9 @@ use gpui_component::IndexPath;
 use prmarmot_local::config::{Colors, DetailsPosition, ReaderColors, ReaderComments, Skin};
 use std::rc::Rc;
 
+mod saved_filters;
+use saved_filters::{saved_filter_rows, SavedFilterRow};
+
 /// A path with the home directory written as `~`.
 /// A segment or an On/Off toggle: `skin::segment`, with its on state said by
 /// the toggled role too.
@@ -339,6 +342,10 @@ pub struct SettingsView {
     /// order only when they differ, so a hand-written list stays as written.
     section_order: SectionOrder,
     saved_section_order: SectionOrder,
+    /// Saved filters: the draft (order, names) and the list as the file
+    /// holds it. Save writes the draft only when it differs.
+    saved_filters: Vec<SavedFilterRow>,
+    saved_saved_filters: Vec<prmarmot_core::saved_filter::SavedFilter>,
     /// Where Details opens, and what the file holds: saved only when changed.
     details_position: DetailsPosition,
     saved_details_position: DetailsPosition,
@@ -451,6 +458,8 @@ impl SettingsView {
         })
         .detach();
         let section_order = prmarmot_local::config::section_order(&file);
+        let saved_list = prmarmot_local::config::saved_filters(&file);
+        let saved_filters = saved_filter_rows(saved_list.clone(), window, cx);
         let details_position = prmarmot_local::config::details_position(&file);
         let mut reader = ReaderSection::from_file(&file);
         let look = Rc::new(crate::skin::Look::from_file(&file));
@@ -517,6 +526,8 @@ impl SettingsView {
             automatic_update_checks: file.automatic_update_checks,
             saved_section_order: section_order.clone(),
             section_order,
+            saved_filters,
+            saved_saved_filters: saved_list,
             details_position,
             saved_details_position: details_position,
             saved_reader: reader.clone(),
@@ -635,7 +646,13 @@ impl SettingsView {
             }
         };
 
+        let saved_filters = match self.saved_filters_draft(cx) {
+            Ok(list) => list,
+            Err((ix, error)) => return self.show_saved_filter_invalid(ix, error, window, cx),
+        };
+
         let update = SettingsUpdate {
+            saved_filters: (saved_filters != self.saved_saved_filters).then_some(saved_filters),
             default_reviewers: self.env.reviewers.is_none().then_some(reviewers),
             refresh_secs: self.env.refresh_secs.is_none().then_some(refresh),
             theme: self
@@ -1396,6 +1413,7 @@ impl Render for SettingsView {
                     )
                     .when(self.reads_changes, |form| form.child(self.render_reader(cx)))
                     .child(self.render_section_order(cx))
+                    .child(self.render_saved_filters(cx))
                     .child(
                         self.follow(Row::Notifications, h_flex()
                             .justify_between()
