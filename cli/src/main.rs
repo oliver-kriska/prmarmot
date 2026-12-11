@@ -370,6 +370,16 @@ fn run_watch(file: ConfigFile, args: WatchArgs) -> ExitCode {
         output,
     };
     let provider = session.provider().display_name();
+    // A condition the provider can never report would wait out --timeout:
+    // refused before the watch starts, like any other usage error.
+    if let Some(refused) = until::refusal(
+        &watch_session.until,
+        session.provider().capabilities(),
+        provider,
+    ) {
+        eprintln!("prmarmot-cli: {refused}\nRun `prmarmot-cli --help` for usage.");
+        return ExitCode::from(EXIT_USAGE);
+    }
     let mut stdout = std::io::stdout().lock();
     let stop = watch::run(watch_session, &mut stdout, &mut watch::SystemClock::start());
     match stop {

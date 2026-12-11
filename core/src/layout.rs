@@ -535,6 +535,27 @@ pub fn section_views(kind: SectionKind) -> &'static str {
 }
 
 impl RequestNoun {
+    /// [`RequestNoun::section_views`] for a provider: one that cannot show
+    /// every repository has no Involving me view to list.
+    pub fn section_views_for(
+        self,
+        kind: SectionKind,
+        capabilities: crate::provider::Capabilities,
+    ) -> &'static str {
+        if capabilities.all_repositories {
+            return self.section_views(kind);
+        }
+        match kind {
+            SectionKind::Approved | SectionKind::Category(Category::Action | Category::Await) => {
+                self.choose("My PRs, All open", "My MRs, All open")
+            }
+            SectionKind::Category(Category::Todo | Category::Available) => "Review queue, All open",
+            _ => self.section_views(kind),
+        }
+    }
+}
+
+impl RequestNoun {
     pub fn section_views(self, kind: SectionKind) -> &'static str {
         match kind {
             SectionKind::Approved | SectionKind::Category(Category::Action | Category::Await) => {
@@ -686,6 +707,12 @@ impl RequestNoun {
             format!("Someone else's {noun} with no reviewer requested and no review from you. Optional: \
              nobody assigned it to you.")
         }
+        // Only a provider that counts commits since a review can say so.
+        (Mode::Review, SectionKind::Category(Category::Done))
+            if !capabilities.commits_since_review =>
+        {
+            "You already reviewed it.".into()
+        }
         (Mode::Review, SectionKind::Category(Category::Done)) => {
             "You already reviewed it. The Note says when new commits came in since.".into()
         }
@@ -811,6 +838,164 @@ mod tests {
     /// everywhere else, "Available to review", with no "no reviewer
     /// requested" added, and its help says what the provider cannot show.
     /// The notification section keeps its name. GitHub is unchanged.
+    /// Every section name, Settings view line and help text the default
+    /// host showed before providers dropped what they cannot serve.
+    const DEFAULT_HOST_TEXTS: &str = r##"Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Needs action.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+Some("Your move: a merge conflict, failing CI, requested changes or unresolved comments, or no reviewer requested yet.")
+Some("Someone else's PR with nothing blocking it, no reviewer requested and no review yet. Optional: nobody assigned it to you.")
+Some("Reviewers are asked or have commented, nothing blocks it, and nobody has approved it yet, or you answered every open comment: you are waiting on them.")
+None
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Needs action.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+Some("Something blocks it: a merge conflict, failing CI, requested changes or unresolved comments, or no reviewer yet on one of yours. Someone else's PR here is theirs to fix.")
+Some("Someone else's PR with nothing blocking it, no reviewer requested and no review yet. Optional: nobody assigned it to you.")
+Some("Reviewers are asked or have commented and nobody has approved it yet, or a merge conflict waits on its author: nothing here is yours to do.")
+None
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Other.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+None
+Some("Someone else's PR with no reviewer requested and no review from you. Optional: nobody assigned it to you.")
+None
+Some("You already reviewed it. The Note says when new commits came in since.")
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Other.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+None
+Some("Someone else's PR with no reviewer requested and no review from you. Optional: nobody assigned it to you.")
+None
+Some("You already reviewed it. The Note says when new commits came in since.")
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Needs action.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+Some("Something blocks it: a merge conflict, failing CI, requested changes or unresolved comments, or no reviewer yet on one of yours. Someone else's PR here is theirs to fix.")
+Some("Someone else's PR with nothing blocking it, no reviewer requested and no review yet. Optional: nobody assigned it to you.")
+Some("Reviewers are asked or have commented and nobody has approved it yet, or a merge conflict waits on its author: nothing here is yours to do.")
+None
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+Some("Approved by at least one reviewer, with no changes requested and nothing blocking it. An approved PR that is blocked stays at the top of Needs action.")
+Some("Your review is requested, by name or through one of your teams, and you have not reviewed it yet.")
+Some("Something blocks it: a merge conflict, failing CI, requested changes or unresolved comments, or no reviewer yet on one of yours. Someone else's PR here is theirs to fix.")
+Some("Someone else's PR with nothing blocking it, no reviewer requested and no review yet. Optional: nobody assigned it to you.")
+Some("Reviewers are asked or have commented and nobody has approved it yet, or a merge conflict waits on its author: nothing here is yours to do.")
+None
+Some("Marked as a draft on GitHub, so not ready for review yet.")
+None
+Some("You snoozed these. Each comes back when its snooze ends, and counts toward nothing until then.")
+"Approved" "My PRs, Involving me, All open"
+"Requested from you" "Review queue, Involving me, All open"
+"Needs action" "My PRs, Involving me, All open"
+"Available to review" "Review queue, Involving me, All open"
+"Awaiting review" "My PRs, Involving me, All open"
+"Reviewed" "Review queue"
+"Drafts" "Every view"
+"Stack" "Every view"
+"Snoozed" "Every view""##;
+
+    #[test]
+    fn the_default_host_names_views_and_help_are_unchanged() {
+        let caps = crate::provider::Capabilities::GITHUB;
+        let kinds = [
+            SectionKind::Approved,
+            SectionKind::Category(Category::Todo),
+            SectionKind::Category(Category::Action),
+            SectionKind::Category(Category::Available),
+            SectionKind::Category(Category::Await),
+            SectionKind::Category(Category::Done),
+            SectionKind::Category(Category::Draft),
+            SectionKind::Stack,
+            SectionKind::Snoozed,
+        ];
+        let noun = RequestNoun::Pull;
+        let mut lines = Vec::new();
+        for mode in [Mode::Authored, Mode::Review, Mode::AllOpen] {
+            for all in [false, true] {
+                for kind in kinds {
+                    lines.push(format!(
+                        "{:?}",
+                        noun.section_explanation_for(mode, kind, all, caps, "GitHub")
+                    ));
+                }
+            }
+        }
+        for kind in kinds {
+            lines.push(format!(
+                "{:?} {:?}",
+                section_name_for(kind, caps),
+                noun.section_views_for(kind, caps)
+            ));
+        }
+        let frozen: Vec<&str> = DEFAULT_HOST_TEXTS.lines().collect();
+        assert_eq!(lines.len(), frozen.len());
+        for (now, then) in lines.iter().zip(frozen) {
+            assert_eq!(now, then);
+        }
+    }
+
+    #[test]
+    fn the_reviewed_help_promises_new_commits_only_where_they_are_counted() {
+        let done = SectionKind::Category(Category::Done);
+        let help = |noun: RequestNoun, caps| {
+            noun.section_explanation_for(Mode::Review, done, false, caps, "Forge")
+                .unwrap()
+        };
+        let counted = "You already reviewed it. The Note says when new commits came in since.";
+        assert_eq!(
+            help(RequestNoun::Pull, crate::provider::Capabilities::GITHUB),
+            counted
+        );
+        for (noun, caps) in [
+            (RequestNoun::Merge, crate::provider::Capabilities::GITLAB),
+            (RequestNoun::Pull, crate::provider::Capabilities::PUSHIN),
+        ] {
+            assert_eq!(help(noun, caps), "You already reviewed it.");
+        }
+    }
+
+    #[test]
+    fn settings_list_involving_me_only_where_every_repository_is_served() {
+        let pushin = crate::provider::Capabilities::PUSHIN;
+        let pull = RequestNoun::Pull;
+        let mine = SectionKind::Category(Category::Action);
+        let todo = SectionKind::Category(Category::Todo);
+        let available = SectionKind::Category(Category::Available);
+        assert_eq!(pull.section_views_for(mine, pushin), "My PRs, All open");
+        assert_eq!(
+            pull.section_views_for(SectionKind::Approved, pushin),
+            "My PRs, All open"
+        );
+        assert_eq!(
+            pull.section_views_for(todo, pushin),
+            "Review queue, All open"
+        );
+        assert_eq!(
+            pull.section_views_for(available, pushin),
+            "Review queue, All open"
+        );
+        for kind in SectionOrder::default().kinds() {
+            assert!(!pull
+                .section_views_for(*kind, pushin)
+                .contains("Involving me"));
+            // GitLab serves every repository and already lists no Involving me.
+            assert_eq!(
+                RequestNoun::Merge.section_views_for(*kind, crate::provider::Capabilities::GITLAB),
+                RequestNoun::Merge.section_views(*kind)
+            );
+        }
+    }
+
     #[test]
     fn settings_name_the_requested_section_as_the_board_does() {
         let pushin = crate::provider::Capabilities::PUSHIN;

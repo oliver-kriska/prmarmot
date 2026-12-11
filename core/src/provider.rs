@@ -134,12 +134,12 @@ impl Capabilities {
         review_request_times: false,
         commits_since_review: false,
         all_repositories: false,
-        reports: false,
+        reports: true, // one repository; reviews read for at most 30 merged PRs
         embedded_details: false,
         conditional_requests: false,
         success_rate_limit_headers: true,
         collaborator_repositories: false,
-        assignees: false,
+        assignees: true, // the report reads the pull requests assigned to you
         bot_identity: false,
         device_flow: false,
         outdated_threads: false,

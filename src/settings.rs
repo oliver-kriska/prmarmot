@@ -369,6 +369,9 @@ pub struct SettingsView {
     /// What the board's provider can serve: Settings offers nothing it
     /// cannot, and names sections as the board does.
     pub capabilities: Capabilities,
+    /// Whether the board's provider opens a reader: without one, Reading
+    /// changes is not offered (its saved values stay).
+    pub reads_changes: bool,
     advanced: bool,
     error: Option<String>,
     error_field: Option<&'static str>,
@@ -530,6 +533,7 @@ impl SettingsView {
             previewing: false,
             can_preview: true,
             capabilities: Capabilities::GITHUB,
+            reads_changes: true,
             advanced: false,
             error: None,
             error_field: None,
@@ -1043,7 +1047,9 @@ impl SettingsView {
                     .enumerate()
                     .map(|(ix, kind)| {
                         let name = section_name_for(kind, self.capabilities);
+                        let views = noun.section_views_for(kind, self.capabilities);
                         crate::app::shots_drawn(name);
+                        crate::app::shots_drawn(views);
                         self.follow_slot(
                             FOLLOW_SECTION_ROWS + ix,
                             h_flex()
@@ -1060,7 +1066,7 @@ impl SettingsView {
                                         .flex_1()
                                         .text_size(type_size::CAPTION)
                                         .text_color(muted)
-                                        .child(noun.section_views(kind)),
+                                        .child(views),
                                 )
                                 .child(
                                     Button::new(("settings-section-up", ix))
@@ -1388,7 +1394,7 @@ impl Render for SettingsView {
                                     .child("Automatic puts Details on the right when the window is wide enough to keep the full table beside it."),
                             ),
                     )
-                    .child(self.render_reader(cx))
+                    .when(self.reads_changes, |form| form.child(self.render_reader(cx)))
                     .child(self.render_section_order(cx))
                     .child(
                         self.follow(Row::Notifications, h_flex()
