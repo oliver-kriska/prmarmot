@@ -142,13 +142,18 @@ impl RootView {
         // The stack's reading order, as the table reads it (over every
         // loaded row, before the filters).
         let order = table.order_of(&row.id).cloned().unwrap_or_default();
-        let fields = self.noun(cx).detail_fields_ordered(
+        let mut fields = self.noun(cx).detail_fields_ordered(
             row,
             mode,
             crate::table::board_now(),
             crate::table::waiting_offset_secs(row),
             &order,
         );
+        name_unavailable_requests(&mut fields, row, state.transport.display_name());
+        #[cfg(all(test, feature = "shots"))]
+        crate::app::SHOTS_DETAIL.with(|drawn| {
+            *drawn.borrow_mut() = fields.iter().map(|f| (f.label, f.value.clone())).collect();
+        });
         // The PR this one builds on, when it is loaded: shown on the board
         // (perhaps in a folded section), or loaded but filtered out.
         let parent = parent_reach(row, &order, &state.rows, |id| table.row_by_id(id).is_some());
@@ -666,10 +671,62 @@ impl RootView {
     }
 }
 
+/// Requested reviewers where the provider cannot see them: which provider
+/// it is, rather than "this provider".
+pub(crate) fn name_unavailable_requests(
+    fields: &mut [prmarmot_core::detail::DetailField],
+    row: &BoardRow,
+    provider: &str,
+) {
+    if row.capabilities.reviewer_requests {
+        return;
+    }
+    for field in fields {
+        if field.kind == prmarmot_core::detail::DetailKind::RequestedReviewers {
+            field.value = format!("unavailable from {provider}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use prmarmot_core::board::{Category, StackInfo};
+
+    /// Design ruling (2026-12-11): "Requested reviewers: unavailable from
+    /// Pushin" in Details; GitHub's reviewers are unchanged.
+    #[test]
+    fn details_name_the_provider_that_cannot_see_reviewer_requests() {
+        use prmarmot_core::detail::DetailKind;
+        let requested = |row: &BoardRow, provider| {
+            let mut fields =
+                RequestNoun::Pull.detail_fields(row, Mode::Review, chrono::Utc::now(), 0);
+            name_unavailable_requests(&mut fields, row, provider);
+            fields
+                .into_iter()
+                .find(|f| f.kind == DetailKind::RequestedReviewers)
+                .map(|f| (f.label, f.value))
+        };
+        let blind = BoardRow {
+            capabilities: prmarmot_core::provider::Capabilities::PUSHIN,
+            ..layer(5, 1)
+        };
+        assert_eq!(
+            requested(&blind, "Pushin"),
+            Some((
+                Some("Requested reviewers"),
+                "unavailable from Pushin".to_owned()
+            ))
+        );
+        let github = BoardRow {
+            requested: vec!["sam".into()],
+            ..layer(5, 1)
+        };
+        assert_eq!(
+            requested(&github, prmarmot_core::provider::GITHUB_NAME),
+            Some((Some("Requested reviewers"), "sam".to_owned()))
+        );
+    }
     use prmarmot_core::stack_order::{stack_orders, StackOrder};
 
     fn layer(number: u64, position: u64) -> BoardRow {

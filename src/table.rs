@@ -2313,7 +2313,19 @@ impl BoardTableDelegate {
                         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                         .into_any_element();
                 }
-                ReviewCell::NotRequested { text } => div().text_color(muted).child(text),
+                ReviewCell::NotRequested { text } => {
+                    let (shown, spoken) = not_requested_words(row, text, self.provider);
+                    let cell = div().text_color(muted).child(shown);
+                    if spoken_differs(row) {
+                        return cell
+                            .id(("review", row_ix))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(spoken.clone()).build(window, cx)
+                            })
+                            .into_any_element();
+                    }
+                    cell
+                }
             }
         };
         cell.into_any_element()
@@ -2816,7 +2828,9 @@ impl BoardTableDelegate {
             ColumnKind::Ci => format!("CI {}", row.ci.as_str()),
             ColumnKind::Review => match review_cell(row) {
                 ReviewCell::Reviewed { hover, .. } | ReviewCell::Requested { hover, .. } => hover,
-                ReviewCell::NotRequested { text } => text,
+                ReviewCell::NotRequested { text } => {
+                    not_requested_words(row, text, self.provider).1
+                }
             },
             ColumnKind::Labels => row.labels.join(", "),
             ColumnKind::Unresolved => match row.unresolved {
@@ -2949,6 +2963,31 @@ fn title_claim(widths: &mut [f32]) -> f32 {
 /// (the words before the first " · ") and, when that head is an owner
 /// prefix ("X's PR"), the first action phrase after it too, so a note still
 /// says "josefrichter's PR · merge conflict" and not just whose PR it is.
+/// The Review cell where nobody was asked: what it shows, and what it says
+/// to VoiceOver and on hover.
+pub(crate) fn not_requested_words(
+    row: &BoardRow,
+    text: String,
+    provider: &str,
+) -> (String, String) {
+    // A muted dash keeps the table scannable without saying nobody was
+    // asked (design ruling, 2026-12-11); the reason is spoken and on hover.
+    if spoken_differs(row) {
+        (
+            "\u{2014}".to_owned(),
+            format!("Reviewer requests unavailable from {provider}"),
+        )
+    } else {
+        (text.clone(), text)
+    }
+}
+
+/// Whether the Review cell's hover says more than the cell shows: where the
+/// provider cannot see reviewer requests.
+fn spoken_differs(row: &BoardRow) -> bool {
+    !row.capabilities.reviewer_requests
+}
+
 fn note_floor_phrase(primary: &str, noun: RequestNoun) -> &str {
     let mut segments = primary.split(" · ");
     let head = segments.next().unwrap_or_default();
@@ -3546,6 +3585,36 @@ mod tests {
             copies[2].1
         );
         assert!(copies[4].1.starts_with("other/mobile#418 "));
+    }
+
+    /// Design ruling (2026-12-11): where the provider cannot see reviewer
+    /// requests, the Review cell shows a muted dash rather than "Requests
+    /// unavailable", and says why on hover and to VoiceOver. GitHub's
+    /// "Not requested" is unchanged.
+    #[test]
+    fn a_review_cell_without_reviewer_requests_is_a_dash_that_says_why() {
+        let blind = BoardRow {
+            capabilities: prmarmot_core::provider::Capabilities::PUSHIN,
+            ..row(5, Category::Available)
+        };
+        let words = |row: &BoardRow, provider| match review_cell(row) {
+            ReviewCell::NotRequested { text } => not_requested_words(row, text, provider),
+            _ => panic!("nobody reviewed"),
+        };
+        assert_eq!(
+            words(&blind, "Pushin"),
+            (
+                "\u{2014}".to_owned(),
+                "Reviewer requests unavailable from Pushin".to_owned()
+            )
+        );
+        assert!(spoken_differs(&blind));
+        let github = row(5, Category::Available);
+        assert_eq!(
+            words(&github, prmarmot_core::provider::GITHUB_NAME),
+            ("Not requested".to_owned(), "Not requested".to_owned())
+        );
+        assert!(!spoken_differs(&github));
     }
 
     fn row(number: u64, category: Category) -> BoardRow {
