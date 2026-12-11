@@ -209,7 +209,7 @@ fn inline_bytes(inline: &comment::Inline) -> usize {
             Inline::Emphasis(inlines) | Inline::Strong(inlines) => inlines_bytes(inlines),
             Inline::Link { label, url } => inlines_bytes(label) + url.len(),
             Inline::Image { alt } => alt.len(),
-            Inline::Break => 0,
+            Inline::Break | Inline::Task { .. } => 0,
         }
 }
 
@@ -324,8 +324,9 @@ pub fn preview_text(blocks: &[Block]) -> Option<Preview> {
             .iter()
             .enumerate()
             .map(|(n, item)| {
-                let marker = super::comment_view::list_marker(*start, n);
-                let item = comment::plain_text(item).replace('\n', " ");
+                // An unordered task's box is its marker, as drawn.
+                let (marker, item) = super::comment_view::list_item(*start, n, item);
+                let item = comment::plain_text(&item).replace('\n', " ");
                 format!("{marker} {item}")
             })
             .collect::<Vec<_>>()
@@ -759,6 +760,13 @@ mod tests {
             })
         );
         assert_eq!(got("3. three\n4. four").unwrap().text, "3. three\n4. four");
+        assert_eq!(
+            got("- [ ] Unit tests\n- [x] Tried offline\n\n")
+                .unwrap()
+                .text,
+            "\u{2610} Unit tests\n\u{2611} Tried offline"
+        );
+        assert_eq!(got("1. [x] Docs").unwrap().text, "1. \u{2611} Docs");
         assert_eq!(
             got("![Offline trail map](x.png)").unwrap().text,
             "Image not loaded: Offline trail map"

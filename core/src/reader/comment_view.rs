@@ -112,6 +112,7 @@ fn walk(inlines: &[Inline], marks: Marks, flat: &mut Flat) {
                 },
             ),
             Inline::Break => push(flat, "\n", Marks::default()),
+            Inline::Task { done } => push(flat, &comment::task_mark(*done), marks),
         }
     }
 }
@@ -131,6 +132,25 @@ pub fn list_marker(start: Option<u64>, n: usize) -> String {
     match start {
         Some(first) => format!("{}.", first.saturating_add(n as u64)),
         None => "\u{2022}".to_owned(),
+    }
+}
+
+/// A list item's marker and what is drawn after it. An unordered task
+/// shows its box in the bullet's place and its words without it, so
+/// wrapped lines sit under the words; an ordered one keeps its number, with
+/// the box before its words (`3. ☐ Docs`): one says the order, the other
+/// whether it is done.
+pub fn list_item(
+    start: Option<u64>,
+    n: usize,
+    item: &[Block],
+) -> (String, std::borrow::Cow<'_, [Block]>) {
+    match (start, comment::task(item)) {
+        (None, Some(done)) => (
+            comment::task_mark(done).trim_end().to_owned(),
+            comment::without_task(item),
+        ),
+        _ => (list_marker(start, n), std::borrow::Cow::Borrowed(item)),
     }
 }
 
