@@ -236,6 +236,27 @@ impl GithubTransport for HttpTransport {
     }
 }
 
+/// Where the token a GitLab connection sends came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOrigin {
+    /// The settings' inline token: `PRMARMOT_GITLAB_TOKEN`, read when the
+    /// settings were (the app reads them at launch, the CLI on
+    /// every run). It wins over a saved one.
+    Environment,
+    /// The token PR Marmot saved for the host, read again on every connect.
+    Saved,
+}
+
+/// What a GitLab sign-in learnt on the way, so a refusal can be worded by
+/// it: what automatic mode's glab check found (`None` when nothing asked
+/// glab), and where the token every request sends came from (`None` when no
+/// token is sent).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignInNotes {
+    pub glab: Option<GlabLogin>,
+    pub token: Option<TokenOrigin>,
+}
+
 /// What `glab auth status` says about the configured host at sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlabLogin {

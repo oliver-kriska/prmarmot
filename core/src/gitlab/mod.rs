@@ -163,6 +163,42 @@ pub fn sign_in_no_token(host: &str) -> String {
     )
 }
 
+/// Which way a GitLab configuration signs in, as far as wording a refusal
+/// needs it: `[auth] mode` (or `PRMARMOT_AUTH`) for this provider.
+#[cfg(all(feature = "providers", feature = "http"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInMode {
+    /// A token if one is set or saved, else glab's login.
+    Automatic,
+    /// A token only; glab is never asked.
+    Token,
+    /// glab's login only; no token is read.
+    Glab,
+    /// A mode this provider does not offer (`gh`, `device`).
+    Other,
+}
+
+/// What a GitLab sign-in attempt on `host` was and learnt, for wording the
+/// refusal it ended in.
+#[cfg(all(feature = "providers", feature = "http"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInFacts {
+    pub host: String,
+    pub mode: SignInMode,
+    pub notes: http::SignInNotes,
+}
+
+/// The text the command-line tool prints for `error` from `provider`. A
+/// GitLab sign-in refusal is worded by `sign_in` when the run knows it
+/// (`None` where nothing connected, and for every other provider). Today
+/// every case prints the error's own text, exactly as before; the sentences
+/// for each refusal come next.
+#[cfg(all(feature = "providers", feature = "http"))]
+pub fn terminal_message(error: &GhError, provider: &str, sign_in: Option<&SignInFacts>) -> String {
+    let _ = sign_in;
+    error.message_for(provider)
+}
+
 /// The sign-in screen's sentence when, in automatic mode, glab runs but is
 /// not signed in to `host` (at sign-in, or a 401 while the board is up) and
 /// no token was found.
