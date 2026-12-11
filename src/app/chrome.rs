@@ -1816,7 +1816,7 @@ impl RootView {
         // name stay), then the widest name is shortened, down to ten
         // characters; past that, or if two would read alike, the row goes
         // compact and the menu names them in full. Without saved filters
-        // the row is as it was.
+        // Save filter… still gives up its text before the row goes compact.
         let room = self.viewport_width - 32.;
         let names: Vec<&str> = self.saved_filters.iter().map(|f| f.name.as_str()).collect();
         let margin = if self.tools_compact.get() {
@@ -1829,7 +1829,7 @@ impl RootView {
             .iter()
             .map(|name| measured(&super::saved_filters::button_label(name)))
             .sum();
-        let save_labelled = names.is_empty() || wide + closed.max(open) + whole + margin <= room;
+        let save_labelled = wide + closed.max(open) + whole + margin <= room;
         self.save_labelled.set(save_labelled);
         let open = if save_labelled {
             open
