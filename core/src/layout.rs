@@ -261,10 +261,13 @@ impl RequestNoun {
                     {
                         "Review-request notifications"
                     }
+                    // One name for this section in every view (design
+                    // ruling, 2026-12-11); without reviewer requests nothing
+                    // says nobody was asked.
                     SectionKind::Category(Category::Available)
                         if !rows[order[start]].capabilities.reviewer_requests =>
                     {
-                        "No submitted review"
+                        "Available to review"
                     }
                     SectionKind::Approved => "Approved",
                     SectionKind::Category(cat) => group_label(mode, cat, all_repos),
@@ -617,7 +620,7 @@ impl RequestNoun {
         if !capabilities.reviewer_requests {
             match kind {
             SectionKind::Category(Category::Todo) => return Some("A review-request notification was found; the API cannot confirm a standing assignment. Future-snoozed notifications are absent.".into()),
-            SectionKind::Category(Category::Available) => return Some(format!("Open {noun}s by other authors with no submitted review in the complete response. Reviewer requests are unavailable.")),
+            SectionKind::Category(Category::Available) => return Some(format!("No submitted review found. {provider} doesn't show current reviewer requests.")),
             SectionKind::Approved => return Some("A submitted approval was found. Mergeability and branch rules are unavailable.".into()),
             _ => {}
         }
@@ -782,6 +785,68 @@ mod tests {
             created_at: "2026-09-01T10:00:00Z".into(),
             ..Default::default()
         }
+    }
+
+    /// Design ruling (2026-12-11): where the provider cannot see reviewer
+    /// requests, the section of PRs nobody has reviewed is named as it is
+    /// everywhere else, "Available to review", with no "no reviewer
+    /// requested" added, and its help says what the provider cannot show.
+    /// The notification section keeps its name. GitHub is unchanged.
+    #[test]
+    fn without_reviewer_requests_the_available_section_keeps_its_name() {
+        let blind = crate::provider::Capabilities {
+            reviewer_requests: false,
+            ..crate::provider::Capabilities::GITHUB
+        };
+        let rows: Vec<BoardRow> = [(1, Category::Todo), (2, Category::Available)]
+            .into_iter()
+            .map(|(n, cat)| BoardRow {
+                capabilities: blind,
+                ..row(n, cat)
+            })
+            .collect();
+        let labels = |rows: &[BoardRow]| -> Vec<String> {
+            layout(
+                rows,
+                Mode::Review,
+                false,
+                &HashSet::new(),
+                false,
+                Sort::Wait,
+            )
+            .into_iter()
+            .filter_map(|item| match item {
+                LayoutItem::Header { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect()
+        };
+        assert_eq!(
+            labels(&rows),
+            ["Review-request notifications", "Available to review"]
+        );
+        assert_eq!(
+            section_explanation_for(
+                Mode::Review,
+                SectionKind::Category(Category::Available),
+                false,
+                blind,
+                "Forge",
+            )
+            .as_deref(),
+            Some("No submitted review found. Forge doesn't show current reviewer requests.")
+        );
+        let github: Vec<BoardRow> = [(1, Category::Todo), (2, Category::Available)]
+            .into_iter()
+            .map(|(n, cat)| row(n, cat))
+            .collect();
+        assert_eq!(
+            labels(&github),
+            [
+                "Requested from you",
+                "Available to review \u{b7} no reviewer requested"
+            ]
+        );
     }
 
     fn stacked(mut pr: BoardRow, repo: &str, number: u64, size: u64, position: u64) -> BoardRow {
