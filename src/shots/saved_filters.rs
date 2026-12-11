@@ -798,6 +798,116 @@ fn saved_names_shorten_before_the_row_goes_compact() {
     }
 }
 
+/// One short saved name, the everyday case the feature was asked for.
+const ONE_SHORT: &str = r#"
+[[saved_filters]]
+name = "Requested"
+query = "state:requested"
+"#;
+
+/// Three short saved names.
+const THREE_SHORT: &str = r#"
+[[saved_filters]]
+name = "Requested"
+query = "state:requested"
+
+[[saved_filters]]
+name = "Drafts"
+query = "is:draft"
+
+[[saved_filters]]
+name = "Bugs"
+query = "label:bug"
+"#;
+
+/// Each quick filter drawn without saved filters answers a click: only it
+/// moves, a second click puts it back, the row stays wide and the saved
+/// filter in force stays as it was.
+fn quick_filters_answer(board: &mut Board, baseline: &[&'static str], step: &str) {
+    let pressed = board.pressed();
+    for (key, place) in QUICK.iter().filter(|(key, _)| baseline.contains(key)) {
+        let before = board.quick();
+        assert!(board.click(key), "{step}: {key} drawn");
+        let after = board.quick();
+        for i in 0..5 {
+            assert_eq!(
+                after[i] != before[i],
+                i == *place,
+                "{step}: {key}: {before:?} → {after:?}"
+            );
+        }
+        assert!(board.click(key), "{step}: {key} still drawn");
+        assert_eq!(board.quick(), before, "{step}: {key} back");
+        assert!(!board.compact(), "{step}: {key} left the row wide");
+    }
+    assert_eq!(
+        board.pressed(),
+        pressed,
+        "{step}: the saved filter as it was"
+    );
+}
+
+/// At 1,440 pt, the default window, one short name ("Requested") and three
+/// short names stay wide through none → apply → clear, with Search closed
+/// or open at the start: Save filter… keeps its text, every name is drawn
+/// whole inside the window and answers a click, the same click clears it,
+/// and every quick filter drawn without saved filters still answers a
+/// click. Measured on the loaded demo board: one name leaves 171 pt
+/// spare, three leave about 25 pt.
+#[test]
+fn short_names_stay_wide_at_1440() {
+    let baseline = baseline_quick(1440.);
+    for theme in ["light", "dark"] {
+        for (config, names, tag) in [
+            (ONE_SHORT, &["Requested"][..], "one"),
+            (THREE_SHORT, &["Requested", "Drafts", "Bugs"][..], "three"),
+        ] {
+            for search_open in [false, true] {
+                let start = if search_open { "open" } else { "closed" };
+                let mut board = open_at(theme, config, 1440.);
+                if search_open {
+                    board.search("");
+                }
+                let check = |board: &mut Board, step: &str| {
+                    let step = format!("{tag} {start} {theme} {step}");
+                    assert!(!board.compact(), "{step}: wide");
+                    assert!(
+                        board.root(|app, _, _| app.shots_save_labelled()),
+                        "{step}: Save filter… keeps its text"
+                    );
+                    assert_eq!(board.labels(), names, "{step}: names whole");
+                    for key in baseline.iter().chain(&SAVED_KEYS[..names.len()]) {
+                        let bounds = board
+                            .drawn(key)
+                            .unwrap_or_else(|| panic!("{step}: {key} drawn"));
+                        assert!(
+                            f32::from(bounds.right()) <= board.width,
+                            "{step}: {key} inside"
+                        );
+                    }
+                };
+                check(&mut board, "none");
+                if theme == "light" {
+                    quick_filters_answer(&mut board, &baseline, &format!("{tag} {start} none"));
+                }
+                assert!(board.click(SAVED_KEYS[0]), "Requested answers a click");
+                assert_eq!(board.pressed(), vec![0]);
+                assert_eq!(board.terms().1, vec!["state:requested".to_owned()]);
+                check(&mut board, "apply");
+                if theme == "light" {
+                    quick_filters_answer(&mut board, &baseline, &format!("{tag} {start} apply"));
+                }
+                board.shoot(&format!("saved-filters-short-{tag}-{start}-{theme}"));
+                assert!(board.click(SAVED_KEYS[0]), "the same button again");
+                assert!(board.pressed().is_empty());
+                assert!(board.terms().1.is_empty());
+                check(&mut board, "clear");
+                board.finish();
+            }
+        }
+    }
+}
+
 /// Narrower, the names reach the floor (ten characters and the ellipsis)
 /// before the row goes compact; there the menu names them in full.
 #[test]
