@@ -2672,6 +2672,41 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// `v` in the tree: the cursor's file ticked or unticked; on a folder,
+    /// the rest of what a mark on it covers marked viewed, or all of it
+    /// unmarked once every covered file is viewed. The cursor stays; if
+    /// its row leaves (Unviewed only), it moves to the next row that stays.
+    pub(crate) fn tree_cursor_viewed(&mut self, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(ix) = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+        else {
+            return;
+        };
+        match &rows[ix] {
+            tree::Row::Leaf(leaf) => self.toggle_viewed(leaf.entry, cx),
+            tree::Row::Folder(folder) => {
+                let Body::Ready(ready) = &self.body else {
+                    return;
+                };
+                let kept = self.tree_kept(ready);
+                let cover = marks::cover(
+                    &ready.entries,
+                    &folder.path,
+                    every_file_listed(ready),
+                    kept.as_deref().map(Vec::as_slice),
+                );
+                let on = marks::FolderCommands::new(&ready.entries, &cover, &self.viewed).key();
+                if let Some(on) = on {
+                    let path = folder.path.clone();
+                    self.mark_folder(&path, on, cx);
+                }
+            }
+        }
+    }
+
     /// The pointer entered or left a folder row: its More button comes and
     /// goes with it.
     pub(crate) fn hover_tree_folder(&mut self, path: &str, over: bool, cx: &mut Context<Self>) {
@@ -3738,6 +3773,13 @@ impl ReaderView {
             };
             if let Some(key) = key {
                 self.tree_key(key, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            // `v` on the cursor: a file's tick, or a folder's remainder
+            // (all of it unmarked once all is viewed).
+            if keystroke.key == "v" {
+                self.tree_cursor_viewed(cx);
                 cx.stop_propagation();
                 return;
             }
