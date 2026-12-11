@@ -33,10 +33,12 @@ const MARK: f32 = 16.;
 const LETTER: f32 = 14.;
 
 /// The Viewed slot's shapes: a circled check for viewed, a return arrow
-/// for changed since viewed; empty for unviewed.
+/// for changed since viewed; empty for unviewed (Lucide `circle-check` and
+/// `undo-2`, ISC).
 pub(crate) const VIEWED_ICON: &str = "icons/circle-check.svg";
 pub(crate) const CHANGED_ICON: &str = "icons/undo-2.svg";
-/// A folder with some of its files viewed: the same family, a dash.
+/// A folder with some of its files viewed: the same family, a dash
+/// (Lucide `circle-minus`, ISC).
 pub(crate) const SOME_VIEWED_ICON: &str = "icons/circle-minus.svg";
 
 /// What one row needs besides its model.
