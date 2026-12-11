@@ -114,7 +114,15 @@ pub fn reading_done_copy() -> ReadingDoneCopy {
 /// from Continue and Recent reads."
 #[uniffi::export]
 pub fn reading_done_notice(number: u64) -> String {
-    copy::done_reading_removed('#', number)
+    copy::done_reading_removed(None, '#', number)
+}
+
+/// The same on a board across repositories, which names the repository:
+/// "Removed demo-labs/atlas#128 from Continue and Recent reads."; `None`
+/// on a one-repository board.
+#[uniffi::export]
+pub fn reading_done_notice_in(repo: Option<String>, number: u64) -> String {
+    copy::done_reading_removed(repo.as_deref(), '#', number)
 }
 
 #[uniffi::export]
@@ -504,6 +512,11 @@ mod tests {
             reading_done_notice(128),
             "Removed #128 from Continue and Recent reads."
         );
+        assert_eq!(
+            reading_done_notice_in(Some("demo-labs/atlas".into()), 128),
+            "Removed demo-labs/atlas#128 from Continue and Recent reads."
+        );
+        assert_eq!(reading_done_notice_in(None, 128), reading_done_notice(128));
         assert_eq!(reading_done_copy().done_reading, "Done reading");
     }
 

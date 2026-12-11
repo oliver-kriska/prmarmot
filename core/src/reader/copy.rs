@@ -547,9 +547,14 @@ pub const UNDO: &str = "Undo";
 pub const DISMISS: &str = "Dismiss";
 
 /// The board's notice after Done reading: "Removed #128 from Continue and
-/// Recent reads." (`!128` where the provider says so).
-pub fn done_reading_removed(sign: char, number: u64) -> String {
-    format!("Removed {sign}{number} from Continue and Recent reads.")
+/// Recent reads." (`!128` where the provider says so). A board across
+/// repositories names the repository too: "Removed demo-labs/atlas#128
+/// from Continue and Recent reads."
+pub fn done_reading_removed(repo: Option<&str>, sign: char, number: u64) -> String {
+    format!(
+        "Removed {}{sign}{number} from Continue and Recent reads.",
+        repo.unwrap_or_default()
+    )
 }
 
 /// The Files list when the file being read is one its filter leaves out.
@@ -1022,12 +1027,17 @@ mod review_progress_tests {
         );
         assert_eq!(folder_tally(3, 1), "3 files \u{b7} 1 viewed");
         assert_eq!(
-            done_reading_removed('#', 128),
+            done_reading_removed(None, '#', 128),
             "Removed #128 from Continue and Recent reads."
         );
         assert_eq!(
-            done_reading_removed('!', 12),
+            done_reading_removed(None, '!', 12),
             "Removed !12 from Continue and Recent reads."
+        );
+        // Across repositories: which one, too.
+        assert_eq!(
+            done_reading_removed(Some("demo-labs/atlas"), '#', 128),
+            "Removed demo-labs/atlas#128 from Continue and Recent reads."
         );
         assert_eq!(all_viewed(6), "All 6 files viewed");
         assert_eq!(viewed_count_short(2, 6), "2/6 viewed");

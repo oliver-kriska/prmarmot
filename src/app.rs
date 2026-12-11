@@ -615,6 +615,15 @@ impl RootView {
         self.row_action(pr_id, action, window, cx);
     }
 
+    /// Switch the board to `scope`, as the repository picker does.
+    pub(crate) fn shots_select_scope(
+        &mut self,
+        scope: prmarmot_core::board::BoardScope,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_scope(scope, cx);
+    }
+
     /// The board's Done reading notice, if one is up.
     pub(crate) fn shots_done_notice(&self) -> Option<String> {
         self.done_notice
@@ -3286,15 +3295,21 @@ impl RootView {
         let finished = self.state.update(cx, |state, cx| {
             state.finish_place(account, pr_id, place, cx)
         });
-        let number = self
-            .state
-            .read(cx)
-            .kept_place(pr_id)
-            .map(|place| place.number);
-        self.done_notice = match (finished, number) {
-            (true, Some(number)) => Some(DoneNotice {
+        let (place, across) = {
+            let state = self.state.read(cx);
+            (
+                state
+                    .kept_place(pr_id)
+                    .map(|place| (place.repo.clone(), place.number)),
+                state.scope.is_all(),
+            )
+        };
+        // A board across repositories says which one (design).
+        self.done_notice = match (finished, place) {
+            (true, Some((repo, number))) => Some(DoneNotice {
                 pr_id: pr_id.to_owned(),
                 text: prmarmot_core::reader::copy::done_reading_removed(
+                    across.then_some(repo.as_str()),
                     self.noun(cx).prefix(),
                     number,
                 )

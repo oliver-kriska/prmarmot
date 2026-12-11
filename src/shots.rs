@@ -556,12 +556,20 @@ fn done_reading_on_the_board(
     assert_eq!(cx.update(|cx| root.read(cx).shots_done_notice()), None);
     assert_eq!(recent(cx), before);
     choose(cx, &id);
-    let number = cx.update(|cx| state.read(cx).kept_place(&id).map(|place| place.number));
-    let number = number.expect("the place is kept, finished");
+    let place = cx.update(|cx| {
+        state
+            .read(cx)
+            .kept_place(&id)
+            .map(|place| (place.repo.clone(), place.number))
+    });
+    let (repo, number) = place.expect("the place is kept, finished");
+    // The demo board is across repositories: the notice says which one.
     assert_eq!(
         cx.update(|cx| root.read(cx).shots_done_notice()),
         Some(prmarmot_core::reader::copy::done_reading_removed(
-            '#', number
+            Some(&repo),
+            '#',
+            number
         ))
     );
     assert!(!recent(cx).contains(&id), "out of Recent reads");
@@ -593,6 +601,25 @@ fn done_reading_on_the_board(
         "Undo opens nothing"
     );
     let_time_pass(cx, any, Duration::from_millis(300));
+    // On that repository's own board the number alone.
+    cx.update(|cx| {
+        root.update(cx, |root, cx| {
+            root.shots_select_scope(
+                prmarmot_core::board::BoardScope::Repository(repo.clone()),
+                cx,
+            )
+        })
+    });
+    settle(cx, Duration::from_secs(30), |cx| {
+        table.read(cx).delegate().row_by_id(&id).is_some()
+    });
+    choose(cx, &id);
+    assert_eq!(
+        cx.update(|cx| root.read(cx).shots_done_notice()),
+        Some(prmarmot_core::reader::copy::done_reading_removed(
+            None, '#', number
+        ))
+    );
 }
 
 /// Done reading from a resumable row's menu: the board's notice with
@@ -680,7 +707,11 @@ fn done_reading_in_the_reader_tells_the_board() {
         }
         assert_eq!(
             notice,
-            Some(prmarmot_core::reader::copy::done_reading_removed('#', 128))
+            Some(prmarmot_core::reader::copy::done_reading_removed(
+                Some("demo-labs/atlas"),
+                '#',
+                128
+            ))
         );
         assert_eq!(recent(&mut board), Vec::<u64>::new(), "out of Recent reads");
         let_time_pass(&mut board.cx, any, Duration::from_millis(300));
