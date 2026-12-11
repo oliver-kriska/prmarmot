@@ -699,10 +699,10 @@ impl MediaCache {
         self.slots.get(url).map(|slotted| slotted.bounds)
     }
 
-    /// The words a picture's ended fetch shows.
-    pub fn shots_ended(&self, url: &str) -> Option<Slot> {
+    /// The words a picture's ended fetch shows, for its `alt`.
+    pub fn shots_ended(&self, url: &str, alt: &str) -> Option<Slot> {
         match self.states.get(url) {
-            Some(State::Ended(result)) => fetched_slot(result, ""),
+            Some(State::Ended(result)) => fetched_slot(result, alt),
             _ => None,
         }
     }

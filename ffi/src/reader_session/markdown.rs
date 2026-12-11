@@ -273,6 +273,13 @@ pub fn reader_svg_unavailable(alt: String) -> String {
     copy::svg_unavailable(&alt)
 }
 
+/// A video's words: "ALT (video preview unavailable)". A video is never
+/// fetched or played; it opens on GitHub.
+#[uniffi::export]
+pub fn reader_video_unavailable(alt: String) -> String {
+    copy::video_unavailable(&alt)
+}
+
 /// A drawn picture's accessible name: "Open on GitHub: ALT".
 #[uniffi::export]
 pub fn reader_open_image_on(provider: String, alt: String) -> String {
@@ -982,6 +989,14 @@ mod tests {
         assert_eq!(
             reader_svg_unavailable(" ".into()),
             "SVG preview unavailable"
+        );
+        assert_eq!(
+            reader_video_unavailable("Offline run".into()),
+            "Offline run (video preview unavailable)"
+        );
+        assert_eq!(
+            reader_video_unavailable(String::new()),
+            "Video preview unavailable"
         );
         assert_eq!(
             reader_open_image_on("GitHub".into(), "Trace".into()),

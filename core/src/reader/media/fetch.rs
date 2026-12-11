@@ -238,6 +238,12 @@ pub fn fetched_slot(result: &Fetched, alt: &str) -> Option<Slot> {
             words: copy::svg_unavailable(alt),
             action: SlotAction::OpenOnProvider,
         }),
+        // An image address whose bytes are a video: named as one, never
+        // read further and never tried again.
+        Fetched::Unsupported(Unsupported::Video) => Some(Slot {
+            words: copy::video_unavailable(alt),
+            action: SlotAction::OpenOnProvider,
+        }),
         Fetched::Unsupported(_) => failed(SlotAction::OpenOnProvider),
         Fetched::Refused(Refused::NotHttps) => Some(Slot {
             words: copy::MEDIA_INSECURE.to_owned(),
@@ -340,6 +346,10 @@ mod tests {
             (
                 Fetched::Unsupported(Unsupported::Svg),
                 slot("build passing (SVG preview unavailable)", open()),
+            ),
+            (
+                Fetched::Unsupported(Unsupported::Video),
+                slot("build passing (video preview unavailable)", open()),
             ),
             (
                 Fetched::Refused(Refused::PrivateAddress),

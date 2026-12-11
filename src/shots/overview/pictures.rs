@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{px, Bounds, Entity, Pixels};
 use prmarmot_core::reader::media::fetch::client::MediaFetch;
-use prmarmot_core::reader::media::fetch::{Fetched, LoadTicket, TooLarge, Unsupported};
+use prmarmot_core::reader::media::fetch::{Fetched, LoadTicket, SlotAction, TooLarge, Unsupported};
 use prmarmot_core::reader::media::header::ImageKind;
 
 use super::{open, Board, Setup};
@@ -241,7 +241,10 @@ fn gallery_body() -> String {
          ![Crash on a flaky network]({})\n\n\
          ![Full-resolution capture]({})\n\n\
          ![Private screenshot]({})\n\n\
-         ![Flow diagram]({SVG})\n",
+         ![Flow diagram]({SVG})\n\n\
+         <video src=\"{}\" title=\"Offline run\"></video>\n\n\
+         ![Screen recording]({})\n\n\
+         ![Moved picture]({})\n",
         upload(1),
         upload(2),
         upload(3),
@@ -252,12 +255,16 @@ fn gallery_body() -> String {
         upload(5),
         upload(6),
         upload(7),
+        upload(12),
+        upload(11),
+        upload(13),
     )
 }
 
 /// The GitHub addresses the gallery asks for by itself.
 fn gallery_github() -> Vec<String> {
-    [1, 2, 3, 8, 9, 4, 10, 5, 6, 7]
+    // Not upload(12): a video is never fetched.
+    [1, 2, 3, 8, 9, 4, 10, 5, 6, 7, 11, 13]
         .into_iter()
         .map(upload)
         .chain([SVG.to_owned()])
@@ -285,6 +292,16 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
         // upload(7): GitHub answers 404 for a private upload without a
         // signed address (the mock's default).
         (SVG.to_owned(), Fetched::Unsupported(Unsupported::Svg)),
+        // An image address whose bytes are a video.
+        (upload(11), Fetched::Unsupported(Unsupported::Video)),
+        // A GitHub address that redirects to another site.
+        (
+            upload(13),
+            Fetched::AskHost {
+                host: "tracker.example".into(),
+                url: "https://tracker.example/p.png".into(),
+            },
+        ),
     ]
 }
 
@@ -292,14 +309,17 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
 /// column's width, two of one paragraph side by side, two paragraphs of
 /// one stacked, a tall one at its 360 pt cap with its words beside it, a
 /// linked picture, a host to ask about, a failure to try again, one too
-/// large, a private upload and an SVG as words, each words slot 60 pt. Only GitHub's addresses are fetched, each once and
+/// large, a private upload and an SVG as words, each words slot 60 pt; a
+/// video (never fetched) and an image whose bytes are a video, both named
+/// as a video; and a GitHub picture that moved to another site, which
+/// asks before anything is sent there. Only GitHub's addresses are fetched, each once and
 /// with nothing but its address; the asked host only after Load, and then
 /// with that host accepted.
 #[test]
 fn pictures_in_the_description() {
     for theme in ["light", "dark"] {
         let mock = Mock::new(gallery_answers());
-        let mut board = overview(&gallery_body(), theme, &mock, 2500.);
+        let mut board = overview(&gallery_body(), theme, &mock, 2900.);
         board.settle_pictures();
         let github: Vec<(String, Option<String>)> = gallery_github()
             .into_iter()
@@ -315,9 +335,29 @@ fn pictures_in_the_description() {
         let (tile, legend) = (board.slot(&upload(8)), board.slot(&upload(9)));
         assert!(legend.top() > tile.bottom(), "stacked");
         // Words slots: 60 pt, as the place keeping counts them.
-        for url in [upload(5), upload(6), upload(7), SVG.to_owned()] {
+        for url in [upload(5), upload(6), upload(7), SVG.to_owned(), upload(11)] {
             assert_eq!(f32::from(board.slot(&url).size.height), 60., "{url}");
         }
+        let media = board.media();
+        let ended = |board: &mut Board, url: &str, alt: &str| {
+            board
+                .cx
+                .update(|cx| media.read(cx).shots_ended(url, alt))
+                .unwrap_or_else(|| panic!("{url} ended"))
+        };
+        let recording = ended(&mut board, &upload(11), "Screen recording");
+        assert_eq!(
+            recording.words,
+            "Screen recording (video preview unavailable)"
+        );
+        assert_eq!(recording.action, SlotAction::OpenOnProvider);
+        let moved = ended(&mut board, &upload(13), "Moved picture");
+        assert_eq!(
+            moved.action,
+            SlotAction::Load {
+                host: "tracker.example".into()
+            }
+        );
         let column = board.slot(&upload(1));
         assert_eq!(
             (f32::from(column.size.width), f32::from(column.size.height)),
@@ -332,7 +372,6 @@ fn pictures_in_the_description() {
 
         // Load image from images.example.com: that picture alone, with
         // its host accepted.
-        let media = board.media();
         board
             .cx
             .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
@@ -669,7 +708,9 @@ fn the_demo_draws_its_map_and_sends_nothing() {
         .cx
         .update(|cx| media.update(cx, |m, cx| m.accept(library, cx)));
     board.settle_pictures();
-    let ended = board.cx.update(|cx| media.read(cx).shots_ended(library));
+    let ended = board
+        .cx
+        .update(|cx| media.read(cx).shots_ended(library, ""));
     assert_eq!(
         ended.map(|slot| slot.action),
         Some(prmarmot_core::reader::media::fetch::SlotAction::OpenOnProvider)

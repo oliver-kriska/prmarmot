@@ -1078,12 +1078,13 @@ values in the code. New features get the next free number in their area.
   **Open on GitHub** beside it. A click, or Return or Space once Tab reaches it, opens a picture on GitHub, or opens
   the link the author put around it. A picture from any other site asks first with **Load image from** its site and
   says what loading it tells that site; the answer holds for that picture until the overview closes and is never
-  saved. A GIF shows its first frame; video reads as words, and SVG as "SVG preview unavailable", with **Open on
-  GitHub**. A picture over 10 MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to
-  preview". In this build pictures load from public repositories: a private repository's upload says "Couldn't load
-  image" with **Open on GitHub**, and a failure that may pass offers **Try again** and is otherwise asked again only
-  when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part
-  being read does not move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
+  saved. A GIF shows its first frame. A video, or an image that turns out to be one, says "video preview
+  unavailable" and an SVG "SVG preview unavailable", each with **Open on GitHub**; videos are not played here. A
+  picture over 10 MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". In this
+  build pictures load from public repositories: a private repository's upload says "Couldn't load image" with **Open
+  on GitHub**, and a failure that may pass offers **Try again** and is otherwise asked again only when the board
+  refreshes. While a picture loads its place is kept, and one that takes its size above the part being read does not
+  move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
 
 ## Platform notes
 

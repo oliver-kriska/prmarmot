@@ -292,6 +292,17 @@ pub fn svg_unavailable(alt: &str) -> String {
     }
 }
 
+/// A video, kept as words: it is never fetched or played here. Its alt
+/// text (or title) and why.
+pub fn video_unavailable(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "Video preview unavailable".to_owned()
+    } else {
+        format!("{alt} (video preview unavailable)")
+    }
+}
+
 /// A drawn picture inside the author's link: its words, then where the
 /// link goes, as a link whose words name another place says it (P9).
 pub fn linked_image(alt: &str, host: &str) -> String {

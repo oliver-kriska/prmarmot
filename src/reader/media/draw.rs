@@ -173,6 +173,14 @@ fn rows(blocks: &[Block], active: bool) -> Vec<(usize, &[Block])> {
 /// shrunk to make a pair.
 pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
     let pictures = PICTURES.with(|p| p.borrow().clone())?;
+    if let [Block::Media {
+        media,
+        kind: MediaKind::Video,
+        ..
+    }] = run
+    {
+        return Some(video(id, media, &pictures, cx));
+    }
     let mut items = Vec::new();
     for block in run {
         items.extend(image_items(block)?);
@@ -196,6 +204,18 @@ pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
             }))
             .into_any_element(),
     )
+}
+
+/// A video: words with Open on GitHub, never fetched and never played.
+fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElement {
+    let text = copy::video_unavailable(&media.alt);
+    let item = Item {
+        alt: media.alt.clone(),
+        src: Some(media.clone()),
+        link: None,
+    };
+    let open = open_button(id, "video", &item, media, pictures);
+    words(id, &text, Some(&text), Some(open), None, cx)
 }
 
 /// Where a click on a loaded picture goes: the author's link around it,
