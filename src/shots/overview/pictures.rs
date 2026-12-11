@@ -19,7 +19,7 @@ use crate::reader::media::MediaCache;
 
 /// A user-attachments address for picture `n`.
 fn upload(n: u32) -> String {
-    format!("https://github.com/user-attachments/assets/0000000{n}-5c1e-4b7a-9f2d-3a8e6c1d2b4f")
+    format!("https://github.com/user-attachments/assets/{n:08}-5c1e-4b7a-9f2d-3a8e6c1d2b4f")
 }
 
 const ASKED: &str = "https://images.example.com/sync-chart.png";
@@ -178,7 +178,27 @@ impl Board {
     }
 
     fn mouse(&mut self, down: bool) {
-        let position = gpui::point(px(560.), px(500.));
+        self.mouse_at(down, gpui::point(px(560.), px(500.)));
+    }
+
+    /// A click in the middle of `bounds`.
+    fn click(&mut self, bounds: Bounds<Pixels>) {
+        let position = bounds.center();
+        self.mouse_at(true, position);
+        self.mouse_at(false, position);
+    }
+
+    /// Whether the picture of `url` has the keyboard.
+    fn picture_focused(&mut self, url: &str) -> bool {
+        let handle = crate::reader::media::SHOTS_FOCUS
+            .with(|map| map.borrow().get(url).cloned())
+            .unwrap_or_else(|| panic!("{url} is a tab stop"));
+        self.cx
+            .update_window(self.any, |_, window, _| handle.is_focused(window))
+            .expect("focus")
+    }
+
+    fn mouse_at(&mut self, down: bool, position: gpui::Point<Pixels>) {
         self.cx
             .update_window(self.any, |_, window, cx| {
                 let event = if down {
@@ -210,8 +230,13 @@ fn gallery_body() -> String {
          ![Library after restart]({})\n\n\
          Before and after the fix:\n\n\
          ![Before]({}) ![After]({})\n\n\
+         Two paragraphs, one picture each:\n\n\
+         ![Map tile]({})\n\n\
+         ![Legend]({})\n\n\
          The whole sync trace, shown at its height:\n\n\
          ![Sync trace]({})\n\n\
+         The build that made it:\n\n\
+         [![Build log]({})](https://ci.example/run/7)\n\n\
          ![Sync timing chart]({ASKED})\n\n\
          ![Crash on a flaky network]({})\n\n\
          ![Full-resolution capture]({})\n\n\
@@ -220,11 +245,23 @@ fn gallery_body() -> String {
         upload(1),
         upload(2),
         upload(3),
+        upload(8),
+        upload(9),
         upload(4),
+        upload(10),
         upload(5),
         upload(6),
         upload(7),
     )
+}
+
+/// The GitHub addresses the gallery asks for by itself.
+fn gallery_github() -> Vec<String> {
+    [1, 2, 3, 8, 9, 4, 10, 5, 6, 7]
+        .into_iter()
+        .map(upload)
+        .chain([SVG.to_owned()])
+        .collect()
 }
 
 fn gallery_answers() -> Vec<(String, Fetched)> {
@@ -233,6 +270,9 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
         (upload(2), picture(320, 200, [200, 110, 90])),
         (upload(3), picture(320, 200, [90, 170, 110])),
         (upload(4), picture(400, 3000, [150, 110, 190])),
+        (upload(8), picture(200, 120, [110, 160, 90])),
+        (upload(9), picture(200, 120, [170, 140, 100])),
+        (upload(10), picture(900, 500, [70, 70, 80])),
         (ASKED.to_owned(), picture(800, 360, [60, 150, 160])),
         (
             upload(5),
@@ -249,27 +289,34 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
 }
 
 /// Every state in one description, light and dark: a picture at the
-/// column's width, two side by side, a tall one at its 360 pt cap, a host
-/// to ask about, a failure to try again, one too large, a private upload
-/// and an SVG as words. Only GitHub's addresses are fetched, each once and
+/// column's width, two of one paragraph side by side, two paragraphs of
+/// one stacked, a tall one at its 360 pt cap with its words beside it, a
+/// linked picture, a host to ask about, a failure to try again, one too
+/// large, a private upload and an SVG as words, each words slot 60 pt. Only GitHub's addresses are fetched, each once and
 /// with nothing but its address; the asked host only after Load, and then
 /// with that host accepted.
 #[test]
 fn pictures_in_the_description() {
     for theme in ["light", "dark"] {
         let mock = Mock::new(gallery_answers());
-        let mut board = overview(&gallery_body(), theme, &mock, 1900.);
+        let mut board = overview(&gallery_body(), theme, &mock, 2500.);
         board.settle_pictures();
-        let github: Vec<(String, Option<String>)> = (1..=7)
-            .map(upload)
-            .chain([SVG.to_owned()])
+        let github: Vec<(String, Option<String>)> = gallery_github()
+            .into_iter()
             .map(|url| (url, None))
             .collect();
         let mut expected = github.clone();
         expected.sort();
         assert_eq!(mock.seen(), expected, "GitHub's addresses, once each");
-        for n in 1..=4 {
+        for n in [1, 2, 3, 4, 8, 9, 10] {
             assert!(board.ready(&upload(n)), "picture {n}");
+        }
+        // Two paragraphs of one picture: one under the other.
+        let (tile, legend) = (board.slot(&upload(8)), board.slot(&upload(9)));
+        assert!(legend.top() > tile.bottom(), "stacked");
+        // Words slots: 60 pt, as the place keeping counts them.
+        for url in [upload(5), upload(6), upload(7), SVG.to_owned()] {
+            assert_eq!(f32::from(board.slot(&url).size.height), 60., "{url}");
         }
         let column = board.slot(&upload(1));
         assert_eq!(
@@ -526,5 +573,69 @@ fn picture_memory() {
         stats.peak_decode_bytes as f64 / 1048576.,
     );
     assert_eq!(board.cx.update(|cx| media.read(cx).shots_pictures()), 0);
+    board.finish();
+}
+
+/// A loaded picture is a tab stop with a ring: Tab reaches it, Return
+/// opens it; a click opens it too, and a picture inside the author's link
+/// opens that link instead.
+#[test]
+fn a_picture_opens_on_a_click_or_return() {
+    let (plain, linked) = (upload(1), upload(2));
+    let mock = Mock::new(vec![
+        (plain.clone(), picture(800, 400, [72, 120, 200])),
+        (linked.clone(), picture(600, 300, [90, 170, 110])),
+    ]);
+    let body = format!(
+        "The map after restart:\n\n![Map]({plain})\n\n\
+         The run that made it:\n\n[![Build log]({linked})](https://ci.example/run/7)\n"
+    );
+    let mut board = overview(&body, "light", &mock, 1200.);
+    board.settle_pictures();
+    assert!(board.ready(&plain) && board.ready(&linked));
+    crate::open::SHOTS_OPENED.with(|opened| opened.borrow_mut().clear());
+    let mut presses = 0;
+    while !board.picture_focused(&plain) {
+        presses += 1;
+        assert!(presses < 80, "Tab never reached the picture");
+        board.press("tab");
+    }
+    board.shoot("overview-picture-focused");
+    board.press("enter");
+    let linked_slot = board.slot(&linked);
+    board.click(linked_slot);
+    let opened = crate::open::SHOTS_OPENED.with(|opened| opened.borrow().clone());
+    assert_eq!(
+        opened,
+        [plain.clone(), "https://ci.example/run/7".to_owned()]
+    );
+    board.finish();
+}
+
+/// Words in place of a picture take the words-only look once its fetch
+/// ends: the reserved size goes, and a slot above the reader that shrinks
+/// to words leaves the reader's line where it was.
+#[test]
+fn a_picture_ending_in_words_above_the_reader_keeps_the_place() {
+    let url = upload(8);
+    let mock = Mock::new(vec![(
+        url.clone(),
+        Fetched::Failed {
+            status: Some(503),
+            retry: true,
+        },
+    )]);
+    mock.hold(true);
+    let mut board = overview(&long_body(&url), "light", &mock, 820.);
+    board.rest(Duration::from_millis(300));
+    board.scroll_page(600.);
+    let before = board.slot(&url);
+    assert_eq!(f32::from(before.size.height), 96.);
+    mock.hold(false);
+    board.settle_pictures();
+    let after = board.slot(&url);
+    assert_eq!(f32::from(after.size.height), 60.);
+    let moved = f32::from(after.bottom()) - f32::from(before.bottom());
+    assert!(moved.abs() < 1., "the first visible line stays: {moved}");
     board.finish();
 }

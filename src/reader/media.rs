@@ -35,6 +35,20 @@
 //!   forgotten first. Failures are cleared when the board refreshes and
 //!   otherwise never retried by themselves.
 //!
+//! Keeping the reader's place: a slot changes height twice, when its
+//! picture's size becomes known (at fetch, from the header) and when its
+//! fetch ends in words ([`WORDS_HEIGHT`]). When that slot lies wholly above
+//! the visible part of the page, the difference is added to an anchor that
+//! the next frame applies to the scroll offset, so the first visible line
+//! stays put. The anchor is held back, not dropped, while the reader is
+//! moving the page: a wheel or trackpad scroll since the last frame, or the
+//! left mouse button held (a drag on the scroll bar or a selection). It is
+//! applied on the first frame after that; under half a point is ignored.
+//!
+//! Two Overview windows: each has its own cache and bounds; only the fetch
+//! gate is shared, so the worst case is twice the drawn and decode bounds
+//! above, with four requests in flight between them.
+//!
 //! Closing the Overview drops every picture from the window's atlas,
 //! cancels what was under way (a fetch already sent finishes on its thread
 //! within its time and is thrown away), and forgets every host the reader
@@ -43,29 +57,29 @@
 //! No credential reaches this module: core's fetcher holds none and is
 //! given none, and the ticket it is handed carries an address only.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, img, px, AnyElement, App, AppContext, Bounds, Context, Entity, Global,
-    ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, RenderImage,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    App, AppContext, Bounds, Context, Entity, Global, InteractiveElement, MouseButton, Pixels,
+    RenderImage, Task, Window,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::Sizable;
-use gpui_component::{h_flex, v_flex, ActiveTheme};
 use image::ImageFormat;
-use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::media::fetch::{
     client::MediaFetch, decided_slot, fetched_slot, Fetched, LoadTicket, Slot, SlotAction, TooLarge,
 };
 use prmarmot_core::reader::media::header::ImageKind;
-use prmarmot_core::reader::media::{decide, Decision, MediaKind, MediaRef};
+use prmarmot_core::reader::media::{decide, Decision, MediaRef};
+
+mod draw;
+
+use draw::Look;
+#[cfg(all(test, feature = "shots"))]
+pub use draw::SHOTS_FOCUS;
+pub use draw::{picture_run, runs, with_pictures, Pictures};
 
 /// Fetches in flight per window, fetched pictures waiting for a decode
 /// included.
@@ -92,6 +106,9 @@ pub const MAX_WIDTH: f32 = 660.;
 pub const MAX_HEIGHT: f32 = 360.;
 /// The height kept for a picture whose size is not known yet.
 pub const LOADING_HEIGHT: f32 = 96.;
+/// The height of a slot that shows words in place of a picture, two lines
+/// of them; longer words wrap and the slot grows.
+pub const WORDS_HEIGHT: f32 = 60.;
 
 /// The fetcher every window's pictures go through.
 #[derive(Clone)]
@@ -436,7 +453,11 @@ impl MediaCache {
                 height,
             } => {
                 self.remember_size(&url, (width, height));
-                self.keep_place(&url);
+                if let Some(slotted) = self.slots.get(&url).copied() {
+                    let height = drawn_size(slotted.attrs, Some((width, height)))
+                        .map_or(LOADING_HEIGHT, |(_, h)| h);
+                    self.keep_place(&url, height);
+                }
                 self.states.insert(url.clone(), State::Decoding);
                 self.decode_queue.push_back(Job {
                     url,
@@ -523,18 +544,16 @@ impl MediaCache {
         cx.notify();
     }
 
-    /// A picture's size just became known: its slot takes that height.
-    /// When the slot is above the reader, the page below it moves by the
-    /// difference, so the reader's place is kept.
-    fn keep_place(&mut self, url: &str) {
+    /// A slot is about to take `height`: its picture's size became known,
+    /// or it ended in words. When the slot is above the reader, the page
+    /// below it moves by the difference, so the reader's place is kept.
+    fn keep_place(&mut self, url: &str, height: f32) {
         let Some(slotted) = self.slots.get(url).copied() else {
             return;
         };
         if slotted.bounds.bottom() > slotted.viewport.top() {
             return;
         }
-        let height = drawn_size(slotted.attrs, self.sizes.get(url).copied())
-            .map_or(LOADING_HEIGHT, |(_, h)| h);
         self.anchor += height - f32::from(slotted.bounds.size.height);
     }
 
@@ -571,6 +590,7 @@ impl MediaCache {
             }
         }
         self.ended.push_back(url.clone());
+        self.keep_place(&url, WORDS_HEIGHT);
         self.states.insert(url, State::Ended(result));
     }
 
@@ -778,309 +798,6 @@ pub fn decode(bytes: &[u8], kind: ImageKind, target: (u32, u32)) -> Decoded {
     }
 }
 
-enum Look {
-    /// Not fetched: words decided from the address alone.
-    Decided(Slot),
-    Loading,
-    Picture(Arc<RenderImage>),
-    /// Fetched and shown as words.
-    Ended(Slot),
-}
-
-/// What a description's drawing needs for its pictures.
-#[derive(Clone)]
-pub struct Pictures {
-    pub cache: Entity<MediaCache>,
-    pub provider: SharedString,
-}
-
-thread_local! {
-    static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
-}
-
-/// Draw `f` with pictures: the description's Markdown drawing reads them
-/// from here, so the comment drawing it shares never sees them.
-pub fn with_pictures<R>(pictures: &Pictures, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Pictures>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            PICTURES.with(|p| *p.borrow_mut() = previous);
-        }
-    }
-    let _restore = Restore(PICTURES.with(|p| p.replace(Some(pictures.clone()))));
-    f()
-}
-
-/// The images of a block that holds only images (and the spaces and
-/// breaks between them), each with its address when it has one.
-pub fn image_refs(block: &Block) -> Option<Vec<(String, Option<MediaRef>)>> {
-    let inlines = match block {
-        Block::Paragraph(inlines) => inlines,
-        Block::Media {
-            media,
-            kind: MediaKind::Image,
-            ..
-        } => return Some(vec![(media.alt.clone(), Some(media.clone()))]),
-        _ => return None,
-    };
-    let mut images = Vec::new();
-    for inline in inlines {
-        match inline {
-            Inline::Image { alt, src } => images.push((alt.clone(), src.clone())),
-            Inline::Break => {}
-            Inline::Text(text) if text.trim().is_empty() => {}
-            _ => return None,
-        }
-    }
-    (!images.is_empty()).then_some(images)
-}
-
-/// The blocks as they are drawn, each with its index: while pictures are
-/// drawn, image blocks one after another (the parser makes a block of each
-/// image of a paragraph) are one row; otherwise every block is alone.
-pub fn runs(blocks: &[Block]) -> Vec<(usize, &[Block])> {
-    let active = PICTURES.with(|p| p.borrow().is_some());
-    let mut out = Vec::new();
-    let mut n = 0;
-    while n < blocks.len() {
-        let mut end = n + 1;
-        if active && image_refs(&blocks[n]).is_some() {
-            while end < blocks.len() && image_refs(&blocks[end]).is_some() {
-                end += 1;
-            }
-        }
-        out.push((n, &blocks[n..end]));
-        n = end;
-    }
-    out
-}
-
-/// A row of pictures, when pictures are being drawn and every block of
-/// `run` is only images; `None` otherwise. Pictures that fit side by side
-/// sit side by side; the rest wrap.
-pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
-    let pictures = PICTURES.with(|p| p.borrow().clone())?;
-    let mut images = Vec::new();
-    for block in run {
-        images.extend(image_refs(block)?);
-    }
-    Some(
-        h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_start()
-            .gap(px(8.))
-            .children(images.into_iter().enumerate().map(|(k, (alt, src))| {
-                let id = format!("{id}-{k}");
-                match src {
-                    Some(media) => slot(&id, &media, &pictures, cx),
-                    None => {
-                        let text = copy::image_not_loaded(&alt);
-                        words(&id, &text, Some(&text), None, None, cx)
-                    }
-                }
-            }))
-            .into_any_element(),
-    )
-}
-
-fn slot(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElement {
-    let cache = pictures.cache.read(cx);
-    let look = cache.look(media);
-    let (width, height) = cache.size_of(media);
-    let action = |slot: &Slot| action(id, media, &slot.action, pictures, cx);
-    let body = match &look {
-        Look::Decided(slot) => {
-            return words(
-                id,
-                &slot.words,
-                said(slot),
-                action(slot),
-                disclosure(slot),
-                cx,
-            );
-        }
-        Look::Picture(image) => {
-            let alt = if media.alt.trim().is_empty() {
-                "Image".to_owned()
-            } else {
-                media.alt.clone()
-            };
-            div()
-                .id(SharedString::from(format!("mdp-{id}")))
-                .role(gpui::Role::Image)
-                .aria_label(alt)
-                .size_full()
-                .child(img(ImageSource::Render(image.clone())).size_full())
-                .into_any_element()
-        }
-        Look::Loading => boxed_words(
-            id,
-            copy::IMAGE_LOADING,
-            Some(copy::IMAGE_LOADING),
-            None,
-            None,
-            cx,
-        ),
-        Look::Ended(slot) => boxed_words(
-            id,
-            &slot.words,
-            said(slot),
-            action(slot),
-            disclosure(slot),
-            cx,
-        ),
-    };
-    let probe = {
-        let cache = pictures.cache.clone();
-        let media = media.clone();
-        canvas(
-            move |bounds, window, cx| {
-                let viewport = window.content_mask().bounds;
-                let scale = window.scale_factor();
-                let wanted = cache.update(cx, |c, _| c.record(&media, bounds, viewport, scale));
-                if wanted {
-                    let cache = cache.clone();
-                    window.defer(cx, move |window, cx| {
-                        cache.update(cx, |c, cx| c.want(&media, window, cx));
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-    };
-    div()
-        .relative()
-        .flex_none()
-        .map(|d| match width {
-            Some(w) => d.w(px(w)).max_w_full(),
-            None => d.w_full(),
-        })
-        .h(px(height))
-        .child(body)
-        .child(probe)
-        .into_any_element()
-}
-
-/// A slot's words beside its action: none when the action says them
-/// ("Load image from HOST" is its own button).
-fn said(slot: &Slot) -> Option<&str> {
-    (!matches!(slot.action, SlotAction::Load { .. })).then_some(slot.words.as_str())
-}
-
-fn disclosure(slot: &Slot) -> Option<String> {
-    match &slot.action {
-        SlotAction::Load { .. } => Some(copy::LOAD_IMAGE_DISCLOSURE.to_owned()),
-        _ => None,
-    }
-}
-
-fn action(
-    id: &str,
-    media: &MediaRef,
-    action: &SlotAction,
-    pictures: &Pictures,
-    _cx: &App,
-) -> Option<AnyElement> {
-    let button = |key: &str, label: String| {
-        Button::new(SharedString::from(format!("mdp-{key}-{id}")))
-            .link()
-            .small()
-            .label(label)
-    };
-    let url = media.url.clone();
-    let cache = pictures.cache.clone();
-    Some(match action {
-        SlotAction::None => return None,
-        SlotAction::TryAgain => button("retry", copy::TRY_AGAIN.to_owned())
-            .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.try_again(&url, cx)))
-            .into_any_element(),
-        SlotAction::OpenOnProvider => button("open", format!("Open on {}", pictures.provider))
-            .role(gpui::Role::Link)
-            .on_click(move |_, _, cx| {
-                crate::open::open_web_url(cx, &url);
-            })
-            .into_any_element(),
-        SlotAction::Load { host } => button("load", copy::load_image_from(host))
-            .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.accept(&url, cx)))
-            .into_any_element(),
-    })
-}
-
-/// A picture's place drawn as words, the size it keeps.
-fn boxed_words(
-    id: &str,
-    label: &str,
-    text: Option<&str>,
-    action: Option<AnyElement>,
-    disclosure: Option<String>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    v_flex()
-        .id(SharedString::from(format!("mdw-{id}")))
-        .role(gpui::Role::Image)
-        .aria_label(SharedString::from(label.to_owned()))
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
-        .px(px(12.))
-        .rounded(px(6.))
-        .bg(theme.muted)
-        .border_1()
-        .border_dashed()
-        .border_color(theme.border)
-        .text_size(px(12.))
-        .text_color(theme.muted_foreground)
-        .children(text.map(str::to_owned))
-        .children(action)
-        .children(disclosure.map(|d| div().text_size(px(11.)).child(d)))
-        .into_any_element()
-}
-
-/// Words in place of a picture that is not fetched: the overview's dashed
-/// placeholder, as wide as the column.
-fn words(
-    id: &str,
-    label: &str,
-    text: Option<&str>,
-    action: Option<AnyElement>,
-    disclosure: Option<String>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    v_flex()
-        .id(SharedString::from(format!("mdi-{id}")))
-        .role(gpui::Role::Image)
-        .aria_label(SharedString::from(label.to_owned()))
-        .w_full()
-        .gap(px(2.))
-        .px(px(12.))
-        .py(px(9.))
-        .rounded(px(6.))
-        .bg(theme.muted)
-        .border_1()
-        .border_dashed()
-        .border_color(theme.border)
-        .text_size(px(12.))
-        .text_color(theme.muted_foreground)
-        .child(
-            h_flex()
-                .gap(px(8.))
-                .flex_wrap()
-                .children(text.map(str::to_owned))
-                .children(action),
-        )
-        .children(disclosure.map(|d| div().text_size(px(11.)).child(d)))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,6 +958,7 @@ mod tests {
     fn no_credential_is_near_a_picture() {
         let sources = [
             ("src/reader/media.rs", include_str!("media.rs")),
+            ("src/reader/media/draw.rs", include_str!("media/draw.rs")),
             ("src/reader/markdown.rs", include_str!("markdown.rs")),
         ];
         let banned = [

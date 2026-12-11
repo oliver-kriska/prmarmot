@@ -1,0 +1,595 @@
+//! Drawing a description's pictures from the window's [`MediaCache`]: the
+//! rows of pictures, each picture's slot, and the words that stand in for
+//! a picture that is not drawn.
+//!
+//! A slot that loads keeps the picture's reserved size (or
+//! [`LOADING_HEIGHT`]) until it either draws the picture or ends in words;
+//! words take the words-only look, at least [`WORDS_HEIGHT`], leading
+//! aligned like the consent slot. A loaded picture is a tab stop: a click,
+//! Return or Space opens it ([`open_picture`], the one place that decides,
+//! for the viewer to replace).
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    canvas, div, img, px, AnyElement, App, Entity, ImageSource, InteractiveElement, IntoElement,
+    ParentElement, RenderImage, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Window,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::Sizable;
+use gpui_component::{h_flex, v_flex, ActiveTheme};
+use prmarmot_core::reader::comment::{Block, Inline};
+use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::fetch::{Slot, SlotAction};
+use prmarmot_core::reader::media::{MediaKind, MediaRef};
+
+use super::{MediaCache, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
+
+/// The column a tall picture must leave free for its words beside it.
+pub const SIDE_TEXT_ROOM: f32 = 240.;
+
+pub(super) enum Look {
+    /// Not fetched: words decided from the address alone.
+    Decided(Slot),
+    Loading,
+    Picture(Arc<RenderImage>),
+    /// Fetched and shown as words.
+    Ended(Slot),
+}
+
+/// What a description's drawing needs for its pictures.
+#[derive(Clone)]
+pub struct Pictures {
+    pub cache: Entity<MediaCache>,
+    pub provider: SharedString,
+}
+
+thread_local! {
+    static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Each drawn picture's focus, by its address, for the scenes.
+    pub static SHOTS_FOCUS: RefCell<std::collections::HashMap<String, gpui::FocusHandle>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Draw `f` with pictures: the description's Markdown drawing reads them
+/// from here, so the comment drawing it shares never sees them.
+pub fn with_pictures<R>(pictures: &Pictures, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Pictures>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            PICTURES.with(|p| *p.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(PICTURES.with(|p| p.replace(Some(pictures.clone()))));
+    f()
+}
+
+/// One image of a block of images.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub alt: String,
+    /// Its checked address; `None` when core refused it.
+    pub src: Option<MediaRef>,
+    /// Where the author's link around it goes, when it has one.
+    pub link: Option<String>,
+}
+
+/// The images of a block that holds only images (each alone or inside a
+/// link of its own, with the spaces and breaks between them); `None` for
+/// anything else.
+pub fn image_items(block: &Block) -> Option<Vec<Item>> {
+    let inlines = match block {
+        Block::Paragraph(inlines) => inlines,
+        Block::Media {
+            media,
+            kind: MediaKind::Image,
+            ..
+        } => {
+            return Some(vec![Item {
+                alt: media.alt.clone(),
+                src: Some(media.clone()),
+                link: None,
+            }])
+        }
+        _ => return None,
+    };
+    let mut items = Vec::new();
+    for inline in inlines {
+        match inline {
+            Inline::Image { alt, src } => items.push(Item {
+                alt: alt.clone(),
+                src: src.clone(),
+                link: None,
+            }),
+            Inline::Link { label, url } => {
+                let mut images = label.iter().filter(|inline| !blank(inline));
+                match (images.next(), images.next()) {
+                    (Some(Inline::Image { alt, src }), None) => items.push(Item {
+                        alt: alt.clone(),
+                        src: src.clone(),
+                        link: Some(url.clone()),
+                    }),
+                    _ => return None,
+                }
+            }
+            inline if blank(inline) => {}
+            _ => return None,
+        }
+    }
+    (!items.is_empty()).then_some(items)
+}
+
+fn blank(inline: &Inline) -> bool {
+    match inline {
+        Inline::Break => true,
+        Inline::Text(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// The blocks as they are drawn, each with its index: while pictures are
+/// drawn, the image blocks of one paragraph of the body (`joined`) are one
+/// row; every other block is alone, so paragraphs stack.
+pub fn runs(blocks: &[Block]) -> Vec<(usize, &[Block])> {
+    rows(blocks, PICTURES.with(|p| p.borrow().is_some()))
+}
+
+fn rows(blocks: &[Block], active: bool) -> Vec<(usize, &[Block])> {
+    let mut out = Vec::new();
+    let mut n = 0;
+    while n < blocks.len() {
+        let mut end = n + 1;
+        if active && image_items(&blocks[n]).is_some() {
+            while end < blocks.len()
+                && matches!(
+                    blocks[end],
+                    Block::Media {
+                        kind: MediaKind::Image,
+                        joined: true,
+                        ..
+                    }
+                )
+            {
+                end += 1;
+            }
+        }
+        out.push((n, &blocks[n..end]));
+        n = end;
+    }
+    out
+}
+
+/// A row of pictures, when pictures are being drawn and every block of
+/// `run` is only images; `None` otherwise. Pictures that fit side by side
+/// sit side by side, 8 pt apart; the rest wrap in reading order, never
+/// shrunk to make a pair.
+pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
+    let pictures = PICTURES.with(|p| p.borrow().clone())?;
+    let mut items = Vec::new();
+    for block in run {
+        items.extend(image_items(block)?);
+    }
+    let alone = items.len() == 1;
+    Some(
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_start()
+            .gap(px(8.))
+            .children(items.into_iter().enumerate().map(|(k, item)| {
+                let id = format!("{id}-{k}");
+                match &item.src {
+                    Some(media) => slot(&id, &item, media, alone, &pictures, cx),
+                    None => {
+                        let text = copy::image_not_loaded(&item.alt);
+                        words(&id, &text, Some(&text), None, None, cx)
+                    }
+                }
+            }))
+            .into_any_element(),
+    )
+}
+
+/// Where a click on a loaded picture goes: the author's link around it,
+/// else the picture itself. The one place the click is decided; an in-app
+/// viewer replaces it.
+pub fn open_picture(item: &Item, media: &MediaRef, cx: &App) {
+    let target = item.link.as_deref().unwrap_or(&media.url);
+    crate::open::open_web_url(cx, target);
+}
+
+/// A loaded picture's name for assistive technology: what a click does.
+fn picture_name(item: &Item, provider: &str) -> String {
+    match &item.link {
+        Some(url) => {
+            let host = url
+                .split_once("://")
+                .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+                .unwrap_or(url);
+            copy::linked_image(&item.alt, host)
+        }
+        None => copy::open_image_on(provider, &item.alt),
+    }
+}
+
+/// Whether a picture drawn at `drawn` from a source of `own` is a tall
+/// one with words beside it: it leaves [`SIDE_TEXT_ROOM`] of the column
+/// free, and at its own width it is taller than [`MAX_HEIGHT`].
+pub fn has_side_text(drawn: (f32, f32), own: Option<(u32, u32)>) -> bool {
+    let Some((w, h)) = own else {
+        return false;
+    };
+    let height_at_column = if w as f32 > MAX_WIDTH {
+        h as f32 * MAX_WIDTH / w as f32
+    } else {
+        h as f32
+    };
+    MAX_WIDTH - drawn.0 >= SIDE_TEXT_ROOM && height_at_column > MAX_HEIGHT
+}
+
+fn slot(
+    id: &str,
+    item: &Item,
+    media: &MediaRef,
+    alone: bool,
+    pictures: &Pictures,
+    cx: &App,
+) -> AnyElement {
+    let cache = pictures.cache.read(cx);
+    let look = cache.look(media);
+    let (width, height) = cache.size_of(media);
+    let own = cache.sizes.get(&media.url).copied();
+    let action = |slot: &Slot| action(id, item, media, &slot.action, pictures);
+    let reserved = |body: AnyElement| {
+        div()
+            .relative()
+            .flex_none()
+            .map(|d| match width {
+                Some(w) => d.w(px(w)).max_w_full(),
+                None => d.w_full(),
+            })
+            .h(px(height))
+            .child(body)
+            .child(probe(&pictures.cache, media))
+            .into_any_element()
+    };
+    match look {
+        Look::Decided(slot) => words(
+            id,
+            &slot.words,
+            said(&slot),
+            action(&slot),
+            disclosure(&slot),
+            cx,
+        ),
+        Look::Ended(slot) => div()
+            .relative()
+            .w_full()
+            .child(words(
+                id,
+                &slot.words,
+                said(&slot),
+                action(&slot),
+                disclosure(&slot),
+                cx,
+            ))
+            .child(probe(&pictures.cache, media))
+            .into_any_element(),
+        Look::Loading => reserved(loading(id, cx)),
+        Look::Picture(image) => {
+            let picture = PictureView {
+                id: SharedString::from(format!("mdp-{id}")),
+                image,
+                name: picture_name(item, &pictures.provider),
+                item: item.clone(),
+                media: media.clone(),
+            }
+            .into_any_element();
+            let side = alone && width.is_some_and(|w| has_side_text((w, height), own));
+            if !side {
+                return reserved(picture);
+            }
+            let theme = cx.theme();
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(16.))
+                .child(reserved(picture))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(4.))
+                        .pt(px(4.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .when(!item.alt.trim().is_empty(), |side| {
+                            side.child(item.alt.trim().to_owned())
+                        })
+                        .child(open_button(id, "side", item, media, pictures)),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+/// Records where the slot was laid out and asks for its picture once it is
+/// near the reader.
+fn probe(cache: &Entity<MediaCache>, media: &MediaRef) -> AnyElement {
+    let cache = cache.clone();
+    let media = media.clone();
+    canvas(
+        move |bounds, window, cx| {
+            let viewport = window.content_mask().bounds;
+            let scale = window.scale_factor();
+            let wanted = cache.update(cx, |c, _| c.record(&media, bounds, viewport, scale));
+            if wanted {
+                let cache = cache.clone();
+                window.defer(cx, move |window, cx| {
+                    cache.update(cx, |c, cx| c.want(&media, window, cx));
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// A loaded picture: a tab stop that opens it.
+#[derive(IntoElement)]
+struct PictureView {
+    id: SharedString,
+    image: Arc<RenderImage>,
+    name: String,
+    item: Item,
+    media: MediaRef,
+}
+
+impl RenderOnce for PictureView {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_FOCUS.with(|map| {
+            map.borrow_mut()
+                .insert(self.media.url.clone(), focus.clone())
+        });
+        let ring = focus.is_focused(window) && window.last_input_was_keyboard();
+        let ring_color = cx.theme().ring;
+        let (item, media) = (self.item, self.media);
+        div()
+            .id(self.id)
+            .role(gpui::Role::Link)
+            .aria_label(SharedString::from(self.name))
+            .track_focus(&focus)
+            .relative()
+            .size_full()
+            .cursor_pointer()
+            // A click, and Return or Space while it has the keyboard.
+            .on_click(move |_, _, cx| open_picture(&item, &media, cx))
+            .child(img(ImageSource::Render(self.image)).size_full())
+            .when(ring, |picture| {
+                picture.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(-3.))
+                        .right(px(-3.))
+                        .bottom(px(-3.))
+                        .rounded(px(4.))
+                        .border_2()
+                        .border_color(ring_color),
+                )
+            })
+    }
+}
+
+/// A slot's words beside its action: none when the action says them
+/// ("Load image from HOST" is its own button).
+fn said(slot: &Slot) -> Option<&str> {
+    (!matches!(slot.action, SlotAction::Load { .. })).then_some(slot.words.as_str())
+}
+
+fn disclosure(slot: &Slot) -> Option<String> {
+    match &slot.action {
+        SlotAction::Load { .. } => Some(copy::LOAD_IMAGE_DISCLOSURE.to_owned()),
+        _ => None,
+    }
+}
+
+fn open_button(
+    id: &str,
+    key: &str,
+    item: &Item,
+    media: &MediaRef,
+    pictures: &Pictures,
+) -> AnyElement {
+    let (item, media) = (item.clone(), media.clone());
+    Button::new(SharedString::from(format!("mdp-{key}-{id}")))
+        .link()
+        .small()
+        .role(gpui::Role::Link)
+        .label(format!("Open on {}", pictures.provider))
+        .on_click(move |_, _, cx| open_picture(&item, &media, cx))
+        .into_any_element()
+}
+
+fn action(
+    id: &str,
+    item: &Item,
+    media: &MediaRef,
+    action: &SlotAction,
+    pictures: &Pictures,
+) -> Option<AnyElement> {
+    let button = |key: &str, label: String| {
+        Button::new(SharedString::from(format!("mdp-{key}-{id}")))
+            .link()
+            .small()
+            .label(label)
+    };
+    let url = media.url.clone();
+    let cache = pictures.cache.clone();
+    Some(match action {
+        SlotAction::None => return None,
+        SlotAction::TryAgain => button("retry", copy::TRY_AGAIN.to_owned())
+            .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.try_again(&url, cx)))
+            .into_any_element(),
+        SlotAction::OpenOnProvider => open_button(id, "open", item, media, pictures),
+        SlotAction::Load { host } => button("load", copy::load_image_from(host))
+            .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.accept(&url, cx)))
+            .into_any_element(),
+    })
+}
+
+/// A picture's place while it loads: the size it keeps, words centred.
+fn loading(id: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(SharedString::from(format!("mdw-{id}")))
+        .role(gpui::Role::Image)
+        .aria_label(SharedString::from(copy::IMAGE_LOADING))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(theme.muted)
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .text_size(px(12.))
+        .text_color(theme.muted_foreground)
+        .child(copy::IMAGE_LOADING)
+        .into_any_element()
+}
+
+/// Words in place of a picture: leading-aligned, 12 pt in, at least
+/// [`WORDS_HEIGHT`] for two lines and growing as they wrap. `label` is the
+/// slot's whole name; `text` what is written beside the action.
+fn words(
+    id: &str,
+    label: &str,
+    text: Option<&str>,
+    action: Option<AnyElement>,
+    disclosure: Option<String>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .id(SharedString::from(format!("mdi-{id}")))
+        .role(gpui::Role::Image)
+        .aria_label(SharedString::from(label.to_owned()))
+        .w_full()
+        .min_h(px(WORDS_HEIGHT))
+        .justify_center()
+        .items_start()
+        .gap(px(2.))
+        .p(px(12.))
+        .rounded(px(6.))
+        .bg(theme.muted)
+        .border_1()
+        .border_dashed()
+        .border_color(theme.border)
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(theme.muted_foreground)
+        .children(text.map(str::to_owned))
+        .children(action)
+        .children(disclosure)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tall_picture_has_words_beside_it_when_there_is_room() {
+        // 400 × 3000 is drawn 48 × 360: 612 pt free, and tall.
+        assert!(has_side_text((48., 360.), Some((400, 3000))));
+        // 600 × 1200 is drawn 180 × 360: 480 free, tall.
+        assert!(has_side_text((180., 360.), Some((600, 1200))));
+        // 1000 × 1000 is drawn 360 × 360: only 300 free, but tall at the
+        // column's width (660 > 360): words beside it.
+        assert!(has_side_text((360., 360.), Some((1000, 1000))));
+        // 1600 × 900: drawn 640 × 360, no room.
+        assert!(!has_side_text((640., 360.), Some((1600, 900))));
+        // 300 × 200, small: room, but not tall.
+        assert!(!has_side_text((300., 200.), Some((300, 200))));
+        // A size from attributes alone: nothing known of the source.
+        assert!(!has_side_text((100., 360.), None));
+    }
+
+    #[test]
+    fn a_linked_image_is_a_picture_that_opens_its_link() {
+        let upload =
+            "https://github.com/user-attachments/assets/786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";
+        let blocks = prmarmot_core::reader::comment::parse(
+            &format!("[![Run](https://example.com/a.png)](https://ci.example/run/7) [![Map]({upload})](https://maps.example/)"),
+            false,
+        );
+        let items = image_items(&blocks[0]).expect("images only");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].link.as_deref(), Some("https://ci.example/run/7"));
+        assert_eq!(items[1].alt, "Map");
+        assert_eq!(
+            picture_name(&items[1], "GitHub"),
+            copy::linked_image("Map", "maps.example")
+        );
+        // Words in the paragraph: not a block of pictures.
+        let blocks = prmarmot_core::reader::comment::parse(
+            "See [![Run](https://example.com/a.png)](https://ci.example/run/7)",
+            false,
+        );
+        assert_eq!(image_items(&blocks[0]), None);
+    }
+
+    /// One paragraph's pictures are one row; separate paragraphs are
+    /// separate rows (fails before the parser said which is which: the
+    /// row took every image block in a row).
+    #[test]
+    fn rows_follow_the_bodys_paragraphs() {
+        let upload = |n: u32| {
+            format!(
+                "https://github.com/user-attachments/assets/0000000{n}-2b4d-4e5f-8a9b-0c1d2e3f4a5b"
+            )
+        };
+        let body = format!(
+            "![a]({}) ![b]({})\n\n![c]({})\n\n![d]({})\n![e]({}) ![f]({})",
+            upload(1),
+            upload(2),
+            upload(3),
+            upload(4),
+            upload(5),
+            upload(6)
+        );
+        let blocks = prmarmot_core::reader::comment::parse(&body, false);
+        let sizes = |active| -> Vec<usize> {
+            rows(&blocks, active)
+                .iter()
+                .map(|(_, run)| run.len())
+                .collect()
+        };
+        // Without pictures every block is alone.
+        assert_eq!(sizes(false), [1, 1, 1, 1, 1, 1]);
+        assert_eq!(sizes(true), [2, 1, 3]);
+    }
+}
