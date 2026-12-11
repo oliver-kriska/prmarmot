@@ -24,6 +24,7 @@ pub mod provider;
 pub mod pushin;
 pub mod reader;
 pub mod report;
+pub mod saved_filter;
 pub mod search;
 pub mod share;
 pub mod size;
