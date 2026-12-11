@@ -1,0 +1,725 @@
+//! A pull request's description, read on demand: a short preview in Details
+//! and the PR overview, a reading page in the same window with the title,
+//! the Note, the full description and a way to the conversation. The load
+//! rule (when to ask, what is kept) is core's `reader::description::Loads`;
+//! this file only runs its steps and draws what it says.
+
+use super::*;
+use gpui::{KeyDownEvent, ScrollHandle};
+use prmarmot_core::reader::description::{self, Description, Key, Loads, Shown, Step};
+
+/// The open overview: which row, whether its facts are shown, and where it
+/// is scrolled. The board under it is kept as it was.
+pub(super) struct OverviewPage {
+    pub(super) row_id: String,
+    /// The row as last seen, so a refresh that drops it leaves the page
+    /// readable until Back.
+    pub(super) row: BoardRow,
+    pub(super) facts_open: bool,
+    pub(super) scroll: ScrollHandle,
+    pub(super) focus: FocusHandle,
+}
+
+/// The description loads of one connection.
+#[derive(Default)]
+pub(super) struct Descriptions {
+    pub(super) loads: Loads,
+    /// The connection the loads belong to (its transport's address): a
+    /// sign-in to another account starts over.
+    transport: usize,
+    /// The wait before a resting selection asks; replacing it drops it.
+    settle: Option<gpui::Task<()>>,
+    /// The one request out. Never replaced while it runs (the load rule
+    /// keeps one in flight); dropped with the connection's loads. The `gh`
+    /// it started finishes either way and its answer is dropped.
+    fetch: Option<gpui::Task<()>>,
+    /// The clock the load rule's budget is counted on.
+    origin: Option<std::time::Instant>,
+}
+
+impl Descriptions {
+    /// Milliseconds on the executor's clock, the one its timers run on.
+    fn now(&mut self, cx: &App) -> u64 {
+        let now = cx.background_executor().now();
+        let origin = *self.origin.get_or_insert(now);
+        u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The overview's sections, in the scroll's order (for Jump to conversation).
+const CONVERSATION_SECTION: usize = 2;
+
+/// The design's reading column (Juice, 2026-12-11): 660 px at most, so a
+/// line stays within about 80 characters at 13.5 px.
+const READING_COLUMN: f32 = 660.;
+
+fn transport_id(transport: &std::sync::Arc<dyn prmarmot_core::provider::Provider>) -> usize {
+    std::sync::Arc::as_ptr(transport) as *const () as usize
+}
+
+/// Which description a row is, for the signed-in account.
+pub(super) fn key_for(row: &BoardRow, me: Option<&str>) -> Key {
+    let host = row
+        .url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    Key {
+        account: me.unwrap_or_default().to_owned(),
+        host,
+        repo: row.repo.clone(),
+        number: row.number,
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// The title as the provider has it; the board's cleaned one on a row saved
+/// before rows kept it.
+pub(super) fn exact_title(row: &BoardRow) -> &str {
+    if row.authored_title.is_empty() {
+        &row.title
+    } else {
+        &row.authored_title
+    }
+}
+
+impl RootView {
+    /// The one description wanted now: the overview's, or with Details open
+    /// on one selected row, that row's. `None` asks for nothing.
+    fn description_target(&self, cx: &App) -> Option<Key> {
+        let state = self.state.read(cx);
+        if !state.transport.reads_descriptions() {
+            return None;
+        }
+        let me = state.me.as_deref();
+        if let Some(page) = &self.overview {
+            return Some(key_for(&page.row, me));
+        }
+        if !self.details_open || self.reader.is_some() {
+            return None;
+        }
+        let table = self.table.read(cx);
+        if table.delegate().multi_active() {
+            return None;
+        }
+        let row = table
+            .selected_row()
+            .and_then(|ix| table.delegate().row(ix))?;
+        Some(key_for(row, me))
+    }
+
+    /// The selection, Details or the board changed: ask for the description
+    /// now (`explicit`), after the selection rests, or not at all.
+    pub(super) fn refresh_description(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        let transport = transport_id(&self.state.read(cx).transport);
+        if self.descriptions.transport != transport {
+            self.descriptions = Descriptions {
+                transport,
+                ..Descriptions::default()
+            };
+        }
+        let target = self.description_target(cx);
+        let now = self.descriptions.now(cx);
+        let step = self.descriptions.loads.select(target, explicit, now);
+        self.run_description_step(step, cx);
+    }
+
+    /// Try again, after a failed read.
+    pub(super) fn retry_description(&mut self, cx: &mut Context<Self>) {
+        let now = self.descriptions.now(cx);
+        let step = self.descriptions.loads.retry(now);
+        self.run_description_step(step, cx);
+        cx.notify();
+    }
+
+    fn run_description_step(&mut self, step: Step, cx: &mut Context<Self>) {
+        match step {
+            Step::Nothing => {}
+            Step::Wait {
+                generation,
+                after_ms,
+            } => {
+                // As the board's filter debounce: one stored timer, replaced
+                // by the next change.
+                self.descriptions.settle = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(after_ms))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let now = this.descriptions.now(cx);
+                        let step = this.descriptions.loads.due(generation, now);
+                        this.run_description_step(step, cx);
+                        cx.notify();
+                    });
+                }));
+            }
+            Step::Fetch(key) => {
+                let transport = self.state.read(cx).transport.clone();
+                let connection = self.descriptions.transport;
+                // An answer for a row no longer shown is kept, not shown
+                // (core's rule).
+                self.descriptions.fetch = Some(cx.spawn(async move |this, cx| {
+                    let (repo, number) = (key.repo.clone(), key.number);
+                    let answer = cx
+                        .background_spawn(async move {
+                            transport
+                                .description(&repo, number)
+                                .map_err(|e| transport.gave_up(&e))
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.descriptions.transport != connection {
+                            return;
+                        }
+                        let now = this.descriptions.now(cx);
+                        let step = this.descriptions.loads.arrived(&key, answer, now);
+                        this.run_description_step(step, cx);
+                        // GPUI Fast keeps the last frame of a view until
+                        // something it read changes: the loads are read in
+                        // render, so the view that draws them is told.
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+    }
+
+    fn description_shown(&self, row: &BoardRow, cx: &App) -> Shown {
+        let me = self.state.read(cx).me.clone();
+        self.descriptions
+            .loads
+            .shown_for(&key_for(row, me.as_deref()))
+    }
+
+    /// Details' description: up to four lines of its first meaningful block
+    /// and Read overview, or what stands in for it. `None` where the
+    /// provider has no descriptions.
+    pub(super) fn render_description_preview(
+        &self,
+        row: &BoardRow,
+        right: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.state.read(cx).transport.reads_descriptions() {
+            return None;
+        }
+        let theme = cx.theme();
+        let shown = self.description_shown(row, cx);
+        let quiet = |text: &'static str| {
+            div()
+                .text_size(type_size::SMALL)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let lines = if right { description::PREVIEW_LINES } else { 2 };
+        let body: AnyElement = match &shown {
+            // The space stays reserved while nothing is asked yet.
+            Shown::Idle | Shown::Loading => quiet(description::LOADING).into_any_element(),
+            Shown::Failed { gave_up: false } => quiet(description::FAILED).into_any_element(),
+            Shown::Failed { gave_up: true } => div()
+                .text_size(type_size::SMALL)
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "{} {}",
+                    description::FAILED,
+                    prmarmot_core::status::query_timeout_text()
+                ))
+                .into_any_element(),
+            Shown::Ready(found) => match description::preview_text(&found.blocks()) {
+                None => quiet(description::EMPTY).into_any_element(),
+                Some(preview) => div()
+                    .id(SharedString::from(format!("detail-description-{}", row.id)))
+                    .role(gpui::Role::Paragraph)
+                    .aria_label(preview.text.clone())
+                    .text_size(type_size::BODY)
+                    .when(preview.code, |text| {
+                        text.font_family(theme.mono_font_family.clone())
+                            .text_size(type_size::SMALL)
+                    })
+                    .text_ellipsis()
+                    .line_clamp(lines)
+                    .child(preview.text)
+                    .into_any_element(),
+            },
+        };
+        let failed = matches!(shown, Shown::Failed { .. });
+        let link = |id: &'static str, label: &'static str| {
+            div()
+                .id(SharedString::from(format!("{id}-{}", row.id)))
+                .role(gpui::Role::Link)
+                .aria_label(label)
+                .cursor_pointer()
+                .text_size(type_size::SMALL)
+                .text_color(theme.link)
+                .hover(|style| style.underline())
+                .child(label)
+        };
+        let url = row.url.clone();
+        let provider = self.state.read(cx).transport.display_name();
+        let actions = h_flex()
+            .gap_3()
+            .when(failed, |actions| {
+                actions
+                    .child(
+                        link("detail-description-retry", description::TRY_AGAIN)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "detail-description-open-{}",
+                                row.id
+                            )))
+                            .role(gpui::Role::Link)
+                            .cursor_pointer()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.link)
+                            .hover(|style| style.underline())
+                            .child(format!("Open on {provider}"))
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    )
+            })
+            .child(
+                link("detail-read-overview", description::READ_OVERVIEW)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_overview(window, cx))),
+            );
+        Some(
+            v_flex()
+                .id(SharedString::from(format!(
+                    "detail-description-block-{}",
+                    row.id
+                )))
+                .role(gpui::Role::Group)
+                .aria_label(description::DESCRIPTION)
+                .gap_1()
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(theme.border)
+                .children(crate::app::shots_probe("detail-description"))
+                .child(body)
+                .child(actions)
+                .into_any_element(),
+        )
+    }
+
+    /// Open the overview of the selected row.
+    pub(super) fn open_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row(cx) else {
+            return;
+        };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.overview = Some(OverviewPage {
+            row_id: row.id.clone(),
+            row,
+            facts_open: false,
+            scroll: ScrollHandle::new(),
+            focus,
+        });
+        self.refresh_description(true, cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    /// Back to the board as it was: selection, filters, scroll and Details
+    /// are the board's own and were never changed; focus returns to it.
+    pub(super) fn close_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview.take().is_none() {
+            return;
+        }
+        self.table.focus_handle(cx).focus(window, cx);
+        self.refresh_description(false, cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    /// The overview's row, kept current through refreshes.
+    pub(super) fn update_overview_row(&mut self, cx: &App) {
+        let Some(page) = self.overview.as_mut() else {
+            return;
+        };
+        if let Some(row) = self.table.read(cx).delegate().row_by_id(&page.row_id) {
+            page.row = row.clone();
+        }
+    }
+
+    pub(super) fn render_overview_window(
+        &self,
+        glacier: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let theme = cx.theme().clone();
+        let page = self.overview.as_ref().expect("an open overview");
+        let row = page.row.clone();
+        let noun = self.noun(cx);
+        let state = self.state.read(cx);
+        let provider = state.transport.display_name();
+        let reads_changes = state.transport.reads_changes();
+        let mode = state.mode;
+        let continue_reading = state.place(&row.id).is_some();
+        let url = row.url.clone();
+        let identity = format!("{}{}{}", row.repo, noun.prefix(), row.number);
+
+        let toolbar = h_flex()
+            .h(px(40.))
+            .px(px(12.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        crate::skin::quiet(Button::new("overview-back"), cx)
+                            .small()
+                            .label(prmarmot_core::reader::copy::BACK_TO_BOARD)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_overview(window, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(theme.muted_foreground)
+                            .child(identity),
+                    ),
+            )
+            .child({
+                let url = url.clone();
+                crate::skin::quiet(Button::new("overview-open"), cx)
+                    .small()
+                    .label(format!("Open on {provider}"))
+                    .on_click(move |_, _, cx| {
+                        crate::open::open_web_url(cx, &url);
+                    })
+            });
+
+        // Heading: the exact title, state and author, the Note, and what to
+        // do next.
+        let tone = noun.note_presentation(&row).tone;
+        let (note_dot, _) = crate::table::note_tone_colors(tone, &theme);
+        let order = self
+            .table
+            .read(cx)
+            .delegate()
+            .order_of(&row.id)
+            .cloned()
+            .unwrap_or_default();
+        let mut fields = noun.detail_fields_ordered(
+            &row,
+            mode,
+            crate::table::board_now(),
+            crate::table::waiting_offset_secs(&row),
+            &order,
+        );
+        details::name_unavailable_requests(&mut fields, &row, provider);
+        let note = fields
+            .first()
+            .filter(|f| f.kind == prmarmot_core::detail::DetailKind::Note)
+            .map(|f| f.value.clone())
+            .unwrap_or_default();
+        let selected = Some(&row);
+        let read = super::reader_target(selected, reads_changes, None).is_some();
+        let threads = super::threads_target(selected, reads_changes, None).is_some();
+        let facts_open = page.facts_open;
+        let actions = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .when(read, |row_| {
+                row_.child(
+                    crate::skin::quiet(Button::new("overview-read"), cx)
+                        .small()
+                        .label(if continue_reading {
+                            crate::reader::places::CONTINUE_READING
+                        } else {
+                            "Read changes"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.open_reader(window, cx))),
+                )
+            })
+            .when(threads, |row_| {
+                row_.child(
+                    crate::skin::quiet(Button::new("overview-threads"), cx)
+                        .small()
+                        .label("Read threads")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_threads(window, cx))),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("overview-facts")
+                    .role(gpui::Role::Button)
+                    .aria_label(description::facts_label(noun.choose("PR", "MR")))
+                    .aria_expanded(facts_open)
+                    .h(px(26.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .hover(|style| style.text_color(theme.foreground).bg(theme.secondary))
+                    .child(if facts_open { "\u{25BE}" } else { "\u{203A}" })
+                    .child(description::facts_label(noun.choose("PR", "MR")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(page) = this.overview.as_mut() {
+                            page.facts_open = !page.facts_open;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("overview-jump")
+                    .role(gpui::Role::Link)
+                    .ml_auto()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme.link)
+                    .hover(|style| style.underline())
+                    .child(description::JUMP_TO_CONVERSATION)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(page) = this.overview.as_ref() {
+                            page.scroll.scroll_to_item(CONVERSATION_SECTION);
+                        }
+                        cx.notify();
+                    })),
+            );
+        let facts = facts_open.then(|| {
+            // The labelled facts Details shows, the Note (already above)
+            // left out.
+            let rows = self.detail_field_rows(&row, mode, false, true, cx);
+            v_flex()
+                .id("overview-facts-list")
+                .pt(px(14.))
+                .gap_2()
+                .children(rows.into_iter().skip(1))
+        });
+        let heading = v_flex()
+            .pb(px(20.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("overview-title")
+                    .role(gpui::Role::Heading)
+                    .mb(px(8.))
+                    .text_size(px(20.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SelectableText::new(
+                        SharedString::from(format!("overview-title-{}", row.id)),
+                        exact_title(&row).to_owned(),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .mb(px(4.))
+                    .gap(px(7.))
+                    .items_center()
+                    .text_size(px(12.5))
+                    .text_color(theme.secondary_foreground)
+                    .child(crate::table::status_dot(if row.draft {
+                        theme.muted_foreground
+                    } else {
+                        theme.success
+                    }))
+                    .child(description::state_line(row.draft, row.author.as_deref())),
+            )
+            .when(!note.is_empty(), |heading| {
+                heading.child(
+                    h_flex()
+                        .mb(px(14.))
+                        .gap(px(7.))
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .children(note_dot.map(crate::table::status_dot))
+                        .child(note),
+                )
+            })
+            .child(actions)
+            .children(facts);
+
+        let section_heading = |text: &'static str| {
+            div()
+                .id(SharedString::from(format!("overview-heading-{text}")))
+                .role(gpui::Role::Heading)
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let shown = self.description_shown(&row, cx);
+        let quiet = |text: String| {
+            div()
+                .text_size(px(13.5))
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let description_body: AnyElement = match &shown {
+            Shown::Idle | Shown::Loading => quiet(description::LOADING.into()).into_any_element(),
+            Shown::Failed { gave_up } => {
+                let url = url.clone();
+                v_flex()
+                    .gap_2()
+                    .child(quiet(if *gave_up {
+                        format!(
+                            "{} {}",
+                            description::FAILED,
+                            prmarmot_core::status::query_timeout_text()
+                        )
+                    } else {
+                        description::FAILED.into()
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                crate::skin::quiet(Button::new("overview-retry"), cx)
+                                    .small()
+                                    .label(description::TRY_AGAIN)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.retry_description(cx)),
+                                    ),
+                            )
+                            .child(
+                                crate::skin::quiet(Button::new("overview-retry-open"), cx)
+                                    .small()
+                                    .label(format!("Open on {provider}"))
+                                    .on_click(move |_, _, cx| {
+                                        crate::open::open_web_url(cx, &url);
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            Shown::Ready(found) => render_description(&row.id, found, provider, cx),
+        };
+        let description_section = v_flex()
+            .py(px(20.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(section_heading(description::DESCRIPTION).mb(px(10.)))
+            .child(description_body);
+        let conversation_section = h_flex()
+            .py(px(20.))
+            .items_center()
+            .justify_between()
+            .child(section_heading(description::CONVERSATION))
+            .child(
+                div()
+                    .id("overview-conversation")
+                    .role(gpui::Role::Link)
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme.link)
+                    .hover(|style| style.underline())
+                    .child(description::open_conversation_on(provider))
+                    .on_click(move |_, _, cx| {
+                        crate::open::open_web_url(cx, &url);
+                    }),
+            );
+        let column = |section: Div| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .child(div().w_full().max_w(px(READING_COLUMN)).child(section))
+        };
+
+        v_flex()
+            .id("overview-window")
+            .size_full()
+            .relative()
+            .bg(if glacier {
+                crate::skin::Chrome::background(cx)
+            } else {
+                theme.background
+            })
+            .text_color(theme.foreground)
+            .key_context("PrmarmotOverview")
+            .track_focus(&page.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
+                    this.close_overview(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_config(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.show_shortcuts(window, cx);
+                }
+            }))
+            .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+            .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+            .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
+            .child(toolbar)
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("overview-scroll-{}", row.id)))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&page.scroll)
+                    .pt(px(28.))
+                    .pb(px(56.))
+                    .child(column(heading))
+                    .child(column(description_section))
+                    .child(column(conversation_section)),
+            )
+    }
+}
+
+/// The whole description through the inert renderer, an image-only
+/// paragraph as the design's dashed placeholder, and a note when GitHub's
+/// body was longer than kept.
+fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let blocks = found.blocks();
+    if blocks.is_empty() {
+        return div()
+            .text_size(px(13.5))
+            .text_color(theme.muted_foreground)
+            .child(description::EMPTY)
+            .into_any_element();
+    }
+    v_flex()
+        .id(SharedString::from(format!("overview-description-{id}")))
+        .gap(px(10.))
+        .text_size(px(13.5))
+        .line_height(px(21.6))
+        .child(crate::reader::markdown::render_description(
+            &format!("overview-md-{id}"),
+            &blocks,
+            cx,
+        ))
+        .when(found.truncated, |body| {
+            body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(description::cut_note(provider)),
+            )
+        })
+        .into_any_element()
+}

@@ -135,6 +135,7 @@ pub(super) fn row(
         url: identity.web_url.to_owned(),
         repo: repo.to_owned(),
         title,
+        authored_title: identity.title.to_owned(),
         issue,
         issue_url,
         draft: identity.draft,

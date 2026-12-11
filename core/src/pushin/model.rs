@@ -147,6 +147,7 @@ pub fn row(
         repo: repo.into(),
         number: pr.number,
         title,
+        authored_title: pr.title.clone(),
         issue,
         issue_url,
         url: web_url(&pr.html_url).unwrap_or_default(),
