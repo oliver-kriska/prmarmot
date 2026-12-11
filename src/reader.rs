@@ -1149,6 +1149,12 @@ impl ReaderView {
         }
     }
 
+    /// Which entries the Files filter keeps, by index; `None` with no
+    /// filter in force.
+    fn tree_kept(&self, ready: &Ready) -> Option<Vec<bool>> {
+        (self.searching() || self.unviewed_only).then(|| self.tree_inputs(ready).shown())
+    }
+
     /// The tree as it is drawn now: built once per change of what it shows.
     fn tree_projection(&self) -> tree_rail::Projection {
         let Body::Ready(ready) = &self.body else {
@@ -1498,11 +1504,15 @@ impl ReaderView {
         on: bool,
         cx: &mut Context<Self>,
     ) -> Option<(marks::Batch, marks::Cover)> {
-        let Body::Ready(ready) = &mut self.body else {
+        let Body::Ready(ready) = &self.body else {
             return None;
         };
         let complete = every_file_listed(ready);
-        let cover = marks::cover(&ready.entries, folder, complete);
+        let kept = self.tree_kept(ready);
+        let cover = marks::cover(&ready.entries, folder, complete, kept.as_deref());
+        let Body::Ready(ready) = &mut self.body else {
+            return None;
+        };
         let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
         let before: HashSet<String> = files
             .iter()

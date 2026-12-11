@@ -485,7 +485,7 @@ mod tests {
                 version: Some(format!("{:016x}", 0xabc0_0000u64 + n)),
             })
             .collect();
-        let files: Vec<usize> = marks::cover(&entries, "lib/atlas", true)
+        let files: Vec<usize> = marks::cover(&entries, "lib/atlas", true, None)
             .files
             .iter()
             .map(|&(at, _)| at)

@@ -89,29 +89,34 @@ pub enum Covered {
 }
 
 /// The files a mark on the folder `folder` covers: every listed file below
-/// it, in list order, whatever the Files filter shows.
+/// it, in list order, closed subfolders included; under a Files filter,
+/// only the files it keeps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cover {
     pub files: Vec<(usize, Covered)>,
     /// Pages not fetched yet may hold more files of the folder: those are
     /// not listed, so not covered.
     pub unlisted: bool,
+    /// A Files filter narrowed it to the files it keeps.
+    pub narrowed: bool,
 }
 
 /// What a mark on `folder` (a real folder path) covers among `entries`;
 /// `complete` says every file of the pull request is listed
-/// ([`listing_complete`]).
-pub fn cover(entries: &[FileEntry], folder: &str, complete: bool) -> Cover {
+/// ([`listing_complete`]); `kept`, when a Files filter is in force, says
+/// which entries it keeps, by index.
+pub fn cover(entries: &[FileEntry], folder: &str, complete: bool, kept: Option<&[bool]>) -> Cover {
     let below = |path: &str| {
         path.len() > folder.len()
             && path.starts_with(folder)
             && path.as_bytes()[folder.len()] == b'/'
     };
+    let keeps = |at: usize| kept.is_none_or(|kept| kept.get(at).copied().unwrap_or(false));
     Cover {
         files: entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| below(&e.path))
+            .filter(|(at, e)| keeps(*at) && below(&e.path))
             .map(|(at, e)| {
                 let how = if viewed::mark(&e.path, e.version.as_deref()).is_some() {
                     Covered::Saved
@@ -122,6 +127,7 @@ pub fn cover(entries: &[FileEntry], folder: &str, complete: bool) -> Cover {
             })
             .collect(),
         unlisted: !complete,
+        narrowed: kept.is_some(),
     }
 }
 
@@ -475,7 +481,7 @@ mod tests {
             entry("src/d.rs", Some(blob(4))),
         ];
         assert_eq!(
-            cover(&entries, "src", true),
+            cover(&entries, "src", true, None),
             Cover {
                 files: vec![
                     (0, Covered::Saved),
@@ -483,10 +489,16 @@ mod tests {
                     (4, Covered::Saved)
                 ],
                 unlisted: false,
+                narrowed: false,
             }
         );
-        assert!(cover(&entries, "src/deep", false).unlisted);
-        assert!(cover(&entries, "lib", true).files.is_empty());
+        assert!(cover(&entries, "src/deep", false, None).unlisted);
+        assert!(cover(&entries, "lib", true, None).files.is_empty());
+        // Under a filter, only what it keeps; said, for the words.
+        let kept = [true, true, false, true, true];
+        let narrowed = cover(&entries, "src", true, Some(&kept));
+        assert_eq!(narrowed.files, [(0, Covered::Saved), (4, Covered::Saved)]);
+        assert!(narrowed.narrowed);
     }
 
     /// One step over many files does what a tick on each would, in the
@@ -631,7 +643,7 @@ mod tests {
             marks.clone(),
             unviewed.clone(),
         );
-        let files = cover(&entries, "src", true)
+        let files = cover(&entries, "src", true, None)
             .files
             .iter()
             .map(|&(at, _)| at)
@@ -695,7 +707,7 @@ mod tests {
             true,
         );
         let kept = marks.clone();
-        let folder: Vec<usize> = cover(&entries, "d1", true)
+        let folder: Vec<usize> = cover(&entries, "d1", true, None)
             .files
             .iter()
             .map(|&(at, _)| at)
