@@ -61,6 +61,10 @@ fn open(setup: Setup) -> Board {
     let home = isolate(&config);
     let log = home.join("gh-requests.log");
     std::env::set_var("PRMARMOT_DEMO_OVERVIEW", "1");
+    // One clock for the demo's timestamps and the board's ages, and no zone
+    // (Details' "Waiting … (since …)" is a wall-clock time): the same
+    // pictures on every run, as the board scenes.
+    std::env::set_var("PRMARMOT_DEMO_NOW", "2026-12-10T12:00:00Z");
     std::env::set_var("PRMARMOT_DEMO_GH_LOG", &log);
     std::env::remove_var("PRMARMOT_DEMO_ATTENTION");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
@@ -292,6 +296,7 @@ impl Board {
 
     fn finish(self) {
         for var in [
+            "PRMARMOT_DEMO_NOW",
             "PRMARMOT_DEMO_OVERVIEW",
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
