@@ -432,6 +432,7 @@ impl PushinProvider {
             details_truncated: false,
         };
         let mut board = self.page(&mut state, mode, repo, me, cfg, cursor)?;
+        crate::board::infer_branch_stacks(&mut board.rows);
         while progress.is_some() && board.pagination.can_load_more(mode) {
             if let Some(progress) = progress.as_mut() {
                 progress(FetchProgress::Rows(Box::new(board.clone())));
@@ -697,6 +698,8 @@ fn merge(current: &mut BoardFetch, next: BoardFetch) {
     current.rate = next.rate;
     current.truncated = next.truncated;
     current.pagination = next.pagination;
+    // A later page can hold the PR an earlier row's base branch belongs to.
+    crate::board::infer_branch_stacks(&mut current.rows);
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, GhError> {
