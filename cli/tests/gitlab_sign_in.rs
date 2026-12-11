@@ -338,3 +338,138 @@ fn a_glab_refusal_names_its_step() {
         assert_refused(&home.run(args, None), &line, &format!("glab mode {args:?}"));
     }
 }
+
+/// Every file under `root` with its bytes, to tell whether a run changed any.
+fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// A token just passed to `auth login --with-token` that GitLab refuses:
+/// nothing is saved, so a token saved earlier for the host is still there
+/// and still used, and with none saved no store file appears.
+#[test]
+fn a_refused_supplied_token_saves_nothing() {
+    let server = Server::start();
+    let host = server.host();
+    let line = format!(
+        "prmarmot-cli: {host} rejected the token you supplied. Nothing was saved. Pass a \
+         different read_api token for {host} to `prmarmot-cli auth login --with-token --host \
+         {host}` on standard input.\n"
+    );
+    // None saved before.
+    let home = Home::new(&host, "", Glab::Absent);
+    let before = snapshot(&home.root);
+    assert_refused(&home.save("fixture-refused", &host), &line, "none saved");
+    assert_eq!(snapshot(&home.root), before, "nothing written");
+
+    // One saved before: untouched, and the next run still sends it.
+    let home = Home::new(&host, "", Glab::Absent);
+    server.accept.store(true, Ordering::SeqCst);
+    assert_eq!(home.save(TOKEN, &host).status.code(), Some(0));
+    server.accept.store(false, Ordering::SeqCst);
+    let before = snapshot(&home.root);
+    assert!(
+        before.len() > 1,
+        "a store file beside the config: {before:?}"
+    );
+    assert_refused(&home.save("fixture-refused", &host), &line, "one saved");
+    assert_eq!(snapshot(&home.root), before, "the saved token untouched");
+    server.accept.store(true, Ordering::SeqCst);
+    let status = home.run(&["auth", "status"], None);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    assert_eq!(server.seen().last(), Some(&format!("Bearer {TOKEN}")));
+}
+
+/// With --host naming another host than the configured one, a sentence
+/// names that host; the token-saving command it names saves for that host,
+/// the same command with the same --host then finds it, and a run on the
+/// configured host does not (it is another host's token).
+#[test]
+fn the_named_command_saves_for_the_host_the_run_used() {
+    let server = Server::start();
+    let host = server.host();
+    let save = format!("`prmarmot-cli auth login --with-token --host {host}`");
+    for (mode, glab, line) in [
+        (
+            "",
+            Glab::StandIn("#!/bin/sh\nexit 1\n"),
+            format!(
+                "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname \
+                 {host}`, or pass a read_api token to {save} on standard input.\n"
+            ),
+        ),
+        (
+            "token",
+            Glab::Absent,
+            format!(
+                "prmarmot-cli: No token found for {host}. Pass a read_api token to {save} on \
+                 standard input.\n"
+            ),
+        ),
+    ] {
+        let home = Home::new("gitlab.invalid", mode, glab);
+        server.accept.store(false, Ordering::SeqCst);
+        assert_refused(&home.run(&["mine", "--host", &host], None), &line, mode);
+        server.accept.store(true, Ordering::SeqCst);
+        assert_eq!(home.save(TOKEN, &host).status.code(), Some(0), "{mode}");
+        let status = home.run(&["auth", "status", "--host", &host], None);
+        assert_eq!(status.status.code(), Some(0), "{mode}: {status:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout),
+            format!("{host}: signed in as morgan via token.\n"),
+            "{mode}"
+        );
+        // The configured host has no token of its own.
+        let configured = home.run(&["auth", "status"], None);
+        assert_eq!(configured.status.code(), Some(3), "{mode}: {configured:?}");
+        assert!(
+            String::from_utf8_lossy(&configured.stderr).contains("gitlab.invalid"),
+            "{mode}: {configured:?}"
+        );
+    }
+}
+
+/// The third provider's refusal of a token passed to `auth login
+/// --with-token` keeps its own text and code, and saves nothing either.
+#[test]
+fn another_provider_keeps_its_own_refusal_of_a_supplied_token() {
+    let server = Server::start();
+    let host = server.host();
+    let home = Home::new(&host, "", Glab::Absent);
+    let config = home
+        .root
+        .join("config")
+        .join("prmarmot")
+        .join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("provider = \"gitlab\"", "provider = \"pushin\""),
+    )
+    .unwrap();
+    let before = snapshot(&home.root);
+    assert_refused(
+        &home.save("fixture-refused", &host),
+        "prmarmot-cli: Pushin rejected the token (HTTP 401): it may be invalid, expired, or \
+         revoked\n",
+        "pushin",
+    );
+    assert_eq!(snapshot(&home.root), before, "nothing written");
+    assert_eq!(
+        server.seen().last(),
+        Some(&"Bearer fixture-refused".to_owned())
+    );
+}

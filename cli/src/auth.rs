@@ -75,9 +75,17 @@ fn login_with_token(settings: &AuthSettings, agent: &str) -> Outcome {
             return Outcome::NotSignedIn;
         }
     };
+    // Checked before anything is saved: a refused token leaves the store,
+    // and any token saved earlier for this host, as it was.
     let login = match session::probe_login(settings, &token, agent) {
         Ok(login) => login,
-        Err(error) => return Outcome::Failed(error, None),
+        Err(error) => {
+            let supplied = SignInNotes {
+                glab: None,
+                token: Some(prmarmot_core::gitlab::http::TokenOrigin::Supplied),
+            };
+            return Outcome::Failed(error, crate::view::sign_in_facts(settings, supplied));
+        }
     };
     let stored = StoredAuth::pat(&settings.token_namespace(), &token).with_login(&login);
     store(settings, &stored, &login, "a personal access token")

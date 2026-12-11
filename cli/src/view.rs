@@ -670,9 +670,16 @@ pub mod tests {
             (SignInMode::Token, SignInNotes::default())
         );
 
+        // Another provider gets no facts, even for a token passed to
+        // `auth login --with-token`, so its refusal keeps its own text.
+        let supplied = SignInNotes {
+            glab: None,
+            token: Some(TokenOrigin::Supplied),
+        };
         for provider in [config::ProviderKind::Github, config::ProviderKind::Pushin] {
             setup.auth.provider = provider;
             assert_eq!(sign_in_facts(&setup.auth, SignInNotes::default()), None);
+            assert_eq!(sign_in_facts(&setup.auth, supplied), None);
         }
     }
 
