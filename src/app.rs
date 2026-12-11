@@ -688,6 +688,8 @@ impl RootView {
             "conversation"
         } else if keys.retry.is_focused(window) {
             "retry"
+        } else if keys.kept_retry.is_focused(window) {
+            "kept-retry"
         } else if self.table.focus_handle(cx).is_focused(window) {
             "table"
         } else if self

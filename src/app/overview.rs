@@ -36,6 +36,13 @@ pub(super) struct Descriptions {
     fetch: Option<gpui::Task<()>>,
     /// Redraws a rate limit's countdown; dropped with the loads.
     pause_tick: Option<gpui::Task<()>>,
+    /// Draws once more when a slow re-read starts saying "Updating
+    /// description…" (a view keeps its frame until told); one task.
+    updating_mark: Option<gpui::Task<()>>,
+    /// Scenes: hold the next request instead of sending it (`Some(None)`),
+    /// then the request held, answered by `shots_answer_held`.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) held: Option<Option<description::Key>>,
     /// The clock the load rule's budget is counted on.
     origin: Option<std::time::Instant>,
 }
@@ -49,6 +56,13 @@ thread_local! {
         Default::default();
     pub(crate) static SHOTS_DRAWN_OVERVIEW: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The overview's line over a kept description as last rendered: `""`
+    /// for none; untouched when the page was not rendered again.
+    pub(crate) static SHOTS_DRAWN_KEPT_LINE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// How often the one-second mark told the view to draw again.
+    pub(crate) static SHOTS_UPDATING_MARKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Lucide's external-link mark (ISC), after the overview's Open on GitHub.
@@ -62,6 +76,8 @@ pub(crate) struct Keys {
     pub(crate) facts: gpui::FocusHandle,
     pub(crate) conversation: gpui::FocusHandle,
     pub(crate) retry: gpui::FocusHandle,
+    /// The overview page's Try again over a kept description.
+    pub(crate) kept_retry: gpui::FocusHandle,
 }
 
 impl Keys {
@@ -71,6 +87,7 @@ impl Keys {
             facts: cx.focus_handle(),
             conversation: cx.focus_handle(),
             retry: cx.focus_handle(),
+            kept_retry: cx.focus_handle(),
         }
     }
 }
@@ -226,6 +243,12 @@ impl RootView {
                 }));
             }
             Step::Fetch(key) => {
+                self.mark_when_updating(&key, cx);
+                #[cfg(all(test, feature = "shots"))]
+                if let Some(held) = self.descriptions.held.as_mut() {
+                    *held = Some(key);
+                    return;
+                }
                 let transport = self.state.read(cx).transport.clone();
                 let connection = self.descriptions.connection;
                 // An answer for a row no longer shown is kept, not shown
@@ -243,24 +266,85 @@ impl RootView {
                         if this.descriptions.connection != connection {
                             return;
                         }
-                        let now = this.descriptions.now(cx);
-                        let answer = answer.map_err(|(why, wait_secs)| {
-                            if let Some(secs) = wait_secs {
-                                this.descriptions.loads.pause.hit(now, secs * 1000);
-                            }
-                            why
-                        });
-                        let step = this.descriptions.loads.arrived(&key, answer, now);
-                        this.tick_while_paused(cx);
-                        this.run_description_step(step, cx);
-                        // GPUI Fast keeps the last frame of a view until
-                        // something it read changes: the loads are read in
-                        // render, so the view that draws them is told.
-                        cx.notify();
+                        this.description_arrived(&key, answer, cx);
                     });
                 }));
             }
         }
+    }
+
+    fn description_arrived(
+        &mut self,
+        key: &description::Key,
+        answer: Result<Description, (description::Failure, Option<u64>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.descriptions.now(cx);
+        let answer = answer.map_err(|(why, wait_secs)| {
+            if let Some(secs) = wait_secs {
+                self.descriptions.loads.pause.hit(now, secs * 1000);
+            }
+            why
+        });
+        let step = self.descriptions.loads.arrived(key, answer, now);
+        // An answer before the mark: nothing to say any more.
+        if self.descriptions.loads.updating_at(key).is_none() {
+            self.descriptions.updating_mark = None;
+        }
+        self.tick_while_paused(cx);
+        self.run_description_step(step, cx);
+        // GPUI Fast keeps the last frame of a view until something it read
+        // changes: the loads are read in render, so the view that draws
+        // them is told.
+        cx.notify();
+    }
+
+    /// Scenes: hold the next description request (see `Descriptions::held`).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_hold_descriptions(&mut self) {
+        self.descriptions.held = Some(None);
+    }
+
+    /// Scenes: a description request is held.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_holding(&self) -> bool {
+        matches!(self.descriptions.held, Some(Some(_)))
+    }
+
+    /// Scenes: answer the request held (`Descriptions::held`) and stop
+    /// holding.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_answer_held(
+        &mut self,
+        answer: Result<Description, description::Failure>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self
+            .descriptions
+            .held
+            .take()
+            .flatten()
+            .expect("a request is held");
+        self.description_arrived(&key, answer.map_err(|why| (why, None)), cx);
+    }
+
+    /// A newer version read over a kept one says so after a second: one
+    /// redraw then, replaced by the next request's.
+    fn mark_when_updating(&mut self, key: &description::Key, cx: &mut Context<Self>) {
+        let now = self.descriptions.now(cx);
+        self.descriptions.updating_mark = match self.descriptions.loads.updating_at(key) {
+            Some(at) if at > now => Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(at - now))
+                    .await;
+                let _ = this.update(cx, |_, cx| {
+                    #[cfg(all(test, feature = "shots"))]
+                    SHOTS_UPDATING_MARKS.with(|marks| marks.set(marks.get() + 1));
+                    cx.notify();
+                });
+            })),
+            _ => None,
+        };
     }
 
     pub(super) fn description_shown(&self, row: &BoardRow, cx: &App) -> Shown {
@@ -326,7 +410,7 @@ impl RootView {
             // The space stays reserved, saying nothing, while the selection
             // settles; "Loading description…" once the request went out.
             Shown::Idle => div().h(type_size::BODY * 1.4).into_any_element(),
-            Shown::Ready(found) | Shown::Outdated { found, .. } => {
+            Shown::Ready(found) | Shown::Outdated { found, .. } | Shown::Updating { found, .. } => {
                 match description::preview_text(found.blocks()) {
                     None => {
                         #[cfg(all(test, feature = "shots"))]
@@ -369,7 +453,13 @@ impl RootView {
             shown,
             Shown::Failed { .. } | Shown::Paused { .. } | Shown::Outdated { .. }
         );
-        let outdated = matches!(shown, Shown::Outdated { .. });
+        // A kept version's line: the refresh failed, or it is read again.
+        let kept_line = match &shown {
+            Shown::Outdated { .. } | Shown::Updating { .. } => {
+                description::standing_line(&shown, provider_name)
+            }
+            _ => None,
+        };
         // Link-styled buttons: tab stops with visible focus that Enter and
         // Space activate, named by their words.
         // The kit's link: underlined at rest, never colour alone (design
@@ -382,13 +472,16 @@ impl RootView {
         };
         let url = row.url.clone();
         let provider = self.state.read(cx).transport.display_name();
+        // Try again stays where it was while the read it asked runs.
+        let retrying = matches!(shown, Shown::Updating { asked: true, .. });
         let actions = h_flex()
             .gap_3()
-            .when(failed, |actions| {
+            .when(failed || retrying, |actions| {
                 actions
                     .child(
                         link("detail-description-retry", description::TRY_AGAIN.into())
                             .track_focus(&self.overview_keys.retry)
+                            .disabled(retrying)
                             .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
                     )
                     .child(
@@ -428,10 +521,8 @@ impl RootView {
                 .border_b_1()
                 .border_color(theme.border)
                 .children(crate::app::shots_probe("detail-description"))
+                .when_some(kept_line, |block, line| block.child(quiet_line(line)))
                 .child(body)
-                .when(outdated, |block| {
-                    block.child(quiet_line(description::OUTDATED.into()))
-                })
                 .child(actions)
                 .into_any_element(),
         )
@@ -711,6 +802,15 @@ impl RootView {
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_DRAWN_KEPT_LINE.with(|kept| {
+            *kept.borrow_mut() = Some(match &shown {
+                Shown::Outdated { .. } | Shown::Updating { .. } => {
+                    description::standing_line(&shown, provider).unwrap_or_default()
+                }
+                _ => String::new(),
+            })
+        });
         let description_body: AnyElement = match &shown {
             Shown::Idle | Shown::Loading => {
                 quiet(description::standing_line(&shown, provider).unwrap_or_default())
@@ -746,31 +846,51 @@ impl RootView {
                     .into_any_element()
             }
             Shown::Ready(found) => render_description(&row.id, found, provider, cx),
-            // The version already read, as it was, under one quiet line.
-            Shown::Outdated { found, .. } => v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .relative()
-                                .children(crate::app::shots_probe("overview-outdated"))
-                                .text_size(type_size::SMALL)
-                                .text_color(theme.muted_foreground)
-                                .child(description::OUTDATED),
-                        )
-                        .child(
-                            Button::new("overview-outdated-retry")
-                                .link()
-                                .small()
-                                .label(description::TRY_AGAIN)
-                                .on_click(cx.listener(|this, _, _, cx| this.retry_description(cx))),
-                        ),
-                )
-                .child(render_description(&row.id, found, provider, cx))
-                .into_any_element(),
+            // The version already read, as it was, under the heading's one
+            // quiet line: the refresh failed (with Try again), or it is read
+            // again. Try again stays where it was while its read runs, so
+            // focus does not move (design answer on the kept line).
+            Shown::Outdated { found, .. } | Shown::Updating { found, .. } => {
+                let failed = matches!(shown, Shown::Outdated { .. });
+                let retrying = matches!(shown, Shown::Updating { asked: true, .. });
+                let line = description::standing_line(&shown, provider).unwrap_or_default();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .id("overview-kept-line")
+                                    .relative()
+                                    .role(gpui::Role::Label)
+                                    .children(crate::app::shots_probe("overview-outdated"))
+                                    .text_size(type_size::SMALL)
+                                    .text_color(theme.muted_foreground)
+                                    .child(line),
+                            )
+                            .when(failed || retrying, |line| {
+                                line.child(
+                                    div()
+                                        .relative()
+                                        .children(crate::app::shots_probe("overview-kept-retry"))
+                                        .child(
+                                            Button::new("overview-outdated-retry")
+                                                .small()
+                                                .label(description::TRY_AGAIN)
+                                                .track_focus(&self.overview_keys.kept_retry)
+                                                .disabled(retrying)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.retry_description(cx)
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(render_description(&row.id, found, provider, cx))
+                    .into_any_element()
+            }
         };
         let description_section = v_flex()
             .py(px(20.))
