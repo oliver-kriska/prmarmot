@@ -1029,6 +1029,15 @@ values in the code. New features get the next free number in their area.
   660-pixel column. Images are not loaded; each says "Image not loaded:" with its description in a dashed box.
   **Conversation** links to GitHub. **Back to board** (or Esc) returns to the same row, filters and scroll.
   GitHub only. _unreleased_
+- **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
+  Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
+  what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
+  `<a href>` a link), and other tags are left out with their text kept; no attribute but a link's address is ever
+  used. A bare web address is a link, showing the address it opens. Task lists show an empty or a ticked box,
+  read-only. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
+  folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
+  cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images are still
+  never loaded. _unreleased_
 
 ## Platform notes
 

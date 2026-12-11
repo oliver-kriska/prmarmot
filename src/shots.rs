@@ -548,6 +548,13 @@ enum Act {
     /// Read the file at this path from the tree, then open these threads'
     /// cards, as each card's Show replies does.
     Open(&'static str, &'static [&'static str]),
+    /// As [`Act::Open`], then open these details blocks (by where each is
+    /// drawn), as a click on each summary does.
+    OpenDetails(
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ),
     /// Steps on the Files tree, in order (hub 1238).
     Tree(&'static [TreeOp]),
     /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
@@ -1941,6 +1948,28 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 });
             })
             .expect("open");
+        }
+        Act::OpenDetails(path, ids, details) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump(path), window, cx);
+                    for id in ids {
+                        reader.shots_open_card(id, window, cx);
+                    }
+                });
+            })
+            .expect("open");
+            // Drawn closed first, so the open picture shows a drawn view
+            // drawing again when the set changes.
+            cx.run_until_parked();
+            cx.update_window(any, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                for key in details {
+                    crate::reader::markdown::toggle_details(key, window, cx);
+                }
+            })
+            .expect("open details");
         }
         Act::Select(path, start, end) => {
             cx.update(|cx| {

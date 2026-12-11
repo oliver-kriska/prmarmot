@@ -213,6 +213,27 @@ pub const PART_OF_COMMENT: &str = "Only part of this comment is shown.";
 /// (spec §5: an empty replacement needs words).
 pub const SUGGESTED_CHANGE: &str = "Suggested change";
 pub const REMOVE_THESE_LINES: &str = "Remove these lines";
+/// A details block's summary when it gives none, as a browser shows it,
+/// and its open/close control's tooltip.
+pub const DETAILS: &str = "Details";
+pub const SHOW_DETAILS: &str = "Show details";
+pub const HIDE_DETAILS: &str = "Hide details";
+/// Under a table cut at its bounds: how much more it has.
+pub fn table_more(rows: usize, columns: usize) -> Option<String> {
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} more {}", if n == 1 { one } else { many });
+    match (rows, columns) {
+        (0, 0) => None,
+        (r, 0) => Some(format!("{} not shown", count(r, "row", "rows"))),
+        (0, c) => Some(format!("{} not shown", count(c, "column", "columns"))),
+        (r, c) => Some(format!(
+            "{} and {} not shown",
+            count(r, "row", "rows"),
+            count(c, "column", "columns")
+        )),
+    }
+}
+
 /// An alert's kind, drawn in bold over its quote (`> [!NOTE]`).
 pub const ALERT_NOTE: &str = "Note";
 pub const ALERT_TIP: &str = "Tip";
