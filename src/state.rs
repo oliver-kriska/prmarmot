@@ -2341,6 +2341,22 @@ impl AppState {
         finished
     }
 
+    /// Undo [`Self::finish_place`]: the place is back in Continue and
+    /// Recent reads where it stood, and nothing opens. False when there is
+    /// no finished place of `pr_id` under this account.
+    pub fn unfinish_place(&mut self, pr_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(reading) = self.reading.as_mut() else {
+            return false;
+        };
+        let before = marked(reading);
+        if !reading.places.unfinish(pr_id, chrono::Utc::now()) {
+            return false;
+        }
+        self.remark(before);
+        self.write_places(cx);
+        true
+    }
+
     /// Forget this place: exactly one record (R45).
     pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {

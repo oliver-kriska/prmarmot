@@ -474,6 +474,92 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     path
 }
 
+/// Done reading in the reader after a deliberate move (a Viewed mark):
+/// the board comes back saying "Removed #128 from Continue and Recent
+/// reads." with Undo; Undo puts the place back in Recent reads without
+/// opening the reader again. Opened and left with no move, Done reading
+/// records nothing and the board says nothing.
+#[test]
+fn done_reading_in_the_reader_tells_the_board() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    for moved in [true, false] {
+        let mut board = open_pr_board(&fixture, false);
+        let (root, _) = {
+            board.dispatch(Box::new(crate::app::OpenPr));
+            board.sheet()
+        };
+        board.type_and_read("demo-labs/atlas#128");
+        board.press_open();
+        settle(&mut board.cx, Duration::from_secs(30), |cx| {
+            root.read(cx)
+                .shots_reader()
+                .is_some_and(|reader| reader.read(cx).shown())
+        });
+        let reader = board
+            .cx
+            .update(|cx| root.read(cx).shots_reader())
+            .expect("the reader opened");
+        let any = board.window;
+        if moved {
+            board
+                .cx
+                .update_window(any, |_, window, cx| {
+                    reader.update(cx, |reader, cx| {
+                        reader.shots_tree(TreeOp::View("src/lib.rs"), window, cx)
+                    })
+                })
+                .expect("view");
+        }
+        board
+            .cx
+            .update_window(any, |_, _, cx| {
+                reader.update(cx, |reader, cx| reader.finish_review(cx))
+            })
+            .expect("done reading");
+        settle(&mut board.cx, Duration::from_secs(5), |cx| {
+            root.read(cx).shots_reader().is_none()
+        });
+        let notice = board.cx.update(|cx| root.read(cx).shots_done_notice());
+        let recent = |board: &mut OpenPrBoard| {
+            board.cx.update(|cx| {
+                board
+                    .state
+                    .read(cx)
+                    .recent_places()
+                    .iter()
+                    .map(|place| place.number)
+                    .collect::<Vec<_>>()
+            })
+        };
+        if !moved {
+            assert_eq!(notice, None, "nothing recorded, nothing said");
+            assert_eq!(recent(&mut board), Vec::<u64>::new());
+            board.finish();
+            continue;
+        }
+        assert_eq!(
+            notice,
+            Some(prmarmot_core::reader::copy::done_reading_removed('#', 128))
+        );
+        assert_eq!(recent(&mut board), Vec::<u64>::new(), "out of Recent reads");
+        let_time_pass(&mut board.cx, any, Duration::from_millis(300));
+        shoot(&mut board.cx, any, "done-reading-from-the-reader-light");
+        board
+            .cx
+            .update_window(any, |_, _, cx| {
+                root.update(cx, |root, cx| root.shots_undo_done(cx))
+            })
+            .expect("undo");
+        settle(&mut board.cx, Duration::from_secs(5), |_| true);
+        assert_eq!(recent(&mut board), vec![128], "back in Recent reads");
+        assert!(
+            board.cx.update(|cx| root.read(cx).shots_reader()).is_none(),
+            "Undo opens nothing"
+        );
+        board.finish();
+    }
+}
+
 /// The fixture directory for the reader scenes (`pull.json`,
 /// `compare.diff`, `threads.json`, captured from a real pull request);
 /// `PRMARMOT_SHOTS_READER` names it. Unset, the reader scenes are skipped.

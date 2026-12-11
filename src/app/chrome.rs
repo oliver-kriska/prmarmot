@@ -367,6 +367,52 @@ impl RootView {
             )
     }
 
+    /// "Removed #128 from Continue and Recent reads." with Undo and
+    /// Dismiss, after Done reading finished a place.
+    pub(super) fn render_done_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let notice = self.done_notice.as_ref()?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .id("board-done-notice")
+                .role(gpui::Role::Status)
+                .aria_label(notice.text.clone())
+                .flex_shrink_0()
+                .px(px(crate::design::HEADER_PAD_X))
+                .py_1()
+                .gap_2()
+                .bg(theme.muted)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(type_size::SMALL)
+                        .text_color(theme.foreground)
+                        .child(notice.text.clone()),
+                )
+                .child(
+                    Button::new("board-done-undo")
+                        .small()
+                        .ghost()
+                        .label(prmarmot_core::reader::copy::UNDO)
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_done_reading(cx))),
+                )
+                .child(
+                    Button::new("board-done-dismiss")
+                        .small()
+                        .ghost()
+                        .label(prmarmot_core::reader::copy::DISMISS)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.done_notice = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     pub(super) fn render_freshness_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let state = self.state.read(cx);
         if state.setup != SetupStatus::Ready {

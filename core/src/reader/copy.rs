@@ -501,6 +501,8 @@ pub const REVIEW_PROGRESS: &str = "Review progress";
 pub const DONE_READING: &str = "Done reading";
 /// A notice's way back from the change it reports.
 pub const UNDO: &str = "Undo";
+/// Puts a board notice away without acting on it.
+pub const DISMISS: &str = "Dismiss";
 
 /// The board's notice after Done reading: "Removed #128 from Continue and
 /// Recent reads." (`!128` where the provider says so).
