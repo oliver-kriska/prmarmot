@@ -641,6 +641,15 @@ fn done_reading_on_the_board(
             None, '#', number
         ))
     );
+    // Clear reading history takes a finished place too: nothing is left
+    // for Undo to bring back.
+    assert!(cx.update(|cx| state.read(cx).kept_place(&id).is_some()));
+    cx.update(|cx| state.update(cx, |state, cx| state.clear_places(cx)));
+    assert_eq!(
+        cx.update(|cx| state.read(cx).kept_place(&id).map(|place| place.number)),
+        None,
+        "cleared, finished or not"
+    );
 }
 
 /// Done reading from a resumable row's menu: the board's notice with
