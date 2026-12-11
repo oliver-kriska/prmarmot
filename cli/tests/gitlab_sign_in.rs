@@ -305,12 +305,15 @@ fn token_mode_with_no_token_asks_for_one() {
 fn a_glab_refusal_names_its_step() {
     let host = "127.0.0.1:9";
     let save = format!("`prmarmot-cli auth login --with-token --host {host}`");
+    // A host on a port signs in to glab under its name, the port in its
+    // API host.
+    let login = "glab auth login --hostname 127.0.0.1 --api-host 127.0.0.1:9";
     for (script, line) in [
         (
             "#!/bin/sh\nexit 1\n",
             format!(
-                "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname \
-                 {host}`, or pass a read_api token to {save} on standard input.\n"
+                "prmarmot-cli: glab isn't signed in to {host}. Run `{login}`, or pass a \
+                 read_api token to {save} on standard input.\n"
             ),
         ),
         (
@@ -331,9 +334,7 @@ fn a_glab_refusal_names_its_step() {
         "glab",
         Glab::StandIn("#!/bin/sh\nprintf 'HTTP/2.0 401 Unauthorized\\r\\n\\r\\n{}'\nexit 1\n"),
     );
-    let line = format!(
-        "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname {host}`.\n"
-    );
+    let line = format!("prmarmot-cli: glab isn't signed in to {host}. Run `{login}`.\n");
     for args in COMMANDS {
         assert_refused(&home.run(args, None), &line, &format!("glab mode {args:?}"));
     }
@@ -402,13 +403,15 @@ fn the_named_command_saves_for_the_host_the_run_used() {
     let server = Server::start();
     let host = server.host();
     let save = format!("`prmarmot-cli auth login --with-token --host {host}`");
+    let (name, _) = host.split_once(':').expect("the loopback server's port");
+    let login = format!("glab auth login --hostname {name} --api-host {host}");
     for (mode, glab, line) in [
         (
             "",
             Glab::StandIn("#!/bin/sh\nexit 1\n"),
             format!(
-                "prmarmot-cli: glab isn't signed in to {host}. Run `glab auth login --hostname \
-                 {host}`, or pass a read_api token to {save} on standard input.\n"
+                "prmarmot-cli: glab isn't signed in to {host}. Run `{login}`, or pass a \
+                 read_api token to {save} on standard input.\n"
             ),
         ),
         (

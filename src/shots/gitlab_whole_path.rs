@@ -758,6 +758,9 @@ import json, sys, urllib.request, urllib.error
 MARK = "{nonce}"
 HOST = "{host}"
 BASE = "http://" + HOST
+# glab files a login for a host on a port under its name (the port in its
+# API host) and refuses a name with a port in `auth status` and `api`.
+NAME = HOST.split(":")[0]
 args = sys.argv[1:]
 
 def call(method, url, body=None, headers=None):
@@ -782,8 +785,10 @@ def opt(name):
         return args[i + 1] if i + 1 < len(args) else None
     return None
 
+if ":" in (opt("--hostname") or ""):
+    refuse("a hostname with a port, which glab refuses")
 if args[:2] == ["auth", "status"]:
-    if opt("--hostname") != HOST:
+    if opt("--hostname") != NAME:
         refuse("auth status for another host")
     status = call("GET", BASE + "/__glab/auth-status")[0]
     if status == 200:
@@ -792,7 +797,7 @@ if args[:2] == ["auth", "status"]:
     sys.exit(1)
 if args[:1] != ["api"]:
     refuse("not an api call")
-if opt("--hostname") != HOST:
+if opt("--hostname") != NAME:
     refuse("api for another host")
 if "--include" not in args:
     refuse("without --include")
@@ -2105,15 +2110,21 @@ fn assert_gitlab_offers_before_connecting(board: &mut Board, case: &str) {
     assert!(drawn.contains("agent-filter"), "{case}: {drawn:?}");
 }
 
-/// The sign-in detail as drawn: glab's login for `host` on one line.
+/// The sign-in detail as drawn: glab's login for `host` (a host on a port:
+/// its name, then `--api-host` and the whole host) on one line.
 fn assert_glab_login_whole(board: &mut Board, host: &str, case: &str) {
     crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
     board.draw();
     let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
-    let command = ["glab", "auth", "login", "--hostname", host];
+    let login = prmarmot_core::gitlab::glab_login(host);
+    let command: Vec<&str> = login.split(' ').collect();
     let at = words
         .windows(command.len())
-        .position(|run| run.iter().map(|(word, _)| word.as_str()).eq(command))
+        .position(|run| {
+            run.iter()
+                .map(|(word, _)| word.as_str())
+                .eq(command.iter().copied())
+        })
         .unwrap_or_else(|| panic!("{case}: {words:?}"));
     let line = &words[at..at + command.len()];
     assert!(
@@ -2179,6 +2190,162 @@ fn sign_in_screens(theme: &str) {
         assert_glab_login_whole(&mut board, &fixture.host(), auth);
         board.finish();
         fixture.stop();
+    }
+}
+
+/// glab's login for a host on a port, drawn in a column of `width`: the
+/// words as laid out, grouped into lines.
+fn login_lines(theme: &str, detail: &str, width: f32, picture: Option<&str>) -> Vec<Vec<String>> {
+    struct Column(String, f32);
+    impl gpui::Render for Column {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _};
+            use gpui_component::ActiveTheme as _;
+            gpui::div()
+                .size_full()
+                .p(px(12.))
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .child(
+                    gpui::div()
+                        .w(px(self.1))
+                        .child(crate::app::between_words(&self.0)),
+                )
+        }
+    }
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(crate::skin::Look::default());
+    });
+    let pref = crate::theme::ThemePref::resolve(Some(theme));
+    let window = cx
+        .open_window(size(px(width + 24.), px(240.)), |window, cx| {
+            pref.apply(window, cx);
+            cx.new(|_| Column(detail.to_owned(), width))
+        })
+        .expect("window");
+    crate::app::SHOTS_WORDS.with(|words| words.borrow_mut().clear());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .expect("draw");
+    let words = crate::app::SHOTS_WORDS.with(|words| words.borrow().clone());
+    if let Some(name) = picture {
+        shoot(&mut cx, window.into(), name);
+    }
+    assert_eq!(
+        words.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(),
+        detail.split_whitespace().collect::<Vec<_>>(),
+        "every word drawn once, in order"
+    );
+    let height = words[0].1.size.height;
+    let mut lines: Vec<(gpui::Pixels, Vec<String>)> = Vec::new();
+    for (word, bounds) in &words {
+        assert_eq!(bounds.size.height, height, "{word:?} is one line tall");
+        assert!(
+            bounds.right() <= px(12. + width + 0.5),
+            "{word:?} within the column"
+        );
+        match lines.last_mut() {
+            Some((y, line)) if *y == bounds.top() => line.push(word.clone()),
+            _ => lines.push((bounds.top(), vec![word.clone()])),
+        }
+    }
+    if picture.is_some() || width == 900. || width == 260. {
+        println!("shots: glab login at {width} px ({theme}):");
+        for (_, line) in &lines {
+            println!("  | {}", line.join(" "));
+        }
+    }
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+/// glab's login for a host on a port in the app's sign-in sentence (design,
+/// hub call 1758): whole on one line where it fits; wider than the column,
+/// one break, before `--api-host`, the flag with its value; a group wider
+/// than the column breaks between its words. Never a word split, never a
+/// line it was not given.
+fn login_layout(theme: &str) {
+    let host = "gitlab.example.org:8443";
+    let detail = prmarmot_core::gitlab::sign_in_glab_signed_out(host);
+    let login = prmarmot_core::gitlab::glab_login(host);
+    let command: Vec<&str> = login.split(' ').collect();
+    assert_eq!(
+        command,
+        [
+            "glab",
+            "auth",
+            "login",
+            "--hostname",
+            "gitlab.example.org",
+            "--api-host",
+            host
+        ]
+    );
+    let holding = |lines: &[Vec<String>]| -> Vec<Vec<String>> {
+        // The command's words, by the line each was drawn on.
+        let words: Vec<(usize, &String)> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, line)| line.iter().map(move |word| (ix, word)))
+            .collect();
+        let at = words
+            .windows(command.len())
+            .position(|run| {
+                run.iter()
+                    .map(|(_, word)| word.as_str())
+                    .eq(command.iter().copied())
+            })
+            .unwrap_or_else(|| panic!("the command, uninterrupted: {lines:?}"));
+        let mut found: Vec<(usize, Vec<String>)> = Vec::new();
+        for (ix, word) in &words[at..at + command.len()] {
+            match found.last_mut() {
+                Some((line, part)) if line == ix => part.push((*word).clone()),
+                _ => found.push((*ix, vec![(*word).clone()])),
+            }
+        }
+        found.into_iter().map(|(_, part)| part).collect()
+    };
+    let wide = holding(&login_lines(theme, &detail, 900., None));
+    assert_eq!(wide, std::slice::from_ref(&command), "whole on one line");
+    // Narrower, 10 px at a time, until the command no longer fits on a
+    // line: its first break is before --api-host.
+    let mut width = 900.;
+    let medium = loop {
+        width -= 10.;
+        assert!(width > 260., "the command never broke");
+        let held = holding(&login_lines(theme, &detail, width, None));
+        if held.len() > 1 {
+            break held;
+        }
+    };
+    assert_eq!(
+        medium,
+        [command[..5].to_vec(), command[5..].to_vec()],
+        "one break, before --api-host, at {width} px"
+    );
+    login_lines(
+        theme,
+        &detail,
+        width,
+        Some(&format!("gitlab-sign-in-glab-login-port-{theme}")),
+    );
+    // Narrower than its first group (each word still fits): between words.
+    let narrow = holding(&login_lines(theme, &detail, 260., None));
+    assert!(narrow.len() > 2, "between its words: {narrow:?}");
+    assert!(narrow.concat() == command, "{narrow:?}");
+}
+
+#[test]
+fn gitlab_glab_login_for_a_host_on_a_port_breaks_before_its_api_host() {
+    for theme in ["light", "dark"] {
+        login_layout(theme);
     }
 }
 

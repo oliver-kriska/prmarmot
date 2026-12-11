@@ -155,24 +155,50 @@ const COMMANDS: [(&str, usize); 3] = [
     ("glab --version", 0),
 ];
 
+/// Flags that may follow a command with one value each (glab's API host for
+/// a host on a port). Each belongs to the command, and a command too wide
+/// for its line breaks before such a flag first, keeping it with its value.
+const FLAGS: [&str; 1] = ["--api-host"];
+
 /// `detail` laid out word by word, so a line only breaks between words.
 /// The text wrapper also breaks after a hyphen, which split a command's
 /// `--with-token` across two lines; the words themselves are unchanged.
 pub(crate) fn between_words(detail: &str) -> Div {
+    let words = |group: &[&str]| {
+        h_flex()
+            .flex_wrap()
+            .items_start()
+            .children(group.iter().map(|word| word_item(word)))
+    };
     h_flex()
         .flex_wrap()
         .items_start()
         .children(units(detail).into_iter().map(|unit| {
-            if let [word] = unit.as_slice() {
-                word_item(word).into_any_element()
-            } else {
-                h_flex()
+            let groups = groups(&unit);
+            match (unit.as_slice(), groups.as_slice()) {
+                ([word], _) => word_item(word).into_any_element(),
+                (_, [group]) => words(group).into_any_element(),
+                // A command with flags: whole when it fits, else broken
+                // before a flag, else between any words.
+                _ => h_flex()
                     .flex_wrap()
                     .items_start()
-                    .children(unit.iter().map(|word| word_item(word)))
-                    .into_any_element()
+                    .children(groups.iter().map(|group| words(group)))
+                    .into_any_element(),
             }
         }))
+}
+
+/// A command's words, split before each of its [`FLAGS`].
+fn groups<'a>(unit: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for word in unit {
+        match groups.last_mut() {
+            Some(group) if !FLAGS.contains(word) => group.push(word),
+            _ => groups.push(vec![word]),
+        }
+    }
+    groups
 }
 
 /// The detail's words, a named command's words grouped together.
@@ -190,7 +216,10 @@ fn units(detail: &str) -> Vec<Vec<&str>> {
                 });
             found.then_some(end)
         });
-        let end = command.unwrap_or(ix + 1);
+        let mut end = command.unwrap_or(ix + 1);
+        while command.is_some() && end + 1 < words.len() && FLAGS.contains(&words[end]) {
+            end += 2;
+        }
         units.push(words[ix..end].to_vec());
         ix = end;
     }
@@ -241,7 +270,7 @@ fn shots_word(word: String) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::units;
+    use super::{groups, units};
 
     #[test]
     fn a_named_command_is_one_unit_and_every_other_word_its_own() {
@@ -288,25 +317,74 @@ mod tests {
 
     /// glab's login for a host is kept whole with the host it names, in
     /// each sentence that names it; the token command stays whole beside it.
+    /// For a host on a port the command carries `--api-host` and the whole
+    /// host: one command, which may break before `--api-host` and nowhere
+    /// else first. Without a port it is one group, as before.
     #[test]
     fn glab_login_is_one_unit_with_its_host() {
-        let host = "gitlab.example.com:8443";
-        let glab = vec!["glab", "auth", "login", "--hostname", host];
         let token = vec!["prmarmot-cli", "auth", "login", "--with-token"];
-        for (detail, with_token) in [
-            (prmarmot_core::gitlab::sign_in_glab_missing(host), true),
-            (prmarmot_core::gitlab::sign_in_glab_signed_out(host), true),
-            (prmarmot_core::gitlab::sign_in_glab(host), false),
+        let port = "gitlab.example.com:8443";
+        let with_port = vec![
+            "glab",
+            "auth",
+            "login",
+            "--hostname",
+            "gitlab.example.com",
+            "--api-host",
+            port,
+        ];
+        let plain = "gitlab.example.com";
+        let without = vec!["glab", "auth", "login", "--hostname", plain];
+        for (host, glab, groups_of_glab) in [
+            (port, &with_port, vec![&with_port[..5], &with_port[5..]]),
+            (plain, &without, vec![&without[..]]),
         ] {
-            let split = units(&detail);
-            assert!(split.contains(&glab), "{split:?}");
-            assert_eq!(split.contains(&token), with_token, "{split:?}");
-            assert_eq!(
-                split.concat(),
-                detail.split_whitespace().collect::<Vec<_>>(),
-                "every word once, in order"
-            );
+            for (detail, with_token) in [
+                (prmarmot_core::gitlab::sign_in_glab_missing(host), true),
+                (prmarmot_core::gitlab::sign_in_glab_signed_out(host), true),
+                (prmarmot_core::gitlab::sign_in_glab(host), false),
+            ] {
+                let split = units(&detail);
+                assert!(split.contains(glab), "{split:?}");
+                assert_eq!(split.contains(&token), with_token, "{split:?}");
+                assert_eq!(
+                    split.concat(),
+                    detail.split_whitespace().collect::<Vec<_>>(),
+                    "every word once, in order"
+                );
+                assert_eq!(groups(glab), groups_of_glab, "{host}");
+                // Every other unit is one group: only the login breaks at a
+                // flag.
+                for unit in split.iter().filter(|unit| *unit != glab) {
+                    assert_eq!(groups(unit).len(), 1, "{unit:?}");
+                }
+            }
         }
+        // Closing punctuation on the API host keeps it in the command.
+        assert_eq!(
+            units("Run glab auth login --hostname h --api-host h:1. Then"),
+            [
+                vec!["Run"],
+                vec![
+                    "glab",
+                    "auth",
+                    "login",
+                    "--hostname",
+                    "h",
+                    "--api-host",
+                    "h:1."
+                ],
+                vec!["Then"],
+            ]
+        );
+        // A flag with no value after it is a word of its own.
+        assert_eq!(
+            units("glab auth login --hostname h --api-host"),
+            [
+                vec!["glab", "auth", "login", "--hostname", "h"],
+                vec!["--api-host"]
+            ]
+        );
         // Without its host, or at the very end, the words stay apart.
         assert_eq!(
             units("with glab auth login."),
