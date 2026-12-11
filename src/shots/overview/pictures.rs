@@ -1,0 +1,525 @@
+//! Pictures in the Overview's description, fetched through a fetcher that
+//! answers with hand-made pictures and records every ticket it is handed:
+//! loaded, loading, failed, too large, a host to ask about, a tall picture
+//! at its height cap, two in one paragraph, a private upload GitHub will
+//! not give, pictures inside a folded section, and the reader's place
+//! kept while a picture above it loads.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use gpui::{px, Bounds, Entity, Pixels};
+use prmarmot_core::reader::media::fetch::client::MediaFetch;
+use prmarmot_core::reader::media::fetch::{Fetched, LoadTicket, TooLarge, Unsupported};
+use prmarmot_core::reader::media::header::ImageKind;
+
+use super::{open, Board, Setup};
+use crate::reader::media::MediaCache;
+
+/// A user-attachments address for picture `n`.
+fn upload(n: u32) -> String {
+    format!("https://github.com/user-attachments/assets/0000000{n}-5c1e-4b7a-9f2d-3a8e6c1d2b4f")
+}
+
+const ASKED: &str = "https://images.example.com/sync-chart.png";
+const SVG: &str = "https://raw.githubusercontent.com/demo-labs/atlas/main/docs/flow.svg";
+
+/// A picture drawn by hand: a tinted page with a header bar and a few
+/// blocks, like a screenshot.
+fn picture(width: u32, height: u32, tint: [u8; 3]) -> Fetched {
+    let canvas = image::RgbaImage::from_fn(width, height, |x, y| {
+        let bar = y < height / 8;
+        let block = (x / (width / 6).max(1)) % 2 == 1 && (y / (height / 5).max(1)) % 2 == 1;
+        let [r, g, b] = tint;
+        if bar {
+            image::Rgba([r / 2, g / 2, b / 2, 255])
+        } else if block {
+            image::Rgba([255 - r / 3, 255 - g / 3, 255 - b / 3, 255])
+        } else {
+            image::Rgba([r, g, b, 255])
+        }
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    canvas
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("a PNG");
+    Fetched::Loaded {
+        bytes: out.into_inner(),
+        kind: ImageKind::Png,
+        width,
+        height,
+    }
+}
+
+/// Answers by address; holds every fetch while `hold` is set.
+#[derive(Default)]
+struct Mock {
+    answers: Mutex<HashMap<String, Fetched>>,
+    seen: Mutex<Vec<(String, Option<String>)>>,
+    hold: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Mock {
+    fn new(answers: Vec<(String, Fetched)>) -> Arc<Self> {
+        Arc::new(Mock {
+            answers: Mutex::new(answers.into_iter().collect()),
+            ..Mock::default()
+        })
+    }
+
+    fn hold(&self, hold: bool) {
+        *self.hold.lock().unwrap() = hold;
+        self.wake.notify_all();
+    }
+
+    fn answer(&self, url: &str, answer: Fetched) {
+        self.answers.lock().unwrap().insert(url.to_owned(), answer);
+    }
+
+    /// The tickets handed over, as (address, accepted host), sorted.
+    fn seen(&self) -> Vec<(String, Option<String>)> {
+        let mut seen = self.seen.lock().unwrap().clone();
+        seen.sort();
+        seen
+    }
+}
+
+impl MediaFetch for Mock {
+    fn fetch(&self, ticket: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
+        self.seen.lock().unwrap().push((
+            ticket.url().to_owned(),
+            ticket.accepted_host().map(str::to_owned),
+        ));
+        let held = self.hold.lock().unwrap();
+        let _held = self
+            .wake
+            .wait_timeout_while(held, Duration::from_secs(20), |hold| *hold)
+            .unwrap();
+        self.answers
+            .lock()
+            .unwrap()
+            .get(ticket.url())
+            .cloned()
+            .unwrap_or(Fetched::Failed {
+                status: Some(404),
+                retry: false,
+            })
+    }
+}
+
+/// The board with the overview example's description replaced by `body`,
+/// its overview open and its description in.
+fn overview(body: &str, theme: &str, mock: &Arc<Mock>, height: f32) -> Board {
+    let mut board = open(Setup {
+        theme,
+        width: 1120.,
+        height,
+        fetcher: Some(mock.clone()),
+        ..Setup::default()
+    });
+    let file = board.home.join("body.md");
+    std::fs::write(&file, body).expect("the body");
+    std::env::set_var("PRMARMOT_DEMO_BODY_FILE", &file);
+    board.select(284);
+    board.open_details();
+    board.wait_for(284);
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+        })
+        .expect("overview");
+    board.rest(Duration::from_millis(200));
+    board
+}
+
+impl Board {
+    fn media(&mut self) -> Entity<MediaCache> {
+        let root = self.root.clone();
+        self.cx.update(|cx| root.read(cx).shots_media())
+    }
+
+    /// Until nothing is under way (or 10 s).
+    fn settle_pictures(&mut self) {
+        let media = self.media();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            self.rest(Duration::from_millis(40));
+            if !self.cx.update(|cx| media.read(cx).shots_busy()) {
+                break;
+            }
+        }
+        self.rest(Duration::from_millis(100));
+    }
+
+    fn slot(&mut self, url: &str) -> Bounds<Pixels> {
+        let media = self.media();
+        self.cx
+            .update(|cx| media.read(cx).shots_slot(url))
+            .unwrap_or_else(|| panic!("{url} is drawn"))
+    }
+
+    fn ready(&mut self, url: &str) -> bool {
+        let media = self.media();
+        self.cx.update(|cx| media.read(cx).shots_ready(url))
+    }
+
+    fn scroll_page(&mut self, down: f32) {
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, _, cx| {
+                root.update(cx, |app, cx| app.shots_scroll_overview(down, cx))
+            })
+            .expect("scroll");
+        self.rest(Duration::from_millis(100));
+    }
+
+    fn mouse(&mut self, down: bool) {
+        let position = gpui::point(px(560.), px(500.));
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                let event = if down {
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    })
+                } else {
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                    })
+                };
+                window.dispatch_event(event, cx);
+            })
+            .expect("mouse");
+        self.cx.run_until_parked();
+    }
+}
+
+fn gallery_body() -> String {
+    format!(
+        "Screens from the offline run.\n\n\
+         ![Library after restart]({})\n\n\
+         Before and after the fix:\n\n\
+         ![Before]({}) ![After]({})\n\n\
+         The whole sync trace, shown at its height:\n\n\
+         ![Sync trace]({})\n\n\
+         ![Sync timing chart]({ASKED})\n\n\
+         ![Crash on a flaky network]({})\n\n\
+         ![Full-resolution capture]({})\n\n\
+         ![Private screenshot]({})\n\n\
+         ![Flow diagram]({SVG})\n",
+        upload(1),
+        upload(2),
+        upload(3),
+        upload(4),
+        upload(5),
+        upload(6),
+        upload(7),
+    )
+}
+
+fn gallery_answers() -> Vec<(String, Fetched)> {
+    vec![
+        (upload(1), picture(1600, 900, [72, 120, 200])),
+        (upload(2), picture(320, 200, [200, 110, 90])),
+        (upload(3), picture(320, 200, [90, 170, 110])),
+        (upload(4), picture(400, 3000, [150, 110, 190])),
+        (ASKED.to_owned(), picture(800, 360, [60, 150, 160])),
+        (
+            upload(5),
+            Fetched::Failed {
+                status: Some(503),
+                retry: true,
+            },
+        ),
+        (upload(6), Fetched::TooLarge(TooLarge::Bytes)),
+        // upload(7): GitHub answers 404 for a private upload without a
+        // signed address (the mock's default).
+        (SVG.to_owned(), Fetched::Unsupported(Unsupported::Svg)),
+    ]
+}
+
+/// Every state in one description, light and dark: a picture at the
+/// column's width, two side by side, a tall one at its 360 pt cap, a host
+/// to ask about, a failure to try again, one too large, a private upload
+/// and an SVG as words. Only GitHub's addresses are fetched, each once and
+/// with nothing but its address; the asked host only after Load, and then
+/// with that host accepted.
+#[test]
+fn pictures_in_the_description() {
+    for theme in ["light", "dark"] {
+        let mock = Mock::new(gallery_answers());
+        let mut board = overview(&gallery_body(), theme, &mock, 1900.);
+        board.settle_pictures();
+        let github: Vec<(String, Option<String>)> = (1..=7)
+            .map(upload)
+            .chain([SVG.to_owned()])
+            .map(|url| (url, None))
+            .collect();
+        let mut expected = github.clone();
+        expected.sort();
+        assert_eq!(mock.seen(), expected, "GitHub's addresses, once each");
+        for n in 1..=4 {
+            assert!(board.ready(&upload(n)), "picture {n}");
+        }
+        let column = board.slot(&upload(1));
+        assert_eq!(
+            (f32::from(column.size.width), f32::from(column.size.height)),
+            (640., 360.)
+        );
+        let tall = board.slot(&upload(4));
+        assert_eq!(f32::from(tall.size.height), 360.);
+        let (before, after) = (board.slot(&upload(2)), board.slot(&upload(3)));
+        assert_eq!(before.top(), after.top(), "side by side");
+        assert!(after.left() > before.right());
+        board.shoot(&format!("overview-pictures-{theme}"));
+
+        // Load image from images.example.com: that picture alone, with
+        // its host accepted.
+        let media = board.media();
+        board
+            .cx
+            .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+        board.settle_pictures();
+        assert!(board.ready(ASKED));
+        let mut expected = github.clone();
+        expected.push((ASKED.to_owned(), Some("images.example.com".to_owned())));
+        expected.sort();
+        assert_eq!(mock.seen(), expected);
+
+        // Try again on the failure: asked once more, and in.
+        mock.answer(&upload(5), picture(600, 300, [180, 150, 70]));
+        board
+            .cx
+            .update(|cx| media.update(cx, |m, cx| m.try_again(&upload(5), cx)));
+        board.settle_pictures();
+        assert!(board.ready(&upload(5)));
+        assert_eq!(mock.seen().len(), expected.len() + 1);
+        board.shoot(&format!("overview-pictures-accepted-{theme}"));
+
+        // Closing the Overview lets every picture go.
+        let root = board.root.clone();
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_close_overview(window, cx))
+            })
+            .expect("back");
+        board.rest(Duration::from_millis(100));
+        assert_eq!(board.cx.update(|cx| media.read(cx).shots_pictures()), 0);
+        board.finish();
+    }
+}
+
+/// While GitHub has not answered, each picture keeps its place under
+/// "Loading image…"; a picture with a size in its `width`/`height` keeps
+/// exactly that size.
+#[test]
+fn pictures_loading() {
+    for theme in ["light", "dark"] {
+        let mock = Mock::new(vec![
+            (upload(1), picture(1600, 900, [72, 120, 200])),
+            (upload(2), picture(640, 300, [200, 110, 90])),
+        ]);
+        mock.hold(true);
+        let body = format!(
+            "Screens from the offline run.\n\n![Library after restart]({})\n\n\
+             <img width=\"320\" height=\"150\" alt=\"Sync status\" src=\"{}\">\n\n\
+             The restore runs before the connection check.\n",
+            upload(1),
+            upload(2)
+        );
+        let mut board = overview(&body, theme, &mock, 820.);
+        board.rest(Duration::from_millis(300));
+        assert_eq!(f32::from(board.slot(&upload(1)).size.height), 96.);
+        let sized = board.slot(&upload(2));
+        assert_eq!(
+            (f32::from(sized.size.width), f32::from(sized.size.height)),
+            (320., 150.)
+        );
+        board.shoot(&format!("overview-pictures-loading-{theme}"));
+        mock.hold(false);
+        board.settle_pictures();
+        assert!(board.ready(&upload(1)) && board.ready(&upload(2)));
+        assert_eq!(f32::from(board.slot(&upload(2)).size.height), 150.);
+        board.finish();
+    }
+}
+
+/// A picture inside a folded section is not asked for; opening the
+/// section asks for it, once.
+#[test]
+fn pictures_inside_folded_details_wait_for_it_to_open() {
+    let mock = Mock::new(vec![(upload(1), picture(1600, 900, [72, 120, 200]))]);
+    let body = format!(
+        "Steps to reproduce are in the folded section.\n\n\
+         <details>\n<summary>Screens</summary>\n\n![Library after restart]({})\n\n</details>\n",
+        upload(1)
+    );
+    let mut board = overview(&body, "light", &mock, 820.);
+    board.settle_pictures();
+    assert_eq!(mock.seen(), vec![], "folded: nothing asked for");
+    board.shoot("overview-pictures-folded");
+    let id = format!("overview-md-{}-1", board.id_of(284));
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            crate::reader::markdown::toggle_details(&id, window, cx)
+        })
+        .expect("open the section");
+    board.settle_pictures();
+    assert_eq!(mock.seen(), vec![(upload(1), None)]);
+    assert!(board.ready(&upload(1)));
+    board.shoot("overview-pictures-unfolded");
+    board.finish();
+}
+
+fn long_body(url: &str) -> String {
+    let mut body = format!("![Sync trace]({url})\n\n");
+    for n in 1..=40 {
+        body.push_str(&format!(
+            "Paragraph {n}: the restore runs before the connection check, so a \
+             map downloaded offline stays in the library after a restart.\n\n"
+        ));
+    }
+    body
+}
+
+/// A picture above the reader that loads after the reader scrolled past
+/// it: the page below it stays where it was (the first visible line does
+/// not move), and the page holds still only while the reader is not
+/// moving it: with the mouse held down the page is left alone.
+#[test]
+fn a_picture_loading_above_the_reader_keeps_the_place() {
+    for held in [false, true] {
+        let url = upload(8);
+        let mock = Mock::new(vec![(url.clone(), picture(1600, 900, [72, 120, 200]))]);
+        mock.hold(true);
+        let mut board = overview(&long_body(&url), "light", &mock, 820.);
+        board.rest(Duration::from_millis(300));
+        assert_eq!(mock.seen().len(), 1, "asked for while near");
+        board.scroll_page(600.);
+        let before = board.slot(&url);
+        assert_eq!(f32::from(before.size.height), 96.);
+        if held {
+            board.mouse(true);
+        }
+        mock.hold(false);
+        board.settle_pictures();
+        let after = board.slot(&url);
+        assert_eq!(f32::from(after.size.height), 360.);
+        let moved = f32::from(after.bottom()) - f32::from(before.bottom());
+        if held {
+            assert!((moved - 264.).abs() < 1., "left alone while held: {moved}");
+            board.mouse(false);
+        } else {
+            assert!(moved.abs() < 1., "the first visible line stays: {moved}");
+            board.shoot("overview-pictures-place-kept");
+        }
+        board.finish();
+    }
+}
+
+/// This process's resident memory, in MiB.
+fn resident_mib() -> f64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.)
+        / 1024.
+}
+
+/// The memory measurement (run by hand, `--ignored --nocapture`): 36
+/// pictures of 1200 × 900, the page read from top to bottom, the Overview
+/// closed, then opened and closed 100 times more. Prints resident memory
+/// at each point and the cache's counts.
+#[test]
+#[ignore]
+fn picture_memory() {
+    const COUNT: u32 = 36;
+    let answers: Vec<(String, Fetched)> = (0..COUNT)
+        .map(|n| {
+            let shade = (n * 7 % 200) as u8;
+            (
+                upload(100 + n),
+                picture(1200, 900, [shade, 120, 200 - shade]),
+            )
+        })
+        .collect();
+    let mock = Mock::new(answers);
+    let mut body = String::new();
+    for n in 0..COUNT {
+        body.push_str(&format!(
+            "Screen {n}.\n\n![Screen {n}]({})\n\n",
+            upload(100 + n)
+        ));
+    }
+    let mut board = overview(&body, "light", &mock, 820.);
+    let baseline = resident_mib();
+    board.settle_pictures();
+    let mut peak = resident_mib();
+    let mut peak_drawn = 0;
+    let media = board.media();
+    for step in 1..=40 {
+        board.scroll_page(step as f32 * 400.);
+        board.settle_pictures();
+        peak = peak.max(resident_mib());
+        peak_drawn = peak_drawn.max(board.cx.update(|cx| media.read(cx).stats().drawn_bytes));
+    }
+    let read = board.cx.update(|cx| media.read(cx).stats());
+    let root = board.root.clone();
+    let close = |board: &mut Board| {
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_close_overview(window, cx))
+            })
+            .expect("back");
+        board.rest(Duration::from_millis(50));
+    };
+    close(&mut board);
+    let after_close = resident_mib();
+    let root = board.root.clone();
+    for _ in 0..100 {
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        board.settle_pictures();
+        peak = peak.max(resident_mib());
+        close(&mut board);
+    }
+    let after_cycles = resident_mib();
+    let stats = board.cx.update(|cx| media.read(cx).stats());
+    println!(
+        "picture memory: baseline {baseline:.1} MiB, peak {peak:.1} MiB, after close \
+         {after_close:.1} MiB, after 100 cycles {after_cycles:.1} MiB; drawn peak {:.1} MiB; \
+         read once: fetched {}, decoded {}, refetched {}; in all: fetched {}, decoded {}, \
+         refetched {}, peak in-flight decode {:.1} MiB",
+        peak_drawn as f64 / 1048576.,
+        read.fetches,
+        read.decoded,
+        read.refetches,
+        stats.fetches,
+        stats.decoded,
+        stats.refetches,
+        stats.peak_decode_bytes as f64 / 1048576.,
+    );
+    assert_eq!(board.cx.update(|cx| media.read(cx).shots_pictures()), 0);
+    board.finish();
+}

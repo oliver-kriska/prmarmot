@@ -12,6 +12,8 @@ use gpui::{px, size, AnyWindowHandle, Entity, HeadlessAppContext};
 use prmarmot_core::reader::description::{Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
+
+mod pictures;
 use crate::app::RootView;
 use crate::state::AppState;
 use crate::table::BoardTableDelegate;
@@ -32,6 +34,9 @@ struct Setup<'a> {
     bottom: bool,
     width: f32,
     height: f32,
+    /// The pictures' fetcher, in place of one that never reaches the
+    /// network.
+    fetcher: Option<std::sync::Arc<dyn prmarmot_core::reader::media::fetch::client::MediaFetch>>,
 }
 
 impl Default for Setup<'_> {
@@ -42,6 +47,7 @@ impl Default for Setup<'_> {
             bottom: false,
             width: 1440.,
             height: 800.,
+            fetcher: None,
         }
     }
 }
@@ -77,6 +83,9 @@ fn open(setup: Setup) -> Board {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(boot.look());
+        if let Some(fetcher) = setup.fetcher.clone() {
+            cx.set_global(crate::reader::media::MediaFetcher(fetcher));
+        }
     });
     let mut state = None;
     let window = cx
@@ -303,6 +312,7 @@ impl Board {
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",
+            "PRMARMOT_DEMO_BODY_FILE",
         ] {
             std::env::remove_var(var);
         }

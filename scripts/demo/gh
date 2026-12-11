@@ -722,6 +722,12 @@ TEMPLATE_DESCRIPTIONS = {
 
 
 def description_of(number):
+    # PRMARMOT_DEMO_BODY_FILE FILE: the overview example's description read
+    # from FILE (the picture scenes' bodies).
+    body_file = os.environ.get("PRMARMOT_DEMO_BODY_FILE")
+    if body_file and number == 284:
+        with open(body_file) as body:
+            return body.read()
     if os.environ.get("PRMARMOT_DEMO_OVERVIEW") and number in TEMPLATE_DESCRIPTIONS:
         return TEMPLATE_DESCRIPTIONS[number]
     body = DESCRIPTIONS.get(number, "")
