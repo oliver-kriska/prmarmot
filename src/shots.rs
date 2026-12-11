@@ -45,6 +45,7 @@ mod reader_scenes;
 mod reading_settings;
 mod review_host_port;
 mod row_menu;
+mod saved_filters;
 mod shortcuts_sheet;
 mod tree_follow;
 

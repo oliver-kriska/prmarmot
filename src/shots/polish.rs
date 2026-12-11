@@ -843,7 +843,9 @@ fn search_now(board: &mut Board) -> ((bool, String, usize, usize), crate::app::c
 }
 
 /// The search box gives way before the row does: in the Review queue at
-/// 1440 pt a third chip, added while typing, scrolls inside a narrower box
+/// 1,520 pt (1,440 pt before Save filter… joined the row beside the box,
+/// where two chips already take the room left) a third chip, added while
+/// typing, scrolls inside a narrower box
 /// and the row stays wide; removing it brings the full box back; only a
 /// window too narrow for the wide controls and the box's floor turns the
 /// row compact. The keyboard, the typed text, the caret and the chips
@@ -852,7 +854,7 @@ fn search_now(board: &mut Board) -> ((bool, String, usize, usize), crate::app::c
 fn search_box_caps_before_the_row_turns_compact() {
     use crate::app::chrome::{ToolsFit, SEARCH_FLOOR};
     for theme in ["light", "dark"] {
-        let mut board = open_with("review", theme, 1440., false, false);
+        let mut board = open_with("review", theme, 1520., false, false);
         let root = board.root.clone();
         let tag = std::env::var("PRMARMOT_SHOTS_TAG").unwrap_or_else(|_| "now".into());
         let type_in = |board: &mut Board, text: &'static str| {
@@ -891,11 +893,11 @@ fn search_box_caps_before_the_row_turns_compact() {
             width >= SEARCH_FLOOR && width < crate::app::chrome::search_box_width(3),
             "{search:?}"
         );
-        assert!(details.right() <= px(1440. - 15.5), "{details:?}");
+        assert!(details.right() <= px(1520. - 15.5), "{details:?}");
         shoot(
             &mut board.cx,
             board.any,
-            &format!("polish-third-chip-1440-{theme}-{tag}"),
+            &format!("polish-third-chip-1520-{theme}-{tag}"),
         );
         // Removed again: the full box comes back, the row never switched.
         board
@@ -932,7 +934,7 @@ fn search_box_caps_before_the_row_turns_compact() {
         board
             .cx
             .update_window(board.any, |_, _, cx| {
-                root.update(cx, |app, cx| app.shots_fit_width(1440., cx));
+                root.update(cx, |app, cx| app.shots_fit_width(1520., cx));
             })
             .expect("widen");
         let (wide, fit) = search_now(&mut board);

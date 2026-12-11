@@ -98,6 +98,10 @@ serde_json = "1"
 # A refresh's progress from the background fetch to the window (already in
 # the tree through GPUI).
 async-channel = "2"
+# Saved-filter buttons shortened to fit the row count characters as a reader
+# sees them (already in the tree through GPUI and gpui-component; the app
+# only, never core, local, the CLI or ffi).
+unicode-segmentation = "1.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # UNUserNotificationCenter, used directly for its droppable async response
