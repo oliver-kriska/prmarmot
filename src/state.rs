@@ -2636,7 +2636,9 @@ mod tests {
             prmarmot_core::gitlab::GLAB_CHECK_TIMEOUT,
             std::time::Duration::from_secs(10)
         );
-        // The CLI prints the errors' own text, unchanged.
+        // The errors' own text (`Display`), unchanged. The CLI words these
+        // refusals itself from the sign-in facts (`terminal_message`) and
+        // falls back to this text only when it has no facts to word them by.
         assert_eq!(
             refused.to_string(),
             general

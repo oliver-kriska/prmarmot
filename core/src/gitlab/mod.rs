@@ -65,10 +65,6 @@ pub(crate) fn human_diagnostic(messages: &[String]) -> Option<String> {
     .then(|| format!("GraphQL errors: GitLab: {}", reason.replace("PR", "MR")))
 }
 
-/// GitLab gave up on the request rather than refused it: the cut-off words
-/// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
-/// gitlab.com answers with "Request timed out" when a GraphQL query runs
-/// past its limit (about 17 s on 2026-12-10).
 /// The name in a GitLab host, without its port: what glab files a login
 /// under and the only form its `--hostname` takes outside `auth login`.
 #[cfg(any(feature = "providers", feature = "http"))]
@@ -90,6 +86,10 @@ pub fn glab_login(host: &str) -> String {
     }
 }
 
+/// GitLab gave up on the request rather than refused it: the cut-off words
+/// and statuses GitHub's [`GhError::is_query_timeout`] knows, and the 503
+/// gitlab.com answers with "Request timed out" when a GraphQL query runs
+/// past its limit (about 17 s on 2026-12-10).
 fn refused(e: &GhError) -> bool {
     e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
