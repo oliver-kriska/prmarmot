@@ -422,7 +422,19 @@ impl ReaderView {
                     }
                 }
             }
-            TreeOp::Rerender | TreeOp::Hover(..) => {}
+            TreeOp::CodeTo(path, line) => {
+                if let Body::Ready(ready) = &self.body {
+                    let position = gpui_component::diff::DiffLinePosition::new(
+                        path.to_owned(),
+                        gpui_component::diff::DiffSide::Modified,
+                        line,
+                    );
+                    ready
+                        .state
+                        .update(cx, |state, cx| state.scroll_to_line(position, cx));
+                }
+            }
+            TreeOp::Rerender | TreeOp::Hover(..) | TreeOp::Wheel(..) => {}
             TreeOp::Changed(path) => {
                 Rc::make_mut(&mut self.viewed).remove(path);
                 Rc::make_mut(&mut self.viewed_changed).insert(path.to_owned());
@@ -451,6 +463,48 @@ impl ReaderView {
             self.tree_cache.borrow().builds,
             rows.get(top).map(|row| row.path().to_owned()),
         )
+    }
+
+    /// Where the tree's current mark is: the current file, the row that
+    /// carries the mark (the file's own row, or the closed folder said to
+    /// hold it) and whether that row is at least half inside the list's
+    /// view, and whether a pointer is over the list.
+    pub(crate) fn shots_tree_mark(&self) -> crate::shots::TreeMark {
+        let Body::Ready(ready) = &self.body else {
+            return crate::shots::TreeMark::default();
+        };
+        let rows = self.tree_rows();
+        let at = rows.iter().position(|row| match row {
+            tree::Row::Leaf(leaf) => leaf.current,
+            tree::Row::Folder(folder) => folder.reading,
+        });
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let height = tree_rail::TREE_ROW_HEIGHT;
+        let top = f32::from(-handle.offset().y);
+        let bottom = top + f32::from(handle.bounds().size.height);
+        crate::shots::TreeMark {
+            current: ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .map(|e| e.path.clone()),
+            marked: at.map(|at| {
+                let row = &rows[at];
+                (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
+            }),
+            shown: at.map(|at| {
+                let middle = (at as f32 + 0.5) * height;
+                middle >= top && middle <= bottom
+            }),
+            located: ready
+                .current
+                .and_then(|at| ready.entries.get(at))
+                .and_then(|e| tree::locate(&rows, &e.path))
+                .map(|at| {
+                    let row = &rows[at];
+                    (row.path().to_owned(), matches!(row, tree::Row::Folder(_)))
+                }),
+            hovered: self.rail_hovered,
+        }
     }
 
     /// Put focus on this thread's chevron, as Show on its marker does.

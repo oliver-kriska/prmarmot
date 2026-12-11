@@ -44,6 +44,7 @@ mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
 mod review_host_port;
+mod tree_follow;
 
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
@@ -531,6 +532,29 @@ pub(crate) enum TreeOp {
     Changed(&'static str),
     /// Rest the pointer here (window points), as a hover.
     Hover(f32, f32),
+    /// Scroll the code to this new line of this file, as the code's own
+    /// keys do: a passive move, nothing held.
+    CodeTo(&'static str, usize),
+    /// Wheel the code by this many points (down is negative) at a point
+    /// over the code.
+    Wheel(f32),
+}
+
+/// Where the Files tree's current mark is (`ReaderView::shots_tree_mark`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TreeMark {
+    /// The current file.
+    pub current: Option<String>,
+    /// The row carrying the mark, by real path, and whether it is a
+    /// (closed) folder.
+    pub marked: Option<(String, bool)>,
+    /// Whether that row's middle is inside the list's view.
+    pub shown: Option<bool>,
+    /// The row the current file is shown on (`tree::locate`): its own, or
+    /// its nearest displayed folder.
+    pub located: Option<(String, bool)>,
+    /// A pointer is over the list.
+    pub hovered: bool,
 }
 
 /// What a scene does once the changes are shown.
@@ -560,6 +584,9 @@ enum Act {
     Tree(&'static [TreeOp]),
     /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
     TreeAudit,
+    /// The tree follows a passive scroll of the code: steps, each checked
+    /// against where the tree's current mark must be.
+    Follow(&'static [tree_follow::Follow]),
     /// Review b8ef629 #8: focus this thread's chevron, Collapse all (the
     /// chevron still draws, so it keeps focus), then Hide all (the card
     /// goes, so the code takes focus). Asserts both.
@@ -914,6 +941,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 .expect("viewed");
             assert!(shared, "a render copied the Viewed sets");
         }
+        Act::Follow(steps) => tree_follow::run(&mut cx, any, &view, steps, &scene.name),
         Act::TreeAudit => {
             use prmarmot_core::reader::tree::Key;
             let step = |cx: &mut HeadlessAppContext, op: Option<TreeOp>| {
