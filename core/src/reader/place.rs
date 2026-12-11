@@ -243,16 +243,21 @@ impl Places {
                 self.next += 1;
                 self.places.push_back(place);
                 while self.places.len() > MAX_READING_PLACES {
-                    self.places.pop_front();
+                    self.evict_oldest();
                 }
                 self.places.back()
             }
         }
     }
 
-    /// Evict the oldest inserted place, for a store over its byte ceiling.
+    /// Evict one place, past the 32 slots or for a store over its byte
+    /// ceiling: the oldest inserted finished place first, since the reader
+    /// is done with it, else the oldest inserted.
     pub fn evict_oldest(&mut self) -> Option<Place> {
-        self.places.pop_front()
+        match self.places.iter().position(|p| p.finished_at.is_some()) {
+            Some(index) => self.places.remove(index),
+            None => self.places.pop_front(),
+        }
     }
 
     /// The pull requests with a place to resume, sorted: what the board
@@ -720,6 +725,30 @@ mod tests {
         assert!(!places.finish("PR_1", at(0) + ttl()), "expired");
         assert!(places.finish("PR_1", at(29)));
         assert!(places.finish("PR_1", at(29)), "finishing twice is harmless");
+    }
+
+    /// With every slot taken, a new place evicts the oldest finished one
+    /// before any place still being read; with none finished, the oldest
+    /// inserted as before. The byte ceiling's eviction follows the same
+    /// order.
+    #[test]
+    fn a_full_store_evicts_finished_places_first() {
+        let mut places = Places::default();
+        for n in 1..=MAX_READING_PLACES as u64 {
+            places.save(place(n), at(0));
+        }
+        places.finish("PR_9", at(1));
+        places.finish("PR_5", at(2));
+        places.save(place(100), at(3));
+        let ids: Vec<&str> = places.iter().map(|p| p.pr_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"PR_5"),
+            "oldest inserted finished goes first"
+        );
+        assert!(ids.contains(&"PR_1") && ids.contains(&"PR_9"));
+        assert_eq!(places.evict_oldest().unwrap().pr_id, "PR_9");
+        assert_eq!(places.evict_oldest().unwrap().pr_id, "PR_1", "then FIFO");
+        assert_eq!(places.len(), MAX_READING_PLACES - 2);
     }
 
     /// The reading file stays readable both ways. A file written before
