@@ -45,6 +45,7 @@ use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
 pub(crate) mod chrome;
+pub(crate) mod conversation;
 mod details;
 pub(crate) mod open_pr;
 pub(crate) mod overview;
@@ -336,6 +337,7 @@ pub struct RootView {
     overview: Option<overview::OverviewPage>,
     /// Descriptions read for Details and the overview, and their load rule.
     descriptions: overview::Descriptions,
+    conversations: conversation::Conversations,
     /// The description's and the overview's own controls, for the keyboard
     /// (each a tab stop) and for the scenes that drive it.
     overview_keys: overview::Keys,
@@ -690,6 +692,14 @@ impl RootView {
             "retry"
         } else if keys.kept_retry.is_focused(window) {
             "kept-retry"
+        } else if keys.jump.is_focused(window) {
+            "jump"
+        } else if keys.load_earlier.is_focused(window) {
+            "load-earlier"
+        } else if keys.conversation_retry.is_focused(window) {
+            "conversation-retry"
+        } else if keys.earlier_retry.is_focused(window) {
+            "earlier-retry"
         } else if self.table.focus_handle(cx).is_focused(window) {
             "table"
         } else if self
@@ -1161,6 +1171,7 @@ impl RootView {
             reader_row: None,
             overview: None,
             descriptions: overview::Descriptions::default(),
+            conversations: conversation::Conversations::default(),
             overview_keys: overview::Keys::new(cx),
             reader_account: None,
             reader_syntax: launch.reader_syntax,
@@ -1592,6 +1603,7 @@ impl RootView {
         }
         self.update_overview_row(cx);
         self.refresh_description(false, cx);
+        self.reread_conversation(cx);
         cx.notify();
     }
 
@@ -2983,6 +2995,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = Some(place);
@@ -3113,6 +3126,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = match row.as_ref() {
@@ -3195,6 +3209,7 @@ impl RootView {
                 layers: None,
                 came_from: None,
                 known: None,
+                thread_comment: None,
             },
         };
         target.resume = match row.as_ref() {
@@ -4576,6 +4591,7 @@ pub(crate) fn reader_target(
         layers: None,
         came_from: None,
         known: None,
+        thread_comment: None,
     })
 }
 

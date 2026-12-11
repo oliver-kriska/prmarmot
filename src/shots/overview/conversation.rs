@@ -1,0 +1,509 @@
+//! The overview's conversation (Juice cards, 2026-12-11) on the demo board's
+//! #284: its comments and review summaries as cards, a bot's post and a
+//! hidden comment folded, Load earlier, the states before and instead of
+//! cards, a refresh that joins and one that cannot, and no request where
+//! the provider has no conversation. What was drawn is read from the
+//! frame, the requests from the demo `gh`'s log.
+
+use super::*;
+use prmarmot_core::github::{GhError, GithubTransport, Headers, TextBody};
+
+/// A transport that answers nothing, under a provider without the
+/// conversation.
+struct Offline;
+
+impl GithubTransport for Offline {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Network("offline".into()))
+    }
+
+    fn rest_text(
+        &self,
+        _: &str,
+        _: &[(&str, &str)],
+        _: &str,
+        _: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        Err(GhError::Network("offline".into()))
+    }
+}
+
+const HEAD_CARDS: [&str; 6] = [
+    "card: Dec 11, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
+    "folded: atlas-build · bot · Offline fixture passed on iOS 18 and Android 15.",
+    "folded: ivo-lane · hidden as outdated · The first run above was flaky; ignore it.",
+    "card: Dec 11, 09:26 · mira-vale · edited | Yes. I tested a cold launch with the network disabled.",
+    "card: Dec 11, 09:40 · sol-reed · changes requested | Please cover an interrupted download too. | View inline thread",
+    "footer: Open conversation on GitHub",
+];
+
+const EARLIER_CARDS: [&str; 2] = [
+    "card: Dec 10, 16:02 · mira-vale | Opened for the restore bug in MAP-42. The trail cache is the only change.",
+    "card: Dec 10, 17:30 · ivo-lane · commented | Reading it now; the cache change looks small.",
+];
+
+impl Board {
+    /// Whether `key`'s top is at the top of the overview's scrolled area,
+    /// or the page went as far down as it goes with `key` in view.
+    fn scrolled_to(&mut self, key: &'static str) -> Result<(), String> {
+        let root = self.root.clone();
+        let (top, max) = self.cx.update(|cx| {
+            let app = root.read(cx);
+            (
+                app.shots_overview_viewport_top().expect("open"),
+                app.shots_overview_max_scroll().expect("open"),
+            )
+        });
+        let at = f32::from(self.probe(key).ok_or("not drawn")?.top());
+        let scroll = self.overview_scroll();
+        if (at - top).abs() < 1. || ((scroll - max).abs() < 0.5 && scroll > 0. && at > top) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{key} at {at}, area at {top}, scroll {scroll} of {max}"
+            ))
+        }
+    }
+
+    /// The conversation as drawn in a frame drawn now, one line a piece.
+    fn conversation(&mut self) -> Vec<String> {
+        crate::app::conversation::SHOTS_DRAWN_CONVERSATION.with(|drawn| drawn.borrow_mut().clear());
+        self.drawn_overview();
+        crate::app::conversation::SHOTS_DRAWN_CONVERSATION.with(|drawn| drawn.borrow().clone())
+    }
+
+    /// Draw until the conversation says something other than "Loading".
+    fn conversation_settled(&mut self) -> Vec<String> {
+        let start = std::time::Instant::now();
+        loop {
+            let lines = self.conversation();
+            let busy = lines.is_empty()
+                || lines.iter().any(|line| {
+                    line == prmarmot_core::reader::copy::CONVERSATION_LOADING
+                        || line == "load earlier (disabled)"
+                });
+            if !busy || start.elapsed() > Duration::from_secs(20) {
+                return lines;
+            }
+            self.rest(Duration::from_millis(20));
+        }
+    }
+
+    /// The conversation requests the demo `gh` answered, in order.
+    fn conversation_requests(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("conversation "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Open the overview of `number` from the board, as Read overview does.
+    fn open_overview_of(&mut self, number: u64) {
+        self.select(number);
+        let root = self.root.clone();
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        self.cx.run_until_parked();
+    }
+
+    fn hold_conversation(&mut self) {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.update(cx, |app, _| app.shots_hold_conversation()));
+    }
+
+    fn conversation_held(&mut self) -> Option<Option<String>> {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.read(cx).shots_conversation_held())
+            .map(|(_, before)| before)
+    }
+
+    fn release_conversation(&mut self) {
+        let root = self.root.clone();
+        self.cx
+            .update(|cx| root.update(cx, |app, cx| app.shots_release_conversation(cx)));
+        self.cx.run_until_parked();
+    }
+
+    fn probe(&mut self, key: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        self.drawn_overview();
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get(key).copied())
+    }
+}
+
+fn with_earlier(lines: &[&str]) -> Vec<String> {
+    std::iter::once("load earlier")
+        .chain(lines.iter().copied())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The cards of #284 in every look the overview ships in, one request for
+/// them, and Jump to conversation from the keyboard: the seven
+/// overview-page-jump pictures.
+#[test]
+fn the_conversation_reads_as_cards() {
+    let sizes = [(1120., 820., "1120"), (900., 820., "900")];
+    for (width, height, label) in sizes {
+        for glacier in [false, true] {
+            for theme in ["light", "dark"] {
+                if label == "900" && glacier && theme == "light" {
+                    continue;
+                }
+                let skin = if glacier { "glacier" } else { "classic" };
+                let mut board = open(Setup {
+                    theme,
+                    glacier,
+                    width,
+                    height,
+                    ..Setup::default()
+                });
+                board.open_overview_of(284);
+                assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+                assert_eq!(board.conversation_requests(), vec!["conversation 284 -"]);
+                assert!(board.probe("overview-jump").is_some(), "Jump is drawn");
+                board.shoot(&format!("overview-conversation-{label}-{skin}-{theme}"));
+                let stops = board.tab_to("jump", 12);
+                assert!(stops.is_ok(), "Jump is a tab stop: {stops:?}");
+                board.press("space");
+                board.rest(Duration::from_millis(100));
+                assert!(board.overview_scroll() > 0., "the page moved");
+                assert_eq!(board.scrolled_to("conversation-heading"), Ok(()));
+                board.shoot(&format!("overview-page-jump-{label}-{skin}-{theme}"));
+                board.finish();
+            }
+        }
+    }
+}
+
+/// A folded line unfolds into its card on a click, and nothing else
+/// changes; a folded entry asks for nothing.
+#[test]
+fn a_folded_entry_unfolds_on_a_click() {
+    let mut board = open(Setup {
+        width: 1120.,
+        height: 820.,
+        ..Setup::default()
+    });
+    board.open_overview_of(284);
+    assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+    let root = board.root.clone();
+    board
+        .cx
+        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_3", cx)));
+    let mut expected = with_earlier(&HEAD_CARDS);
+    expected[2] =
+        "card: Dec 11, 09:15 · atlas-build | Offline fixture passed on iOS 18 and Android 15."
+            .into();
+    assert_eq!(board.conversation(), expected);
+    assert_eq!(board.conversation_requests(), vec!["conversation 284 -"]);
+    board.finish();
+}
+
+/// Load earlier: the button says it is reading (still where the keyboard
+/// is), the earlier entries come in above the old first card, and the
+/// heading stays where it was on screen; with nothing earlier left the
+/// button goes.
+#[test]
+fn load_earlier_keeps_the_heading_where_it_was() {
+    for theme in ["light", "dark"] {
+        let mut board = open(Setup {
+            theme,
+            width: 1120.,
+            height: 820.,
+            ..Setup::default()
+        });
+        board.open_overview_of(284);
+        assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+        let root = board.root.clone();
+        board
+            .cx
+            .update(|cx| root.update(cx, |app, cx| app.shots_scroll_overview(260., cx)));
+        let before = board.probe("conversation-heading").expect("heading drawn");
+        let scroll = board.overview_scroll();
+        board.shoot(&format!("overview-conversation-earlier-before-{theme}"));
+        assert!(board.tab_to("load-earlier", 14).is_ok());
+        board.hold_conversation();
+        board.press("space");
+        assert_eq!(board.conversation_held(), Some(Some("c-284-1".into())));
+        let lines = board.conversation();
+        assert_eq!(lines[0], "load earlier (disabled)");
+        assert_eq!(board.focused(), "load-earlier", "the keyboard stays");
+        board.shoot(&format!("overview-conversation-earlier-loading-{theme}"));
+        board.release_conversation();
+        let lines = board.conversation_settled();
+        let expected: Vec<String> = EARLIER_CARDS
+            .iter()
+            .chain(HEAD_CARDS.iter())
+            .map(|line| (*line).to_owned())
+            .collect();
+        assert_eq!(lines, expected);
+        assert_eq!(
+            board.conversation_requests(),
+            vec!["conversation 284 -", "conversation 284 c-284-1"]
+        );
+        let after = board.probe("conversation-heading").expect("heading drawn");
+        assert!(
+            (f32::from(after.top()) - f32::from(before.top())).abs() < 0.5,
+            "the heading stays: {:?} then {:?}",
+            before.top(),
+            after.top()
+        );
+        assert!((board.overview_scroll() - scroll).abs() < 0.5);
+        board.shoot(&format!("overview-conversation-earlier-after-{theme}"));
+        board.finish();
+    }
+}
+
+/// What stands for the cards: reading, a failure (with Try again, which
+/// reads it), a failed earlier page beside the cards already read, no
+/// comments, a history that may be incomplete, and a rate limit.
+#[test]
+fn the_conversation_says_what_it_has() {
+    use prmarmot_core::reader::copy;
+    let footer = "footer: Open conversation on GitHub".to_owned();
+    for theme in ["light", "dark"] {
+        // Reading.
+        let mut board = open(Setup {
+            theme,
+            width: 1120.,
+            height: 820.,
+            ..Setup::default()
+        });
+        board.hold_conversation();
+        board.open_overview_of(284);
+        assert_eq!(board.conversation_held(), Some(None));
+        assert_eq!(
+            board.conversation(),
+            vec![copy::CONVERSATION_LOADING.to_owned(), footer.clone()]
+        );
+        board.shoot(&format!("overview-conversation-loading-{theme}"));
+        board.finish();
+
+        // Failed, then Try again from the keyboard.
+        let mut board = open(Setup {
+            theme,
+            width: 1120.,
+            height: 820.,
+            ..Setup::default()
+        });
+        std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "fail");
+        board.open_overview_of(284);
+        assert_eq!(
+            board.conversation_settled(),
+            vec![copy::CONVERSATION_FAILED.to_owned(), footer.clone()]
+        );
+        board.shoot(&format!("overview-conversation-failed-{theme}"));
+        std::env::remove_var("PRMARMOT_DEMO_CONVERSATION");
+        assert!(board.tab_to("conversation-retry", 14).is_ok());
+        board.press("space");
+        assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+        assert_eq!(board.conversation_requests().len(), 2);
+        board.finish();
+
+        // Partial: the earlier page fails, the cards read stay.
+        let mut board = open(Setup {
+            theme,
+            width: 1120.,
+            height: 820.,
+            ..Setup::default()
+        });
+        std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "earlier-fail");
+        board.open_overview_of(284);
+        assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+        assert!(board.tab_to("load-earlier", 14).is_ok());
+        board.press("space");
+        let mut expected = vec![copy::CONVERSATION_EARLIER_FAILED.to_owned()];
+        expected.extend(HEAD_CARDS.iter().map(|line| (*line).to_owned()));
+        assert_eq!(board.conversation_settled(), expected);
+        board.shoot(&format!("overview-conversation-partial-{theme}"));
+        board.finish();
+
+        // No comments.
+        let mut board = open(Setup {
+            theme,
+            width: 1120.,
+            height: 820.,
+            ..Setup::default()
+        });
+        board.open_overview_of(418);
+        assert_eq!(
+            board.conversation_settled(),
+            vec![copy::CONVERSATION_EMPTY.to_owned(), footer.clone()]
+        );
+        board.shoot(&format!("overview-conversation-empty-{theme}"));
+        board.finish();
+    }
+
+    // The answer did not say whether there is more: said beside the link.
+    let mut board = open(Setup::default());
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "unknown");
+    board.open_overview_of(284);
+    let mut expected: Vec<String> = HEAD_CARDS[..5].iter().map(|l| (*l).to_owned()).collect();
+    expected.push(format!(
+        "footer: {} | Open conversation on GitHub",
+        copy::HISTORY_MAY_BE_INCOMPLETE
+    ));
+    assert_eq!(board.conversation_settled(), expected);
+    board.shoot("overview-conversation-incomplete-light");
+    board.finish();
+
+    // A rate limit: the pause, no card, nothing asked again meanwhile.
+    let mut board = open(Setup::default());
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "ratelimit");
+    board.open_overview_of(284);
+    let lines = board.conversation_settled();
+    assert!(lines[0].starts_with("GitHub rate limited"), "{lines:?}");
+    assert_eq!(board.conversation_requests().len(), 1);
+    board.finish();
+}
+
+/// A refresh that moved the pull request reads its newest page again: when
+/// it joins what was shown, the old tail is replaced from the matched entry
+/// on and the page stays where it was.
+#[test]
+fn a_refresh_joins_the_newest_page_to_the_cards_shown() {
+    let mut board = open(Setup {
+        height: 420.,
+        ..Setup::default()
+    });
+    board.open_overview_of(284);
+    assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+    let root = board.root.clone();
+    board
+        .cx
+        .update(|cx| root.update(cx, |app, cx| app.shots_scroll_overview(300., cx)));
+    std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "newer");
+    board.refresh_board();
+    let start = std::time::Instant::now();
+    let lines = loop {
+        let lines = board.conversation();
+        if lines.iter().any(|l| l.contains("Added a test")) {
+            break lines;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{lines:?}");
+        board.rest(Duration::from_millis(20));
+    };
+    let mut expected = with_earlier(&HEAD_CARDS[..5]);
+    expected
+        .push("card: Dec 11, 10:02 · mira-vale | Added a test for an interrupted download.".into());
+    expected.push(HEAD_CARDS[5].into());
+    assert_eq!(lines, expected, "the first card kept, the tail replaced");
+    assert_eq!(
+        board.conversation_requests(),
+        vec!["conversation 284 -", "conversation 284 -"]
+    );
+    assert!(
+        (board.overview_scroll() - 300.).abs() < 0.5,
+        "the page stays"
+    );
+    board.shoot("overview-conversation-joined");
+    board.finish();
+}
+
+/// When the newest page shares no entry with the cards shown, they are
+/// replaced and the reader is put at the new first card, without a word.
+#[test]
+fn a_refresh_that_cannot_join_starts_at_the_first_card() {
+    let mut board = open(Setup {
+        height: 420.,
+        ..Setup::default()
+    });
+    board.open_overview_of(284);
+    assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+    std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "restart");
+    board.refresh_board();
+    let start = std::time::Instant::now();
+    let lines = loop {
+        let lines = board.conversation();
+        if lines.iter().any(|l| l.contains("Rebased on main")) {
+            break lines;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{lines:?}");
+        board.rest(Duration::from_millis(20));
+    };
+    assert_eq!(
+        lines,
+        with_earlier(&[
+            "card: Dec 11, 11:05 · mira-vale | Rebased on main; the earlier discussion is on the old branch.",
+            "footer: Open conversation on GitHub",
+        ])
+    );
+    board.rest(Duration::from_millis(50));
+    assert!(board.overview_scroll() > 0., "the page moved");
+    assert_eq!(board.scrolled_to("conversation-first"), Ok(()));
+    board.shoot("overview-conversation-restarted");
+    board.finish();
+}
+
+/// A provider without the conversation keeps the overview's one link and
+/// asks for nothing: no request is even made ready.
+#[test]
+fn a_provider_without_the_conversation_asks_for_nothing() {
+    let mut board = open(Setup::default());
+    let provider: std::sync::Arc<dyn prmarmot_core::provider::Provider> = std::sync::Arc::new(
+        prmarmot_core::gitlab::GitlabProvider::new(std::sync::Arc::new(Offline)),
+    );
+    let state = board.state.clone();
+    board
+        .cx
+        .update(|cx| state.update(cx, |state, _| state.transport = provider));
+    board.hold_conversation();
+    board.open_overview_of(284);
+    assert_eq!(board.conversation_held(), None, "nothing was asked");
+    assert!(board.conversation().is_empty(), "no cards drawn");
+    assert!(
+        board.probe("overview-conversation").is_some(),
+        "the one link"
+    );
+    assert!(board.probe("overview-jump").is_none(), "no Jump");
+    assert!(board.conversation_requests().is_empty());
+    board.finish();
+}
+
+/// View inline thread: on a review with inline comments only, it opens the
+/// reader at that review's thread (Read threads, named), and asks for
+/// nothing more of the conversation.
+#[test]
+fn view_inline_thread_opens_the_reader_at_the_review_thread() {
+    let mut board = open(Setup::default());
+    board.open_overview_of(284);
+    let lines = board.conversation_settled();
+    let links: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.ends_with("View inline thread"))
+        .collect();
+    assert_eq!(
+        links.len(),
+        1,
+        "only the review with inline comments: {lines:?}"
+    );
+    assert!(links[0].contains("sol-reed"));
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| {
+                app.shots_view_inline_thread("PRRC_284_1", window, cx)
+            })
+        })
+        .expect("view inline thread");
+    board.cx.run_until_parked();
+    assert_eq!(
+        board
+            .cx
+            .update(|cx| root.read(cx).shots_reader_thread_target(cx)),
+        Some((true, Some("PRRC_284_1".to_owned())))
+    );
+    assert_eq!(board.conversation_requests(), vec!["conversation 284 -"]);
+    board.finish();
+}

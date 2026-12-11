@@ -78,6 +78,11 @@ pub(crate) struct Keys {
     pub(crate) retry: gpui::FocusHandle,
     /// The overview page's Try again over a kept description.
     pub(crate) kept_retry: gpui::FocusHandle,
+    pub(crate) jump: gpui::FocusHandle,
+    pub(crate) load_earlier: gpui::FocusHandle,
+    /// Try again after the newest page failed, and after an earlier one.
+    pub(crate) conversation_retry: gpui::FocusHandle,
+    pub(crate) earlier_retry: gpui::FocusHandle,
 }
 
 impl Keys {
@@ -88,6 +93,10 @@ impl Keys {
             conversation: cx.focus_handle(),
             retry: cx.focus_handle(),
             kept_retry: cx.focus_handle(),
+            jump: cx.focus_handle(),
+            load_earlier: cx.focus_handle(),
+            conversation_retry: cx.focus_handle(),
+            earlier_retry: cx.focus_handle(),
         }
     }
 }
@@ -97,7 +106,7 @@ const PAUSE_TICK_MS: u64 = 30_000;
 
 /// Why a description request failed, and how long a rate limit asks to wait
 /// (GitHub's retry-after or reset, clamped by core).
-fn failure_of(
+pub(super) fn failure_of(
     transport: &dyn prmarmot_core::provider::Provider,
     error: &prmarmot_core::github::GhError,
 ) -> (description::Failure, Option<u64>) {
@@ -125,7 +134,7 @@ fn failure_of(
 
 impl Descriptions {
     /// [`Descriptions::now`] without starting the clock (0 before it starts).
-    fn peek(&self, cx: &App) -> u64 {
+    pub(super) fn peek(&self, cx: &App) -> u64 {
         self.origin.map_or(0, |origin| {
             let now = cx.background_executor().now();
             u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
@@ -133,7 +142,7 @@ impl Descriptions {
     }
 
     /// Milliseconds on the executor's clock, the one its timers run on.
-    fn now(&mut self, cx: &App) -> u64 {
+    pub(super) fn now(&mut self, cx: &App) -> u64 {
         let now = cx.background_executor().now();
         let origin = *self.origin.get_or_insert(now);
         u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
@@ -358,7 +367,7 @@ impl RootView {
     /// While a rate limit pauses requests, its line counts down: the view
     /// that reads the clock in render is told every half minute, and once
     /// more at the end (GPUI Fast keeps a frame until told). One task.
-    fn tick_while_paused(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn tick_while_paused(&mut self, cx: &mut Context<Self>) {
         let now = self.descriptions.now(cx);
         if self.descriptions.loads.pause.left(now).is_none() {
             return;
@@ -543,6 +552,7 @@ impl RootView {
             focus,
         });
         self.refresh_description(true, cx);
+        self.open_conversation(cx);
         self.sync_menus(cx);
         cx.notify();
     }
@@ -555,6 +565,7 @@ impl RootView {
         }
         self.table.focus_handle(cx).focus(window, cx);
         self.refresh_description(false, cx);
+        self.open_conversation(cx);
         self.sync_menus(cx);
         cx.notify();
     }
@@ -728,8 +739,33 @@ impl RootView {
                         cx.notify();
                     })),
             );
-        // No "Jump to conversation" while Conversation is only the browser
-        // link (design review, hub 1800 #7); it returns with the cards.
+        // "Jump to conversation" with the cards only: while Conversation is
+        // only the browser link there is nothing to jump to (design review,
+        // hub 1800 #7).
+        let actions = actions.when(self.shows_conversation(cx), |actions| {
+            actions.child(
+                div()
+                    .ml_auto()
+                    .relative()
+                    .children(crate::app::shots_probe("overview-jump"))
+                    .child(
+                        Button::new("overview-jump")
+                            .link()
+                            .small()
+                            .role(gpui::Role::Link)
+                            .label(description::JUMP_TO_CONVERSATION)
+                            .track_focus(&self.overview_keys.jump)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(page) = this.overview.as_ref() {
+                                    page.scroll.scroll_to_top_of_item(
+                                        super::conversation::CONVERSATION_SECTION,
+                                    );
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+        });
         let facts = facts_open.then(|| {
             // The labelled facts Details shows, the Note (already above)
             // left out.
@@ -899,27 +935,7 @@ impl RootView {
             .border_color(theme.border)
             .child(section_heading(description::DESCRIPTION).mb(px(10.)))
             .child(description_body);
-        let conversation_section = h_flex()
-            .py(px(20.))
-            .items_center()
-            .justify_between()
-            .child(section_heading(description::CONVERSATION))
-            .child(
-                div()
-                    .relative()
-                    .children(crate::app::shots_probe("overview-conversation"))
-                    .child(
-                        Button::new("overview-conversation")
-                            .link()
-                            .small()
-                            .role(gpui::Role::Link)
-                            .label(description::open_conversation_on(provider))
-                            .track_focus(&self.overview_keys.conversation)
-                            .on_click(move |_, _, cx| {
-                                crate::open::open_web_url(cx, &url);
-                            }),
-                    ),
-            );
+        let conversation_sections = self.conversation_sections(&row, provider, cx);
         let column = |section: Div| {
             div()
                 .w_full()
@@ -972,7 +988,7 @@ impl RootView {
                     .pb(px(56.))
                     .child(column(heading))
                     .child(column(description_section))
-                    .child(column(conversation_section)),
+                    .children(conversation_sections.into_iter().map(column)),
             )
     }
 }

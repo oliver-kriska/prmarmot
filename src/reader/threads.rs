@@ -707,6 +707,19 @@ pub fn step(items: &[Item], current: Option<&str>, forward: bool) -> Option<usiz
     }
 }
 
+/// View inline thread: the listed thread holding a review's first inline
+/// comment, as its first comment or a reply already read.
+pub fn named_thread(review: &Review, items: &[Item], comment: &str) -> Option<String> {
+    items
+        .iter()
+        .filter_map(|item| review.thread(&item.id))
+        .find(|thread| {
+            thread.root.as_ref().is_some_and(|root| root.id == comment)
+                || thread.replies.iter().any(|reply| reply.id == comment)
+        })
+        .map(|thread| thread.id.clone())
+}
+
 /// The thread Read threads opens at (R2): the first your-turn thread in
 /// list order, else the first unresolved one; `None` leaves Threads open
 /// on its coverage instead of jumping elsewhere.
@@ -1248,7 +1261,14 @@ impl super::ReaderView {
         self.target.threads = false;
         self.nav = Nav::Threads;
         let items = self.thread_items(cx);
-        match entry_thread(&self.review, &items, |t| self.turn_of(t)) {
+        // View inline thread: the thread that review's first inline comment
+        // opened, when it is among those read; else as Read threads.
+        let named = self
+            .target
+            .thread_comment
+            .take()
+            .and_then(|comment| named_thread(&self.review, &items, &comment));
+        match named.or_else(|| entry_thread(&self.review, &items, |t| self.turn_of(t))) {
             Some(id) => {
                 let placement = items
                     .iter()
@@ -2845,6 +2865,31 @@ mod tests {
         );
         assert_eq!(entry_thread(&review, &list, |_| None).as_deref(), Some("a"));
         assert_eq!(entry_thread(&Review::default(), &[], |_| None), None);
+    }
+
+    /// View inline thread opens at the thread holding the review's first
+    /// inline comment; one not read names none (Read threads' entry then).
+    #[test]
+    fn view_inline_thread_names_the_thread_holding_the_comment() {
+        let mut review = Review::default();
+        let mut b = thread("b", "b.rs", 1, false);
+        b.replies.push(Comment {
+            id: "b-reply".into(),
+            ..b.root.clone().expect("a root")
+        });
+        review.add_page(
+            Ok(page(vec![thread("a", "a.rs", 1, false), b], None, "h")),
+            true,
+        );
+        let manifest = |path: &str| ["a.rs", "b.rs"].iter().position(|p| *p == path);
+        let list = items(&review, manifest, |_: &Thread| Placement::File);
+        assert_eq!(named_thread(&review, &list, "b-root").as_deref(), Some("b"));
+        assert_eq!(
+            named_thread(&review, &list, "b-reply").as_deref(),
+            Some("b")
+        );
+        assert_eq!(named_thread(&review, &list, "a-root").as_deref(), Some("a"));
+        assert_eq!(named_thread(&review, &list, "elsewhere"), None);
     }
 
     #[test]

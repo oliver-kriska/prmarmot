@@ -70,6 +70,7 @@ fn open(setup: Setup) -> Board {
     std::env::remove_var("PRMARMOT_DEMO_EDITED");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION_DELAY");
+    std::env::remove_var("PRMARMOT_DEMO_CONVERSATION");
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     let boot = crate::Boot::read(&file, warnings, auth, None, None);
@@ -303,6 +304,7 @@ impl Board {
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",
+            "PRMARMOT_DEMO_CONVERSATION",
         ] {
             std::env::remove_var(var);
         }
@@ -776,9 +778,9 @@ fn the_overview_works_from_the_keyboard() {
     );
     assert!((f32::from(mark.size.width) - 11.).abs() < 0.5, "{mark:?}");
     let overview_back = drawn["overview-back"].size;
-    // #7: no Jump to conversation while Conversation is only the link.
+    // #7: Jump to conversation comes back with the cards.
     assert!(
-        !drawn.contains_key("overview-jump"),
+        drawn.contains_key("overview-jump"),
         "Jump to conversation is drawn"
     );
     let path = board.tab_to("facts", 8);
@@ -799,10 +801,14 @@ fn the_overview_works_from_the_keyboard() {
     board.press("enter");
     assert_eq!(facts(&mut board), Some(false));
     board.press("tab");
-    assert_eq!(
-        board.focused(),
-        "conversation",
-        "the next stop after PR facts"
+    assert_eq!(board.focused(), "jump", "the next stop after PR facts");
+    // Then the conversation: Load earlier, the folded lines and the inline
+    // thread link, and the way to it on GitHub under the cards.
+    let path = board.tab_to("conversation", 12);
+    assert!(
+        path.as_ref()
+            .is_ok_and(|path| path.first() == Some(&"load-earlier")),
+        "{path:?}"
     );
     board.shoot("overview-keys-conversation");
     board.press("escape");
@@ -877,6 +883,8 @@ fn overview_prose_keeps_its_size() {
         width: 448.,
         ..Setup::default()
     });
+    // The page this was measured on, which does not scroll: no cards.
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "fail");
     board.select(284);
     let root = board.root.clone();
     board
@@ -1135,6 +1143,11 @@ fn description_links_are_underlined_at_rest() {
             .expect("overview");
         board.rest(Duration::from_millis(300));
         board.shoot(&format!("overview-link-page-{theme}"));
+        // The link sits under the cards: scrolled to.
+        board
+            .cx
+            .update(|cx| root.update(cx, |app, cx| app.shots_scroll_overview(5000., cx)));
+        board.rest(Duration::from_millis(100));
         let (run, width) = longest_run_in(&mut board, "overview-conversation", link, 1440.);
         assert!(
             run * 2 >= width,
@@ -1190,6 +1203,8 @@ fn a_details_block_and_a_table_read_as_prose() {
         );
         // From the page to the block's chevron, then Space opens it.
         assert_eq!(board.tab_to("facts", 6).map(|_| ()), Ok(()));
+        board.press("tab");
+        assert_eq!(board.focused(), "jump", "Jump to conversation follows");
         board.press("tab");
         assert_eq!(board.focused(), "elsewhere", "the chevron is the next stop");
         board.press("space");
@@ -1513,3 +1528,5 @@ fn a_new_connection_reads_descriptions_again() {
     );
     board.finish();
 }
+
+mod conversation;

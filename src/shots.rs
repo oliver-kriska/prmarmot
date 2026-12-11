@@ -843,6 +843,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         layers: None,
         came_from: None,
         known: None,
+        thread_comment: None,
     };
     let defaults = crate::reader::Defaults {
         mode: if scene.split {
