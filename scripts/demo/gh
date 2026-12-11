@@ -711,6 +711,11 @@ TEMPLATE_DESCRIPTIONS = {
     409: "<!--\nDescribe the change.\n\nLink the ticket.\n-->\n",
     410: "Templates now open with a hint for the author:\n\n"
          "```html\n<!-- Describe the change -->\n```\n",
+    411: "<details>\n<summary>Why a steady connection</summary>\n\n"
+         "A dropped link mid-sync left half a map on the device.\n\n</details>\n\n"
+         "Sync now waits for a steady connection before it starts.\n\n"
+         "| Network | Before | After |\n|---|---:|---:|\n"
+         "| Wi-Fi | 2 s | 2 s |\n| Cellular | 9 s | 4 s |\n",
 }
 
 

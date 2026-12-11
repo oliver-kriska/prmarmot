@@ -500,6 +500,45 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// The font size each Overview paragraph was laid out with, by its id
+    /// (headless shots: what the text inherits, not what was asked for).
+    pub(crate) static SHOTS_TEXT_SIZE: std::cell::RefCell<
+        std::collections::HashMap<String, f32>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// In the headless shots, a child that records the font size its parent's
+/// text is drawn at under `key`, for the Overview's description only.
+#[allow(unused_variables)]
+pub(crate) fn shots_text_size(key: &str) -> Option<AnyElement> {
+    #[cfg(all(test, feature = "shots"))]
+    {
+        if !key.starts_with("overview-md-") {
+            return None;
+        }
+        let key = key.to_owned();
+        Some(
+            gpui::canvas(
+                move |_, window, _| {
+                    let size =
+                        f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
+                    SHOTS_TEXT_SIZE.with(|map| map.borrow_mut().insert(key, size));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(all(test, feature = "shots")))]
+    {
+        None
+    }
+}
+
 /// In the headless shots, a child that records its parent's laid-out
 /// bounds under `key` (the parent must be `relative`); nothing elsewhere.
 #[allow(unused_variables)]

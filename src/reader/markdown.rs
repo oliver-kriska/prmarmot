@@ -284,14 +284,22 @@ fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
                 .into_any_element()
         }
         Block::Rule => div().h(px(1.)).w_full().bg(theme.border).into_any_element(),
-        Block::Details { summary, blocks } => details(id, summary, blocks, cx),
+        Block::Details { summary, blocks } => details(id, summary, blocks, prose, cx),
         Block::Table {
             align,
             header,
             rows,
             more_rows,
             more_columns,
-        } => table(id, align, header, rows, (*more_rows, *more_columns), cx),
+        } => table(
+            id,
+            align,
+            header,
+            rows,
+            (*more_rows, *more_columns),
+            prose,
+            cx,
+        ),
     }
 }
 
@@ -306,6 +314,7 @@ fn table(
     header: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
     (more_rows, more_columns): (usize, usize),
+    prose: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -362,7 +371,7 @@ fn table(
                             strong: head,
                             ..Marks::default()
                         },
-                        false,
+                        prose,
                         cx,
                     ))
                 }))
@@ -426,7 +435,7 @@ pub(crate) fn toggle_details(id: &str, window: &mut gpui::Window, cx: &mut App) 
 /// A details block: a chevron and its summary, which open and close it on
 /// a click (or Space and Return on the chevron), and what it holds below
 /// when open. Nothing else about it does anything.
-fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyElement {
+fn details(id: &str, summary: &[Inline], blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
     let open = cx
         .try_global::<OpenDetails>()
         .is_some_and(|details| details.is_open(id));
@@ -464,7 +473,7 @@ fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyEleme
                 strong: true,
                 ..Marks::default()
             },
-            false,
+            prose,
             cx,
         )));
     v_flex()
@@ -474,7 +483,7 @@ fn details(id: &str, summary: &[Inline], blocks: &[Block], cx: &App) -> AnyEleme
             column.child(
                 div()
                     .pl(px(22.))
-                    .child(render_blocks(&format!("{id}-d"), blocks, cx)),
+                    .child(blocks_at(&format!("{id}-d"), blocks, prose, cx)),
             )
         })
         .into_any_element()
@@ -580,6 +589,7 @@ fn paragraph(id: &str, inlines: &[Inline], base: Marks, prose: bool, cx: &App) -
         .when_some(described, |p, text| p.aria_description(text))
         .when(!prose, |p| p.text_sm())
         .whitespace_normal()
+        .children(crate::app::shots_text_size(id))
         .child(text)
         .into_any_element()
 }

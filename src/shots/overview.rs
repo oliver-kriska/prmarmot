@@ -1141,3 +1141,69 @@ fn description_links_are_underlined_at_rest() {
         board.finish();
     }
 }
+
+/// Every paragraph of the Overview's description drawn since the map was
+/// cleared, by id, and the font size it was laid out with.
+fn prose_sizes() -> Vec<(String, f32)> {
+    let mut sizes: Vec<(String, f32)> = crate::app::SHOTS_TEXT_SIZE
+        .with(|map| map.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect());
+    sizes.sort_by(|a, b| a.0.cmp(&b.0));
+    sizes
+}
+
+/// A description holding a details block and a table (#411): Details
+/// previews the block's summary only; on the Overview the summary, the
+/// table's cells and, once a key opens it, the block's insides are laid
+/// out at the prose size (13.5 pt), not the comment size, at 1120 and 900.
+#[test]
+fn a_details_block_and_a_table_read_as_prose() {
+    for width in [1120., 900.] {
+        let mut board = open(Setup {
+            width,
+            ..Setup::default()
+        });
+        board.select(411);
+        board.open_details();
+        assert!(matches!(board.wait_for(411), Shown::Ready(_)));
+        let id = board.id_of(411);
+        let preview = crate::app::overview::SHOTS_DRAWN_PREVIEW
+            .with(|drawn| drawn.borrow().get(&id).cloned());
+        assert_eq!(preview.as_deref(), Some("Why a steady connection"));
+        let root = board.root.clone();
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        board.rest(Duration::from_millis(300));
+        crate::app::SHOTS_TEXT_SIZE.with(|map| map.borrow_mut().clear());
+        board.shoot(&format!("overview-details-table-closed-{width}"));
+        let closed = prose_sizes();
+        // The summary, the paragraph, a header and two rows of three cells.
+        assert_eq!(closed.len(), 1 + 1 + 9, "{width}: {closed:?}");
+        assert!(
+            closed.iter().all(|(_, size)| (size - 13.5).abs() < 0.01),
+            "{width}: {closed:?}"
+        );
+        // From the page to the block's chevron, then Space opens it.
+        assert_eq!(board.tab_to("facts", 6).map(|_| ()), Ok(()));
+        board.press("tab");
+        assert_eq!(board.focused(), "elsewhere", "the chevron is the next stop");
+        board.press("space");
+        board.rest(Duration::from_millis(100));
+        crate::app::SHOTS_TEXT_SIZE.with(|map| map.borrow_mut().clear());
+        board.shoot(&format!("overview-details-table-open-{width}"));
+        let open = prose_sizes();
+        assert_eq!(
+            open.len(),
+            closed.len() + 1,
+            "{width}: Space opened the block"
+        );
+        assert!(
+            open.iter().all(|(_, size)| (size - 13.5).abs() < 0.01),
+            "{width}: {open:?}"
+        );
+        board.finish();
+    }
+}
