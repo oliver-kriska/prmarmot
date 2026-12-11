@@ -2357,7 +2357,7 @@ impl AppState {
         true
     }
 
-    /// Forget this place: exactly one record (R45).
+    /// Forget reading position and viewed marks: exactly one record (R45).
     pub fn forget_place(&mut self, pr_id: &str, cx: &mut Context<Self>) {
         if let Some(reading) = self.reading.as_mut() {
             if reading.places.forget(pr_id).is_some() {

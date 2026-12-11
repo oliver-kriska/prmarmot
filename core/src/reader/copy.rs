@@ -545,6 +545,17 @@ pub const REVIEW_PROGRESS: &str = "Review progress";
 
 /// The action that ends a read: back to the board, out of Continue.
 pub const DONE_READING: &str = "Done reading";
+/// The Recent reads submenu that forgets one saved place, in More and in
+/// View > Recent reads; its title says the Viewed marks go too (design).
+pub const FORGET_READING_POSITION: &str = "Forget reading position and viewed marks";
+
+/// One of its rows' tooltip and accessible name: "Clear the saved reading
+/// position and viewed marks for demo-labs/atlas#128 on this computer."
+pub fn forget_reading_position_of(repo: &str, sign: char, number: u64) -> String {
+    format!(
+        "Clear the saved reading position and viewed marks for {repo}{sign}{number} on this computer."
+    )
+}
 /// A notice's way back from the change it reports.
 pub const UNDO: &str = "Undo";
 /// Puts a board notice away without acting on it.
@@ -1042,6 +1053,14 @@ mod review_progress_tests {
         assert_eq!(
             done_reading_removed(Some("demo-labs/atlas"), '#', 128),
             "Removed demo-labs/atlas#128 from Continue and Recent reads."
+        );
+        assert_eq!(
+            FORGET_READING_POSITION,
+            "Forget reading position and viewed marks"
+        );
+        assert_eq!(
+            forget_reading_position_of("demo-labs/atlas", '#', 128),
+            "Clear the saved reading position and viewed marks for demo-labs/atlas#128 on this computer."
         );
         assert_eq!(all_viewed(6), "All 6 files viewed");
         assert_eq!(viewed_count_short(2, 6), "2/6 viewed");
