@@ -49,6 +49,11 @@ pub(crate) enum Follow {
         viewed: usize,
         folded: usize,
     },
+    /// The footer's notice is up beside the steps, all of it inside the
+    /// window, and the count is drawn (or gave way to it).
+    FooterSlot {
+        count: bool,
+    },
     /// The reader finishes the pull request.
     Finish,
     /// Press the footer's Done reading where it was drawn; it must be.
@@ -198,6 +203,8 @@ fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui
 }
 
 fn draw(cx: &mut HeadlessAppContext, any: AnyWindowHandle) {
+    // A probe not drawn again leaves no stale bounds behind.
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
     for _ in 0..3 {
         cx.update_window(any, |_, window, cx| {
             window.refresh();
@@ -223,6 +230,19 @@ fn wheel(cx: &mut HeadlessAppContext, any: AnyWindowHandle, points: f32) {
     })
     .expect("wheel");
     cx.run_until_parked();
+}
+
+/// Where a probed element was last drawn.
+fn probe(key: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get(key).copied())
+}
+
+/// The tabs' and the code's bounds as last drawn.
+fn layout() -> (
+    Option<gpui::Bounds<gpui::Pixels>>,
+    Option<gpui::Bounds<gpui::Pixels>>,
+) {
+    (probe("reader-tabs"), probe("reader-code"))
 }
 
 /// The middle of a shown tree row, in window points.
@@ -489,6 +509,8 @@ pub(super) fn run(
                         .expect("top line")
                 };
                 let before = top(cx);
+                draw(cx, any);
+                let layout_before = layout();
                 let done = cx
                     .update_window(any, |_, _, cx| {
                         view.update(cx, |reader, cx| reader.mark_folder(folder, on, cx))
@@ -517,6 +539,9 @@ pub(super) fn run(
                 // The file being read is not in these folders: the line at
                 // the top holds while dozens of files fold above or below.
                 assert_eq!(after, before, "{folder}: the line at the top holds");
+                // The notice comes up in the footer's slot: the tabs and the
+                // code stay where they were (design).
+                assert_eq!(layout(), layout_before, "{folder}: nothing moves");
             }
             Follow::Notice { text, folded } => {
                 let (notice, n) = cx
@@ -528,6 +553,17 @@ pub(super) fn run(
                 println!("follow {name} notice: {notice:?}, {n} folded");
                 assert_eq!(notice, Some((text.to_owned(), true)));
                 assert_eq!(n, folded, "files folded");
+                // In the footer, its Undo directly after the words.
+                draw(cx, any);
+                let slot = probe("reader-footer-notice").expect("the notice in the footer");
+                let undo = probe("reader-footer-undo").expect("Undo beside it");
+                let code = probe("reader-code").expect("code drawn");
+                println!("follow {name} notice slot {slot:?}, undo {undo:?}");
+                assert!(slot.top() >= code.bottom(), "below the code, in the footer");
+                assert!(
+                    undo.left() > slot.left() && undo.right() <= slot.right() + gpui::px(0.5),
+                    "Undo ends the slot"
+                );
             }
             Follow::Undo { viewed, folded } => {
                 let top = |cx: &mut HeadlessAppContext| {
@@ -535,6 +571,8 @@ pub(super) fn run(
                         .expect("top line")
                 };
                 let before = top(cx);
+                draw(cx, any);
+                let layout_before = layout();
                 cx.update_window(any, |_, _, cx| {
                     view.update(cx, |reader, cx| reader.shots_undo_marks(cx))
                 })
@@ -555,6 +593,27 @@ pub(super) fn run(
                 assert_eq!((v, f), (viewed, folded), "after Undo: viewed, folded");
                 assert_eq!(notice, None, "the notice goes with its Undo");
                 assert_eq!(top(cx), before, "the line at the top holds");
+                assert_eq!(layout(), layout_before, "nothing moves as it goes");
+                assert_eq!(probe("reader-footer-notice"), None, "the slot is empty");
+            }
+            Follow::FooterSlot { count } => {
+                draw(cx, any);
+                let slot = probe("reader-footer-notice").expect("the notice in the footer");
+                let steps = probe("reader-footer-steps").expect("the steps stay");
+                let width = cx
+                    .update_window(any, |_, window, _| window.viewport_size().width)
+                    .expect("width");
+                let drawn = probe("reader-footer-count");
+                println!("follow {name} footer slot {slot:?}, steps {steps:?}, count {drawn:?}");
+                assert!(
+                    slot.right() <= steps.left(),
+                    "the notice never crowds the steps"
+                );
+                assert!(steps.right() <= width, "the steps inside the window");
+                assert_eq!(drawn.is_some(), count, "the count beside the notice");
+                if let Some(drawn) = drawn {
+                    assert!(drawn.right() <= slot.left(), "the count before the notice");
+                }
             }
             Follow::Finish => {
                 cx.update_window(any, |_, _, cx| {
@@ -1329,6 +1388,38 @@ fn footer_review_progress() {
     folder_scene("light", "classic", 900., FOOTER, "footer-900");
     folder_scene("light", "classic", 740., FOOTER, "footer-740");
     folder_scene("light", "classic", 470., FOOTER, "footer-470");
+}
+
+/// A folder mark's notice shares the footer with the progress: wide, both;
+/// narrow, the count gives way to it, then Done reading; the steps never.
+#[test]
+fn folder_mark_notice_in_the_footer() {
+    const MARK: &[Follow] = &[
+        Follow::MarkFolder {
+            folder: "web",
+            on: true,
+            changed: 1,
+            refused: 0,
+            viewed: 2,
+        },
+        Follow::FooterSlot { count: true },
+        Follow::Shoot("noticed"),
+    ];
+    const NARROW: &[Follow] = &[
+        Follow::MarkFolder {
+            folder: "web",
+            on: true,
+            changed: 1,
+            refused: 0,
+            viewed: 2,
+        },
+        Follow::FooterSlot { count: false },
+        Follow::DoneShown(false),
+        Follow::Shoot("noticed"),
+    ];
+    folder_scene("light", "classic", 1200., MARK, "notice");
+    folder_scene("light", "classic", 740., MARK, "notice-740");
+    folder_scene("light", "classic", 470., NARROW, "notice-470");
 }
 
 /// Done reading beside the count finishes the visit at partial progress,

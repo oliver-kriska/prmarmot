@@ -246,6 +246,19 @@ enum NoticeAction {
     OpenInBrowser,
     /// Undo the last folder mark.
     UndoMarks,
+    /// Said in the footer's slot, nothing to press.
+    Note,
+}
+
+impl Notice {
+    /// Said in the footer's slot beside the progress, not in the band
+    /// above the code: a folder mark and its Undo, an untick's note.
+    fn in_footer(&self) -> bool {
+        matches!(
+            self.action,
+            Some(NoticeAction::UndoMarks | NoticeAction::Note)
+        )
+    }
 }
 
 /// How the files of a folder mark were before it: their marks (core's
@@ -1748,7 +1761,7 @@ impl ReaderView {
                             self.provider.noun(),
                         )
                         .into(),
-                        action: None,
+                        action: Some(NoticeAction::Note),
                     });
                 }
                 if entry.note().is_none() {
@@ -4178,28 +4191,31 @@ impl ReaderView {
     }
 
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let notice = self.notice.clone()?;
+        let notice = self.notice.clone().filter(|notice| !notice.in_footer())?;
         let theme = cx.theme();
-        let action = notice.action.map(|action| {
+        let action = notice.action.and_then(|action| {
             let label = match action {
                 NoticeAction::TryAgainPage => copy::TRY_AGAIN,
                 NoticeAction::LoadLatest => "Load latest changes",
                 NoticeAction::OpenInBrowser => copy::OPEN_IN_BROWSER,
-                NoticeAction::UndoMarks => copy::UNDO,
+                // Said in the footer's slot, never here.
+                NoticeAction::UndoMarks | NoticeAction::Note => return None,
             };
-            Button::new("reader-notice-action")
-                .small()
-                .ghost()
-                .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| match action {
-                    NoticeAction::TryAgainPage => this.try_again_page(window, cx),
-                    NoticeAction::LoadLatest => this.reload(window, cx),
-                    NoticeAction::OpenInBrowser => {
-                        let url = format!("{}/files", this.target.url);
-                        crate::open::open_web_url(cx, &url);
-                    }
-                    NoticeAction::UndoMarks => this.undo_marks(cx),
-                }))
+            Some(
+                Button::new("reader-notice-action")
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| match action {
+                        NoticeAction::TryAgainPage => this.try_again_page(window, cx),
+                        NoticeAction::LoadLatest => this.reload(window, cx),
+                        NoticeAction::OpenInBrowser => {
+                            let url = format!("{}/files", this.target.url);
+                            crate::open::open_web_url(cx, &url);
+                        }
+                        NoticeAction::UndoMarks | NoticeAction::Note => {}
+                    })),
+            )
         });
         Some(
             h_flex()
@@ -4249,6 +4265,10 @@ impl ReaderView {
         if self.seed_refused {
             notes.push(copy::viewed_seed_refused(self.provider.display_name()));
         }
+        // The footer's own notice: a folder mark with its Undo, or what an
+        // untick at the Viewed bound means. One fixed-height slot beside
+        // the progress, so nothing above it moves.
+        let notice = self.notice.clone().filter(|notice| notice.in_footer());
         let remaining = self.remaining_button("reader-footer-load-remaining", cx);
         let remaining_label = self.remaining_label().filter(|_| !narrow);
         let bounds = self.more_bounds(cx);
@@ -4294,7 +4314,15 @@ impl ReaderView {
                 count: measure(&progress.viewed_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
                 count_short: measure(&progress.short_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
                 done: button(copy::DONE_READING) + FOOTER_DONE_GAP,
-                notice: None,
+                notice: notice.as_ref().map(|notice| {
+                    measure(&notice.text)
+                        + FOOTER_PROGRESS_LEAD
+                        + FOOTER_GAP
+                        + notice
+                            .action
+                            .filter(|action| *action == NoticeAction::UndoMarks)
+                            .map_or(0., |_| measure(" \u{b7} ") + button(copy::UNDO))
+                }),
             })
         };
         let (progress_text, fill) = more::footer_progress(&progress, fit);
@@ -4350,6 +4378,39 @@ impl ReaderView {
                 .size_full(),
             );
             done
+        });
+        // The notice's words and its Undo together, "100 files marked
+        // viewed · Undo"; it holds no focus and takes none.
+        // Announce the notice here once GPUI Fast has an announcement (live region) API; 0.1.22 has none.
+        let slot = notice.map(|notice| {
+            let undo = notice.action == Some(NoticeAction::UndoMarks);
+            h_flex()
+                .id("reader-footer-notice")
+                .role(gpui::Role::Status)
+                .aria_label(notice.text.clone())
+                .relative()
+                .flex_shrink(1.)
+                .min_w_0()
+                .ml_2()
+                .gap_1()
+                .text_color(theme.foreground)
+                .child(div().min_w_0().truncate().child(notice.text.clone()))
+                .when(undo, |slot| {
+                    slot.child(div().flex_none().child("\u{b7}")).child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .child(
+                                Button::new("reader-footer-undo")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(copy::UNDO)
+                                    .on_click(cx.listener(|this, _, _, cx| this.undo_marks(cx))),
+                            )
+                            .children(crate::app::shots_probe("reader-footer-undo")),
+                    )
+                })
+                .children(crate::app::shots_probe("reader-footer-notice"))
         });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).
@@ -4410,6 +4471,7 @@ impl ReaderView {
                     )
                 })
                 .children(done)
+                .children(slot)
                 .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
                 // (hub 1219 A): it returns to the mode before.
