@@ -285,6 +285,11 @@ pub struct ReaderView {
     /// The reading moved while the tree was in use: it follows once when
     /// released.
     follow_pending: bool,
+    /// A folder's Viewed menu, open: from a right-click, its More button
+    /// or Shift+F10 on the tree's cursor.
+    tree_menu: Option<TreeMenu>,
+    /// The folder row under the pointer: it shows its More button.
+    tree_hover: Option<String>,
     _tree_focus_in: Subscription,
     _tree_focus_out: Subscription,
     /// The last folder mark, for its notice's Undo; dropped by the next
@@ -1025,6 +1030,8 @@ impl ReaderView {
             rail_hovered: false,
             tree_has_focus: false,
             follow_pending: false,
+            tree_menu: None,
+            tree_hover: None,
             _tree_focus_in: tree_focus_in,
             _tree_focus_out: tree_focus_out,
             mark_undo: None,
@@ -2594,7 +2601,117 @@ impl ReaderView {
     /// The pointer, keyboard focus or a menu is on the tree: a passive
     /// follow leaves its folds and scroll alone until released.
     fn tree_in_use(&self) -> bool {
-        self.rail_hovered || self.tree_has_focus
+        self.rail_hovered || self.tree_has_focus || self.tree_menu.is_some()
+    }
+
+    /// Open the Viewed menu of the real folder `folder` at `at` (window
+    /// points): its counted commands over what a mark on it covers, the
+    /// ones with nothing to do left out (no menu when none is left). Focus
+    /// goes back where it was when the menu closes.
+    pub(crate) fn open_tree_menu(
+        &mut self,
+        folder: &str,
+        at: gpui::Point<gpui::Pixels>,
+        anchor: gpui::Anchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Body::Ready(ready) = &self.body else {
+            return;
+        };
+        let kept = self.tree_kept(ready);
+        let cover = marks::cover(
+            &ready.entries,
+            folder,
+            every_file_listed(ready),
+            kept.as_deref().map(Vec::as_slice),
+        );
+        let items = marks::FolderCommands::new(&ready.entries, &cover, &self.viewed).items();
+        if items.is_empty() {
+            return;
+        }
+        // Back to the tree when focus was in it (a row's More button is
+        // gone once the pointer leaves), else where it was.
+        let back = if self.tree_focus.contains_focused(window, cx) {
+            self.tree_focus.clone()
+        } else {
+            window
+                .focused(cx)
+                .unwrap_or_else(|| self.tree_focus.clone())
+        };
+        let view = cx.entity().downgrade();
+        let folder_path = folder.to_owned();
+        let menu = gpui_component::menu::PopupMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.action_context(back);
+            for (label, on) in items {
+                let view = view.clone();
+                let folder = folder_path.clone();
+                menu = menu.item(gpui_component::menu::PopupMenuItem::new(label).on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.mark_folder(&folder, on, cx);
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &gpui::DismissEvent, _, cx| {
+            this.tree_menu = None;
+            this.tree_released(cx);
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tree_menu = Some(TreeMenu {
+            folder: folder.to_owned(),
+            at,
+            anchor,
+            view: menu,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    /// The pointer entered or left a folder row: its More button comes and
+    /// goes with it.
+    pub(crate) fn hover_tree_folder(&mut self, path: &str, over: bool, cx: &mut Context<Self>) {
+        let now = if over {
+            Some(path.to_owned())
+        } else if self.tree_hover.as_deref() == Some(path) {
+            None
+        } else {
+            return;
+        };
+        if self.tree_hover != now {
+            self.tree_hover = now;
+            cx.notify();
+        }
+    }
+
+    /// Shift+F10 on the tree: the menu of the folder under the keyboard
+    /// cursor, below its row.
+    fn open_tree_menu_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(ix) = self
+            .tree_cursor
+            .as_deref()
+            .and_then(|path| tree::locate(&rows, path))
+        else {
+            return;
+        };
+        let tree::Row::Folder(folder) = &rows[ix] else {
+            return;
+        };
+        let left = self.rail_scroll.0.borrow().base_handle.bounds().left();
+        let at = point(left + px(24.), self.tree_row_bottom(ix));
+        let path = folder.path.clone();
+        self.open_tree_menu(&path, at, gpui::Anchor::TopLeft, window, cx);
+    }
+
+    /// The bottom edge of the tree's row `ix`, in window points.
+    pub(crate) fn tree_row_bottom(&self, ix: usize) -> gpui::Pixels {
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        handle.bounds().top() + handle.offset().y + px((ix + 1) as f32 * tree_rail::TREE_ROW_HEIGHT)
     }
 
     /// The tree follows the reading after a passive move: the folders on
@@ -4064,6 +4181,8 @@ impl ReaderView {
         let counts = Rc::new(self.review.counts());
         let marks = projection.marks.clone();
         let tallies = projection.tallies.clone();
+        let menu_folder = self.tree_menu.as_ref().map(|menu| menu.folder.clone());
+        let hover_folder = self.tree_hover.clone();
         let filtered = self.searching() || self.unviewed_only;
         let tree_focused = self.tree_focus.contains_focused(window, cx);
         let cursor = self
@@ -4154,6 +4273,8 @@ impl ReaderView {
                         cursor,
                         filtered,
                         partial,
+                        menu_folder: menu_folder.as_deref(),
+                        hover_folder: hover_folder.as_deref(),
                     };
                     range
                         .filter_map(|ix| {
@@ -4204,6 +4325,21 @@ impl ReaderView {
                 if !*hovered {
                     this.tree_released(cx);
                 }
+            }))
+            .on_action(cx.listener(
+                |this, _: &gpui_component::menu::ShowContextMenu, window, cx| {
+                    this.open_tree_menu_at_cursor(window, cx)
+                },
+            ))
+            .children(self.tree_menu.as_ref().map(|menu| {
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(menu.at)
+                        .anchor(menu.anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone()),
+                )
+                .with_priority(1)
             }))
             .children(hidden_line)
             .child(list);
@@ -5295,6 +5431,17 @@ fn code_key_action(name: &str) -> bool {
 /// (Q6). The rail, the Threads list and the find field leave it alone.
 fn viewed_key_target(in_code: bool, current: Option<usize>) -> Option<usize> {
     current.filter(|_| in_code)
+}
+
+/// A folder's open Viewed menu.
+struct TreeMenu {
+    /// The real folder it acts on.
+    folder: String,
+    /// Where it opened, in window points, and which of its corners is there.
+    at: gpui::Point<gpui::Pixels>,
+    anchor: gpui::Anchor,
+    view: Entity<gpui_component::menu::PopupMenu>,
+    _dismiss: Subscription,
 }
 
 /// Our own scroll or rebuild of the code: where it settles is the new rest.

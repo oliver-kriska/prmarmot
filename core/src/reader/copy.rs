@@ -483,6 +483,11 @@ pub fn folder_marked(changed: usize, on: bool, refused: usize, not_kept: usize) 
     }
 }
 
+/// The spoken name of a folder row's More button: "More actions for src".
+pub fn folder_more(path: &str) -> String {
+    format!("More actions for {path}")
+}
+
 /// A folder's Viewed tally under its name: "3 files · 1 viewed".
 pub fn folder_tally(files: usize, viewed: usize) -> String {
     let noun = if files == 1 { "file" } else { "files" };

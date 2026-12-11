@@ -6,7 +6,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
 };
-use gpui::{StatefulInteractiveElement, Styled, WeakEntity};
+use gpui::{MouseButton, StatefulInteractiveElement, Styled, WeakEntity};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use prmarmot_core::reader::files::{FileEntry, FileState};
 use prmarmot_core::reader::patch::ChangeKind;
@@ -51,6 +52,11 @@ pub(super) struct Context<'a> {
     pub filtered: bool,
     /// Pages remain: counts say "loaded".
     pub partial: bool,
+    /// The real folder whose Viewed menu is open: its row stays raised
+    /// and keeps its More button.
+    pub menu_folder: Option<&'a str>,
+    /// The real folder row under the pointer: it shows its More button.
+    pub hover_folder: Option<&'a str>,
 }
 
 fn letter_ink(inks: &KindInks, kind: ChangeKind) -> u32 {
@@ -295,6 +301,9 @@ pub(super) fn folder_row(
     let path = folder.path.clone();
     let open = folder.open;
     let tally = tally.unwrap_or_default();
+    let cursor = look.cursor == Some(ix);
+    let raised = look.menu_folder == Some(folder.path.as_str());
+    let hovered = look.hover_folder == Some(folder.path.as_str());
     let count = (!open).then(|| {
         (
             tree::folder_closed_count(folder.files, tally, look.filtered, look.partial),
@@ -324,9 +333,45 @@ pub(super) fn folder_row(
                     .text_color(theme.muted_foreground)
             }),
         );
+    let menu_view = look.view.clone();
+    let menu_path = folder.path.clone();
+    let more_view = look.view.clone();
+    let more_path = folder.path.clone();
+    let hover_view = look.view.clone();
+    let hover_path = folder.path.clone();
+    // The menu's way for the pointer: a trailing More button at the row's
+    // end, on the row under the pointer, the keyboard cursor's row and the
+    // row whose menu is open; the count gives way to it before the name
+    // does. Never a tab stop of its own (the tree is one; Shift+F10 opens
+    // the cursor folder's menu).
+    let more = (cursor || raised || hovered).then(|| {
+        Button::new(("reader-tree-more", ix))
+            .xsmall()
+            .ghost()
+            .tab_stop(false)
+            .icon(Icon::empty().path(MORE_ICON))
+            .accessibility_label(prmarmot_core::reader::copy::folder_more(&folder.path))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                let x = event.position().x;
+                let _ = more_view.update(cx, |this, cx| {
+                    this.tree_cursor = Some(more_path.clone());
+                    // Below the row, its right edge at the button.
+                    let at = gpui::point(x + px(8.), this.tree_row_bottom(ix));
+                    this.open_tree_menu(&more_path, at, gpui::Anchor::TopRight, window, cx);
+                });
+            })
+    });
     // Closed with the file being read inside: the current row's quiet tint
-    // (only the nearest shown ancestor can be closed around it).
-    shell(ix, folder.reading, look.cursor == Some(ix), look.stroke, cx)
+    // (only the nearest shown ancestor can be closed around it). The row
+    // whose menu is open stays raised; the reading's mark stays put.
+    shell(ix, folder.reading, cursor, look.stroke, cx)
+        .when(raised, |row| row.bg(theme.list_hover))
+        .on_hover(move |over, _, cx| {
+            let _ = hover_view.update(cx, |this, cx| {
+                this.hover_tree_folder(&hover_path, *over, cx)
+            });
+        })
         .aria_level(folder.depth + 1)
         .aria_expanded(open)
         .aria_label(tree::folder_name(
@@ -342,6 +387,21 @@ pub(super) fn folder_row(
             let _ = view.update(cx, |this, cx| {
                 this.tree_cursor = Some(path.clone());
                 this.fold_folder(&key, !open, cx);
+            });
+        })
+        // A right-click opens the folder's Viewed menu where it was pressed;
+        // the reading's mark stays where it is.
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = menu_view.update(cx, |this, cx| {
+                this.tree_cursor = Some(menu_path.clone());
+                this.open_tree_menu(
+                    &menu_path,
+                    event.position,
+                    gpui::Anchor::TopLeft,
+                    window,
+                    cx,
+                );
             });
         })
         .child(slot)
@@ -372,8 +432,12 @@ pub(super) fn folder_row(
                     .child(format!("\u{b7} {}", tree::READING)),
             )
         })
+        .children(more)
         .into_any_element()
 }
+
+/// The More button's shape.
+const MORE_ICON: &str = "icons/ellipsis.svg";
 
 /// The gap between a closed folder's name and its count.
 const COUNT_GAP: f32 = 6.;
