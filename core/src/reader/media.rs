@@ -9,6 +9,8 @@
 //! through a signed address that lives a few minutes, and an external image
 //! through GitHub's proxy, which keeps the reader's address from its host.
 
+pub mod header;
+
 use super::comment::{html_attribute_of, safe_link, MAX_INLINE_SCAN};
 
 /// Media kept with their addresses per body; past it an image keeps only
