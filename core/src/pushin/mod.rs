@@ -59,6 +59,27 @@ pub fn sign_in_token_rejected(host: &str) -> String {
     )
 }
 
+/// The sign-in screen's sentence when `host` refused (401) the token from
+/// `PRMARMOT_PUSHIN_TOKEN`. The app reads that variable once, at launch, so
+/// Retry cannot pick up a new one: no Retry step.
+#[cfg(feature = "providers")]
+pub fn sign_in_environment_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected the token in PRMARMOT_PUSHIN_TOKEN. Relaunch PR Marmot with that \
+         variable set to a new Pushin token for {host}."
+    )
+}
+
+/// The sign-in screen's sentence when `host` refused (401) the token PR
+/// Marmot saved for it. Retry reads the saved token again.
+#[cfg(feature = "providers")]
+pub fn sign_in_saved_token_rejected(host: &str) -> String {
+    format!(
+        "{host} rejected your saved Pushin token. Pass a new token to prmarmot-cli auth login \
+         --with-token --host {host} on standard input, then choose Retry."
+    )
+}
+
 /// The command-line tool's line when no Pushin token is set or saved for
 /// `host`. The variable is read for whichever host a run names.
 #[cfg(feature = "providers")]

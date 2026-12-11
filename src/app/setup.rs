@@ -308,6 +308,7 @@ mod tests {
         for detail in [
             pushin::sign_in_no_token(host),
             pushin::sign_in_token_rejected(host),
+            pushin::sign_in_saved_token_rejected(host),
         ] {
             let split = units(&detail);
             assert!(split.contains(&command), "{split:?}");
@@ -321,6 +322,9 @@ mod tests {
                 "every word once, in order"
             );
         }
+        // The environment sentence names no command.
+        let environment = pushin::sign_in_environment_token_rejected(host);
+        assert!(units(&environment).iter().all(|unit| unit.len() == 1));
         assert_eq!(
             units("run prmarmot-cli auth login --with-token --host"),
             [

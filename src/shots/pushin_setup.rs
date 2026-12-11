@@ -1,6 +1,8 @@
 //! The signed-out screen of a Pushin or GitLab configuration. Pushin: a
-//! missing token and a token Pushin refused (HTTP 401); every token-saving
-//! command names --host with the app's host, its port included. GitLab: no usable
+//! missing token, and a token Pushin refused (HTTP 401) from the
+//! environment, saved, or from where the sign-in did not note; every
+//! token-saving command names --host with the app's host, its port
+//! included, and only the refused environment token drops Retry. GitLab: no usable
 //! sign-in, and `glab` not signed in to the host. Each reads "Sign-in
 //! required" with its own step, the commands without backticks. The screen
 //! is set from the error the session would return; nothing reads a token
@@ -124,12 +126,20 @@ fn drawn(
 #[test]
 fn pushin_signed_out() {
     use prmarmot_local::config::ProviderKind::Pushin;
+    use prmarmot_local::session::TokenOrigin::{Environment, Saved};
     let missing = GhError::Network(prmarmot_local::session::PUSHIN_NEEDS_TOKEN.into());
     let rejected = || GhError::PushinTokenRejected;
     for theme in ["light", "dark"] {
         for (error, token, retry, name) in [
             (missing.clone(), None, true, "pushin-no-token"),
             (rejected(), None, true, "pushin-token-rejected"),
+            (
+                rejected(),
+                Some(Environment),
+                false,
+                "pushin-token-environment-rejected",
+            ),
+            (rejected(), Some(Saved), true, "pushin-token-saved-rejected"),
         ] {
             let path = signed_out(theme, Pushin, error, pushin_sign_in(token), retry, name);
             assert!(path.exists(), "{name}");

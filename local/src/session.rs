@@ -205,11 +205,11 @@ pub fn connect(settings: &AuthSettings, user_agent: &str) -> Result<Session, GhE
 }
 
 /// What a GitLab sign-in learnt, kept in core so the CLI's wording there
-/// can read it too.
+/// can read it too. A Pushin sign-in notes where its token came from too.
 pub use prmarmot_core::gitlab::http::{SignInNotes, TokenOrigin};
 
-/// [`connect`], also filling `notes` with what the GitLab sign-in learnt.
-/// Left as it is for the other providers.
+/// [`connect`], also filling `notes` with what the GitLab sign-in learnt,
+/// or where Pushin's token came from. Left as it is for GitHub.
 pub fn connect_noting(
     settings: &AuthSettings,
     user_agent: &str,
@@ -246,7 +246,7 @@ fn connect_with(
                 notes,
             )
         }
-        ProviderKind::Pushin => return pushin_session(settings, store, user_agent),
+        ProviderKind::Pushin => return pushin_session(settings, store, user_agent, notes),
         ProviderKind::Unsupported => {
             return Err(GhError::Network("Unsupported [auth] provider".into()))
         }
@@ -395,20 +395,21 @@ fn pushin_session(
     settings: &AuthSettings,
     store: &dyn TokenStore,
     user_agent: &str,
+    notes: &mut SignInNotes,
 ) -> Result<Session, GhError> {
     if !matches!(settings.mode, AuthMode::Auto | AuthMode::Token) {
         return Err(GhError::Network(
             "Pushin supports token authentication only".into(),
         ));
     }
-    let (token, stored_login) = match &settings.inline_token {
-        Some(token) => (token.clone(), None),
+    let (token, stored_login, origin) = match &settings.inline_token {
+        Some(token) => (token.clone(), None, TokenOrigin::Environment),
         None => {
             let stored = store
                 .load(&settings.token_namespace())?
                 .filter(|stored| stored.kind == TokenKind::Token)
                 .ok_or_else(|| GhError::Network(PUSHIN_NEEDS_TOKEN.into()))?;
-            (stored.token.access_token, stored.login)
+            (stored.token.access_token, stored.login, TokenOrigin::Saved)
         }
     };
     let transport = prmarmot_core::pushin::http::HttpTransport::new(
@@ -416,6 +417,9 @@ fn pushin_session(
         Arc::new(StaticToken(token)),
         user_agent,
     )?;
+    // Where the token every request sends came from, so a refusal (401)
+    // can say which one to replace.
+    notes.token = Some(origin);
     Ok(Session {
         provider: Arc::new(prmarmot_core::pushin::PushinProvider::new(Arc::new(
             transport,
@@ -623,6 +627,37 @@ mod tests {
         }
     }
 
+    /// A Pushin sign-in notes where the token it sends came from: the
+    /// variable wins over a saved token; with neither, nothing is noted.
+    #[test]
+    fn pushin_notes_where_its_token_came_from() {
+        let mut settings = settings(AuthMode::Auto, Some("fixture-only"));
+        settings.provider = ProviderKind::Pushin;
+        settings.host = "127.0.0.1:12345".into();
+        let saved = Holds(StoredAuth::pat(
+            &settings.token_namespace(),
+            "fixture-saved",
+        ));
+        let noted = |settings: &AuthSettings, store: &dyn TokenStore| {
+            let mut notes = SignInNotes::default();
+            let opened = connect_with(settings, "test", store, || panic!("no gh"), &mut notes);
+            (opened.is_ok(), notes)
+        };
+        let environment = SignInNotes {
+            glab: None,
+            token: Some(TokenOrigin::Environment),
+        };
+        assert_eq!(noted(&settings, &Empty), (true, environment));
+        assert_eq!(noted(&settings, &saved), (true, environment));
+        settings.inline_token = None;
+        let from_store = SignInNotes {
+            glab: None,
+            token: Some(TokenOrigin::Saved),
+        };
+        assert_eq!(noted(&settings, &saved), (true, from_store));
+        assert_eq!(noted(&settings, &Empty), (false, SignInNotes::default()));
+    }
+
     #[test]
     fn pushin_never_falls_back_to_gh_or_accepts_a_device_token() {
         let mut settings = settings(AuthMode::Auto, Some("fixture-only"));
@@ -649,8 +684,8 @@ mod tests {
         assert!(connect(&settings, &Empty).is_err());
         settings.mode = AuthMode::Auto;
         settings.inline_token = None;
-        // No token: the error the CLI prints, word for word, which the app
-        // recognises as a sign-in problem.
+        // No token: the error the app recognises as a sign-in problem, and
+        // the command-line tool words with the run's host.
         let missing = |result: Result<Session, GhError>| match result {
             Err(error) => error,
             Ok(_) => panic!("no token must not connect"),
