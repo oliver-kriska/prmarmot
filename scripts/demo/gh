@@ -801,6 +801,7 @@ def conversation(query, fields):
     """PRMARMOT_DEMO_CONVERSATION=fail answers the newest page with GitHub's
     time-limit error, =ratelimit with RATE_LIMITED, =earlier-fail fails the
     page before only, =unknown leaves out whether there is an earlier page,
+    =bot-hidden has GitHub hide the bot's post as spam too,
     =newer adds a reply after the newest (a refresh that joins), =restart
     answers entries never seen (one that does not), =deeper puts one more
     page before the earlier one."""
@@ -834,6 +835,9 @@ def conversation(query, fields):
         ], True
     else:
         nodes, earlier = list(CONVERSATION_NEWEST), True
+        if mode == "bot-hidden":
+            nodes = [dict(node, isMinimized=True, minimizedReason="SPAM")
+                     if node["id"] == "IC_284_3" else node for node in nodes]
         if mode == "newer":
             nodes = nodes[1:] + [comment(
                 "IC_284_6", "mira-vale", "2026-12-10T10:02:00Z",

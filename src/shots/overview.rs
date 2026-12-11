@@ -1530,3 +1530,89 @@ fn a_new_connection_reads_descriptions_again() {
 }
 
 mod conversation;
+
+/// The kept description's line in Details' side pane, its narrowest place
+/// (360 pt at any window width): a failed refresh's line with Try again,
+/// and a slow one's "Updating description…", each inside the pane.
+#[test]
+fn the_kept_line_fits_the_details_side_pane() {
+    let inside = |what: &str, outer: gpui::Bounds<gpui::Pixels>| {
+        let drawn = crate::app::SHOTS_BOUNDS
+            .with(|map| map.borrow().get(what).copied())
+            .unwrap_or_else(|| panic!("{what} is not drawn"));
+        assert!(
+            drawn.left() >= outer.left() - px(0.5) && drawn.right() <= outer.right() + px(0.5),
+            "{what} {drawn:?} is outside the description {outer:?}"
+        );
+        drawn
+    };
+    let kept = || crate::app::overview::SHOTS_DRAWN_DETAIL_KEPT.with(|k| k.borrow().clone());
+    for theme in ["light", "dark"] {
+        // A refresh that could not read the newer version.
+        let mut board = open(Setup {
+            theme,
+            ..Setup::default()
+        });
+        board.select(284);
+        board.open_details();
+        assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+        std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+        std::env::set_var("PRMARMOT_DEMO_DESCRIPTION", "fail");
+        board.refresh_board();
+        let start = std::time::Instant::now();
+        while !matches!(board.shown(284), Shown::Outdated { .. }) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                board.shown(284)
+            );
+            board.rest(Duration::from_millis(50));
+        }
+        board.rest(Duration::from_millis(200));
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        assert_eq!(board.drawn_overview(), None, "Details, not the overview");
+        assert_eq!(kept(), description::REFRESH_FAILED);
+        let block = crate::app::SHOTS_BOUNDS
+            .with(|map| map.borrow().get("detail-description").copied())
+            .expect("the description block is drawn");
+        assert!(
+            (f32::from(block.size.width) - 340.).abs() < 40.,
+            "the side pane: {block:?}"
+        );
+        let line = inside("detail-kept-line", block);
+        let retry = inside("detail-description-retry", block);
+        assert!(
+            retry.top() >= line.bottom() - px(0.5),
+            "Try again under the line"
+        );
+        board.shoot(&format!("overview-details-kept-side-{theme}"));
+        board.finish();
+
+        // A slow re-read: "Updating description…" after a second.
+        let mut board = open(Setup {
+            theme,
+            ..Setup::default()
+        });
+        board.select(284);
+        board.open_details();
+        assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+        board.hold_descriptions();
+        std::env::set_var("PRMARMOT_DEMO_EDITED", "284");
+        board.refresh_board();
+        let start = std::time::Instant::now();
+        while !board.holding() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no re-read");
+            board.rest(Duration::from_millis(20));
+        }
+        board.advance(Duration::from_millis(1_100));
+        crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        board.drawn_overview();
+        assert_eq!(kept(), description::UPDATING);
+        let block = crate::app::SHOTS_BOUNDS
+            .with(|map| map.borrow().get("detail-description").copied())
+            .expect("the description block is drawn");
+        inside("detail-kept-line", block);
+        board.shoot(&format!("overview-details-updating-side-{theme}"));
+        board.finish();
+    }
+}
