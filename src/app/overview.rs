@@ -607,10 +607,37 @@ impl RootView {
             scroll: ScrollHandle::new(),
             focus,
         });
+        let asker = self.rendered_body_asker(cx);
+        self.media.update(cx, |media, _| media.open_body(asker));
         self.refresh_description(true, cx);
         self.open_conversation(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    /// Where the overview's rendered body is read from, for a private
+    /// repository's uploads: the provider's reader request (GitHub only;
+    /// another provider answers without sending anything).
+    fn rendered_body_asker(&self, cx: &App) -> Option<crate::reader::media::Asker> {
+        let page = self.overview.as_ref()?;
+        let (repo, number) = (page.row.repo.clone(), page.row.number);
+        #[cfg(all(test, feature = "shots"))]
+        let asker = {
+            let _ = cx;
+            crate::reader::media::shots_asker(repo, number)
+        };
+        #[cfg(not(all(test, feature = "shots")))]
+        let asker: crate::reader::media::Asker = {
+            use prmarmot_core::reader::media::rendered;
+            let transport = self.state.read(cx).transport.clone();
+            std::sync::Arc::new(move || {
+                let graphql = |query: &str, vars: &[(&str, &str)]| {
+                    transport.reader_graphql(query, vars, rendered::MAX_RESPONSE_BYTES)
+                };
+                rendered::fetch(&graphql, &repo, number)
+            })
+        };
+        Some(asker)
     }
 
     /// Back to the board as it was: selection, filters, scroll and Details
@@ -619,6 +646,7 @@ impl RootView {
         if self.overview.take().is_none() {
             return;
         }
+        self.media.update(cx, |media, _| media.clear(window));
         self.table.focus_handle(cx).focus(window, cx);
         self.refresh_description(false, cx);
         self.open_conversation(cx);
@@ -643,6 +671,13 @@ impl RootView {
     ) -> gpui::Stateful<Div> {
         let theme = cx.theme().clone();
         let page = self.overview.as_ref().expect("an open overview");
+        // A picture that took its size above the reader moves the page by
+        // as much, so the reader's place holds.
+        if let Some(dy) = self.media.update(cx, |media, _| media.take_anchor()) {
+            let offset = page.scroll.offset();
+            page.scroll
+                .set_offset(gpui::point(offset.x, offset.y - px(dy)));
+        }
         let row = page.row.clone();
         let noun = self.noun(cx);
         let state = self.state.read(cx);
@@ -652,6 +687,10 @@ impl RootView {
         let continue_reading = state.place(&row.id).is_some();
         let url = row.url.clone();
         let identity = format!("{}{}{}", row.repo, noun.prefix(), row.number);
+        let pictures = crate::reader::media::Pictures {
+            cache: self.media.clone(),
+            provider: provider.into(),
+        };
 
         let toolbar = h_flex()
             .h(px(40.))
@@ -937,7 +976,7 @@ impl RootView {
                     )
                     .into_any_element()
             }
-            Shown::Ready(found) => render_description(&row.id, found, provider, cx),
+            Shown::Ready(found) => render_description(&row.id, found, provider, &pictures, cx),
             // The version already read, as it was, under the heading's one
             // quiet line: the refresh failed (with Try again), or it is read
             // again. Try again stays where it was while its read runs, so
@@ -981,7 +1020,7 @@ impl RootView {
                                 )
                             }),
                     )
-                    .child(render_description(&row.id, found, provider, cx))
+                    .child(render_description(&row.id, found, provider, &pictures, cx))
                     .into_any_element()
             }
         };
@@ -1040,6 +1079,7 @@ impl RootView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&page.scroll)
+                    .map(|page| crate::reader::media::watch_scroll(page, &self.media))
                     .pt(px(28.))
                     .pb(px(56.))
                     .child(column(heading))
@@ -1052,7 +1092,13 @@ impl RootView {
 /// The whole description through the inert renderer, an image-only
 /// paragraph as the design's dashed placeholder, and a note when GitHub's
 /// body was longer than kept.
-fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -> AnyElement {
+fn render_description(
+    id: &str,
+    found: &Description,
+    provider: &str,
+    pictures: &crate::reader::media::Pictures,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let blocks = found.blocks();
     #[cfg(all(test, feature = "shots"))]
@@ -1075,11 +1121,9 @@ fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -
         .gap(px(10.))
         .text_size(px(13.5))
         .line_height(px(21.6))
-        .child(crate::reader::markdown::render_description(
-            &format!("overview-md-{id}"),
-            blocks,
-            cx,
-        ))
+        .child(crate::reader::media::with_pictures(pictures, || {
+            crate::reader::markdown::render_description(&format!("overview-md-{id}"), blocks, cx)
+        }))
         .when(found.truncated, |body| {
             body.child(
                 div()

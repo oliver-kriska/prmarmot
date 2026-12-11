@@ -70,6 +70,11 @@ pub struct ReaderMedia {
     /// paragraph.
     pub block: bool,
     pub access: ReaderMediaAccess,
+    /// A block that continues the paragraph of the media block just
+    /// before it: both stood in one paragraph, so they may sit side by
+    /// side. Always `false` inside running text.
+    #[uniffi(default = false)]
+    pub joined: bool,
 }
 
 /// Who serves an address.
@@ -233,6 +238,54 @@ pub fn reader_media_header(prefix: Vec<u8>) -> ReaderMediaHeader {
     }
 }
 
+/// The words an image slot shows instead of its picture, as the desktop
+/// shows them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderMediaWords {
+    /// "Loading image…", while it is fetched and decoded.
+    pub loading: String,
+    /// "Couldn’t load image": with Try again when a retry may help, with
+    /// Open on GitHub when it will not.
+    pub failed: String,
+    /// "Image too large to preview", with Open on GitHub.
+    pub too_large: String,
+    /// "Try again".
+    pub try_again: String,
+    /// Said under "Load image from HOST" (`reader_media_policy`'s ask).
+    pub disclosure: String,
+}
+
+/// The image slot's words.
+#[uniffi::export]
+pub fn reader_media_words() -> ReaderMediaWords {
+    ReaderMediaWords {
+        loading: copy::IMAGE_LOADING.into(),
+        failed: copy::IMAGE_FAILED.into(),
+        too_large: copy::IMAGE_TOO_LARGE.into(),
+        try_again: copy::TRY_AGAIN.into(),
+        disclosure: copy::LOAD_IMAGE_DISCLOSURE.into(),
+    }
+}
+
+/// An SVG image's words: "ALT (SVG preview unavailable)".
+#[uniffi::export]
+pub fn reader_svg_unavailable(alt: String) -> String {
+    copy::svg_unavailable(&alt)
+}
+
+/// A video's words: "ALT (video preview unavailable)". A video is never
+/// fetched or played; it opens on GitHub.
+#[uniffi::export]
+pub fn reader_video_unavailable(alt: String) -> String {
+    copy::video_unavailable(&alt)
+}
+
+/// A drawn picture's accessible name: "Open on GitHub: ALT".
+#[uniffi::export]
+pub fn reader_open_image_on(provider: String, alt: String) -> String {
+    copy::open_image_on(&provider, &alt)
+}
+
 /// The bounds for a fetched picture, as the desktop applies them.
 #[uniffi::export]
 pub fn reader_media_limits() -> ReaderMediaLimits {
@@ -360,6 +413,7 @@ fn text_of(flat: Flat, block: bool) -> ReaderText {
                 kind: kind(m.kind),
                 block,
                 access: access(media::access(&m.media.url)),
+                joined: false,
             })
             .collect(),
         text: flat.text,
@@ -406,9 +460,17 @@ fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
             Block::Rule => out.push(ReaderBlock::Rule),
             // No case of its own yet: the paragraph it reads as, with its
             // one media entry marked as a block.
-            Block::Media { media, kind } => out.push(ReaderBlock::Paragraph {
-                text: text_of(comment_view::flatten_media(media, *kind), true),
-            }),
+            Block::Media {
+                media,
+                kind,
+                joined,
+            } => {
+                let mut text = text_of(comment_view::flatten_media(media, *kind), true);
+                for entry in &mut text.media {
+                    entry.joined = *joined;
+                }
+                out.push(ReaderBlock::Paragraph { text });
+            }
             // No record of its own: the summary, then what it holds, always
             // open.
             Block::Details { summary, blocks } => {
@@ -818,6 +880,8 @@ mod tests {
         for text in &texts {
             assert_eq!(text.media.len(), 1);
             assert!(text.media[0].block);
+            // Each its own paragraph: none continues the one before.
+            assert!(!text.media[0].joined);
             assert_eq!(text.media[0].range, r(0, text.text.len() as u32));
         }
         // The attachment and the video stay links to open, as before.
@@ -835,6 +899,24 @@ mod tests {
                 expires_at: 1_765_000_300
             }
         );
+    }
+
+    /// Two pictures of one paragraph: the second says it continues the
+    /// paragraph of the first, as the desktop sets them side by side.
+    #[test]
+    fn a_paragraphs_second_picture_is_joined() {
+        let other = UPLOAD.replace('7', "8");
+        let joined: Vec<bool> = reader_comment_blocks(
+            format!("![a]({UPLOAD}) ![b]({other})\n\n![c]({UPLOAD})"),
+            false,
+        )
+        .iter()
+        .map(|b| match b {
+            ReaderBlock::Paragraph { text } => text.media[0].joined,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+        assert_eq!(joined, [false, true, false]);
     }
 
     /// A fetched body's first bytes and the bounds cross as the desktop
@@ -880,6 +962,16 @@ mod tests {
             ReaderMediaHeader::Video
         );
         assert_eq!(
+            reader_media_words(),
+            ReaderMediaWords {
+                loading: "Loading image\u{2026}".into(),
+                failed: "Couldn\u{2019}t load image".into(),
+                too_large: "Image too large to preview".into(),
+                try_again: "Try again".into(),
+                disclosure: "Loading this image shares your IP address with that site.".into(),
+            }
+        );
+        assert_eq!(
             reader_media_limits(),
             ReaderMediaLimits {
                 max_header_bytes: 256 * 1024,
@@ -889,6 +981,30 @@ mod tests {
                 max_redirects: 3,
                 max_concurrent_fetches: 4,
             }
+        );
+        assert_eq!(
+            reader_svg_unavailable("Flow diagram".into()),
+            "Flow diagram (SVG preview unavailable)"
+        );
+        assert_eq!(
+            reader_svg_unavailable(" ".into()),
+            "SVG preview unavailable"
+        );
+        assert_eq!(
+            reader_video_unavailable("Offline run".into()),
+            "Offline run (video preview unavailable)"
+        );
+        assert_eq!(
+            reader_video_unavailable(String::new()),
+            "Video preview unavailable"
+        );
+        assert_eq!(
+            reader_open_image_on("GitHub".into(), "Trace".into()),
+            "Open on GitHub: Trace"
+        );
+        assert_eq!(
+            reader_open_image_on("GitHub".into(), String::new()),
+            "Open image on GitHub"
         );
     }
 

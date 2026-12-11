@@ -19,8 +19,10 @@ Built for leads, maintainers, and anyone whose coding agents open pull requests
 for them.
 
 Your GitHub token stays on your machine (in the keychain on macOS), with no PR
-Marmot account, no server and no telemetry. The app talks only to GitHub, and
-every line of it is here to read.
+Marmot account, no server and no telemetry. By itself the app talks only to
+GitHub: its API with your token, and GitHub's own servers, without it, for
+pictures. A picture kept on another site loads only when you click it, which
+shows that site your IP address. Every line of the app is here to read.
 
 ![Animated PR Marmot demo: the board zooms into an approved PR blocked by failing CI and two unresolved comments, then a refresh marks changed pull requests with blue dots](assets/screenshots/hero.gif)
 
@@ -125,6 +127,11 @@ views with a plain-language **Note** on every row.
 - **Read a PR's changes in the app:** unified or side by side, with its review
   comments on their lines and your reading place kept between sittings
   ([Reading changes](#reading-changes)). Still read-only.
+- **Read a PR's description and conversation:** Details shows the start of the
+  description, and **Read overview** opens the pull request's page: the whole
+  description as rich Markdown, with tables, folded details, task lists and
+  pictures, and the conversation as cards, newest 30 first
+  ([The overview](#the-overview)). Still read-only.
 - **Signs in with your GitHub account:** it uses your
   [GitHub CLI](https://cli.github.com) login when you have one, and otherwise
   asks you to sign in with a one-time code or a token.
@@ -412,6 +419,15 @@ host = "github.com"                      # or a GitHub Enterprise Server host
 client_id = "Iv1.xxxxxxxxxxxx"           # only for a GHES host; public by design
 mode = "auto"                            # auto (see Signing in) | gh | device | token
 store = "auto"                           # auto (keychain on macOS) | keychain | file
+
+# Saved filters: up to three, each a name and a search as typed in Search.
+[[saved_filters]]
+name = "Requested"
+query = "state:requested"
+
+[[saved_filters]]
+name = "Help wanted"
+query = 'label:"help wanted"'
 ```
 
 ### Look
@@ -564,6 +580,17 @@ Every feature, with its limits and the version it shipped in, is listed in
 - **Quick filters:** **Needs you**, **Changed**, **Stale**, **Agents**,
   **Approved** and **Snoozed** beside Search narrow the board with one click,
   each with its count.
+- **Saved filters:** while Search filters something, **Save filter…** beside it
+  keeps that search under a name as a button with a bookmark, up to three. The
+  dialog offers a name taken from the search (`state:requested` becomes
+  "Requested") and refuses a name already used or a search already saved.
+  Clicking a saved filter replaces the search with its own and shows it
+  pressed; clicking it again clears the search. Settings → **Saved filters**
+  renames, reorders and removes them, saved as `[[saved_filters]]` in the
+  config file. Where the row is tight, **Save filter…** shows only its bookmark
+  and long names are shortened, never below ten characters; past that, the
+  saved filters move into the **Filters** menu, named in full. The tooltip
+  always gives the full name and search.
 - **Details beside the table:** on a window 1,480 px or wider, Details opens on
   the right as a list of labels and values; narrower, it opens below. Settings
   → **Details position** can pin it to either place.
@@ -700,9 +727,70 @@ message), kept under 64 KiB.
 
 *Select a row and open Details to inspect its loaded metadata: labels, the
 Note, author, CI and its checks counted by state, reviewers, and reviews.
-Scroll the panel for the rest,
-including the stack layer and base branch. This example uses fictional data;
-opening the panel makes no additional GitHub request.*
+Scroll the panel for the rest, including the stack layer and base branch.
+This example uses fictional data. Opening the panel asks GitHub for the
+selected pull request's description, one request at a time; everything else
+in it comes from the loaded board.*
+
+## The overview
+
+Details shows the start of a pull request's description, and **Read overview**
+opens the whole pull request in the board window: its description and its
+conversation, read the way GitHub shows them. It is read-only like the reader:
+**Open conversation on GitHub** takes you there to reply.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/overview.png">
+  <img src="assets/screenshots/overview.png" alt="A pull request's overview: its title, state and Note, the description with a task list, a picture from GitHub and one from another site waiting for a click, and the conversation as cards, one review marked changes requested and a bot's post and a hidden comment folded to one line each">
+</picture>
+
+*The overview. Every repository, person and pull request shown is fictional.*
+
+- **In Details:** under the Note, Details shows the description's first
+  paragraph, list or code block (a heading before it is skipped), up to 4
+  lines beside the table and 2 below it. A description that opens with a
+  folded block shows its summary, and one that is only a picture names it.
+  **Read overview** opens the page, and so do `i` on the board and **View →
+  Read Selected PR's Overview**, Details open or not. **Back to board** or
+  `Esc` returns to the same row, filters and scroll.
+- **The page:** the title, state and author, the Note, **Read changes** (or
+  **Continue reading**) and **Read threads**, a folded **PR facts**, and the
+  whole description in a reading-width column. **Jump to conversation** goes
+  down to the comments.
+- **Rich Markdown:** tables, task lists with their boxes, folded `<details>`,
+  alerts such as `> [!NOTE]`, nested lists, links, and the simple HTML people
+  write (`<br>`, `<b>`, `<code>`). HTML comments, such as a template's hints,
+  are not shown.
+- **Pictures:** a picture in the description on GitHub's own servers loads by
+  itself as you near it. One kept on another site shows **Load image from
+  HOST** and "Loading this image shares your IP address with that site."; it
+  loads only when you click it, and the click isn't kept once the overview
+  closes. A picture uploaded to a pull request loads in a private repository
+  too: its own address answers 404 there, so the overview asks GitHub for the
+  description as GitHub draws it and loads the upload through the short-lived
+  address named there, kept in memory only. Other files in a private
+  repository say "Couldn’t load image" with **Open on GitHub**. A video reads
+  as a video, with **Open on GitHub**. Pictures in comments and in Details
+  read as their words.
+- **The conversation:** comments and review summaries, oldest to newest, as
+  cards with the time, the author, a review's decision with its coloured dot,
+  and "edited" when the text was changed. A bot's post shows one line with its
+  first words, and a comment hidden on GitHub shows one line with who and why,
+  none of its words; a click or `Enter` opens either. A review with comments on
+  lines offers **View inline thread**, which opens Read changes at that thread.
+- **Older comments:** the newest 30 entries come first, and **Load earlier**
+  reads the 30 before them, keeping your place on screen, up to 300.
+- **Kept current:** when a refresh shows the pull request changed, the
+  description and conversation on screen are read again. A slow answer says
+  "Updating description…"; if it fails, the last loaded version stays, with a
+  line saying so and **Try again**.
+- **What it costs:** the description is asked for when a selection rests with
+  Details open, or when Details or the overview opens, one request at a time:
+  the first 5 at once, then at most 20 a minute. The conversation is one
+  request when the page opens and one per **Load earlier**. Nothing is fetched
+  for a row you only arrow past. Up to 64 descriptions and 4 conversations are
+  kept in memory, never on disk.
 
 ## Reading changes
 
@@ -746,7 +834,8 @@ here. **Open in browser** takes you to GitHub for any of that.
 - **Review comments** sit under the lines they are about, expanded, collapsed
   to one line, or hidden (More, or `reader_comments`). A thread whose line can't
   be verified is listed in Threads with the reason, never placed on a guessed
-  line. Comment text is shown as Markdown, but images are never loaded.
+  line. Comment text is shown as rich Markdown, as in
+  [the overview](#the-overview); a picture in a comment reads as its words.
 - **Move around:** `[` / `]` previous and next change (it says when it wraps),
   `,` / `.` previous and next file, `Shift+P` / `Shift+N` previous and next
   thread, `p` / `n` the previous and next layer of a stacked PR, `/` find a file
@@ -1056,7 +1145,22 @@ GraphQL points instead of 7; My PRs still costs 4). A request older than those
 data (to leave lockfiles or generated files out) would need a request per PR,
 so the band doesn't use it.
 
-Search and Details operate on the loaded snapshot and make no per-PR request.
+Search and Details' fields operate on the loaded snapshot and make no per-PR
+request. The description is the exception: it is asked for when a selection
+rests 400 ms with Details open, or at once when Details or the overview
+opens, one request at a time, the first 5 at once and then at most 20 a
+minute; a rate-limited answer pauses them until GitHub's reset. Up to 64
+descriptions are kept. The overview's conversation costs one request when the
+page opens and one per **Load earlier** or **Try again**, and is asked for
+once more after a refresh that changed the pull request, within the
+description's budget. A picture on GitHub's own servers is fetched 4 at a
+time, up to 10 MB each, without your token; a picture on another site is
+fetched only when you click **Load image from HOST**. An upload whose own
+address answers 404, as in a private repository, costs one more request
+(1 point) for the description as GitHub draws it. It is sent again only when
+a picture must be fetched after the address it named has run out or was
+refused, at most 12 times while the overview is open, never on a timer or by
+a refresh.
 Reviewer, label, thread, and stack information is subject to the GraphQL
 query's per-PR limits. The newest 60 reviews and newest 100 review threads are
 read, and a PR with more threads shows its unresolved count as a minimum
@@ -1154,6 +1258,7 @@ scripts/demo.sh --dark      # the same, in the dark theme
 scripts/demo.sh --skin glacier --colors mineral  # a look (also --theme-file FILE)
 make capture                # every scene below, light and dark -> target/captures
 TZ=UTC PRMARMOT_SHOTS_DIR=assets/screenshots cargo test -p prmarmot --features shots shots::reader_scenes::readme_reader -- --test-threads=1  # reader.png, reader-dark.png: the fictional demo-labs/atlas#128 (scripts/demo/reader), drawn windowless
+TZ=UTC PRMARMOT_SHOTS_DIR=assets/screenshots cargo test -p prmarmot --features shots shots::overview::readme::readme_overview -- --test-threads=1  # overview.png, overview-dark.png: the fictional demo-labs/atlas#284, drawn windowless
 ```
 
 `make capture` (macOS) runs `scripts/capture.sh`: it starts one demo instance per

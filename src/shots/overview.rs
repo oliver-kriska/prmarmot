@@ -12,6 +12,9 @@ use gpui::{px, size, AnyWindowHandle, Entity, HeadlessAppContext};
 use prmarmot_core::reader::description::{self, Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
+
+mod pictures;
+mod readme;
 use crate::app::RootView;
 use crate::state::AppState;
 use crate::table::BoardTableDelegate;
@@ -32,6 +35,9 @@ struct Setup<'a> {
     bottom: bool,
     width: f32,
     height: f32,
+    /// The pictures' fetcher, in place of one that never reaches the
+    /// network.
+    fetcher: Option<std::sync::Arc<dyn prmarmot_core::reader::media::fetch::client::MediaFetch>>,
 }
 
 impl Default for Setup<'_> {
@@ -42,6 +48,7 @@ impl Default for Setup<'_> {
             bottom: false,
             width: 1440.,
             height: 800.,
+            fetcher: None,
         }
     }
 }
@@ -78,6 +85,9 @@ fn open(setup: Setup) -> Board {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(boot.look());
+        if let Some(fetcher) = setup.fetcher.clone() {
+            cx.set_global(crate::reader::media::MediaFetcher(fetcher));
+        }
     });
     let mut state = None;
     let window = cx
@@ -304,6 +314,7 @@ impl Board {
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",
+            "PRMARMOT_DEMO_BODY_FILE",
             "PRMARMOT_DEMO_CONVERSATION",
         ] {
             std::env::remove_var(var);
@@ -764,6 +775,9 @@ fn the_overview_works_from_the_keyboard() {
         "Enter on Read overview opens it"
     );
     board.rest(Duration::from_millis(300));
+    // #284's map in, so the picture and the Tab path below are the same
+    // every run.
+    board.settle_pictures();
     board.shoot("overview-keys-open");
     let drawn = crate::app::SHOTS_BOUNDS.with(|map| map.borrow().clone());
     // #5: Open on GitHub ends with the external-link mark, inside the button
@@ -803,12 +817,14 @@ fn the_overview_works_from_the_keyboard() {
     assert_eq!(facts(&mut board), Some(false));
     board.press("tab");
     assert_eq!(board.focused(), "jump", "the next stop after PR facts");
-    // Then the conversation: Load earlier, the folded lines and the inline
-    // thread link, and the way to it on GitHub under the cards.
+    // Then the description's map (a loaded picture is a tab stop) and Load
+    // image for its second picture; then the conversation: Load earlier,
+    // the folded lines and the inline thread link, and the way to it on
+    // GitHub under the cards.
     let path = board.tab_to("conversation", 12);
     assert!(
         path.as_ref()
-            .is_ok_and(|path| path.first() == Some(&"load-earlier")),
+            .is_ok_and(|path| path.starts_with(&["picture", "elsewhere", "load-earlier"])),
         "{path:?}"
     );
     board.shoot("overview-keys-conversation");
@@ -1143,6 +1159,7 @@ fn description_links_are_underlined_at_rest() {
             })
             .expect("overview");
         board.rest(Duration::from_millis(300));
+        board.settle_pictures();
         board.shoot(&format!("overview-link-page-{theme}"));
         // The link sits under the cards: scrolled to.
         board

@@ -98,6 +98,11 @@ serde_json = "1"
 # A refresh's progress from the background fetch to the window (already in
 # the tree through GPUI).
 async-channel = "2"
+# Pictures in a description, decoded at the size they are drawn. Must
+# resolve to the same image crate GPUI Fast uses: its Frame type is the one
+# RenderImage takes, so a second copy fails the build. Written as gpui-fast
+# writes it, and it moves only with the four GPUI pins.
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Saved-filter buttons shortened to fit the row count characters as a reader
 # sees them (already in the tree through GPUI and gpui-component; the app
 # only, never core, local, the CLI or ffi).

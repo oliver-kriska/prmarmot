@@ -222,6 +222,9 @@ fn load_earlier_keeps_the_heading_where_it_was() {
         });
         board.open_overview_of(284);
         assert_eq!(board.conversation_settled(), with_earlier(&HEAD_CARDS));
+        // The description's pictures in first, so only Load earlier moves
+        // anything.
+        board.settle_pictures();
         let root = board.root.clone();
         board
             .cx

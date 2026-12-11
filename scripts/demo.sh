@@ -108,6 +108,8 @@ TOML
 export XDG_CONFIG_HOME="$DEMO_HOME"
 export XDG_STATE_HOME="$DEMO_HOME/state"
 export PRMARMOT_DEMO_ATTENTION=1
+# Pictures in descriptions come from the app's own demo, never the network.
+export PRMARMOT_DEMO_PICTURES=1
 if $UPDATE_AVAILABLE; then
   export PRMARMOT_DEMO_UPDATE_AVAILABLE=1
 fi

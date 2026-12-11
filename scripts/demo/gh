@@ -692,7 +692,8 @@ DESCRIPTIONS = {
          "- Restore the last download on launch.\n"
          "  - [x] Also after the app was closed offline\n"
          "- [ ] Keep the saved map when a refresh fails.\n\n"
-         "![Offline trail map after restart](https://example.invalid/map.png) "
+         "![Offline trail map after restart](https://github.com/user-attachments/"
+         "assets/5f3c9a2e-8b1d-4c7a-9e6f-2d4b8a1c3e70) "
          "![Library after restart](https://example.invalid/library.png)\n",
     418: "<!-- Describe the change and link the ticket. -->\n## Summary\n\n"
          "The cache now reconciles after a dropped connection instead of keeping "
@@ -722,6 +723,12 @@ TEMPLATE_DESCRIPTIONS = {
 
 
 def description_of(number):
+    # PRMARMOT_DEMO_BODY_FILE FILE: the overview example's description read
+    # from FILE (the picture scenes' bodies).
+    body_file = os.environ.get("PRMARMOT_DEMO_BODY_FILE")
+    if body_file and number == 284:
+        with open(body_file) as body:
+            return body.read()
     if os.environ.get("PRMARMOT_DEMO_OVERVIEW") and number in TEMPLATE_DESCRIPTIONS:
         return TEMPLATE_DESCRIPTIONS[number]
     body = DESCRIPTIONS.get(number, "")

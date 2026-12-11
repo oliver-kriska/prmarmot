@@ -268,6 +268,63 @@ pub fn load_image_from(host: &str) -> String {
     format!("Load image from {host}")
 }
 
+/// An image slot while its picture is fetched and decoded.
+pub const IMAGE_LOADING: &str = "Loading image…";
+
+/// An image slot whose picture did not load; [`TRY_AGAIN`] beside it when
+/// a retry may help, the provider's Open on … when it will not.
+pub const IMAGE_FAILED: &str = "Couldn’t load image";
+
+/// An image slot whose picture is past the size the reader decodes; Open
+/// on … beside it, never a retry.
+pub const IMAGE_TOO_LARGE: &str = "Image too large to preview";
+
+/// Said under "Load image from HOST": what loading it tells that site.
+pub const LOAD_IMAGE_DISCLOSURE: &str = "Loading this image shares your IP address with that site.";
+
+/// An SVG image, kept as words: its alt text and why.
+pub fn svg_unavailable(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "SVG preview unavailable".to_owned()
+    } else {
+        format!("{alt} (SVG preview unavailable)")
+    }
+}
+
+/// A video, kept as words: it is never fetched or played here. Its alt
+/// text (or title) and why.
+pub fn video_unavailable(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "Video preview unavailable".to_owned()
+    } else {
+        format!("{alt} (video preview unavailable)")
+    }
+}
+
+/// A drawn picture inside the author's link: its words, then where the
+/// link goes, as a link whose words name another place says it (P9).
+pub fn linked_image(alt: &str, host: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        format!("Link to {host}")
+    } else {
+        format!("{alt} ({host})")
+    }
+}
+
+/// A drawn picture's name for assistive technology: what a click on it
+/// does, "Open on GitHub: ALT", or "Open image on GitHub" without alt.
+pub fn open_image_on(provider: &str, alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        format!("Open image on {provider}")
+    } else {
+        format!("Open on {provider}: {alt}")
+    }
+}
+
 /// Why an `http://` image with no proxy is not loaded.
 pub const MEDIA_INSECURE: &str = "Not loaded: insecure address";
 

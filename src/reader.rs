@@ -15,6 +15,7 @@ mod layer_bar;
 mod line_fills;
 mod load;
 pub(crate) mod markdown;
+pub mod media;
 pub mod more;
 pub mod places;
 mod syntax;

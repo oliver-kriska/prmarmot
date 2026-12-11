@@ -1044,25 +1044,25 @@ values in the code. New features get the next free number in their area.
   reader came from. Nothing reads the clipboard. GitHub only. _since v0.23.0_
 - **F-reader-20** Details shows the pull request's title exactly as written and, under the Note, the start of its
   description: the first paragraph, list or code block (a leading heading skipped; a leading folded block shows its
-  summary, and a leading picture reads "Image: " and its description, or "Image attachment" without one), up to
-  4 lines beside the table and 2 below it, with **Read overview**. The description is asked for when the selection
+  summary, and a leading picture reads "Image: " and its description, or "Image attachment" without one), up to 4
+  lines beside the table and 2 below it, with **Read overview**. The description is asked for when the selection
   rests for 400 ms with Details open and one row selected, or at once when Details or the overview opens: one
   request at a time, at most 20 a minute, nothing while arrowing through rows or with Details closed. A rate-limited
-  answer stops every description request until GitHub's reset (one to fifteen minutes): Details and the overview say
-  "GitHub rate limited — try again in 4m" with **Try again** and **Open on GitHub**, and nothing is asked again by
-  itself; a selection that rests meanwhile is read at the reset. Each answer is kept in memory (64 descriptions,
-  8 MB, a body cut at 256 KB with a note) until the pull request is edited. Until it comes the line says "Loading
-  description…"; a failure says "Couldn't load description." with **Try again** and **Open on GitHub**, is never
-  kept as an empty description, and is not asked again by itself. **Read overview** opens the pull request's page in
-  the same window: **Back to board**, its title, state and author, the Note, **Read changes** / **Continue reading**
-  and **Read threads**, a folded **PR facts**, and the whole description in a 660-pixel column. Images are not
-  loaded; each says "Image not loaded:" with its description in a dashed box. **Jump to conversation** beside the
-  actions goes down to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll. On
-  the board, `i` or View → **Read Selected PR's Overview** opens it for the one selected row, Details open or not,
-  and Back leaves Details as it was. When a refresh shows the pull request changed, the description on screen is
-  asked for again; while that answer is slow the line says "Updating description…" after a second, and if it fails
-  the last loaded version stays under "Couldn’t refresh the description. Showing the last loaded version." with
-  **Try again**. Details' preview keeps the same line. GitHub only. _unreleased_
+  answer stops every description request until GitHub's reset (one to fifteen minutes): Details and the overview
+  say "GitHub rate limited — try again in 4m" with **Try again** and **Open on GitHub**, and nothing is asked
+  again by itself; a selection that rests meanwhile is read at the reset. Each answer is kept in memory (64
+  descriptions, 8 MB, a body cut at 256 KB with a note) until the pull request is edited. Until it comes the line
+  says "Loading description…"; a failure says "Couldn't load description." with **Try again** and **Open on
+  GitHub**, is never kept as an empty description, and is not asked again by itself. **Read overview** opens the
+  pull request's page in the same window: **Back to board**, its title, state and author, the Note, **Read
+  changes** / **Continue reading** and **Read threads**, a folded **PR facts**, and the whole description in a
+  660-pixel column, its pictures drawn as F-reader-27 says. **Jump to conversation** beside the actions goes down
+  to it (F-reader-22). **Back to board** (or Esc) returns to the same row, filters and scroll. On the board, `i`
+  or View → **Read Selected PR's Overview** opens it for the one selected row, Details open or not, and Back
+  leaves Details as it was. When a refresh shows the pull request changed, the description on screen is asked for
+  again; while that answer is slow the line says "Updating description…" after a second, and if it fails the last
+  loaded version stays under "Couldn’t refresh the description. Showing the last loaded version." with **Try
+  again**. Details' preview keeps the same line. GitHub only. _unreleased_
 - **F-reader-21** Comments and descriptions read more of what people write in them, in the reader's thread cards,
   Details' preview and the overview. HTML comments, such as a template's hints, are not shown. Raw HTML reads for
   what it means where the reader has it (`<br>` a line break, `<b>` bold, `<i>` italic, `<code>` and `<kbd>` code,
@@ -1072,8 +1072,8 @@ values in the code. New features get the next free number in their area.
   sits inside it as a nested list. Superscripts and subscripts read in line as `^` and `_` (2^10, H_2O), a raised
   footnote mark stays on its word (rows*), and small print set that way reads as its plain words. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
-  cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images are still
-  never loaded. _unreleased_
+  cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images load only in
+  the overview's description (F-reader-27); elsewhere they read as their words. _unreleased_
 - **F-reader-22** The overview shows the pull request's conversation under its description: comments and review
   summaries, oldest to newest, as cards with the time, the author, a review's decision ("approved", "changes
   requested", "commented", "dismissed") with its coloured dot, "edited" when the text was changed, and the text as
@@ -1127,6 +1127,34 @@ values in the code. New features get the next free number in their area.
   it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
   itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
   the footer button's tooltip and accessible description. Nothing is sent to GitHub. _unreleased_
+- **F-reader-27** The overview's description shows its pictures: GitHub's own uploads and repository images load by
+  themselves once they are near the part of the page being read (never inside a folded section until it opens), each
+  at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
+  otherwise wrap in their order; pictures in separate paragraphs stack. A tall, narrow picture has its words and
+  **Open on GitHub** beside it. A click, or Return or Space once Tab reaches it, opens a picture on GitHub, or opens
+  the link the author put around it. A picture from any other site asks first with **Load image from** its site and
+  says what loading it tells that site; the answer holds for that picture until the overview closes and is never
+  saved. A GIF shows its first frame. A video, or an image that turns out to be one, says "video preview unavailable"
+  and an SVG "SVG preview unavailable", each with **Open on GitHub**; videos are not played here. A picture over 10
+  MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
+  uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
+  when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
+  read does not move the page. Comments and Details' preview keep images as words. GitHub only. _unreleased_
+- **F-reader-28** A private repository's uploads show in the overview's description too. GitHub gives them only to a
+  signed-in browser, so when an upload's own address is refused, the overview asks GitHub once for the description as
+  GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
+  public repository's pictures load by their own addresses and send no such request, unless one of its uploads was
+  deleted (that costs one such request per visit, two if GitHub still names an address for it that it then refuses,
+  and the upload says "Couldn't load image" with **Open on GitHub**). The addresses are kept in memory only, are
+  dropped when the overview closes, and carry no sign-in: nothing is sent to the picture's host but the address. An
+  address is used only while it lasts (five minutes): a picture that has to be fetched after that (shown for the first
+  time, in a folded section just opened, or scrolled back to after it was let go), or one whose address is refused,
+  asks GitHub once more. Nothing is asked on a timer or when the board refreshes: an overview whose pictures are all
+  shown sends nothing however long it stays open. While GitHub is asked the picture says "Loading image…"; if the
+  request fails it says "Couldn't load image" with **Try again**, and only that or opening the overview again asks
+  once more. An upload GitHub draws as a video says "video preview unavailable", and one it does not draw as a picture
+  (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as a link stays a link. A private
+  repository's own files (not uploads) still say "Couldn't load image". GitHub only. _unreleased_
 
 ## Platform notes
 
