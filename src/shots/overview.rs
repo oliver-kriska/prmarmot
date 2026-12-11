@@ -1071,3 +1071,73 @@ fn template_comments_are_never_shown() {
     board.finish();
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The longest run of pixels in one row of `key`'s probe bounds that are
+/// `color`, in device pixels, against the bounds' width in device pixels.
+fn longest_run_in(board: &mut Board, key: &str, color: gpui::Hsla, width: f32) -> (u32, u32) {
+    let bounds = crate::app::SHOTS_BOUNDS
+        .with(|map| map.borrow().get(key).copied())
+        .unwrap_or_else(|| panic!("{key} is drawn"));
+    let image = board
+        .cx
+        .capture_screenshot(board.any)
+        .expect("render to image");
+    let scale = image.width() as f32 / width;
+    let want = color.to_rgb();
+    let want = [want.r, want.g, want.b].map(|c| (c * 255.).round() as i32);
+    let x0 = (f32::from(bounds.origin.x) * scale) as u32;
+    let x1 = ((f32::from(bounds.origin.x) + f32::from(bounds.size.width)) * scale) as u32;
+    let y0 = (f32::from(bounds.origin.y) * scale) as u32;
+    let y1 = ((f32::from(bounds.origin.y) + f32::from(bounds.size.height)) * scale) as u32;
+    let mut best = 0;
+    for y in y0..y1.min(image.height()) {
+        let mut run = 0;
+        for x in x0..x1.min(image.width()) {
+            let p = image.get_pixel(x, y).0;
+            let near = (0..3).all(|c| (i32::from(p[c]) - want[c]).abs() <= 48);
+            run = if near { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+    }
+    (best, x1 - x0)
+}
+
+/// Description links are the kit's: underlined at rest in the link colour,
+/// never colour alone (design answer, 2026-12-11). A glyph is never wider
+/// than a letter, so a link-coloured run across half the link is its line.
+#[test]
+fn description_links_are_underlined_at_rest() {
+    for theme in ["light", "dark"] {
+        let mut board = open(Setup {
+            theme,
+            ..Setup::default()
+        });
+        board.select(284);
+        board.open_details();
+        assert!(matches!(board.wait_for(284), Shown::Ready(_)));
+        board.shoot(&format!("overview-link-details-{theme}"));
+        let link = board
+            .cx
+            .update(|cx| gpui_component::ActiveTheme::theme(cx).link);
+        let (run, width) = longest_run_in(&mut board, "detail-read-overview", link, 1440.);
+        assert!(
+            run * 2 >= width,
+            "{theme}: Read overview is underlined at rest ({run} of {width} px)"
+        );
+        let root = board.root.clone();
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                root.update(cx, |app, cx| app.shots_open_overview(window, cx))
+            })
+            .expect("overview");
+        board.rest(Duration::from_millis(300));
+        board.shoot(&format!("overview-link-page-{theme}"));
+        let (run, width) = longest_run_in(&mut board, "overview-conversation", link, 1440.);
+        assert!(
+            run * 2 >= width,
+            "{theme}: the conversation link is underlined at rest ({run} of {width} px)"
+        );
+        board.finish();
+    }
+}

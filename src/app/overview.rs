@@ -369,14 +369,12 @@ impl RootView {
         let failed = matches!(shown, Shown::Failed { .. } | Shown::Paused { .. });
         // Link-styled buttons: tab stops with visible focus that Enter and
         // Space activate, named by their words.
-        let link_color = theme.link;
+        // The kit's link: underlined at rest, never colour alone (design
+        // answer, 2026-12-11).
         let link = |id: &'static str, label: SharedString| {
             Button::new(SharedString::from(format!("{id}-{}", row.id)))
-                // A link in looks, plain at rest as the design's links are
-                // (the kit's link variant always underlines).
-                .text()
+                .link()
                 .small()
-                .text_color(link_color)
                 .label(label)
         };
         let url = row.url.clone();
@@ -402,10 +400,17 @@ impl RootView {
                     )
             })
             .child(
-                link("detail-read-overview", description::READ_OVERVIEW.into())
-                    .role(gpui::Role::Link)
-                    .track_focus(&self.overview_keys.read_overview)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_overview(window, cx))),
+                div()
+                    .relative()
+                    .children(crate::app::shots_probe("detail-read-overview"))
+                    .child(
+                        link("detail-read-overview", description::READ_OVERVIEW.into())
+                            .role(gpui::Role::Link)
+                            .track_focus(&self.overview_keys.read_overview)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_overview(window, cx)),
+                            ),
+                    ),
             );
         Some(
             v_flex()
@@ -748,16 +753,20 @@ impl RootView {
             .justify_between()
             .child(section_heading(description::CONVERSATION))
             .child(
-                Button::new("overview-conversation")
-                    .text()
-                    .small()
-                    .text_color(theme.link)
-                    .role(gpui::Role::Link)
-                    .label(description::open_conversation_on(provider))
-                    .track_focus(&self.overview_keys.conversation)
-                    .on_click(move |_, _, cx| {
-                        crate::open::open_web_url(cx, &url);
-                    }),
+                div()
+                    .relative()
+                    .children(crate::app::shots_probe("overview-conversation"))
+                    .child(
+                        Button::new("overview-conversation")
+                            .link()
+                            .small()
+                            .role(gpui::Role::Link)
+                            .label(description::open_conversation_on(provider))
+                            .track_focus(&self.overview_keys.conversation)
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    ),
             );
         let column = |section: Div| {
             div()
