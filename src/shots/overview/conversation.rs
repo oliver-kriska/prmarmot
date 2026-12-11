@@ -31,7 +31,7 @@ impl GithubTransport for Offline {
 const HEAD_CARDS: [&str; 6] = [
     "card: Dec 10, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
     "folded: atlas-build · bot · Offline fixture passed on iOS 18 and Android 15.",
-    "folded: ivo-lane · hidden as outdated · The first run above was flaky; ignore it.",
+    "folded: ivo-lane · hidden as outdated",
     "card: Dec 10, 09:26 · mira-vale · edited | Yes. I tested a cold launch with the network disabled.",
     "card: Dec 10, 09:40 · sol-reed · changes requested | Please cover an interrupted download too. | View inline thread",
     "footer: Open conversation on GitHub",
@@ -649,4 +649,85 @@ fn the_demo_conversation_is_dated_before_the_pinned_now() {
         }
     }
     assert!(seen >= 11, "the conversation's times were found: {seen}");
+}
+
+/// A comment GitHub hid folds to who and why: none of its words are drawn
+/// or in its accessible name until it is opened. A bot's post keeps its
+/// first words, unless GitHub hid it too.
+#[test]
+fn a_hidden_comment_shows_none_of_its_words_until_opened() {
+    let names = || crate::app::conversation::SHOTS_FOLDED_NAMES.with(|n| n.borrow().clone());
+    let none_of = |text: &str, body: &str| {
+        for word in body
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 3)
+        {
+            assert!(!text.contains(word), "{text:?} says {word:?}");
+        }
+    };
+    let hidden_body = "The first run above was flaky; ignore it.";
+    let bot_body = "Offline fixture passed on iOS 18 and Android 15.";
+
+    let mut board = open(Setup::default());
+    board.open_overview_of(284);
+    let lines = board.conversation_settled();
+    crate::app::conversation::SHOTS_FOLDED_NAMES.with(|n| n.borrow_mut().clear());
+    let lines_now = board.conversation();
+    assert_eq!(lines, lines_now);
+    let hidden = lines
+        .iter()
+        .find(|l| l.contains("hidden as"))
+        .expect("folded");
+    assert_eq!(hidden, "folded: ivo-lane · hidden as outdated");
+    none_of(hidden, hidden_body);
+    let drawn_names = names();
+    let name = |id: &str| {
+        drawn_names
+            .iter()
+            .find(|(entry, _)| entry == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| panic!("{id} is not folded"))
+    };
+    assert_eq!(name("IC_284_4"), "ivo-lane · hidden as outdated");
+    none_of(&name("IC_284_4"), hidden_body);
+    assert_eq!(
+        name("IC_284_3"),
+        format!("atlas-build · bot · {bot_body}"),
+        "a bot's line keeps its first words"
+    );
+    // Opened, its words are there.
+    let root = board.root.clone();
+    board
+        .cx
+        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_4", cx)));
+    assert!(board
+        .conversation()
+        .iter()
+        .any(|line| line.starts_with("card: ") && line.contains(hidden_body)));
+    board.finish();
+
+    // GitHub hid the bot's post too: the hidden rule wins.
+    let mut board = open(Setup::default());
+    std::env::set_var("PRMARMOT_DEMO_CONVERSATION", "bot-hidden");
+    board.open_overview_of(284);
+    let lines = board.conversation_settled();
+    assert!(
+        lines.contains(&"folded: atlas-build · hidden as spam".to_owned()),
+        "{lines:?}"
+    );
+    for line in &lines {
+        if line.starts_with("folded: atlas-build") {
+            none_of(line, bot_body);
+        }
+    }
+    let spam = names()
+        .into_iter()
+        .rev()
+        .find(|(entry, _)| entry == "IC_284_3")
+        .map(|(_, name)| name)
+        .expect("folded");
+    assert_eq!(spam, "atlas-build · hidden as spam");
+    none_of(&spam, bot_body);
+    board.shoot("overview-conversation-hidden-bot");
+    board.finish();
 }
