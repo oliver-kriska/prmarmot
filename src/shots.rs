@@ -545,6 +545,9 @@ enum Act {
     Select(&'static str, usize, usize),
     /// Hide these threads by hand, as each card's Hide does.
     Hide(&'static [&'static str]),
+    /// Read the file at this path from the tree, then open these threads'
+    /// cards, as each card's Show replies does.
+    Open(&'static str, &'static [&'static str]),
     /// Steps on the Files tree, in order (hub 1238).
     Tree(&'static [TreeOp]),
     /// Hub 1245 #1, #4: the tree's cache and the list's top, asserted.
@@ -1927,6 +1930,17 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
                 });
             })
             .expect("hide");
+        }
+        Act::Open(path, ids) => {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Jump(path), window, cx);
+                    for id in ids {
+                        reader.shots_open_card(id, window, cx);
+                    }
+                });
+            })
+            .expect("open");
         }
         Act::Select(path, start, end) => {
             cx.update(|cx| {

@@ -444,10 +444,11 @@ mod tests {
         let root = page.threads[0].root.as_ref().unwrap();
         let blocks = crate::reader::comment::parse(&root.body, root.body_truncated);
         let drawn = format!("{blocks:?}");
-        // Inline and linked images keep only their words. The HTML tag and
-        // the reference definition are literal text, drawn, never followed.
+        // Inline, linked and HTML images keep only their words. The
+        // reference definition is literal text, drawn, never followed.
         assert!(!drawn.contains("p.png"), "{drawn}");
         assert!(!drawn.contains("s.svg"), "{drawn}");
+        assert!(!drawn.contains("q.gif"), "{drawn}");
         assert!(drawn.contains("Image { alt: \"chart\" }"));
         assert!(drawn.contains("Image { alt: \"badge\" }"));
         // The only link left is the explicit one around the badge.

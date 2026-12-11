@@ -12,7 +12,7 @@
 //! `TZ`: the kept pictures are drawn in UTC.
 //!
 //! The other scenes (syntax colouring in Rust and Elixir, Open PR…, Load
-//! remaining files) draw into the usual shots directory with `make shots`.
+//! remaining files, a comment's Markdown) draw into the usual shots directory with `make shots`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -74,6 +74,21 @@ fn reader_syntax_rust_and_elixir() {
         reader(
             scene(theme, elixir, format!("reader-syntax-elixir-{theme}")),
             &atlas("atlas-128"),
+        );
+    }
+}
+
+/// A thread whose comments use what comment bodies use beyond plain
+/// words (atlas-128-markdown): a template's HTML comment (not shown), raw
+/// HTML read for what it means, bare addresses as links, a task list and
+/// an alert.
+#[test]
+fn reader_comment_markdown() {
+    for theme in THEMES {
+        let act = Act::Open("src/turns.rs", &["PRRT_turns"]);
+        reader(
+            scene(theme, act, format!("reader-markdown-{theme}")),
+            &atlas("atlas-128-markdown"),
         );
     }
 }

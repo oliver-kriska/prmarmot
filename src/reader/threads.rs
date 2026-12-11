@@ -1057,6 +1057,19 @@ impl super::ReaderView {
         cx.notify();
     }
 
+    /// Open a card as its Show replies does (scenes only).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_open_card(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.review.expanded.contains(id) {
+            self.toggle_thread(id, window, cx);
+        }
+    }
+
     /// Opening a card is a deliberate action: it reads the thread's first
     /// replies if none are loaded. Later pages come on Load more replies.
     fn first_replies(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
