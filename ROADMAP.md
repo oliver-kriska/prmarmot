@@ -55,7 +55,8 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   the count; the Files tree follows the reading into closed folders; and **Done reading** finishes a read and
   returns to the board. Nothing is written to GitHub.
 - **PR Marmot for iPad** has been on the App Store since 2026-10-30; 1.0.1 went live on 2026-11-04 under the
-  store name "PR Marmot: Pull Request Board". The diff reader for iPad is in progress (row 24 below).
+  store name "PR Marmot: Pull Request Board". **1.3.0 (2026-12-11) brings the diff reader to the iPad** (row 24
+  below); the description and conversation as rich Markdown come next (row 25).
 - **Gate G0 passed (2026-09-20):** a 37.4 h unattended soak of the installed v0.9.1 held a mean physical
   footprint of 106.7 MB with a slope of −0.77 MB/h — it ends lower than it starts — on 0.01 % of one core and
   0.1 ms of GPU time per minute. The idle repaint that spoiled the v0.8.1 run is gone: 2,092 of 2,131 minutes
@@ -203,7 +204,7 @@ reorder this list.
 | 21 | **Released in v0.23.0:** **syntax colouring for many more languages in the diff view** — 25 more languages are coloured, and each file's header says what it is drawn as; a language without a grammar reads as plain text | app | S–M | Decided 2026-12-10: a reader that colours four languages leaves most repositories plain |
 | 22 | **Released in v0.23.0:** **read any PR by its link or number** (Open PR…) — open a pull request that is not on your board in the diff view | app | S–M | Decided 2026-12-10: the reader only opens PRs the board lists |
 | 23 | **Released in v0.23.0:** **load all files of a big PR** (Load remaining files) — one action that opens the files the reader keeps closed, within a stated limit | app | S | Decided 2026-12-10: on a very large PR most files stay closed until opened one by one |
-| 24 | **In progress:** **the diff view on iPad** — the reader and the features that came with it | core → iPad | L | Decided 2026-12-10: the iPad app keeps the desktop's features |
+| 24 | **Released in PR Marmot for iPad 1.3.0 (2026-12-11):** **the diff view on iPad** — read a PR's changes from Details: step through files and changes, Find, review threads under their lines, Viewed marks kept on the iPad, **Open PR…** and **Continue reading**. **Next:** what the desktop reader gained since (folder marks, review progress, **Done reading**) | core → iPad | L | Decided 2026-12-10: the iPad app keeps the desktop's features |
 | 25 | **Released in v0.25.0 (desktop):** **read a PR's description and conversation in the app** — Details previews the description, and an overview page shows the whole of it with the comments and review summaries, as rich Markdown: tables, folded details, task lists and pictures in the description (private repositories included). **Still in progress:** pictures inside comments, videos, and the same on iPad | core → app → iPad | L | Decided 2026-12-11: the conversation is built with the description; images are loaded and videos supported; still read-only. Videos later, not in this release (2026-12-11) |
 
 **Not on the list, on purpose:** saved-view systems and a filter language of our own (GitHub's filtered
@@ -259,12 +260,13 @@ Needed by every rung above 1; also improves rung 1 (onboarding without `gh`, Ent
 
 ## Phase 5 — PR Marmot for iPad — shipped 2026-10-30
 
-**Status (2026-12-10):** PR Marmot for iPad 1.0.0 was approved on 2026-10-30 and 1.0.1 went live on
-2026-11-04 on the [App Store](https://apps.apple.com/us/app/pr-marmot/id6814076030): iPadOS 17.2 or later, free for seven days,
+**Status (2026-12-12):** PR Marmot for iPad 1.0.0 was approved on 2026-10-30, 1.0.1 went live on
+2026-11-04 and 1.3.0, with the diff reader, on 2026-12-11 on the [App Store](https://apps.apple.com/us/app/pr-marmot/id6814076030): iPadOS 17.2 or later, free for seven days,
 then one purchase. Started on 2026-09-17 ahead of G1 at the maintainer's decision, in a separate closed-source
 repository over the open-source `prmarmot-core` through `ffi/`. A foreground triage companion that mirrors the
 desktop: the same dense board (sections, stacks, CI, reviews, labels, Note, watch and snooze, changed markers,
-search chips) and a Details inspector. The diff reader for iPad is in progress (row 24). No alert promises
+search chips), a Details inspector and, since 1.3.0, the diff reader (row 24). The description and conversation
+as rich Markdown are next (row 25). No alert promises
 until Phase 6.
 
 - [x] SwiftUI app (iPadOS only; no iPhone in v1) over `PRMarmotCore`, URLSession transport, Device Flow or a pasted token, Keychain, same refresh floor and rate-limit rules.
