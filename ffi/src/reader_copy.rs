@@ -3,7 +3,8 @@
 //! core's, in its touch form: none names a desktop key, and the desktop
 //! draws the same constants. Fields are added, never renamed.
 
-use prmarmot_core::reader::{copy, tree};
+use prmarmot_core::provider::GITHUB_NAME;
+use prmarmot_core::reader::{copy, description, tree};
 
 /// One field per label or sentence; each is the core constant named in
 /// [`reader_copy`].
@@ -118,6 +119,23 @@ pub struct ReaderCopy {
     pub row_marker_name: String,
     /// Recent reads when places cannot be saved.
     pub session_only: String,
+    pub read_overview: String,
+    pub description_heading: String,
+    pub conversation: String,
+    pub jump_to_conversation: String,
+    pub load_earlier: String,
+    pub loading_earlier: String,
+    pub edited: String,
+    pub part_of_comment: String,
+    pub view_inline_thread: String,
+    pub facts_label: String,
+    pub description_cut: String,
+    pub open_conversation: String,
+}
+
+#[uniffi::export]
+pub fn reader_state_line(draft: bool, author: Option<String>) -> String {
+    description::state_line(draft, author.as_deref())
 }
 
 #[uniffi::export]
@@ -187,6 +205,18 @@ pub fn reader_copy() -> ReaderCopy {
         more_replies: copy::MORE_REPLIES.into(),
         row_marker_name: copy::ROW_MARKER_NAME.into(),
         session_only: copy::SESSION_ONLY.into(),
+        read_overview: description::READ_OVERVIEW.into(),
+        description_heading: description::DESCRIPTION.into(),
+        conversation: description::CONVERSATION.into(),
+        jump_to_conversation: description::JUMP_TO_CONVERSATION.into(),
+        load_earlier: copy::LOAD_EARLIER.into(),
+        loading_earlier: copy::LOADING_EARLIER.into(),
+        edited: copy::EDITED.into(),
+        part_of_comment: copy::PART_OF_COMMENT.into(),
+        view_inline_thread: copy::VIEW_INLINE_THREAD.into(),
+        facts_label: description::facts_label("PR"),
+        description_cut: description::cut_note(GITHUB_NAME),
+        open_conversation: description::open_conversation_on(GITHUB_NAME),
     }
 }
 
@@ -264,7 +294,27 @@ mod tests {
             more_replies,
             row_marker_name,
             session_only,
+            read_overview,
+            description_heading,
+            conversation,
+            jump_to_conversation,
+            load_earlier,
+            loading_earlier,
+            edited,
+            part_of_comment,
+            view_inline_thread,
+            facts_label,
+            description_cut,
+            open_conversation,
         } = reader_copy();
+        assert_eq!(facts_label, description::facts_label("PR"));
+        assert_eq!(description_cut, description::cut_note(GITHUB_NAME));
+        assert_eq!(
+            open_conversation,
+            description::open_conversation_on(GITHUB_NAME)
+        );
+        assert_eq!(reader_state_line(true, Some("mira".into())), "Draft · mira");
+        assert_eq!(reader_state_line(false, None), "Open");
         let pairs: Vec<(String, &str, &str)> = vec![
             (loading, copy::LOADING, "loading"),
             (no_file_changes, copy::NO_FILE_CHANGES, "no_file_changes"),
@@ -382,8 +432,29 @@ mod tests {
             (more_replies, copy::MORE_REPLIES, "more_replies"),
             (row_marker_name, copy::ROW_MARKER_NAME, "row_marker_name"),
             (session_only, copy::SESSION_ONLY, "session_only"),
+            (read_overview, description::READ_OVERVIEW, "read_overview"),
+            (
+                description_heading,
+                description::DESCRIPTION,
+                "description_heading",
+            ),
+            (conversation, description::CONVERSATION, "conversation"),
+            (
+                jump_to_conversation,
+                description::JUMP_TO_CONVERSATION,
+                "jump_to_conversation",
+            ),
+            (load_earlier, copy::LOAD_EARLIER, "load_earlier"),
+            (loading_earlier, copy::LOADING_EARLIER, "loading_earlier"),
+            (edited, copy::EDITED, "edited"),
+            (part_of_comment, copy::PART_OF_COMMENT, "part_of_comment"),
+            (
+                view_inline_thread,
+                copy::VIEW_INLINE_THREAD,
+                "view_inline_thread",
+            ),
         ];
-        assert_eq!(pairs.len(), 64);
+        assert_eq!(pairs.len(), 73);
         for (field, constant, name) in &pairs {
             assert_eq!(field, constant, "{name}");
             assert!(!field.trim().is_empty(), "{name} is empty");
