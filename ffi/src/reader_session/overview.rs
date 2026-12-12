@@ -9,6 +9,8 @@ use super::markdown::rich::{rich_blocks, ReaderRichBlock};
 use super::markdown::{self, ReaderBlock};
 use super::ReaderClient;
 
+mod conversation;
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ReaderOverviewKey {
     pub account: String,
@@ -91,6 +93,7 @@ pub struct ReaderDescription {
 pub struct ReaderOverview {
     client: Arc<ReaderClient>,
     descriptions: Mutex<Loads>,
+    conversations: Mutex<prmarmot_core::reader::conversation::Loads>,
 }
 
 fn failure(error: GhError, pause: &mut Pause, now_ms: u64, now_epoch: u64) -> Failure {
@@ -123,6 +126,7 @@ impl ReaderOverview {
         Arc::new(Self {
             client,
             descriptions: Mutex::default(),
+            conversations: Mutex::default(),
         })
     }
 
