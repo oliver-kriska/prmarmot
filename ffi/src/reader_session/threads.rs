@@ -30,6 +30,35 @@ pub(super) struct Review {
     started: bool,
 }
 
+/// A hidden thread marker's short and spoken names.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderHiddenMarker {
+    pub name: String,
+    pub accessible_name: String,
+}
+
+#[uniffi::export]
+pub fn reader_hidden_marker(
+    count: u32,
+    side: ReadingSide,
+    line: u32,
+    path: String,
+) -> ReaderHiddenMarker {
+    let side = match side {
+        ReadingSide::Old => Side::Old,
+        ReadingSide::New => Side::New,
+    };
+    ReaderHiddenMarker {
+        name: copy::hidden_marker_name(count as usize, side, line),
+        accessible_name: copy::hidden_marker_accessible_name(count as usize, side, line, &path),
+    }
+}
+
+#[uniffi::export]
+pub fn reader_show_hidden_threads(count: u32) -> String {
+    copy::show_hidden_threads(count as usize)
+}
+
 /// What a threads or replies load came to. Read [`ReaderSession::threads`]
 /// after `Done`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

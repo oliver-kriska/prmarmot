@@ -12,6 +12,7 @@ use prmarmot_core::reader::progress::Progress;
 use prmarmot_core::reader::viewed::{self as core_viewed, MAX_VIEWED_FILES};
 use prmarmot_core::reader::{copy, marks};
 
+use super::tree::ReaderTreeInput;
 use super::{ReaderCancel, ReaderSession, State};
 use crate::error::FfiError;
 
@@ -26,13 +27,16 @@ pub(super) struct Marks {
     /// Saved unchecks, likewise.
     unviewed: Vec<String>,
     /// Ticked paths: saved, visit-only or seeded.
-    ticked: HashSet<String>,
+    pub(super) ticked: HashSet<String>,
     /// Paths whose mark was lost because the file may have changed.
-    changed: HashSet<String>,
+    pub(super) changed: HashSet<String>,
     /// Ticked because GitHub says so: never saved.
     seeded: HashSet<String>,
-    /// Paths the last settle folds, in list order.
+    /// Paths the last change folds, in list order.
     fold: Vec<String>,
+    /// Core restores decisions, not the origin of a tick. Keep the seeds
+    /// unticked by this batch alongside the single undo point.
+    undo: Option<(marks::Undo, Vec<String>)>,
     /// GitHub's marks and the head they were read for.
     github: Option<(String, Vec<String>)>,
     /// GitHub refused the read: local marks only, and the reader says so.
@@ -101,6 +105,26 @@ pub struct ReaderViewed {
 pub struct ReaderViewedSave {
     pub viewed: Vec<String>,
     pub unviewed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderFolderCommand {
+    pub label: String,
+    pub on: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReaderFolderBatch {
+    pub changed: u32,
+    pub already: u32,
+    pub refused: u32,
+    pub not_kept: u32,
+    pub sentence: String,
+    pub undo: Option<String>,
+    /// Retain the previous disclosure of just these files for Undo. The
+    /// view owns code disclosure, separate from the tree's folder folds.
+    pub covered: Vec<String>,
+    pub viewed: ReaderViewed,
 }
 
 /// What reading GitHub's marks came to.
@@ -194,6 +218,7 @@ impl ReaderSession {
         current: Option<String>,
     ) -> ReaderViewed {
         let mut state = self.lock();
+        state.marks.undo = None;
         state.marks.marks = viewed
             .into_iter()
             .filter(|m| core_viewed::valid(m))
@@ -305,6 +330,11 @@ impl ReaderSession {
             &m.seeded,
             &entry,
         );
+        if toggle != marks::Toggle::Refused {
+            m.undo = None;
+            m.seeded.remove(&path);
+            m.fold.clear();
+        }
         let note = matches!(toggle, marks::Toggle::UnmarkedThisVisit).then(|| {
             copy::viewed_untick_not_kept(
                 MAX_VIEWED_FILES,
@@ -314,6 +344,7 @@ impl ReaderSession {
         let toggle = match toggle {
             marks::Toggle::Marked => {
                 m.changed.remove(&path);
+                m.fold.push(path);
                 ReaderToggle::Marked
             }
             // The enum has no case for an untick kept for this visit only:
@@ -324,6 +355,100 @@ impl ReaderSession {
             },
         };
         Ok(ReaderToggleNoted { toggle, note })
+    }
+
+    /// Ask when opening a menu, not once per row on every scroll.
+    pub fn folder_commands(
+        &self,
+        input: ReaderTreeInput,
+        path: String,
+    ) -> Vec<ReaderFolderCommand> {
+        let state = self.lock();
+        let cover = input.cover(&state, &path);
+        marks::FolderCommands::new(&state.entries, &cover, &state.marks.ticked)
+            .items()
+            .into_iter()
+            .map(|(label, on)| ReaderFolderCommand { label, on })
+            .collect()
+    }
+
+    /// One local change in list order. Save once through `viewed_to_save`;
+    /// fold only newly ticked paths and unfold nothing when unmarking.
+    pub fn mark_folder(&self, input: ReaderTreeInput, path: String, on: bool) -> ReaderFolderBatch {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let cover = input.cover(state, &path);
+        let files: Vec<_> = cover.files.iter().map(|&(at, _)| at).collect();
+        let covered: Vec<_> = files
+            .iter()
+            .map(|&at| state.entries[at].path.clone())
+            .collect();
+        let m = &mut state.marks;
+        m.undo = None;
+        let point = marks::undo_point(
+            &m.ticked,
+            &m.changed,
+            &m.marks,
+            &m.unviewed,
+            &state.entries,
+            &files,
+        );
+        let before: Vec<_> = covered.iter().map(|p| m.ticked.contains(p)).collect();
+        let batch = marks::mark_many(
+            &mut m.ticked,
+            &mut m.marks,
+            &mut m.unviewed,
+            &m.seeded,
+            &state.entries,
+            &files,
+            on,
+        );
+        m.fold.clear();
+        if batch.changed > 0 {
+            let mut seeds = Vec::new();
+            for (path, was) in covered.iter().zip(before) {
+                let now = m.ticked.contains(path);
+                if now == was {
+                    continue;
+                }
+                if now {
+                    m.changed.remove(path);
+                    m.fold.push(path.clone());
+                } else if m.seeded.remove(path) {
+                    seeds.push(path.clone());
+                }
+            }
+            m.undo = Some((point, seeds));
+        }
+        ReaderFolderBatch {
+            changed: batch.changed as u32,
+            already: batch.already as u32,
+            refused: batch.refused as u32,
+            not_kept: batch.not_kept as u32,
+            sentence: copy::folder_marked(batch.changed, on, batch.refused, batch.not_kept),
+            undo: m.undo.is_some().then(|| copy::UNDO.into()),
+            covered,
+            viewed: snapshot(state),
+        }
+    }
+
+    /// Restore only the covered paths. Swift restores their pre-batch
+    /// disclosure and saves the place once. A second Undo does nothing.
+    pub fn undo_marks(&self) -> Option<ReaderViewed> {
+        let mut state = self.lock();
+        let m = &mut state.marks;
+        let (point, seeds) = m.undo.take()?;
+        marks::undo(
+            &mut m.ticked,
+            &mut m.changed,
+            &mut m.marks,
+            &mut m.unviewed,
+            &point,
+        );
+        m.seeded.extend(seeds);
+        m.seeded.retain(|path| m.ticked.contains(path));
+        m.fold.clear();
+        Some(snapshot(&state))
     }
 
     /// The marks and unchecks to save with the reading place: the reader's
@@ -442,6 +567,164 @@ mod tests {
             nodes.join(",")
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn a_folder_marks_just_the_matches_including_closed_descendants() {
+        use crate::reader_session::tree::{ReaderTreeKind, ReaderTreeMark};
+        let diff = DIFF
+            .replace("docs/a.md", "src/lib/a.rs")
+            .replace("Cargo.lock", "src/b.txt");
+        let script = Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, diff.as_bytes(), false),
+        ]);
+        let s = session(&script);
+        s.set_viewed(
+            vec![mark("src/lib/a.rs", "5555555")],
+            vec![mark("src/turns.rs", "2222222")],
+            None,
+        );
+        let saved = s.viewed_to_save();
+        let input = ReaderTreeInput {
+            query: ".RS".into(),
+            unviewed_only: true,
+            current: Some("src/turns.rs".into()),
+        };
+        let t = s.set_tree_folder(input.clone(), "src".into(), false);
+        assert_eq!(t.rows.len(), 1);
+        assert!(matches!(
+            t.rows[0].kind,
+            ReaderTreeKind::Folder {
+                files: 3,
+                matching: 2,
+                changed: 1,
+                ..
+            }
+        ));
+        let menu = s.folder_commands(input.clone(), "src".into());
+        assert_eq!(
+            menu,
+            [ReaderFolderCommand {
+                label: copy::folder_mark_command(2, true, true, false),
+                on: true
+            }]
+        );
+        let b = s.mark_folder(input.clone(), "src".into(), menu[0].on);
+        assert_eq!((b.changed, b.refused, b.already), (2, 0, 0));
+        assert_eq!(b.covered, ["src/lib/a.rs", "src/turns.rs"]);
+        assert_eq!(b.viewed.fold, b.covered);
+        assert!(b.viewed.changed.is_empty());
+        assert_eq!(b.sentence, copy::folder_marked(2, true, 0, 0));
+        assert_eq!(b.undo.as_deref(), Some(copy::UNDO));
+        assert_eq!(s.progress().viewed, 2);
+        assert_eq!(
+            s.viewed_to_save().viewed,
+            [
+                mark("src/lib/a.rs", "6666666"),
+                mark("src/turns.rs", "2222222")
+            ]
+        );
+        assert!(s.viewed_to_save().unviewed.is_empty());
+        let t = s.tree(input.clone(), true);
+        let empty = prmarmot_core::reader::tree::empty(&input.query, true).unwrap();
+        assert_eq!(t.empty, Some(empty.text));
+        assert_eq!(t.action.as_deref(), Some(empty.action));
+        assert!(t.current_hidden.is_none() && t.reading_path.is_none());
+        let all = ReaderTreeInput::default();
+        let t = s.tree(all.clone(), false);
+        assert_eq!(t.rows[0].mark, ReaderTreeMark::Mixed);
+        let menu = s.folder_commands(all, "src".into());
+        assert_eq!(menu.len(), 2);
+        assert!(menu[0].on && !menu[1].on);
+        let v = s.undo_marks().unwrap();
+        assert!(v.viewed.is_empty());
+        assert_eq!(v.changed, ["src/lib/a.rs"]);
+        assert_eq!(s.viewed_to_save(), saved);
+        assert!(s.undo_marks().is_none());
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_second_batch_replaces_undo_and_hidden_files_do_not_open_folders() {
+        let s = session(&Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]));
+        let mut input = ReaderTreeInput::default();
+        s.set_tree_folder(input.clone(), "src".into(), false);
+        s.mark_folder(input.clone(), "src".into(), true);
+        input.current = Some("src/turns.rs".into());
+        input.unviewed_only = true;
+        let hidden = s.tree(input.clone(), true);
+        assert!(hidden.current_hidden.is_some() && hidden.reading_path.is_none());
+        input.unviewed_only = false;
+        assert_eq!(
+            s.tree(input.clone(), false).reading_path.as_deref(),
+            Some("src")
+        );
+        s.mark_folder(input.clone(), "docs".into(), true);
+        assert_eq!(s.undo_marks().unwrap().viewed, ["src/turns.rs"]);
+        assert!(s.undo_marks().is_none());
+        s.mark_folder(input, "docs".into(), true);
+        s.set_viewed(Vec::new(), Vec::new(), None);
+        assert!(s.undo_marks().is_none());
+    }
+
+    #[test]
+    fn unmarking_a_seed_saves_only_the_uncheck_until_undo() {
+        let script = Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+            answer(200, &github(&["src/turns.rs"]), false),
+        ]);
+        let s = session(&script);
+        block_on(s.load_viewed(None, Arc::new(ReaderCancel::new()))).unwrap();
+        let input = ReaderTreeInput {
+            unviewed_only: true,
+            ..Default::default()
+        };
+        assert!(s.folder_commands(input, "src".into()).is_empty());
+        let b = s.mark_folder(ReaderTreeInput::default(), "src".into(), false);
+        assert_eq!(b.changed, 1);
+        assert!(b.viewed.seeded.is_empty() && b.viewed.fold.is_empty());
+        assert_eq!(
+            s.viewed_to_save().unviewed,
+            [mark("src/turns.rs", "2222222")]
+        );
+        let restored = s.undo_marks().unwrap();
+        assert_eq!(restored.seeded, ["src/turns.rs"]);
+        assert_eq!(restored.viewed, restored.seeded);
+        let saved = s.viewed_to_save();
+        assert!(saved.viewed.is_empty() && saved.unviewed.is_empty());
+        s.mark_folder(ReaderTreeInput::default(), "src".into(), false);
+        s.toggle_viewed("src/turns.rs".into()).unwrap();
+        assert!(s.undo_marks().is_none());
+        assert!(s.viewed().seeded.is_empty());
+        assert_eq!(s.viewed_to_save().viewed, [mark("src/turns.rs", "2222222")]);
+    }
+
+    #[test]
+    fn a_partial_listing_keeps_unlisted_marks_and_refuses_at_the_bound() {
+        let script = Script::new(vec![
+            answer(200, pull(201).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]);
+        let s = session(&script);
+        let saved: Vec<_> = (0..MAX_VIEWED_FILES)
+            .map(|i| mark(&format!("later/{i}"), "abc1234"))
+            .collect();
+        s.set_viewed(saved.clone(), Vec::new(), None);
+        let menu = s.folder_commands(ReaderTreeInput::default(), "docs".into());
+        assert_eq!(
+            menu[0].label,
+            copy::folder_mark_command(1, true, false, true)
+        );
+        let b = s.mark_folder(ReaderTreeInput::default(), "docs".into(), true);
+        assert_eq!((b.changed, b.refused), (0, 1));
+        assert_eq!(b.sentence, copy::folder_marked(0, true, 1, 0));
+        assert!(b.undo.is_none() && s.undo_marks().is_none());
+        assert_eq!(s.viewed_to_save().viewed, saved);
     }
 
     #[test]
