@@ -24,6 +24,7 @@ use prmarmot_core::reader::{copy, syntax};
 
 mod markdown;
 mod navigate;
+mod overview;
 mod threads;
 mod viewed;
 

@@ -420,7 +420,7 @@ fn text_of(flat: Flat, block: bool) -> ReaderText {
     }
 }
 
-fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
+pub(super) fn blocks(blocks: &[Block], out: &mut Vec<ReaderBlock>) {
     for block in blocks {
         match block {
             Block::Paragraph(inlines) => out.push(ReaderBlock::Paragraph {
