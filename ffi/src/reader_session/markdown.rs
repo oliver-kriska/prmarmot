@@ -546,10 +546,10 @@ pub fn reader_signed_media(body_html: String) -> Vec<ReaderSignedMedia> {
 #[uniffi::export]
 pub fn reader_media_policy(
     url: String,
-    signed: Vec<ReaderSignedMedia>,
+    signed_media: Vec<ReaderSignedMedia>,
     now: Option<u64>,
 ) -> ReaderMediaDecision {
-    let signed: Vec<media::SignedMedia> = signed
+    let signed: Vec<media::SignedMedia> = signed_media
         .into_iter()
         .filter_map(|s| {
             let key = match (s.uuid, s.canonical) {
