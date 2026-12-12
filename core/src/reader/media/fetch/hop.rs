@@ -1,7 +1,7 @@
 //! The hop rule: where a fetch may go, first and after each redirect.
 
-use super::super::{github_host, host_and_path, policy, Decision, Refusal};
-use super::{Fetched, LoadTicket, Refused};
+use super::super::{host_and_path, policy, Decision, Refusal};
+use super::{checked, served_by_github, Fetched, LoadTicket, Refused};
 use crate::reader::comment::safe_link;
 
 /// Where a fetch may go next.
@@ -53,35 +53,6 @@ pub(crate) fn next_hop(ticket: &LoadTicket, current: &str, location: &str) -> Ho
     Hop::Stop(Fetched::AskHost { host, url })
 }
 
-/// GitHub's own hosts and its storage.
-fn served_by_github(host: &str) -> bool {
-    github_host(host) || github_storage(host)
-}
-
-/// GitHub's storage for uploads: a bucket named `github-…` on S3
-/// (`github-production-user-asset-6210df.s3.amazonaws.com`).
-pub(crate) fn github_storage(host: &str) -> bool {
-    host.strip_suffix(".s3.amazonaws.com")
-        .filter(|bucket| !bucket.contains('.'))
-        .is_some_and(|bucket| {
-            bucket.len() > "github-".len()
-                && bucket.starts_with("github-")
-                && bucket
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
-/// A link-shaped `https` address with no port, or nothing.
-fn checked(url: &str) -> Option<String> {
-    let url = safe_link(url)?;
-    if !url.starts_with("https://") {
-        return None;
-    }
-    let host = host_and_path(&url).0;
-    (!host.contains(':')).then_some(url)
-}
-
 /// Why [`checked`] said no.
 fn refusal(url: &str) -> Fetched {
     match safe_link(url) {
@@ -121,6 +92,7 @@ fn resolve_location(current: &str, location: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::github_storage;
     use super::*;
 
     const UUID: &str = "786f3c1a-2b4d-4e5f-8a9b-0c1d2e3f4a5b";

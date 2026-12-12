@@ -24,7 +24,9 @@ use prmarmot_core::reader::{copy, syntax};
 
 mod markdown;
 mod navigate;
+mod overview;
 mod threads;
+mod tree;
 mod viewed;
 
 use crate::error::FfiError;
@@ -32,6 +34,16 @@ use crate::reader::{ReaderClient, ReaderPullIdentity};
 
 /// The iPad's noun: a pull request.
 const NOUN: &str = "pull request";
+
+#[uniffi::export]
+pub fn reader_forget_reading_position() -> String {
+    copy::FORGET_READING_POSITION.into()
+}
+
+#[uniffi::export]
+pub fn reader_forget_reading_position_of(repo: String, number: u64) -> String {
+    copy::forget_reading_position_of(&repo, '#', number)
+}
 
 /// Rows one call returns at most; ask again for the next range.
 pub const MAX_ROWS_PER_CALL: u32 = 2_000;
@@ -260,6 +272,7 @@ struct State {
     marks: viewed::Marks,
     review: threads::Review,
     finding: navigate::Finding,
+    tree: tree::Visit,
 }
 
 /// One open reader.
@@ -293,6 +306,7 @@ pub(crate) async fn open(
             session: Arc::new(ReaderSession {
                 client,
                 state: Mutex::new(State {
+                    tree: tree::Visit::new(&opened),
                     pull: opened.pull,
                     entries: opened.batch.entries,
                     shown: opened.batch.shown,
@@ -410,6 +424,12 @@ impl ReaderSession {
     /// The pull request this reader shows, at the revision it read.
     pub fn identity(&self) -> ReaderPullIdentity {
         self.lock().pull.clone().into()
+    }
+
+    /// A newer head is available; name the comparison still on screen.
+    pub fn changed_reading(&self) -> String {
+        let rev: String = self.lock().pull.head_oid.chars().take(7).collect();
+        copy::changed_reading(NOUN, &rev)
     }
 
     pub fn summary(&self) -> ReaderSummary {

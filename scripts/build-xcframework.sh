@@ -105,6 +105,10 @@ cargo run --locked -p prmarmot-ffi --features prmarmot-ffi/bindgen \
 [[ -f "$BINDINGS/module.modulemap" ]] || {
   echo "expected $BINDINGS/module.modulemap" >&2; exit 1; }
 
+# UniFFI preserves argument names, including Rust names that are C keywords.
+# Check the header as Clang will import it before packaging any slices.
+xcrun clang -fsyntax-only -x c -include "$BINDINGS/$MODULE_NAME.h" /dev/null
+
 # The headers directory that goes into the XCFramework holds the C header and
 # the modulemap and nothing else. A stray .swift in there is compiled twice —
 # once as a header-adjacent source and once as the Swift target — and the
