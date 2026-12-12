@@ -32,8 +32,43 @@ mod hop;
 use super::header::ImageKind;
 #[cfg(test)]
 use super::policy;
-use super::{Decision, Refusal};
+use super::{github_host, host_and_path, Decision, Refusal};
+use crate::reader::comment::safe_link;
 use crate::reader::copy;
+
+/// The redirect rule for front ends that resolve Location themselves and
+/// never accept an external host. Storage is not an initial destination.
+pub fn redirect_allowed(url: &str) -> bool {
+    checked(url).is_some_and(|target| served_by_github(&host_and_path(&target).0))
+}
+
+fn served_by_github(host: &str) -> bool {
+    github_host(host) || github_storage(host)
+}
+
+/// GitHub's storage for uploads: a bucket named `github-…` on S3
+/// (`github-production-user-asset-6210df.s3.amazonaws.com`).
+fn github_storage(host: &str) -> bool {
+    host.strip_suffix(".s3.amazonaws.com")
+        .filter(|bucket| !bucket.contains('.'))
+        .is_some_and(|bucket| {
+            bucket.len() > "github-".len()
+                && bucket.starts_with("github-")
+                && bucket
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// A link-shaped `https` address with no port, or nothing.
+fn checked(url: &str) -> Option<String> {
+    let url = safe_link(url)?;
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let host = host_and_path(&url).0;
+    (!host.contains(':')).then_some(url)
+}
 
 /// Redirects followed for one picture (GitHub's attachments need one).
 pub const MAX_REDIRECTS: usize = 3;

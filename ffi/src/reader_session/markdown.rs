@@ -14,6 +14,8 @@ use prmarmot_core::reader::media::{
 
 use super::ReaderTextRange;
 
+pub(crate) mod rich;
+
 /// One styled stretch of a paragraph. Stretches never overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ReaderSpan {
@@ -207,6 +209,14 @@ pub struct ReaderMediaLimits {
     pub max_redirects: u32,
     /// Pictures fetched at once.
     pub max_concurrent_fetches: u32,
+    pub max_media_per_body: u32,
+    pub max_rendered_requests: u32,
+}
+
+/// Only for an already resolved redirect from a permitted image request.
+#[uniffi::export]
+pub fn reader_media_redirect_allowed(url: String) -> bool {
+    fetch::redirect_allowed(&url)
 }
 
 /// What `prefix`, the first bytes of a fetched body, is: the same rule the
@@ -296,6 +306,8 @@ pub fn reader_media_limits() -> ReaderMediaLimits {
         max_image_wire_bytes: fetch::MAX_IMAGE_WIRE_BYTES,
         max_redirects: fetch::MAX_REDIRECTS as u32,
         max_concurrent_fetches: fetch::MAX_CONCURRENT_FETCHES as u32,
+        max_media_per_body: media::MAX_MEDIA_PER_BODY as u32,
+        max_rendered_requests: media::rendered::MAX_ASKS,
     }
 }
 
@@ -519,7 +531,11 @@ pub fn reader_comment_blocks(body: String, truncated: bool) -> Vec<ReaderBlock> 
 /// `<video>` tags, within core's bounds; never fetches.
 #[uniffi::export]
 pub fn reader_signed_media(body_html: String) -> Vec<ReaderSignedMedia> {
-    media::signed_urls(&body_html)
+    signed_media(media::signed_urls(&body_html))
+}
+
+pub(super) fn signed_media(entries: Vec<media::SignedMedia>) -> Vec<ReaderSignedMedia> {
+    entries
         .into_iter()
         .map(|s| {
             let (uuid, canonical) = match s.key {
@@ -600,6 +616,24 @@ mod tests {
 
     fn r(start: u32, end: u32) -> ReaderTextRange {
         ReaderTextRange { start, end }
+    }
+
+    #[test]
+    fn only_github_and_its_storage_receive_redirects() {
+        assert!(reader_media_redirect_allowed(
+            "https://github-uploads.s3.amazonaws.com/a".into()
+        ));
+        assert!(reader_media_redirect_allowed(
+            "https://user-images.githubusercontent.com/a".into()
+        ));
+        for address in [
+            "https://example.org/x",
+            "http://github.com/a",
+            "https://github.com:8080/a",
+            "https://other.s3.amazonaws.com/a",
+        ] {
+            assert!(!reader_media_redirect_allowed(address.into()));
+        }
     }
 
     #[test]
@@ -980,6 +1014,8 @@ mod tests {
                 max_image_wire_bytes: 10 * 1024 * 1024,
                 max_redirects: 3,
                 max_concurrent_fetches: 4,
+                max_media_per_body: 40,
+                max_rendered_requests: 12,
             }
         );
         assert_eq!(
