@@ -131,6 +131,8 @@ pub struct ReaderCopy {
     pub facts_label: String,
     pub description_cut: String,
     pub open_conversation: String,
+    pub open_on_github: String,
+    pub details: String,
 }
 
 #[uniffi::export]
@@ -217,6 +219,8 @@ pub fn reader_copy() -> ReaderCopy {
         facts_label: description::facts_label("PR"),
         description_cut: description::cut_note(GITHUB_NAME),
         open_conversation: description::open_conversation_on(GITHUB_NAME),
+        open_on_github: copy::open_on(GITHUB_NAME),
+        details: copy::DETAILS.into(),
     }
 }
 
@@ -306,7 +310,11 @@ mod tests {
             facts_label,
             description_cut,
             open_conversation,
+            open_on_github,
+            details,
         } = reader_copy();
+        assert_eq!(open_on_github, copy::open_on(GITHUB_NAME));
+        assert_eq!(details, copy::DETAILS);
         assert_eq!(facts_label, description::facts_label("PR"));
         assert_eq!(description_cut, description::cut_note(GITHUB_NAME));
         assert_eq!(

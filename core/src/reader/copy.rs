@@ -314,6 +314,11 @@ pub fn linked_image(alt: &str, host: &str) -> String {
     }
 }
 
+/// The link beside a picture or video that cannot be drawn here.
+pub fn open_on(provider: &str) -> String {
+    format!("Open on {provider}")
+}
+
 /// A drawn picture's name for assistive technology: what a click on it
 /// does, "Open on GitHub: ALT", or "Open image on GitHub" without alt.
 pub fn open_image_on(provider: &str, alt: &str) -> String {
