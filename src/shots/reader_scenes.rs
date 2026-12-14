@@ -106,6 +106,192 @@ index 1110010..1110011 100644
 }
 
 #[test]
+fn jump_back_after_following_threads() {
+    let atlas = atlas("atlas-128");
+    let mut diff = std::fs::read_to_string(atlas.join("compare.diff")).unwrap();
+    diff.push_str("@@ -20,81 +29,1 @@\n // Old thresholds\n");
+    for i in 1..=80 {
+        diff.push_str(&format!("-export const LIMIT_{i} = {i};\n"));
+    }
+    let fixture = fixture_variant(
+        &atlas,
+        "jump-back",
+        |pull| pull["deletions"] = 105.into(),
+        Some(&diff),
+    );
+    let file = fixture.join("threads.json");
+    let mut threads: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (id, path, question) in [
+        (
+            "group",
+            "src/board/group.rs",
+            "Can we test the order of the groups?",
+        ),
+        ("gone", "src/gone.rs", "Is this still in use?"),
+    ] {
+        threads.push(serde_json::json!({
+            "id": id, "path": path, "diffSide": "RIGHT", "line": 7,
+            "comments": [{"id": format!("comment-{id}"), "author": "alex",
+                "createdAt": "2026-12-09T10:00:00Z", "body": question}]
+        }));
+    }
+    std::fs::write(file, serde_json::to_vec(&threads).unwrap()).unwrap();
+    for (name, width) in [("wide", W), ("narrow", 680.)] {
+        let mut view = scene("light", Act::JumpBack, format!("reader-jump-back-{name}"));
+        view.width = width;
+        view.height = 640.;
+        view.split = width == W;
+        reader(view, &fixture);
+    }
+    let _ = std::fs::remove_dir_all(fixture);
+}
+
+pub(super) fn jump_back(
+    cx: &mut HeadlessAppContext,
+    any: AnyWindowHandle,
+    view: &gpui::Entity<crate::reader::ReaderView>,
+    scene: &Reader,
+) {
+    use crate::reader::more::MoreItem;
+    let probe = HoldProbe { any, view };
+    let press = |cx: &mut HeadlessAppContext, key| {
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |reader, cx| reader.shots_press(key, window, cx));
+        })
+        .unwrap();
+        probe.draw(cx);
+    };
+    let top = |cx: &mut HeadlessAppContext| cx.update(|cx| view.read(cx).shots_top_line(cx));
+    let offered =
+        |cx: &mut HeadlessAppContext| cx.update(|cx| view.read(cx).shots_can_jump_back(cx));
+    let thread =
+        |cx: &mut HeadlessAppContext| cx.update(|cx| view.read(cx).shots_notice_and_thread().1);
+    let wait_for_review = |cx: &mut HeadlessAppContext| {
+        settle(cx, Duration::from_secs(30), |cx| {
+            view.read(cx).shots_review_loaded()
+        });
+        assert!(cx.update(|cx| view.read(cx).shots_review_loaded()));
+        probe.draw(cx);
+    };
+    wait_for_review(cx);
+    let path = "lib/atlas/board.ex";
+    let scroll = |cx: &mut HeadlessAppContext, path, line| {
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |reader, cx| {
+                reader.shots_tree(TreeOp::CodeTo(path, line), window, cx)
+            });
+        })
+        .unwrap();
+        probe.draw(cx);
+    };
+    // scroll_to_line clears the pinned header. The first row in the
+    // viewport can precede its target by several lines.
+    scroll(cx, path, 14);
+    let before = top(cx).unwrap();
+    assert_eq!(before.0, path);
+    assert!(before.1 > 1 && before.1 <= 14);
+    assert!(!offered(cx));
+    press(cx, "shift-n");
+    assert_eq!(thread(cx).as_deref(), Some("group"));
+    let first = top(cx);
+    assert_eq!(first.as_ref().unwrap().0, "src/board/group.rs");
+    press(cx, "shift-n");
+    assert_eq!(thread(cx).as_deref(), Some("PRRT_turns"));
+    let second = top(cx);
+    assert_ne!(second, first);
+    assert!(offered(cx));
+    shoot(cx, any, &format!("{}-away", scene.name));
+    press(cx, "shift-n");
+    assert_eq!(thread(cx).as_deref(), Some("gone"));
+    assert_eq!(top(cx), second, "a list-only thread leaves the code alone");
+    scroll(cx, "src/turns.rs", 12);
+    assert!(offered(cx), "scrolling keeps the return");
+    cx.update(|cx| view.update(cx, |r, cx| r.shots_fold_file(path, true, cx)));
+    probe.draw(cx);
+    if scene.width == W {
+        press(cx, "cmd-[");
+    } else {
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |reader, cx| {
+                reader.shots_more(MoreItem::JumpBack, window, cx)
+            });
+        })
+        .unwrap();
+        probe.draw(cx);
+    }
+    let returned = top(cx).unwrap();
+    assert_eq!(returned.0, path);
+    assert_eq!(probe.state(cx).0.as_deref(), Some(path));
+    assert!(!offered(cx));
+    assert_eq!(
+        cx.update_window(any, |_, window, cx| view.read(cx).shots_focus(window, cx))
+            .unwrap(),
+        "code"
+    );
+    press(cx, "cmd-[");
+    assert_eq!(top(cx).unwrap(), returned, "one return only");
+    shoot(cx, any, &format!("{}-returned", scene.name));
+    scroll(cx, path, before.1);
+    assert_eq!(
+        top(cx).unwrap(),
+        returned,
+        "same as revealing the exact origin"
+    );
+    press(cx, "shift-p");
+    assert!(offered(cx));
+    press(cx, ",");
+    assert!(!offered(cx), "choosing a file ends the trip");
+    press(cx, "shift-n");
+    assert!(!offered(cx), "a list-only thread cannot start a trip");
+    scroll(cx, "src/turns.rs", 23);
+    press(cx, "shift-p");
+    assert_eq!(thread(cx).as_deref(), Some("PRRT_turns"));
+    assert!(!offered(cx), "the thread was already at the top");
+    press(cx, "shift-p");
+    assert!(offered(cx));
+    // Only deleted lines are on screen. The kit's new-side fallback
+    // names a context line well above the text we were reading.
+    cx.update_window(any, |_, window, cx| {
+        view.update(cx, |r, cx| r.shots_find("LIMIT_40", window, cx));
+    })
+    .unwrap();
+    probe.draw(cx);
+    press(cx, "escape");
+    assert!(!offered(cx), "a Find match ends the trip");
+    let old_line = |cx: &mut HeadlessAppContext| {
+        let (_, _, old) = cx.update(|cx| view.read(cx).shots_follow(cx));
+        old.strip_prefix("board.ts:")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let removed = old_line(cx);
+    assert!((57..=60).contains(&removed));
+    press(cx, "shift-n");
+    assert!(offered(cx));
+    press(cx, "cmd-[");
+    assert!(
+        (removed - 3..=removed).contains(&old_line(cx)),
+        "return to the deletion"
+    );
+    press(cx, "shift-p");
+    assert!(offered(cx));
+    cx.update_window(any, |_, window, cx| {
+        view.update(cx, |reader, cx| {
+            reader.shots_more(MoreItem::Reload, window, cx)
+        });
+    })
+    .unwrap();
+    assert!(
+        !offered(cx),
+        "reload forgets the old comparison immediately"
+    );
+    wait_for_review(cx);
+    assert!(!offered(cx));
+}
+
+#[test]
 fn reader_syntax_rust_and_elixir() {
     for theme in THEMES {
         let rust = Act::Tree(&[TreeOp::Jump("src/board/group.rs")]);

@@ -841,6 +841,8 @@ here. **Open in browser** takes you to GitHub for any of that.
   `Shift+P` / `Shift+N` previous and next
   thread, `p` / `n` the previous and next layer of a stacked PR, `/` find a file
   by path, and `⌘F` (`Ctrl+F` on Linux) to find text in the loaded changes.
+  After following one or more threads, **Jump back** (`⌘[` on macOS, `Alt+←` on
+  Linux) returns to the line you were reading before the first jump.
   More → **Keyboard shortcuts** lists them all.
 - **Viewed:** tick **Viewed** on a file, or press `v`, to fold it. The marks are
   kept on this computer, never sent to GitHub, and a file whose content changes

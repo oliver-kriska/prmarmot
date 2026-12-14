@@ -93,6 +93,15 @@ impl LineFills {
         }
     }
 
+    /// A removed line followed by another removal cannot be the kit's
+    /// fallback to the last old line above a viewport full of additions.
+    pub(super) fn removal_continues(&self, path: &str, line: u32) -> bool {
+        self.runs.get(path).is_some_and(|runs| {
+            runs.iter()
+                .any(|run| run.side == Side::Old && (run.start..run.end).contains(&line))
+        })
+    }
+
     /// The decorations for one frame in `added` and `removed`.
     pub(super) fn decorations(
         &self,

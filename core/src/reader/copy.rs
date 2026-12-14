@@ -874,6 +874,7 @@ pub const PREVIOUS_FILE: &str = "Previous file";
 pub const NEXT_FILE: &str = "Next file";
 pub const PREVIOUS_THREAD: &str = "Previous thread";
 pub const NEXT_THREAD: &str = "Next thread";
+pub const JUMP_BACK: &str = "Jump back";
 /// The Files path filter, and the action that focuses it.
 pub const FIND_FILE: &str = "Find file by path";
 /// The find bar over the code, and the action that opens it: its scope is

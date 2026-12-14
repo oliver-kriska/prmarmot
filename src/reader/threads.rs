@@ -1185,6 +1185,13 @@ impl super::ReaderView {
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
+        if how == places::ThreadOpen::Chosen && in_code && ready.thread_origin.is_none() {
+            let top = self.painted.borrow().top_file();
+            if let Some(origin) = ready.jump_line(top, cx) {
+                ready.thread_origin = Some(super::ThreadJump::Pending(origin));
+                self.painted.borrow_mut().look = true;
+            }
+        }
         match (placement, path) {
             (Placement::Line { side, line }, Some(path)) => {
                 let file = SharedString::from(path.clone());
@@ -1223,6 +1230,28 @@ impl super::ReaderView {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn jump_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(origin) = ready.jump_target().cloned() else {
+            return;
+        };
+        ready.thread_origin = None;
+        cx.notify();
+        if !ready.state.read(cx).has_line(&origin) {
+            return;
+        }
+        ready.hold_path(origin.path());
+        ready
+            .state
+            .update(cx, |state, cx| state.scroll_to_line(origin, cx));
+        super::own_scroll(ready);
+        ready.state.focus_handle(cx).focus(window, cx);
+        self.picker_open = false;
+        self.moved_to_code(cx);
     }
 
     /// Shift+N / Shift+P: the next or previous thread in the list (R28).
