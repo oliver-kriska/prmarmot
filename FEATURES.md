@@ -980,7 +980,7 @@ values in the code. New features get the next free number in their area.
   full path on hover), "Renamed from …" or "Copied from …", the line counts and a **Viewed** checkbox. A file with no
   content change says so ("No content changes.", "File permissions changed."). _since v0.23.0_
 - **F-reader-9** **Viewed** (the checkbox, or `v` with the code focused) marks the current file and folds it;
-  unmarking unfolds it. Marks are kept on this computer with the reading place, for up to 100 files per PR, and are
+  unmarking unfolds it. Marks are kept on this computer with the reading place, and are
   never sent to GitHub. A file whose content changes loses its mark and says "Changed since viewed.". Files you
   marked Viewed on GitHub are read when the PR opens and ticked here; a file you unticked here stays unticked. When
   that read fails the footer adds "Viewed marks from GitHub unavailable". _since v0.23.0_ Marks are kept for up to
