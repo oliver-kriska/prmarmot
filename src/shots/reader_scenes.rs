@@ -427,6 +427,85 @@ fn reader_syntax_rust_and_elixir() {
     }
 }
 
+/// The same card with and without the root's permalink. The reply still
+/// has its own link in both cases, but it isn't the thread link.
+#[test]
+fn thread_menu_with_and_without_a_permalink() {
+    use crate::app::{SHOTS_BOUNDS, SHOTS_DRAWN};
+
+    let atlas = atlas("atlas-128");
+    let missing = fixture_variant(&atlas, "no-thread-link", |_| {}, None);
+    let file = missing.join("threads.json");
+    let mut threads: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    threads[0]["comments"][0]["url"] = serde_json::Value::Null;
+    std::fs::write(file, serde_json::to_vec(&threads).unwrap()).unwrap();
+    let pull = serde_json::from_slice(&std::fs::read(atlas.join("pull.json")).unwrap()).unwrap();
+
+    for (fixture, linked, name) in [
+        (&atlas, true, "with-link"),
+        (&missing, false, "without-link"),
+    ] {
+        for theme in THEMES {
+            let mut board = themed_board(fixture, theme);
+            let any = board.window;
+            SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+            let view = resume(&mut board, saved_place(&pull, "src/turns.rs"));
+            let probe = HoldProbe { any, view: &view };
+            let focus = board
+                .cx
+                .update_window(any, |_, window, cx| {
+                    window
+                        .focused(cx)
+                        .expect("reader has focus before opening the menu")
+                })
+                .unwrap();
+            let before = board.cx.update(|cx| view.read(cx).shots_follow(cx));
+            let button = SHOTS_BOUNDS.with(|map| {
+                let bounds = map.borrow();
+                assert_eq!(bounds.contains_key("thread-open"), linked);
+                bounds["thread-menu"].center()
+            });
+            SHOTS_DRAWN.with(|drawn| drawn.borrow_mut().clear());
+            tree_follow::click(&mut board.cx, any, button);
+            probe.draw(&mut board.cx);
+            SHOTS_DRAWN.with(|drawn| {
+                let drawn = drawn.borrow();
+                assert!(drawn.contains("thread-menu-hide"));
+                assert_eq!(drawn.contains("thread-menu-copy"), linked);
+            });
+            shoot(
+                &mut board.cx,
+                any,
+                &format!("reader-thread-menu-{name}-{theme}"),
+            );
+            if linked {
+                // Up selects the last action, Copy. Check its notice and the
+                // reading position, never the contents of the clipboard.
+                board.dispatch(Box::new(gpui_base::actions::SelectUp));
+                probe.draw(&mut board.cx);
+                board.dispatch(Box::new(gpui_base::actions::Confirm { secondary: false }));
+                probe.draw(&mut board.cx);
+                board
+                    .cx
+                    .update_window(any, |_, window, cx| {
+                        assert!(focus.is_focused(window), "Copy restores the reader's focus");
+                        let reader = view.read(cx);
+                        assert_eq!(
+                            reader.shots_notice(),
+                            Some(("Thread link copied.".into(), false))
+                        );
+                        assert_eq!(reader.shots_follow(cx), before);
+                    })
+                    .unwrap();
+                shoot(&mut board.cx, any, &format!("reader-thread-copied-{theme}"));
+            }
+            board.finish();
+        }
+    }
+    let _ = std::fs::remove_dir_all(missing);
+}
+
 /// A thread whose comments use what comment bodies use beyond plain
 /// words (atlas-128-markdown): a template's HTML comment (not shown), raw
 /// HTML read for what it means, bare addresses as links, a task list, an

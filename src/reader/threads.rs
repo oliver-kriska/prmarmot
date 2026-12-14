@@ -958,7 +958,11 @@ impl Card {
             replies_state: review.replies.get(&thread.id).copied(),
             more_replies: more_replies(thread),
             cap: conversation_cap(thread),
-            permalink: root.and_then(|c| c.permalink.clone()),
+            // Both Open and Copy use only the root link the browser can open.
+            permalink: root
+                .and_then(|c| c.permalink.as_ref())
+                .filter(|url| prmarmot_core::board::is_web_url(url))
+                .cloned(),
             current: review.current.as_deref() == Some(thread.id.as_str()),
             toggle,
             folded: review.folds.folded(&thread.id),
@@ -1713,12 +1717,19 @@ impl CardToggle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MenuEntry {
     Hide,
+    CopyLink(String),
+    Separator,
     Link { label: String, url: String },
 }
 
-/// The thread menu: Hide thread, then each link in the comments.
-pub(super) fn thread_menu(links: &[prmarmot_core::reader::comment::LinkRef]) -> Vec<MenuEntry> {
+/// Keep the thread's own actions separate from links in the comments.
+pub(super) fn thread_menu(
+    permalink: Option<&str>,
+    links: &[prmarmot_core::reader::comment::LinkRef],
+) -> Vec<MenuEntry> {
     std::iter::once(MenuEntry::Hide)
+        .chain(permalink.map(|url| MenuEntry::CopyLink(url.to_owned())))
+        .chain((!links.is_empty()).then_some(MenuEntry::Separator))
         .chain(links.iter().map(|link| MenuEntry::Link {
             label: prmarmot_core::reader::comment::link_label(link),
             url: link.url.clone(),
@@ -1844,13 +1855,13 @@ pub(super) fn render_card(
         Button::new(SharedString::from(format!("thread-open-{id}")))
             .xsmall()
             .ghost()
-            .label("Open thread in browser")
+            .label(copy::OPEN_THREAD_IN_BROWSER)
+            .children(crate::app::shots_probe("thread-open"))
             .on_click(move |_, _, cx| {
                 crate::open::open_web_url(cx, &link);
             })
     });
-    // The comments' links, for the keyboard, in the thread menu with Hide
-    // thread; a click on a link in the text opens it as well.
+    // The comments' links, for the keyboard; a click in the text opens them too.
     let card_links = if card.expanded {
         prmarmot_core::reader::comment::links(
             std::iter::once(card.body.blocks.as_slice()).chain(
@@ -1862,7 +1873,7 @@ pub(super) fn render_card(
     } else {
         Vec::new()
     };
-    let entries = thread_menu(&card_links);
+    let entries = thread_menu(card.permalink.as_deref(), &card_links);
     let menu_view = view.clone();
     let menu_id = id.clone();
     let menu = {
@@ -1881,13 +1892,12 @@ pub(super) fn render_card(
             .icon(gpui_component::IconName::Ellipsis)
             .accessibility_label(copy::thread_menu_name(&card.location))
             .tooltip(copy::THREAD_MENU)
+            .children(crate::app::shots_probe("thread-menu"))
             .dropdown_menu(move |mut menu, _, _| {
-                for (n, entry) in entries.iter().enumerate() {
-                    if n == 1 {
-                        menu = menu.separator();
-                    }
+                for entry in &entries {
                     menu = match entry {
                         MenuEntry::Hide => {
+                            crate::app::shots_drawn("thread-menu-hide");
                             let view = menu_view.clone();
                             let id = menu_id.clone();
                             menu.item(PopupMenuItem::new(copy::HIDE_THREAD).on_click(
@@ -1897,6 +1907,26 @@ pub(super) fn render_card(
                                 },
                             ))
                         }
+                        MenuEntry::CopyLink(url) => {
+                            crate::app::shots_drawn("thread-menu-copy");
+                            let view = menu_view.clone();
+                            let url = url.clone();
+                            menu.item(PopupMenuItem::new(copy::COPY_THREAD_LINK).on_click(
+                                move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            url.clone(),
+                                        ));
+                                        this.notice = Some(super::Notice {
+                                            text: copy::THREAD_LINK_COPIED.into(),
+                                            action: Some(super::NoticeAction::Note),
+                                        });
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                        }
+                        MenuEntry::Separator => menu.separator(),
                         MenuEntry::Link { label, url } => {
                             let url = url.clone();
                             menu.item(PopupMenuItem::new(label.clone()).on_click(
@@ -2556,16 +2586,60 @@ mod tests {
             label: "the issue".into(),
             url: "https://example.com/issues/7".into(),
         }];
-        let menu = thread_menu(&links);
-        assert_eq!(menu[0], MenuEntry::Hide);
+        let link = MenuEntry::Link {
+            label: prmarmot_core::reader::comment::link_label(&links[0]),
+            url: "https://example.com/issues/7".into(),
+        };
         assert_eq!(
-            menu[1],
-            MenuEntry::Link {
-                label: prmarmot_core::reader::comment::link_label(&links[0]),
-                url: "https://example.com/issues/7".into(),
-            }
+            thread_menu(None, &links),
+            [MenuEntry::Hide, MenuEntry::Separator, link.clone()]
         );
-        assert_eq!(thread_menu(&[]), [MenuEntry::Hide]);
+        let url = "https://github.com/demo-labs/atlas/pull/128#discussion_r1";
+        assert_eq!(
+            thread_menu(Some(url), &links),
+            [
+                MenuEntry::Hide,
+                MenuEntry::CopyLink(url.into()),
+                MenuEntry::Separator,
+                link
+            ]
+        );
+        assert_eq!(thread_menu(None, &[]), [MenuEntry::Hide]);
+    }
+
+    #[test]
+    fn copy_thread_link_uses_the_browser_permalink_verbatim() {
+        for url in [
+            "https://github.com/demo-labs/atlas/pull/128?view=all#discussion_r1",
+            "https://gitlab.example.com:8443/team/atlas/-/merge_requests/12#note_10",
+        ] {
+            let mut thread = thread("t", "a.rs", 3, false);
+            thread.root.as_mut().unwrap().permalink = Some(url.into());
+            let card = Card::of(&thread, &Review::default(), Placement::File, None);
+            assert_eq!(card.permalink.as_deref(), Some(url));
+            assert_eq!(
+                thread_menu(card.permalink.as_deref(), &[]),
+                [MenuEntry::Hide, MenuEntry::CopyLink(url.into())]
+            );
+        }
+    }
+
+    #[test]
+    fn copy_thread_link_never_falls_back_to_a_reply() {
+        let mut thread = thread("t", "a.rs", 3, false);
+        let mut reply = thread.root.clone().unwrap();
+        reply.id = "reply".into();
+        reply.permalink = Some("https://github.com/demo-labs/atlas/pull/128#discussion_r2".into());
+        thread.replies.push(reply);
+        for url in [None, Some("https://"), Some("file:///tmp/a.rs")] {
+            thread.root.as_mut().unwrap().permalink = url.map(str::to_owned);
+            let card = Card::of(&thread, &Review::default(), Placement::File, None);
+            assert_eq!(card.permalink, None);
+            assert_eq!(
+                thread_menu(card.permalink.as_deref(), &[]),
+                [MenuEntry::Hide]
+            );
+        }
     }
 
     fn page(threads: Vec<Thread>, next: Option<&str>, head: &str) -> ThreadPage {

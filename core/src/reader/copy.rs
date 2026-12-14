@@ -800,8 +800,11 @@ pub fn show_hidden_threads(count: usize) -> String {
         format!("Show {count} hidden threads")
     }
 }
-/// The card's menu: Hide thread and the comments' links (hub 1198 #6).
+/// The card's menu: thread actions, then the comments' links.
 pub const THREAD_MENU: &str = "Thread actions";
+pub const OPEN_THREAD_IN_BROWSER: &str = "Open thread in browser";
+pub const COPY_THREAD_LINK: &str = "Copy thread link";
+pub const THREAD_LINK_COPIED: &str = "Thread link copied.";
 
 /// The menu button's accessible name: its card's place too, since a
 /// screen reader announces the button without the card around it
