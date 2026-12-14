@@ -957,6 +957,7 @@ enum Act {
         file: &'static str,
         thread: &'static str,
     },
+    JumpBack,
     /// Hub 1401, item 4: the holds with no test of their own. `via` reads
     /// `file`, last in the list and short, which must be held where the
     /// code clamps short of it.
@@ -2022,6 +2023,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
             assert_eq!(dragged.0, None, "a drag that moved the code");
             assert_eq!(dragged.1, dragged.2, "after it the painted top leads");
         }
+        Act::JumpBack => reader_scenes::jump_back(&mut cx, any, &view, &scene),
         Act::HoldThread { file, thread } => {
             let draw = |cx: &mut HeadlessAppContext| {
                 for _ in 0..3 {

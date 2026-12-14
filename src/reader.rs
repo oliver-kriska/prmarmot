@@ -50,7 +50,7 @@ use gpui_component::diff::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::DropdownMenu;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable, WindowExt};
 use prmarmot_core::github::diff::{ReaderError, Stopped};
 use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::MAX_FIND_HITS;
@@ -174,6 +174,13 @@ enum Body {
     Ready(Box<Ready>),
 }
 
+/// The list can clamp at the bottom. Offer a return only once the first
+/// frame after choosing a thread shows that the code actually moved.
+enum ThreadJump {
+    Pending(DiffLinePosition),
+    Away(DiffLinePosition),
+}
+
 struct Ready {
     pull: PullIdentity,
     state: Entity<DiffState>,
@@ -208,6 +215,8 @@ struct Ready {
     current: Option<usize>,
     /// An explicit move's file, held until the reader scrolls (hub 1318).
     hold: Option<top_file::Hold>,
+    /// The source line before the first chosen thread in this comparison.
+    thread_origin: Option<ThreadJump>,
     /// Where the code rests and whether the reader moved it (N6, P10, Q3).
     motion: places::Motion<(SharedString, usize)>,
     /// The line last seen at the top and its anchor: what a fold's reflow
@@ -899,6 +908,14 @@ impl ReaderView {
     /// Whether this visit was finished (Done reading).
     pub(crate) fn shots_finished(&self) -> bool {
         self.finished
+    }
+
+    pub(crate) fn shots_can_jump_back(&self, cx: &App) -> bool {
+        more::enabled(more::MoreItem::JumpBack, self.more_bounds(cx))
+    }
+
+    pub(crate) fn shots_review_loaded(&self) -> bool {
+        self._refresh.is_none() && self.review.status == threads::Status::Loaded
     }
 
     /// Choose an entry of More, as its row does.
@@ -2063,6 +2080,7 @@ impl ReaderView {
             paged,
             current: None,
             hold: None,
+            thread_origin: None,
             motion: places::Motion::default(),
             last_top: None,
             _events: events,
@@ -2417,11 +2435,7 @@ impl ReaderView {
 
     /// The line at the top of the code, or the current file's header.
     fn top_anchor(&self, ready: &Ready, cx: &App) -> Option<prmarmot_core::reader::place::Anchor> {
-        let state = ready.state.read(cx);
-        let top = state
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| state.top_visible_line(DiffSide::Original));
-        let code = match top {
+        let code = match ready.top_line(cx) {
             Some(top) => {
                 let side = places::side(top.side());
                 let blob = ready
@@ -2742,6 +2756,11 @@ impl ReaderView {
             painted.look = false;
             (top, painted.layout())
         };
+        if let Some(ThreadJump::Pending(origin)) = &ready.thread_origin {
+            ready.thread_origin = (ready.jump_line(top, cx).as_ref() != Some(origin))
+                .then(|| ThreadJump::Away(origin.clone()));
+            cx.notify();
+        }
         if let Some(hold) = ready.hold.as_mut() {
             if !top_file::release(hold, &layout, &spot) {
                 return;
@@ -3073,6 +3092,7 @@ impl ReaderView {
             return;
         };
         let path = entry.path.clone();
+        ready.thread_origin = None;
         ready.hold(at);
         self.visit.moved_in_code();
         self.tree_cursor = Some(path.clone());
@@ -3113,10 +3133,8 @@ impl ReaderView {
         let Body::Ready(ready) = &self.body else {
             return None;
         };
-        let state = ready.state.read(cx);
-        state
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| state.top_visible_line(DiffSide::Original))
+        ready
+            .top_line(cx)
             .map(|p| (ready.index.get(p.path()).copied(), p.line()))
     }
 
@@ -3127,6 +3145,7 @@ impl ReaderView {
         };
         // A change step ends an explicit file hold (hub 1332, Amp): the
         // kit gives no file for where it lands, so the painted top leads.
+        ready.thread_origin = None;
         ready.hold = None;
         self.painted.borrow_mut().look = true;
         let state = ready.state.clone();
@@ -3219,6 +3238,7 @@ impl ReaderView {
                 ready.fills.insert(entry.path.clone(), &text);
                 let files = ready.files.clone();
                 let path = entry.path.clone();
+                ready.thread_origin = None;
                 ready.state.update(cx, |state, cx| {
                     state.set_files(files, cx);
                     state.set_file_collapsed(&path, false, cx);
@@ -3416,7 +3436,9 @@ impl ReaderView {
         if matches!(self.body, Body::Loading) {
             return;
         }
-        if !matches!(self.body, Body::Ready(_)) {
+        if let Body::Ready(ready) = &mut self.body {
+            ready.thread_origin = None;
+        } else {
             self.body = Body::Loading;
             self.notice = None;
             self.reloading = true;
@@ -3752,6 +3774,7 @@ impl ReaderView {
         };
         bar.current = Some(at);
         let position = bar.hits[at].0.clone();
+        ready.thread_origin = None;
         ready.hold_path(position.path());
         self.visit.moved_in_code();
         ready
@@ -3921,6 +3944,15 @@ impl ReaderView {
                 }
                 Layer::Reader => cx.emit(ReaderEvent::Back),
             }
+            cx.stop_propagation();
+            return;
+        }
+        if !in_filter
+            && !in_find
+            && jump_back_key(keystroke, cfg!(target_os = "macos"))
+            && !window.has_active_dialog(cx)
+        {
+            self.jump_back(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -4338,6 +4370,11 @@ impl ReaderView {
             more::footer_fit(more::FooterWidths {
                 available: f32::from(window.viewport_size().width) - FOOTER_PAD_X * 2.,
                 fixed,
+                jump_back: if bounds.jump_back {
+                    button(more::MoreItem::JumpBack.label())
+                } else {
+                    0.
+                },
                 lines: lines.first().map_or(0., |text| dotted(text)),
                 bar: progress
                     .fraction()
@@ -4465,6 +4502,24 @@ impl ReaderView {
             div().flex_none().child(shown_text).into_any_element()
         };
         let remaining = remaining.filter(|_| !narrow);
+        let jump_back = ready.jump_target().filter(|_| fit.jump_back).map(|origin| {
+            let side = match origin.side() {
+                DiffSide::Original => "old",
+                DiffSide::Modified => "new",
+            };
+            let name = format!(
+                "Jump back to {}, line {} ({side} side)",
+                origin.path(),
+                origin.line()
+            );
+            Button::new("reader-jump-back")
+                .xsmall()
+                .ghost()
+                .label(more::MoreItem::JumpBack.label())
+                .accessibility_label(name.clone())
+                .tooltip(name)
+                .on_click(cx.listener(|this, _, window, cx| this.jump_back(window, cx)))
+        });
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.
@@ -4522,6 +4577,7 @@ impl ReaderView {
                                 })),
                         )
                 })
+                .children(jump_back)
                 .child(
                     h_flex()
                         .relative()
@@ -5899,7 +5955,52 @@ fn own_scroll(ready: &mut Ready) {
     }
 }
 
+fn jump_back_key(key: &gpui::Keystroke, mac: bool) -> bool {
+    if mac {
+        key.key == "[" && key.modifiers == gpui::Modifiers::command()
+    } else {
+        key.key == "left" && key.modifiers == gpui::Modifiers::alt()
+    }
+}
+
 impl Ready {
+    fn top_line(&self, cx: &App) -> Option<DiffLinePosition> {
+        let state = self.state.read(cx);
+        state
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| state.top_visible_line(DiffSide::Original))
+    }
+
+    /// A screen of deletions can put the kit's new-side position many
+    /// lines (or a file) above the viewport. Skip earlier files but allow
+    /// code below a folded header at the top.
+    fn jump_line(&self, top: Option<usize>, cx: &App) -> Option<DiffLinePosition> {
+        let top = top?;
+        let state = self.state.read(cx);
+        let on_side = |side| {
+            state
+                .top_visible_line(side)
+                .filter(|p| self.index.get(p.path()).is_some_and(|&file| file >= top))
+        };
+        let old = on_side(DiffSide::Original);
+        let new = on_side(DiffSide::Modified);
+        if let (Some(o), Some(n)) = (&old, &new) {
+            if self.index[o.path()] < self.index[n.path()]
+                || (o.path() == n.path() && self.fills.removal_continues(o.path(), o.line() as u32))
+            {
+                return old;
+            }
+        }
+        new.or(old)
+    }
+
+    fn jump_target(&self) -> Option<&DiffLinePosition> {
+        match &self.thread_origin {
+            Some(ThreadJump::Away(origin)) => Some(origin),
+            _ => None,
+        }
+    }
+
     /// An explicit move to `at` (hub 1318, Amp's ruling b): the current file
     /// for the tree, `v` and the file keys until the reader scrolls, even
     /// where the code cannot bring it to the top.
@@ -6296,6 +6397,20 @@ mod reload_tests {
 #[cfg(test)]
 mod layer_tests {
     use super::*;
+
+    #[test]
+    fn jump_back_requires_the_exact_platform_chord() {
+        let key = |s| gpui::Keystroke::parse(s).unwrap();
+        assert!(jump_back_key(&key("cmd-["), true));
+        assert!(jump_back_key(&key("alt-left"), false));
+        assert!(!jump_back_key(&key("alt-left"), true));
+        assert!(!jump_back_key(&key("cmd-["), false));
+        for mac in [true, false] {
+            for chord in ["[", "left", "ctrl-[", "cmd-shift-[", "alt-shift-left"] {
+                assert!(!jump_back_key(&key(chord), mac));
+            }
+        }
+    }
 
     /// N9: Escape pops one layer per press, and an open find bar is a layer
     /// wherever focus is; only the last press leaves for the board.
@@ -6806,6 +6921,7 @@ mod chrome_copy_tests {
             (MoreItem::NextFile, copy::NEXT_FILE),
             (MoreItem::PreviousThread, copy::PREVIOUS_THREAD),
             (MoreItem::NextThread, copy::NEXT_THREAD),
+            (MoreItem::JumpBack, copy::JUMP_BACK),
             (MoreItem::CollapseLoaded, copy::COLLAPSE_LOADED_FILES),
             (MoreItem::ExpandLoaded, copy::EXPAND_LOADED_FILES),
             (MoreItem::ExpandComments, copy::EXPAND_ALL_COMMENTS),
@@ -6865,6 +6981,7 @@ mod chrome_copy_tests {
             copy::NEXT_FILE,
             copy::PREVIOUS_THREAD,
             copy::NEXT_THREAD,
+            copy::JUMP_BACK,
             copy::COLLAPSE_LOADED_FILES,
             copy::EXPAND_LOADED_FILES,
             copy::EXPAND_ALL_COMMENTS,

@@ -2135,7 +2135,7 @@ impl RootView {
                 // The thumb's own lane (gpui-base: 6 pt, 8 pt while dragged,
                 // 4 pt from the edge), so it never covers a keycap.
                 .pr(px(14.))
-                .gap_2()
+                .gap(px(6.))
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
             let mut lines = offers.sheet_lines(board_sheet_lines(

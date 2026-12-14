@@ -1006,6 +1006,9 @@ values in the code. New features get the next free number in their area.
   match; `Esc` closes Find, the picker, or the reader. More → **Keyboard shortcuts** lists them. _since v0.23.0_
   **Previous file** and **Next file** (keys, More and footer) follow the path and **Unviewed only** filters.
   If marking a file Viewed hides it, you can still step from its place in the list. _unreleased_
+  After you follow a thread into the code, **Jump back** (`⌘[` on macOS, `Alt+←` on Linux, More → Navigate
+  or the footer when it fits) returns once to the line you left. Following more threads keeps that first line.
+  Choosing a different file, change or Find match, reloading or leaving the comparison clears it. _unreleased_
 - **F-reader-14** **Find in loaded changes** matches literal text, ignoring case, in the code that is loaded and
   shown (not headers, comments or closed files): "Match 3 of 41", up to 1,000 matches. _since v0.23.0_
 - **F-reader-15** A PR in a stack or a branch tree has a bar with its layer ("Stack #S · Layer 2 of 4" or "Branch

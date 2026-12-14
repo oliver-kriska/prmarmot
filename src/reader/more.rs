@@ -121,6 +121,7 @@ pub enum MoreItem {
     NextFile,
     PreviousThread,
     NextThread,
+    JumpBack,
     CollapseLoaded,
     ExpandLoaded,
     ExpandComments,
@@ -232,6 +233,8 @@ pub struct FooterWidths {
     /// What never gives way: the shown count (with Load remaining files),
     /// Comments hidden with Show, the Previous / Next steps, their gaps.
     pub fixed: f32,
+    /// Jump back with its gap, only on a trip through threads.
+    pub jump_back: f32,
     /// "· 12,006 lines" with its gap; 0 when there is none.
     pub lines: f32,
     /// The 84 × 4 track with its gap; 0 while pages remain.
@@ -248,6 +251,7 @@ pub struct FooterWidths {
 /// What the footer keeps at its width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterFit {
+    pub jump_back: bool,
     /// The line count.
     pub lines: bool,
     /// The 84 × 4 track.
@@ -263,6 +267,7 @@ pub struct FooterFit {
 impl FooterFit {
     /// Everything, at full length.
     pub const WHOLE: FooterFit = FooterFit {
+        jump_back: true,
         lines: true,
         bar: true,
         count: true,
@@ -272,7 +277,7 @@ impl FooterFit {
 }
 
 /// The order things give way in (design), measured, never at a fixed
-/// width: the line count, then the track, then the count's long form, then
+/// width: Jump back, the line count, the track, the count's long form, then
 /// (only while the footer's notice is up) the count, and Done reading
 /// last. The steps never give way; the notice's words cut at their end
 /// only when nothing else is left to give.
@@ -286,6 +291,7 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
             widths.count
         };
         widths.fixed
+            + if fit.jump_back { widths.jump_back } else { 0. }
             + if fit.lines { widths.lines } else { 0. }
             + if fit.bar && fit.count { widths.bar } else { 0. }
             + count
@@ -293,11 +299,13 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
             + widths.notice.unwrap_or(0.)
     };
     let mut fit = FooterFit {
+        jump_back: widths.jump_back > 0.,
         lines: widths.lines > 0.,
         ..FooterFit::WHOLE
     };
     let noticed = widths.notice.is_some();
-    let steps: [fn(&mut FooterFit, bool); 5] = [
+    let steps: [fn(&mut FooterFit, bool); 6] = [
+        |fit, _| fit.jump_back = false,
         |fit, _| fit.lines = false,
         |fit, _| fit.bar = false,
         |fit, _| fit.short = true,
@@ -392,6 +400,7 @@ const MORE: &[MoreEntry] = &[
     MoreEntry::Item(MoreItem::NextChange),
     MoreEntry::Item(MoreItem::PreviousThread),
     MoreEntry::Item(MoreItem::NextThread),
+    MoreEntry::Item(MoreItem::JumpBack),
     MoreEntry::Separator,
     // Comments (this visit): one checked.
     MoreEntry::Heading(COMMENTS),
@@ -424,6 +433,7 @@ impl MoreItem {
             Self::NextFile => copy::NEXT_FILE,
             Self::PreviousThread => copy::PREVIOUS_THREAD,
             Self::NextThread => copy::NEXT_THREAD,
+            Self::JumpBack => copy::JUMP_BACK,
             Self::CollapseLoaded => copy::COLLAPSE_LOADED_FILES,
             Self::ExpandLoaded => copy::EXPAND_LOADED_FILES,
             Self::ExpandComments => copy::EXPAND_ALL_COMMENTS,
@@ -478,6 +488,7 @@ pub fn shortcut_lines(
         (CHANGES.as_str(), "[ / ]"),
         (FILES.as_str(), ", / ."),
         (THREADS.as_str(), "Shift+P / Shift+N"),
+        ("Jump back after a thread", if mac { "⌘[" } else { "Alt+←" }),
         (
             "Previous / next stack layer, or branch-tree parent / child",
             "p / n",
@@ -506,6 +517,7 @@ pub struct Bounds {
     pub links: bool,
     pub files: (bool, bool),
     pub threads: (bool, bool),
+    pub jump_back: bool,
     pub comments: Comments,
 }
 
@@ -534,18 +546,23 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         MoreItem::NextFile => bounds.ready && bounds.files.1,
         MoreItem::PreviousThread => bounds.threads.0,
         MoreItem::NextThread => bounds.threads.1,
+        MoreItem::JumpBack => bounds.jump_back,
     }
 }
 
 impl ReaderView {
     /// The reader's bounds for the More menu, read when it opens.
     pub(super) fn more_bounds(&self, cx: &App) -> Bounds {
-        let (ready, files) = match &self.body {
+        let (ready, files, jump_back) = match &self.body {
             Body::Ready(ready) => {
                 let step = |forward| self.file_destination(ready, forward).is_some();
-                (true, (step(false), step(true)))
+                (
+                    true,
+                    (step(false), step(true)),
+                    ready.jump_target().is_some(),
+                )
             }
-            _ => (false, (false, false)),
+            _ => (false, (false, false), false),
         };
         let items = self.thread_items(cx);
         let current = self.review.current.as_deref();
@@ -555,6 +572,7 @@ impl ReaderView {
             links: self.provider.opens_links(),
             files,
             threads: (thread(false), thread(true)),
+            jump_back,
             comments: self.review.folds.mode,
         }
     }
@@ -572,6 +590,7 @@ impl ReaderView {
             MoreItem::PreviousThread | MoreItem::NextThread => {
                 self.step_thread(item == MoreItem::NextThread, window, cx)
             }
+            MoreItem::JumpBack => self.jump_back(window, cx),
             MoreItem::CollapseLoaded | MoreItem::ExpandLoaded => {
                 self.fold_loaded(item == MoreItem::CollapseLoaded, cx)
             }
@@ -619,6 +638,7 @@ mod tests {
             links: true,
             files: (true, true),
             threads: (true, true),
+            jump_back: true,
             comments: Comments::Expanded,
         };
         assert!(items(&more_entries(true))
@@ -654,6 +674,7 @@ mod tests {
             links: true,
             files: (false, false),
             threads: (false, false),
+            jump_back: false,
             comments: Comments::Expanded,
         };
         let offered: Vec<&str> = items(&more_entries(true))
@@ -704,6 +725,7 @@ mod tests {
             "Next change",
             "Previous thread",
             "Next thread",
+            "Jump back",
             "--",
             "Comments",
             "Expand all comments",
@@ -753,6 +775,7 @@ mod tests {
             links: true,
             files: (true, true),
             threads: (true, true),
+            jump_back: false,
             comments: Comments::Collapsed,
         };
         assert!(checked(MoreItem::CollapseComments, bounds));
@@ -784,8 +807,8 @@ mod tests {
     }
 
     /// Design: one bar beside the count with Done reading, never for an
-    /// unknown whole; "All 6 files viewed" fills the bar. Measured, the
-    /// line count goes first, then the track, then the count shortens,
+    /// unknown whole; "All 6 files viewed" fills the bar. Jump back goes
+    /// first, then the line count, then the track, then the count shortens,
     /// then Done reading leaves; the steps never. The footer's notice may
     /// take the count's place, never the steps'.
     #[test]
@@ -794,6 +817,7 @@ mod tests {
         let widths = FooterWidths {
             available: 1000.,
             fixed: 400.,
+            jump_back: 80.,
             lines: 80.,
             bar: 92.,
             count: 90.,
@@ -808,13 +832,15 @@ mod tests {
             })
         };
         let fit = |lines, bar, short, done| FooterFit {
+            jump_back: false,
             lines,
             bar,
             count: true,
             short,
             done,
         };
-        assert_eq!(at(1000.), fit(true, true, false, true));
+        assert_eq!(at(832.), FooterFit::WHOLE);
+        assert_eq!(at(831.), fit(true, true, false, true));
         assert_eq!(at(751.), fit(false, true, false, true));
         assert_eq!(at(671.), fit(false, false, false, true));
         assert_eq!(at(570.), fit(false, false, true, true));
@@ -831,6 +857,7 @@ mod tests {
         };
         assert_eq!(noticed(900.), fit(false, true, false, true));
         let without_count = FooterFit {
+            jump_back: false,
             lines: false,
             bar: false,
             count: false,
@@ -884,6 +911,8 @@ mod tests {
             MoreItem::Reload.label()
         );
         assert!(mac.contains(&("Find in loaded changes", "⌘F")));
+        assert!(mac.contains(&("Jump back after a thread", "⌘[")));
+        assert!(other.contains(&("Jump back after a thread", "Alt+←")));
         assert!(other.contains(&("Find in loaded changes", "Ctrl+F")));
         assert!(other.contains(&("Reload changes", "Ctrl+R")));
         assert!(!other.iter().any(|(_, keys)| keys.contains('⌘')));
