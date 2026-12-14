@@ -453,15 +453,20 @@ mod tests {
 
         for count in 1..=6 {
             for at in 0..=count {
-                for extra in ['-', '+'] {
+                for extra in ['-', '+', '='] {
                     let mut old = Vec::new();
                     let mut new = Vec::new();
                     for i in 0..count {
                         old.push(format!("-setting_{i} = 1\n"));
                         new.push(format!("+setting_{i} = 2\n"));
                     }
-                    let longer = if extra == '-' { &mut old } else { &mut new };
-                    longer.insert(at, format!("{extra}unrelated\n"));
+                    if extra == '=' {
+                        old.push("-removed\n".into());
+                        new.insert(at, "+inserted\n".into());
+                    } else {
+                        let longer = if extra == '-' { &mut old } else { &mut new };
+                        longer.insert(at, format!("{extra}unrelated\n"));
+                    }
                     let patch = format!(
                         "--- a/x\n+++ b/x\n@@ -5,{} +7,{} @@\n{}{}",
                         old.len(),
