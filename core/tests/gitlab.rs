@@ -39,6 +39,28 @@ fn page(rows: Vec<Value>, next: Option<&str>) -> Value {
 fn version() -> Value {
     json!({"data":{"metadata":{"version":"19.7.0-pre","enterprise":true}}})
 }
+/// The stack follow-up's answer, GitLab's shape: one aliased project per
+/// `path{p}` variable, each holding the asked iids' `stack` lists.
+fn stacks_answer(vars: &[(&str, &str)], stack: impl Fn(&str, &str) -> Value) -> Value {
+    let mut data = json!({});
+    for (key, path) in vars {
+        let Some(p) = key.strip_prefix("path") else {
+            continue;
+        };
+        let nodes: Vec<_> = vars
+            .iter()
+            .filter(|(k, _)| {
+                k.strip_prefix("iid")
+                    .and_then(|k| k.split_once('_'))
+                    .map(|(q, _)| q)
+                    == Some(p)
+            })
+            .map(|(_, iid)| json!({"iid": iid, "stack": stack(path, iid)}))
+            .collect();
+        data[format!("p{p}")] = json!({"mergeRequests":{"nodes":nodes}});
+    }
+    json!({"data": data})
+}
 
 struct Mock<F>(F);
 impl<F> GithubTransport for Mock<F>
@@ -90,6 +112,9 @@ fn authored_facts_use_project_identity_and_keep_expensive_reads_out_of_search() 
         } else if q.contains("GitlabSize") {
             assert!(q.contains("iids:") && vars.contains(&("iid0", "7")));
             json!({"data":{"project":{"mergeRequests":{"nodes":[{"id":ID,"diffStatsSummary":{"additions":13,"deletions":2,"fileCount":4}}]}}}})
+        } else if q.contains("GitlabStack") {
+            assert!(vars.contains(&("iid0_0", "7")));
+            stacks_answer(vars, |_, _| mr()["stack"].clone())
         } else {
             assert!(q.contains("GitlabTurns") && vars.contains(&("id0", ID)));
             json!({"data":{"mr0":{"id":ID,"notes":{"nodes":[note("a","sam","robin","2026-02-01T09:00:00Z"),note("a","sam","sam","2026-02-01T08:00:00Z"),note("b","lee","lee","2026-02-01T07:00:00Z")]}}}})
@@ -170,6 +195,8 @@ fn scoped_queue_and_personal_queue_do_not_invent_turns_or_instance_wide_availabi
                     notes.push(note("b", "lee", "robin", "2026-02-02T11:00:00Z"));
                 }
                 json!({"data":{"mr0":{"id":ID,"notes":{"nodes":notes}}}})
+            } else if q.contains("GitlabStack") {
+                stacks_answer(vars, |_, _| Value::Null)
             } else {
                 assert!(q.contains("GitlabSize"));
                 json!({"data":{"project":null}})
@@ -209,6 +236,9 @@ fn a_partial_timeout_or_503_retries_without_consuming_the_failed_cursor() {
             }
             if q.contains("GitlabSize") {
                 return Ok(json!({"data":{"project":null}}));
+            }
+            if q.contains("GitlabStack") {
+                return Ok(stacks_answer(vars, |_, _| Value::Null));
             }
             assert!(q.contains("GitlabAllOpen"));
             if q.contains("sort: UPDATED_DESC, first: 60") {
@@ -261,8 +291,21 @@ fn native_stack_links_follow_loaded_branches_across_pages_and_sections() {
         if q.contains("GitlabSize") {
             return Ok(json!({"data":{"project":null}}));
         }
-        assert!(q.contains("GitlabAuthored"));
         let stack = json!([{"iid":"1","targetBranch":"main"},{"iid":"2","targetBranch":"part/1"}]);
+        // GitLab answers `stack` wherever it is asked: in the stack follow-up,
+        // and (before it) in the page itself.
+        if q.contains("GitlabStack") {
+            return Ok(stacks_answer(vars, |_, iid| match iid {
+                "1" | "2" => stack.clone(),
+                _ => Value::Null,
+            }));
+        }
+        assert!(q.contains("GitlabAuthored"));
+        let stack = if q.contains(" stack {") {
+            stack
+        } else {
+            Value::Null
+        };
         let (mut row, next) = if vars.contains(&("after", "child")) {
             let mut parent = project_mr(1);
             parent["stack"] = stack;
@@ -316,7 +359,9 @@ fn native_stack_links_follow_loaded_branches_across_pages_and_sections() {
     assert_eq!(coverage, ["1 of 2 layers shown"; 2]);
     let third = more(&second);
     assert!(third.rows.iter().all(|r| r.base_pr.is_none()));
-    assert_eq!(calls.load(Ordering::Relaxed), 7); // version, three pages and their size reads
+    // Version, then three pages, each with its stack and size reads: one
+    // request a page more than when the page carried `stack` (7).
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
 }
 
 #[test]
@@ -401,6 +446,8 @@ fn resolve_and_track_use_gids_and_do_not_confuse_missing_with_closed() {
             json!({"data":{"project":{"mergeRequest":{"id":ID}}}})
         } else if q.contains("GitlabSize") {
             json!({"data":{"project":null}})
+        } else if q.contains("GitlabStack") {
+            stacks_answer(vars, |_, _| mr()["stack"].clone())
         } else {
             assert!(
                 q.contains("GitlabTracked")
@@ -473,6 +520,8 @@ fn tracked_open_rows_share_the_boards_size_turns_and_final_note() {
                 json!({"id":format!("gid://gitlab/MergeRequest/{id}"),"diffStatsSummary":{"additions":13,"deletions":2,"fileCount":3}})
             }).collect();
             json!({"data":{"project":{"mergeRequests":{"nodes":nodes}}}})
+        } else if q.contains("GitlabStack") {
+            stacks_answer(vars, |_, _| Value::Null)
         } else {
             let mut data = json!({});
             for (i, (_, id)) in vars.iter().enumerate() {
@@ -499,7 +548,8 @@ fn tracked_open_rows_share_the_boards_size_turns_and_final_note() {
         single.note,
         "✅ replied to 1 comment — waiting for the reviewer · 1 approval still required"
     );
-    assert_eq!(calls.swap(0, Ordering::Relaxed), 5); // viewer, resolve, facts, size, turns
+    // Viewer, resolve, facts (without `stack`), stack, size, turns.
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 6);
 
     let b = view(&p, Mode::Authored, &project(), &me).unwrap();
     let row = &b.rows[0];
@@ -507,7 +557,9 @@ fn tracked_open_rows_share_the_boards_size_turns_and_final_note() {
         (row.category, row.size, &row.turns, &row.note),
         (single.category, single.size, &single.turns, &single.note)
     );
-    assert_eq!(calls.swap(0, Ordering::Relaxed), 3); // search, size, turns (viewer known)
+    // Search, stack, size, turns (viewer known): the stack read is the one
+    // request the board adds.
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 4);
 
     let ids: Vec<_> = (101..=110)
         .map(|n| format!("gid://gitlab/MergeRequest/{n}"))
@@ -520,7 +572,8 @@ fn tracked_open_rows_share_the_boards_size_turns_and_final_note() {
         .collect();
     assert_eq!(rows.iter().filter(|r| r.size.is_some()).count(), 10);
     assert_eq!(rows.iter().filter(|r| r.replied() == 1).count(), 8);
-    assert_eq!(calls.swap(0, Ordering::Relaxed), 8); // five facts batches, one project size, two turns batches
+    // Five facts batches, one stack read, one project size, two turns batches.
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 9);
 
     let status = p.fetch_tracked_status(&ids).unwrap();
     assert!(status
@@ -576,7 +629,9 @@ fn paging_stops_at_300_per_search_even_when_a_later_page_switches_to_30() {
 
 #[test]
 fn enrichment_has_fixed_bounds_across_projects_and_a_missing_cursor_stops_paging() {
-    let p = provider(|q, vars| {
+    let stack_requests = Arc::new(AtomicUsize::new(0));
+    let stack_count = stack_requests.clone();
+    let p = provider(move |q, vars| {
         Ok(if q.contains("GitlabVersion") {
             version()
         } else if q.contains("GitlabAuthored") {
@@ -595,6 +650,14 @@ fn enrichment_has_fixed_bounds_across_projects_and_a_missing_cursor_stops_paging
             let path = vars.iter().find(|(k, _)| *k == "path").unwrap().1;
             let n = path.strip_prefix("demo/project-").unwrap();
             json!({"data":{"project":{"mergeRequests":{"nodes":[{"id":format!("gid://gitlab/MergeRequest/{n}"),"diffStatsSummary":{"additions":1,"deletions":2,"fileCount":1}}]}}}})
+        } else if q.contains("GitlabStack") {
+            // Twelve projects are one request: the bound is 20 a request.
+            stack_count.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                vars.iter().filter(|(k, _)| k.starts_with("path")).count(),
+                12
+            );
+            stacks_answer(vars, |_, _| Value::Null)
         } else {
             assert!(q.contains("GitlabTurns") && vars.len() <= 4);
             let mut data = json!({});
@@ -608,6 +671,7 @@ fn enrichment_has_fixed_bounds_across_projects_and_a_missing_cursor_stops_paging
     assert_eq!(board.rows.len(), 12);
     assert_eq!(board.rows.iter().filter(|r| r.size.is_some()).count(), 4);
     assert_eq!(board.rows.iter().filter(|r| r.turns.is_some()).count(), 8);
+    assert_eq!(stack_requests.load(Ordering::Relaxed), 1);
     assert!(board.truncated && !board.pagination.can_load_more(Mode::Authored));
 }
 
@@ -925,46 +989,75 @@ fn timed_out() -> GhError {
     }
 }
 
-/// A large project's candidates: GitLab gives up on every page that asks for
-/// `stack` (measured at 60, 30 and 15 rows) and answers the same rows without
-/// it. One more request, 30 rows without `stack`, and the view keeps that step.
+/// A large project's candidates: GitLab gave up on `stack` for one fork MR
+/// whose source branch is its target's name (`master` into `master`), and
+/// on any page that held it. Pages never ask for `stack`; the follow-up
+/// leaves such a row out, and when the follow-up is refused anyway the rows
+/// stay, without native stacks, and the view keeps GitLab's last step so the
+/// next refresh does not send it again.
 #[test]
-fn a_page_gitlab_gives_up_on_is_asked_once_more_without_stack_and_the_view_keeps_it() {
+fn a_refused_stack_follow_up_keeps_the_rows_and_the_view_keeps_the_step() {
     let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = sent.clone();
-    let p = provider(move |q, _| {
+    let p = provider(move |q, vars| {
         if q.contains("GitlabVersion") {
             return Ok(version());
         }
         if q.contains("GitlabSize") || q.contains("GitlabTurns") {
             return Ok(json!({"data":{"project":null}}));
         }
-        let first = if q.contains("first: 60") { 60 } else { 30 };
-        let stack = q.contains(" stack {");
-        if q.contains("GitlabRequested") {
-            seen.lock().unwrap().push(("requested", first, stack));
-            return Ok(page(vec![], None));
-        }
-        assert!(q.contains("GitlabAvailable"));
-        seen.lock().unwrap().push(("available", first, stack));
-        if stack {
+        if q.contains("GitlabStack") {
+            let iids: Vec<_> = vars
+                .iter()
+                .filter(|(k, _)| k.starts_with("iid"))
+                .map(|(_, v)| v.to_string())
+                .collect();
+            seen.lock().unwrap().push(("stack".to_owned(), 0, iids));
             return Err(timed_out());
         }
-        Ok(page(vec![project_mr(3)], None))
+        assert!(!q.contains(" stack {"), "a page asked for stack: {q}");
+        let first = if q.contains("first: 60") { 60 } else { 30 };
+        let search = if q.contains("GitlabRequested") {
+            "requested"
+        } else {
+            "available"
+        };
+        seen.lock()
+            .unwrap()
+            .push((search.to_owned(), first, Vec::new()));
+        if search == "requested" {
+            return Ok(page(vec![], None));
+        }
+        let mut fork = project_mr(5);
+        fork["sourceProject"] = json!({"fullPath":"someone/widget"});
+        fork["sourceBranch"] = json!("main");
+        Ok(page(vec![project_mr(3), fork, project_mr(6)], None))
     });
     let b = view(&p, Mode::Review, &project(), "lee").unwrap();
-    assert_eq!(b.rows.len(), 1);
+    assert_eq!(b.rows.len(), 3);
+    assert!(b
+        .rows
+        .iter()
+        .all(|r| r.stack.is_none() && !r.capabilities.native_stacks));
     assert_eq!(b.pagination.pages(), PageSize::Tiny);
+    let asked = |search: &str, first, iids: &[&str]| {
+        (
+            search.to_owned(),
+            first,
+            iids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    };
     assert_eq!(
         *sent.lock().unwrap(),
         [
-            ("requested", 60, true),
-            ("available", 60, true),
-            ("available", 30, false)
+            asked("requested", 60, &[]),
+            asked("available", 60, &[]),
+            asked("stack", 0, &["3", "6"]),
         ]
     );
 
-    // The next refresh of this view starts at the step that answered.
+    // The next refresh of this view starts at the step it kept: no stack
+    // follow-up, so no second 15-second refusal.
     sent.lock().unwrap().clear();
     let again = p
         .fetch_view(
@@ -977,11 +1070,254 @@ fn a_page_gitlab_gives_up_on_is_asked_once_more_without_stack_and_the_view_keeps
             b.pagination.pages(),
         )
         .unwrap();
-    assert_eq!(again.rows.len(), 1);
+    assert_eq!(again.rows.len(), 3);
     assert_eq!(again.pagination.pages(), PageSize::Tiny);
     assert_eq!(
         *sent.lock().unwrap(),
-        [("requested", 30, false), ("available", 30, false)]
+        [asked("requested", 30, &[]), asked("available", 30, &[])]
+    );
+}
+
+/// A page GitLab gives up on is asked once more at 30 rows, as before; it
+/// never carried `stack`, so the view keeps 30 rows and its stack
+/// follow-up still runs.
+#[test]
+fn a_refused_page_steps_to_30_rows_and_keeps_its_stack_follow_up() {
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let p = provider(move |q, vars| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabSize") {
+            return Ok(json!({"data":{"project":null}}));
+        }
+        if q.contains("GitlabStack") {
+            seen.lock().unwrap().push("stack");
+            return Ok(stacks_answer(
+                vars,
+                |_, iid| json!([{"iid":iid,"targetBranch":"main"},{"iid":"99","targetBranch":"part/x"}]),
+            ));
+        }
+        assert!(q.contains("GitlabAllOpen") && !q.contains(" stack {"));
+        if q.contains("first: 60") {
+            seen.lock().unwrap().push("page 60");
+            return Err(timed_out());
+        }
+        seen.lock().unwrap().push("page 30");
+        Ok(page(vec![project_mr(3)], None))
+    });
+    let b = view(&p, Mode::AllOpen, &project(), "").unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["page 60", "page 30", "stack"]);
+    assert_eq!(b.pagination.pages(), PageSize::Small);
+    let row = &b.rows[0];
+    assert!(row.capabilities.native_stacks);
+    assert_eq!(
+        row.stack.as_ref().map(|s| (s.number, s.size, s.position)),
+        Some((3, 2, Some(1)))
+    );
+}
+
+/// What a refresh costs, counted. Before the follow-up a page was two
+/// requests (the page with `stack`, its size read); now it is three (the
+/// page, its stack read, its size read). A view auto-loaded to 300 rows,
+/// five 60-row pages, goes from 11 requests to 16 with the version read.
+/// When the first stack read is refused, that page still costs three and
+/// every later one two, at 30 rows: 20 requests for the same 300 rows.
+#[test]
+fn a_300_row_view_costs_one_stack_request_a_page() {
+    for refuse in [false, true] {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let p = provider(move |q, vars| {
+            let kind = [
+                "GitlabVersion",
+                "GitlabSize",
+                "GitlabStack",
+                "GitlabAllOpen",
+            ]
+            .into_iter()
+            .find(|k| q.contains(k))
+            .unwrap_or_else(|| panic!("unexpected request: {q}"));
+            seen.lock().unwrap().push(kind);
+            match kind {
+                "GitlabVersion" => Ok(version()),
+                "GitlabSize" => Ok(json!({"data":{"project":null}})),
+                "GitlabStack" if refuse => Err(timed_out()),
+                "GitlabStack" => Ok(stacks_answer(vars, |_, _| Value::Null)),
+                _ => {
+                    let offset: u64 = vars
+                        .iter()
+                        .find(|(k, _)| *k == "after")
+                        .map_or(0, |(_, v)| v.parse().unwrap());
+                    let first = if q.contains("first: 60") { 60 } else { 30 };
+                    let end = (offset + first).min(300);
+                    let rows = (offset + 1..=end).map(project_mr).collect();
+                    let next = (end < 300).then(|| end.to_string());
+                    Ok(page(rows, next.as_deref()))
+                }
+            }
+        });
+        let b = p
+            .fetch_view_with_progress(
+                Mode::AllOpen,
+                &project(),
+                "",
+                &BoardConfig::default(),
+                &Default::default(),
+                Tracked::default(),
+                PageSize::Full,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(b.rows.len(), 300);
+        let sent = sent.lock().unwrap();
+        let count = |kind| sent.iter().filter(|k| **k == kind).count();
+        let (pages, stacks) = if refuse { (9, 1) } else { (5, 5) };
+        assert_eq!(
+            (
+                count("GitlabAllOpen"),
+                count("GitlabStack"),
+                count("GitlabSize")
+            ),
+            (pages, stacks, pages)
+        );
+        assert_eq!(sent.len(), if refuse { 20 } else { 16 });
+    }
+}
+
+/// Native stacks come out the same whether GitLab answers `stack` in the
+/// page (before) or in the follow-up (now). The mock answers `stack`
+/// wherever it is asked, so this test runs unchanged on both: two stacks in
+/// two projects of a group, a lone MR, and a fork MR from `master` into
+/// `master` whose `stack` holds only itself.
+#[test]
+fn stacks_from_the_follow_up_equal_stacks_from_the_page() {
+    fn mr_in(path: &str, iid: u64, source: &str, target: &str) -> Value {
+        let mut mr = project_mr(iid);
+        mr["id"] = json!(format!("gid://gitlab/MergeRequest/{}", 1000 + iid));
+        mr["project"] = json!({"fullPath": path});
+        mr["sourceProject"] = json!({"fullPath": path});
+        mr["webUrl"] = json!(format!(
+            "https://gitlab.example.test/{path}/-/merge_requests/{iid}"
+        ));
+        mr["sourceBranch"] = json!(source);
+        mr["targetBranch"] = json!(target);
+        mr
+    }
+    fn native(iid: &str) -> Value {
+        let layer = |iid: &str, target: &str| json!({"iid": iid, "targetBranch": target});
+        match iid {
+            "11" | "12" | "13" => json!([
+                layer("11", "main"),
+                layer("12", "a/11"),
+                layer("13", "a/12")
+            ]),
+            "21" | "22" => json!([layer("21", "main"), layer("22", "b/21")]),
+            "14" => json!([layer("14", "main")]),
+            "15" => json!([layer("15", "master")]),
+            _ => Value::Null,
+        }
+    }
+    let p = provider(|q, vars| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabSize") || q.contains("GitlabTurns") {
+            return Ok(json!({"data":{"project":null}}));
+        }
+        if q.contains("GitlabStack") {
+            return Ok(stacks_answer(vars, |_, iid| native(iid)));
+        }
+        assert!(q.contains("GitlabAuthored"));
+        let mut rows = vec![
+            mr_in("forge/a", 11, "a/11", "main"),
+            mr_in("forge/a", 12, "a/12", "a/11"),
+            mr_in("forge/a", 13, "a/13", "a/12"),
+            mr_in("forge/a", 14, "a/14", "main"),
+            mr_in("forge/b", 21, "b/21", "main"),
+            mr_in("forge/b", 22, "b/22", "b/21"),
+        ];
+        let mut fork = mr_in("forge/a", 15, "master", "master");
+        fork["sourceProject"] = json!({"fullPath": "someone/a"});
+        rows.push(fork);
+        if q.contains(" stack {") {
+            for row in &mut rows {
+                row["stack"] = native(row["iid"].as_str().unwrap());
+            }
+        }
+        Ok(page(rows, None))
+    });
+    let b = view(
+        &p,
+        Mode::Authored,
+        &BoardScope::Repository("group:forge".into()),
+        "robin",
+    )
+    .unwrap();
+    let mut stacks: Vec<_> = b
+        .rows
+        .iter()
+        .map(|r| {
+            let s = r.stack.as_ref();
+            (
+                r.repo.clone(),
+                r.number,
+                s.map(|s| {
+                    (
+                        s.number,
+                        s.size,
+                        s.position,
+                        s.base_ref_name.clone(),
+                        s.branch.is_some(),
+                    )
+                }),
+                r.base_pr,
+            )
+        })
+        .collect();
+    stacks.sort();
+    let native = |number, size, position, base: &str| {
+        Some((number, size, Some(position), base.to_owned(), false))
+    };
+    assert_eq!(
+        stacks,
+        [
+            ("forge/a".to_owned(), 11, native(11, 3, 1, "main"), None),
+            ("forge/a".to_owned(), 12, native(11, 3, 2, "main"), Some(11)),
+            ("forge/a".to_owned(), 13, native(11, 3, 3, "main"), Some(12)),
+            ("forge/a".to_owned(), 14, None, None),
+            ("forge/a".to_owned(), 15, None, None),
+            ("forge/b".to_owned(), 21, native(21, 2, 1, "main"), None),
+            ("forge/b".to_owned(), 22, native(21, 2, 2, "main"), Some(21)),
+        ]
+    );
+    let headers: Vec<_> = layout(
+        &b.rows,
+        Mode::Authored,
+        true,
+        &Default::default(),
+        false,
+        Sort::Wait,
+    )
+    .into_iter()
+    .filter_map(|item| match item {
+        LayoutItem::Header {
+            kind: SectionKind::Stack,
+            label,
+            detail,
+            ..
+        } => Some((label, detail)),
+        _ => None,
+    })
+    .collect();
+    let stack = |label: &str, detail: &str| (label.to_owned(), Some(detail.to_owned()));
+    assert_eq!(
+        headers,
+        [
+            stack("forge/b · Stack #21", "2 layers"),
+            stack("forge/a · Stack #11", "3 layers")
+        ]
     );
 }
 
@@ -1029,8 +1365,8 @@ fn a_refused_last_step_is_the_error_after_one_request() {
 
 /// A view GitLab refuses even at its last step keeps that step: the app
 /// and the CLI ask the provider whether it gave up (`Provider::gave_up`) and
-/// remember `PageSize::Tiny`, so the next refresh sends one request, 30 rows
-/// without `stack`, not 60 with `stack` and then 30 without again.
+/// remember `PageSize::Tiny`, so the next refresh sends one request, 30 rows,
+/// not 60 and then 30 again. No page asks for `stack`.
 #[test]
 fn a_view_refused_at_every_step_keeps_the_last_one_for_the_next_refresh() {
     let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1065,7 +1401,7 @@ fn a_view_refused_at_every_step_keeps_the_last_one_for_the_next_refresh() {
     let first = refresh(PageSize::Full);
     assert_eq!(
         std::mem::take(&mut *sent.lock().unwrap()),
-        [(60, true), (30, false)]
+        [(60, false), (30, false)]
     );
     let pages = kept(&first);
     let second = refresh(pages);
@@ -1098,8 +1434,8 @@ fn github_gives_up_only_on_its_own_time_limit() {
 /// refresh is `fetch_view_with_progress` (which pages on by itself) with the
 /// page size the view's last answer kept, `pagination.pages()`
 /// (src/state.rs reads it before the fetch and stores the answer's
-/// pagination after). The second refresh asks nothing with `stack`, on any
-/// page or search.
+/// pagination after). The first refresh's stack follow-up is refused; the
+/// rest of it and the whole second refresh ask nothing with `stack`.
 #[test]
 fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
     let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1111,6 +1447,10 @@ fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
         if q.contains("GitlabSize") || q.contains("GitlabTurns") {
             return Ok(json!({"data":{"project":null}}));
         }
+        if q.contains("GitlabStack") {
+            seen.lock().unwrap().push(("stack", 0, true, false));
+            return Err(timed_out());
+        }
         let first = if q.contains("first: 60") { 60 } else { 30 };
         let stack = q.contains(" stack {");
         let after = vars.iter().any(|(k, v)| *k == "after" && *v == "p2");
@@ -1120,11 +1460,9 @@ fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
             "available"
         };
         seen.lock().unwrap().push((search, first, stack, after));
+        assert!(!stack, "a page asked for stack");
         if search == "requested" {
             return Ok(page(vec![], None));
-        }
-        if stack {
-            return Err(timed_out());
         }
         Ok(if after {
             page(vec![project_mr(4)], None)
@@ -1150,9 +1488,9 @@ fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
     assert_eq!(
         std::mem::take(&mut *sent.lock().unwrap()),
         [
-            ("requested", 60, true, false),
-            ("available", 60, true, false),
-            ("available", 30, false, false),
+            ("requested", 60, false, false),
+            ("available", 60, false, false),
+            ("stack", 0, true, false),
             ("available", 30, false, true),
         ]
     );
@@ -1167,4 +1505,334 @@ fn a_second_refresh_through_the_apps_hand_back_starts_at_the_kept_step() {
             ("available", 30, false, true),
         ]
     );
+}
+
+/// GitLab scores each project of a stack read at about 8 of its 250
+/// complexity points, so one read holds at most 20 projects: a page across
+/// 25 projects is two reads (20 and 5), never one over the limit.
+#[test]
+fn stack_reads_hold_at_most_20_projects_a_request() {
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let p = provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabAuthored") {
+            let rows = (1..=25)
+                .map(|n| {
+                    let mut r = project_mr(n);
+                    r["project"]["fullPath"] = json!(format!("demo/project-{n}"));
+                    r
+                })
+                .collect();
+            page(rows, None)
+        } else if q.contains("GitlabStack") {
+            let paths = vars.iter().filter(|(k, _)| k.starts_with("path")).count();
+            seen.lock().unwrap().push(paths);
+            stacks_answer(vars, |_, _| Value::Null)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let board = view(&p, Mode::Authored, &BoardScope::AllRepositories, "robin").unwrap();
+    assert_eq!(board.rows.len(), 25);
+    assert_eq!(*reads.lock().unwrap(), [20, 5]);
+}
+
+/// A merge request in any project, for the watched-row tests.
+fn mr_at(path: &str, iid: u64, source: &str, target: &str) -> Value {
+    let mut mr = project_mr(iid);
+    mr["id"] = json!(format!("gid://gitlab/MergeRequest/{}", 2000 + iid));
+    mr["project"] = json!({ "fullPath": path });
+    mr["sourceProject"] = json!({ "fullPath": path });
+    mr["webUrl"] = json!(format!(
+        "https://gitlab.example.test/{path}/-/merge_requests/{iid}"
+    ));
+    mr["sourceBranch"] = json!(source);
+    mr["targetBranch"] = json!(target);
+    mr
+}
+
+/// Watched rows for a GitLab mock: the by-id facts for the ids asked, each
+/// built by `make` from its iid (the id is 2000 + iid).
+fn watched_answer(vars: &[(&str, &str)], make: impl Fn(u64) -> Value) -> Value {
+    let mut data = json!({});
+    for (i, (_, id)) in vars.iter().enumerate() {
+        let iid = id.rsplit('/').next().unwrap().parse::<u64>().unwrap() - 2000;
+        data[format!("mr{i}")] = make(iid);
+    }
+    json!({ "data": data })
+}
+
+fn watched_view(
+    p: &GitlabProvider,
+    ids: &[String],
+    pages: PageSize,
+) -> Result<BoardFetch, GhError> {
+    p.fetch_view(
+        Mode::Authored,
+        &project(),
+        "robin",
+        &BoardConfig::default(),
+        &Default::default(),
+        Tracked {
+            rows: ids,
+            status: &[],
+        },
+        pages,
+    )
+}
+
+fn stack_watched_ids(iids: &[u64]) -> Vec<String> {
+    iids.iter()
+        .map(|iid| format!("gid://gitlab/MergeRequest/{}", 2000 + iid))
+        .collect()
+}
+
+/// Watched rows are read without `stack`; their stacks come in the board
+/// page's own stack read, one request for both projects, and the fork MR
+/// from `master` into `master` is left out of it as on the board.
+#[test]
+fn watched_rows_are_read_without_stack_and_share_the_pages_stack_read() {
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let p = provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            assert!(!q.contains(" stack {"), "watched facts asked for stack");
+            watched_answer(vars, |iid| match iid {
+                9 => mr_at("forge/other", 9, "master", "master"),
+                _ => mr_at(
+                    "forge/other",
+                    iid,
+                    &format!("o/{iid}"),
+                    if iid == 1 { "main" } else { "o/1" },
+                ),
+            })
+        } else if q.contains("GitlabAuthored") {
+            assert!(!q.contains(" stack {"));
+            page(vec![project_mr(3)], None)
+        } else if q.contains("GitlabStack") {
+            let mut asked: Vec<String> = vars
+                .iter()
+                .filter(|(k, _)| k.starts_with("path") || k.starts_with("iid"))
+                .map(|(_, v)| v.to_string())
+                .collect();
+            asked.sort();
+            seen.lock().unwrap().push(asked);
+            stacks_answer(vars, |path, iid| match (path, iid) {
+                ("forge/other", "1" | "2") => json!([
+                    {"iid":"1","targetBranch":"main"},{"iid":"2","targetBranch":"o/1"}
+                ]),
+                _ => Value::Null,
+            })
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let b = watched_view(&p, &stack_watched_ids(&[1, 2, 9]), PageSize::Full).unwrap();
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [vec!["1", "2", "3", "forge/other", PROJECT]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()]
+    );
+    let stack = |iid| {
+        let row = b
+            .tracked
+            .iter()
+            .filter_map(|t| t.row.as_ref())
+            .find(|r| r.number == iid)
+            .unwrap();
+        (
+            row.stack.as_ref().map(|s| (s.number, s.size, s.position)),
+            row.capabilities.native_stacks,
+        )
+    };
+    assert_eq!(stack(1), (Some((1, 2, Some(1))), true));
+    assert_eq!(stack(2), (Some((1, 2, Some(2))), true));
+    assert_eq!(stack(9), (None, true));
+    assert_eq!(b.rows.len(), 1);
+}
+
+/// One slow watched row no longer fails the refresh. Before, its `stack`
+/// rode inside the watched-row read, and GitLab's refusal of that read was
+/// the refresh's error. Now a refused stack read leaves the watched rows
+/// (and the page) without native stacks, the view keeps GitLab's last step,
+/// and a watched row read on its own (the CLI's `pr`) still answers.
+#[test]
+fn a_refused_stack_read_never_fails_a_refresh_with_watched_rows() {
+    let p = provider(|q, vars| {
+        let slow = vars.iter().any(|(k, v)| {
+            (k.starts_with("iid") && *v == "8") || *v == "gid://gitlab/MergeRequest/2008"
+        });
+        if q.contains(" stack {") && slow {
+            return Err(timed_out());
+        }
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            watched_answer(vars, |iid| {
+                mr_at("forge/other", iid, &format!("o/{iid}"), "main")
+            })
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(3)], None)
+        } else if q.contains("GitlabStack") {
+            stacks_answer(vars, |_, _| Value::Null)
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let ids = stack_watched_ids(&[8]);
+    let b = watched_view(&p, &ids, PageSize::Full).unwrap();
+    let row = b.tracked[0].row.as_ref().unwrap();
+    assert!(row.stack.is_none() && !row.capabilities.native_stacks);
+    assert!(!b.rows[0].capabilities.native_stacks);
+    assert_eq!(b.pagination.pages(), PageSize::Tiny);
+    let alone = p.fetch_tracked(&ids, "robin", &Default::default()).unwrap();
+    let row = alone.tracked[0].row.as_ref().unwrap();
+    assert!(row.stack.is_none() && !row.capabilities.native_stacks);
+}
+
+/// What watched rows cost in stack reads (each entry: the projects in each
+/// read): none of their own when they fit the page's read (20 projects);
+/// one when no page row was read with them; one more in the worst case, a
+/// page across 20 projects and watched rows in 20 others; none in a view
+/// that keeps GitLab's last step.
+#[test]
+fn watched_rows_add_a_stack_read_only_when_they_do_not_fit() {
+    for (page_projects, watched, pages, reads) in [
+        (1, 3, PageSize::Full, vec![4]),
+        (0, 3, PageSize::Full, vec![3]),
+        (20, 20, PageSize::Full, vec![20, 20]),
+        (1, 3, PageSize::Tiny, vec![]),
+    ] {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let p = provider(move |q, vars| {
+            Ok(if q.contains("GitlabVersion") {
+                version()
+            } else if q.contains("GitlabTracked") {
+                watched_answer(vars, |iid| {
+                    mr_at(&format!("watched/p{iid}"), iid, &format!("w/{iid}"), "main")
+                })
+            } else if q.contains("GitlabAuthored") {
+                let rows = (1..=page_projects)
+                    .map(|n| mr_at(&format!("board/p{n}"), 100 + n, &format!("b/{n}"), "main"))
+                    .collect();
+                page(rows, None)
+            } else if q.contains("GitlabStack") {
+                let paths = vars.iter().filter(|(k, _)| k.starts_with("path")).count();
+                seen.lock().unwrap().push(paths);
+                stacks_answer(vars, |_, _| Value::Null)
+            } else {
+                json!({"data":{"project":null}})
+            })
+        });
+        let ids = stack_watched_ids(&(1..=watched).collect::<Vec<_>>());
+        let b = watched_view(&p, &ids, pages).unwrap();
+        assert_eq!(b.tracked.len(), watched as usize);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            reads,
+            "{page_projects} {watched} {pages:?}"
+        );
+    }
+}
+
+/// Watched rows' native stacks come out as they did when their own read
+/// carried `stack`. The mock answers `stack` wherever it is asked, so this
+/// runs unchanged on the commit before.
+#[test]
+fn watched_rows_stacks_equal_stacks_from_their_own_read() {
+    fn native(iid: &str) -> Value {
+        match iid {
+            "1" | "2" | "3" => json!([
+                {"iid":"1","targetBranch":"main"},
+                {"iid":"2","targetBranch":"o/1"},
+                {"iid":"3","targetBranch":"o/2"}
+            ]),
+            "4" => json!([{"iid":"4","targetBranch":"main"}]),
+            _ => Value::Null,
+        }
+    }
+    let p = provider(|q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            let stack = q.contains(" stack {");
+            watched_answer(vars, |iid| {
+                let target = if iid == 1 || iid == 4 {
+                    "main".to_owned()
+                } else {
+                    format!("o/{}", iid - 1)
+                };
+                let mut mr = mr_at("forge/other", iid, &format!("o/{iid}"), &target);
+                if stack {
+                    mr["stack"] = native(&iid.to_string());
+                }
+                mr
+            })
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(5)], None)
+        } else if q.contains("GitlabStack") {
+            stacks_answer(vars, |_, iid| native(iid))
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let b = watched_view(&p, &stack_watched_ids(&[1, 2, 3, 4]), PageSize::Full).unwrap();
+    let mut stacks: Vec<_> = b
+        .tracked
+        .iter()
+        .filter_map(|t| t.row.as_ref())
+        .map(|r| {
+            (
+                r.number,
+                r.stack
+                    .as_ref()
+                    .map(|s| (s.number, s.size, s.position, s.base_ref_name.clone())),
+            )
+        })
+        .collect();
+    stacks.sort();
+    let layer = |position| Some((1, 3, Some(position), "main".to_owned()));
+    assert_eq!(
+        stacks,
+        [(1, layer(1)), (2, layer(2)), (3, layer(3)), (4, None)]
+    );
+}
+
+/// A watched row read alone (the CLI's `pr`, each `watch` poll) whose stack
+/// read GitLab refuses: the read answers without a native stack, and the
+/// same provider does not ask the stack read again, so a `watch` run pays
+/// that refusal once, not once a poll.
+#[test]
+fn a_refused_stack_read_for_a_row_read_alone_is_not_asked_again() {
+    let stack_reads = Arc::new(AtomicUsize::new(0));
+    let count = stack_reads.clone();
+    let p = provider(move |q, vars| {
+        if q.contains(" stack {") {
+            count.fetch_add(1, Ordering::Relaxed);
+            return Err(timed_out());
+        }
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabTracked") {
+            watched_answer(vars, |iid| {
+                mr_at("forge/other", iid, &format!("o/{iid}"), "main")
+            })
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let ids = stack_watched_ids(&[8]);
+    for _poll in 0..3 {
+        let read = p.fetch_tracked(&ids, "robin", &Default::default()).unwrap();
+        let row = read.tracked[0].row.as_ref().unwrap();
+        assert!(row.stack.is_none() && !row.capabilities.native_stacks);
+    }
+    assert_eq!(stack_reads.load(Ordering::Relaxed), 1);
 }

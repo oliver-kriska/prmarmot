@@ -693,6 +693,36 @@ fn graphql(text: &str, vars: &Value, port: u16) -> Option<Value> {
                     "diffStatsSummary": { "additions": 12, "deletions": 3, "fileCount": 2 } }))
                 .collect::<Vec<_>>() } } } })
         }
+        // The stack read after each page: the demo has no native stacks,
+        // as its facts' `stack: null` said when pages carried it.
+        "query GitlabStack" => {
+            let vars = vars.as_object()?;
+            let mut data = serde_json::Map::new();
+            for (key, path) in vars.iter().filter(|(k, _)| k.starts_with("path")) {
+                let p = key.strip_prefix("path")?;
+                let path = path.as_str()?;
+                PROJECTS.contains(&path).then_some(())?;
+                let iids: Vec<&str> = vars
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.strip_prefix("iid")
+                            .and_then(|k| k.split_once('_'))
+                            .is_some_and(|(q, _)| q == p)
+                    })
+                    .filter_map(|(_, v)| v.as_str())
+                    .collect();
+                let nodes: Vec<_> = MRS
+                    .iter()
+                    .filter(|mr| mr.project == path && iids.contains(&mr.iid.to_string().as_str()))
+                    .map(|mr| json!({ "iid": mr.iid.to_string(), "stack": null }))
+                    .collect();
+                data.insert(
+                    format!("p{p}"),
+                    json!({ "mergeRequests": { "nodes": nodes } }),
+                );
+            }
+            json!({ "data": data })
+        }
         "query GitlabTurns" => {
             let mut data = serde_json::Map::new();
             for (alias, id) in aliases(vars) {

@@ -12,6 +12,7 @@ pub mod reader;
 mod report;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -503,6 +504,10 @@ pub struct GitlabProvider {
     transport: Arc<dyn GithubTransport>,
     fields: Mutex<Option<Fields>>,
     signed_out: GhError,
+    /// A stack read for watched rows read alone (the CLI's `pr` and each
+    /// `watch` poll) was refused: not asked again while this provider
+    /// lives, so a slow row costs one refusal per run, not one per poll.
+    alone_refused: AtomicBool,
 }
 
 impl GitlabProvider {
@@ -511,6 +516,7 @@ impl GitlabProvider {
             transport,
             fields: Mutex::new(None),
             signed_out: GhError::GitlabNotAuthenticated,
+            alone_refused: AtomicBool::new(false),
         }
     }
 
@@ -605,12 +611,85 @@ impl GitlabProvider {
         }
     }
 
-    /// Whether [`Fields::lighter`] would leave anything out of this
-    /// server's selection: not once it has, nor where `stack` is unknown.
-    fn lighter_differs(&self, lighter: bool) -> bool {
-        !lighter && self.fields.lock().unwrap().is_some_and(|f| f.stack)
+    /// Native stacks for one page's rows, and the watched rows read with it,
+    /// asked after the page: one request per [`query::MAX_STACK_PROJECTS`]
+    /// projects (one for a project's board, at most four for a 60-row page
+    /// and 20 watched rows across projects). A row whose
+    /// source branch has its target branch's name is not asked: GitLab's
+    /// walk for such a fork MR (`master` into `master`) ran past its limit
+    /// alone, while the 52 other rows of the same page took 0.3 s. Such a
+    /// row's stack is drawn from branches, as every row's is when this
+    /// fails. Stops at the first failure and never resends it.
+    fn stacks(&self, rows: &mut [&mut BoardRow], fields: Fields) -> Result<(), GhError> {
+        let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+        for row in rows.iter().take(PAGE + MAX_TRACKED_ROWS) {
+            if row.head_ref_name.is_some() && row.head_ref_name == row.base_ref_name {
+                continue;
+            }
+            match groups.iter_mut().find(|(path, _)| *path == row.repo) {
+                Some((_, iids)) if iids.contains(&row.number) => {}
+                Some((_, iids)) => iids.push(row.number),
+                None => groups.push((row.repo.clone(), vec![row.number])),
+            }
+        }
+        for chunk in groups.chunks(query::MAX_STACK_PROJECTS) {
+            let body = query::stacks(chunk).send(self.transport.as_ref())?;
+            if let Some(errors) = body["errors"].as_array() {
+                // A server without `stack` says so once; later pages skip it.
+                let mut known = fields;
+                if known.downgrade(errors) {
+                    self.remember(known);
+                }
+            }
+            let body = checked(body)?;
+            for (p, (path, iids)) in chunk.iter().enumerate() {
+                let Some(nodes) = body
+                    .pointer(&format!("/data/p{p}/mergeRequests/nodes"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for node in nodes.iter().take(iids.len()) {
+                    let Some(iid) = node["iid"].as_str() else {
+                        continue;
+                    };
+                    for row in rows
+                        .iter_mut()
+                        .filter(|r| r.repo == *path && iid.parse() == Ok(r.number))
+                    {
+                        row.stack = model::stack(&node["stack"], iid);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
+    /// [`Self::stacks`] for rows that may ask it: never an error. A failed
+    /// read leaves the rows without native stacks (drawn from branches on
+    /// the board); a refused one also sets `lighter`, the step a view keeps.
+    /// Where the view keeps that step, or the server has no `stack`, nothing
+    /// is asked.
+    fn stack_rows(&self, rows: &mut [&mut BoardRow], fields: Fields, lighter: &mut bool) {
+        if !fields.stack || *lighter {
+            for row in rows.iter_mut() {
+                row.capabilities.native_stacks = false;
+            }
+            return;
+        }
+        if let Err(e) = self.stacks(rows, fields) {
+            for row in rows.iter_mut() {
+                row.capabilities.native_stacks = false;
+            }
+            // Kept like a refused page's step: no later page or refresh of
+            // this view walks into the same refusal.
+            *lighter = refused(&e);
+        }
+    }
+
+    /// One board page per ready search. `watched` are the view's watched
+    /// rows, read without `stack`: their stacks ride in the first non-empty
+    /// page's stack read, or in one read of their own after the pages.
     fn advance(
         &self,
         mode: Mode,
@@ -618,10 +697,12 @@ impl GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
         board: &mut BoardFetch,
+        watched: &mut [BoardRow],
     ) -> Result<(), GhError> {
+        let mut watched = Some(watched);
         let mut small = board.pagination.small_pages();
-        // GitLab's last step: 30 rows without `stack` ([`Fields::lighter`]),
-        // kept for the view like GitHub's 15-row pages.
+        // GitLab's last step: 30 rows and no `stack` follow-up, kept for the
+        // view like GitHub's 15-row pages. Pages never carry `stack`.
         let mut lighter = board.pagination.pages() == PageSize::Tiny;
         let pagination = board
             .pagination
@@ -632,7 +713,7 @@ impl GitlabProvider {
             return Err(invalid("cursor belongs to a different board"));
         }
         for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
-            let read = |first, lighter| {
+            let read = |first| {
                 self.facts(|fields| {
                     cursor.search.page(
                         scope,
@@ -640,20 +721,17 @@ impl GitlabProvider {
                         first,
                         cursor.after.as_deref(),
                         &pagination.filter,
-                        fields.lighter(lighter),
+                        fields.lighter(true),
                     )
                 })
-                .map(|(body, fields)| (body, fields.lighter(lighter)))
             };
             let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
-            // One more request at most, and only when it asks for less: fewer
-            // rows, or the same rows without `stack`.
-            let (body, fields) = match read(first, lighter) {
-                Err(e) if refused(&e) && (first > SMALL || self.lighter_differs(lighter)) => {
-                    lighter |= self.lighter_differs(lighter);
-                    first = first.min(SMALL);
+            // One more request at most, and only when it asks for fewer rows.
+            let (body, fields) = match read(first) {
+                Err(e) if refused(&e) && first > SMALL => {
+                    first = SMALL;
                     small = true;
-                    read(first, lighter)?
+                    read(first)?
                 }
                 result => result?,
             };
@@ -688,7 +766,7 @@ impl GitlabProvider {
                     board.access.pull_requests += 1;
                     continue;
                 }
-                let row = model::row(node, cursor.search, me, cfg, fields)?;
+                let row = model::row(node, cursor.search, me, cfg, fields.lighter(lighter))?;
                 if mode == Mode::Review
                     && row
                         .author
@@ -700,6 +778,16 @@ impl GitlabProvider {
                 source.push(node);
                 page.push(row);
             }
+            let with = if page.is_empty() {
+                None
+            } else {
+                watched.take()
+            };
+            let mut asked: Vec<&mut BoardRow> = page
+                .iter_mut()
+                .chain(with.into_iter().flat_map(|rows| rows.iter_mut()))
+                .collect();
+            self.stack_rows(&mut asked, fields, &mut lighter);
             self.enrich(&mut page, mode, me, cfg);
             for (mut row, node) in page.into_iter().zip(source) {
                 model::annotate(&mut row, node);
@@ -717,6 +805,14 @@ impl GitlabProvider {
         board.truncated = pagination.cursors.iter().any(|c| c.more)
             || board.access.pull_requests > 0
             || pagination.tracked_truncated;
+        let known = *self.fields.lock().unwrap();
+        if let (Some(rows), Some(fields)) = (watched.filter(|rows| !rows.is_empty()), known) {
+            self.stack_rows(
+                &mut rows.iter_mut().collect::<Vec<_>>(),
+                fields,
+                &mut lighter,
+            );
+        }
         if lighter {
             board.pagination.mark_pages(PageSize::Tiny);
         } else if small {
@@ -753,7 +849,9 @@ impl GitlabProvider {
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
             let read = if full {
-                self.facts(|f| query::by_id("Tracked", &ids, "...Facts", &f.fragment()))
+                self.facts(|f| {
+                    query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment())
+                })
             } else {
                 query::by_id("Tracked", &ids, "id state", "")
                     .send(self.transport.as_ref())
@@ -980,7 +1078,8 @@ impl Provider for GitlabProvider {
                 .collect(),
             filter: filter.clone(),
         });
-        // A view keeps the step it needed, 30 rows or 30 without `stack`.
+        // A view keeps the step it needed: 30 rows, or 30 rows without the
+        // `stack` follow-up.
         pagination.mark_pages(pages);
         let mut board = BoardFetch {
             rows: Vec::new(),
@@ -991,11 +1090,21 @@ impl Provider for GitlabProvider {
             access: Default::default(),
             total: None,
         };
-        self.advance(mode, scope, me, cfg, &mut board)?;
+        // Watched rows first, without `stack`: their stacks share the first
+        // page's stack read instead of riding in their own two-row reads.
         let n = tracked.rows.len().min(MAX_TRACKED_ROWS);
-        board.tracked = self
+        let mut watched = self
             .tracked(&tracked.rows[..n], true, me, cfg, true)?
             .tracked;
+        let slots: Vec<usize> = (0..watched.len())
+            .filter(|&i| watched[i].row.is_some())
+            .collect();
+        let mut rows: Vec<BoardRow> = watched.iter_mut().filter_map(|t| t.row.take()).collect();
+        self.advance(mode, scope, me, cfg, &mut board, &mut rows)?;
+        for (i, row) in slots.into_iter().zip(rows) {
+            watched[i].row = Some(row);
+        }
+        board.tracked = watched;
         let other: Vec<_> = tracked.rows[n..]
             .iter()
             .chain(tracked.status)
@@ -1042,7 +1151,7 @@ impl Provider for GitlabProvider {
     ) -> Result<BoardFetch, GhError> {
         let mut board = current.clone();
         if board.pagination.can_load_more(mode) {
-            self.advance(mode, scope, me, cfg, &mut board)?;
+            self.advance(mode, scope, me, cfg, &mut board, &mut [])?;
         }
         Ok(board)
     }
@@ -1053,7 +1162,20 @@ impl Provider for GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
     ) -> Result<TrackedFetch, GhError> {
-        self.tracked(ids, true, me, cfg, false)
+        let mut fetch = self.tracked(ids, true, me, cfg, false)?;
+        let known = *self.fields.lock().unwrap();
+        if let Some(fields) = known {
+            let mut rows: Vec<_> = fetch
+                .tracked
+                .iter_mut()
+                .filter_map(|t| t.row.as_mut())
+                .collect();
+            let mut refused = self.alone_refused.load(Ordering::Relaxed);
+            self.stack_rows(&mut rows, fields, &mut refused);
+            self.alone_refused.store(refused, Ordering::Relaxed);
+            fetch.rate = self.transport.request_budget();
+        }
+        Ok(fetch)
     }
     fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError> {
         self.tracked(ids, false, "", &BoardConfig::default(), false)

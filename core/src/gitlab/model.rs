@@ -37,6 +37,21 @@ struct Identity<'a> {
     created_at: &'a str,
 }
 
+/// A merge request's place in its native stack, from GitLab's `stack`
+/// list (bottom first): `None` for a list of fewer than two, or one that
+/// does not hold `iid`. The page and the stack follow-up read it alike.
+pub(super) fn stack(stack: &Value, iid: &str) -> Option<StackInfo> {
+    let arr = stack.as_array().filter(|arr| arr.len() >= 2)?;
+    let first = arr.first()?;
+    Some(StackInfo {
+        number: first["iid"].as_str()?.parse().ok()?,
+        size: arr.len() as u64,
+        base_ref_name: string(&first["targetBranch"])?,
+        position: Some(1 + arr.iter().position(|n| n["iid"].as_str() == Some(iid))? as u64),
+        branch: None,
+    })
+}
+
 pub(super) fn row(
     mr: &Value,
     search: Search,
@@ -106,24 +121,7 @@ pub(super) fn row(
         .zip(mr["resolvedDiscussionsCount"].as_u64())
         .and_then(|(n, r)| n.checked_sub(r))
         .and_then(|n| usize::try_from(n).ok());
-    let stack = mr["stack"]
-        .as_array()
-        .filter(|arr| arr.len() >= 2)
-        .and_then(|arr| {
-            let first = arr.first()?;
-            Some(StackInfo {
-                number: first["iid"].as_str()?.parse().ok()?,
-                size: arr.len() as u64,
-                base_ref_name: string(&first["targetBranch"])?,
-                position: Some(
-                    1 + arr
-                        .iter()
-                        .position(|n| n["iid"].as_str() == Some(identity.iid))?
-                        as u64,
-                ),
-                branch: None,
-            })
-        });
+    let stack = stack(&mr["stack"], identity.iid);
     let mut row = BoardRow {
         capabilities: Capabilities {
             native_stacks: fields.stack,
