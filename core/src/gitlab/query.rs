@@ -20,6 +20,9 @@ pub(super) struct Fields {
     pub change_requesters: bool,
     pub approval_rules: bool,
     pub review_time: bool,
+    /// `mergeTrainCar { index status }`: Premium and up, an Experiment
+    /// since 17.2.
+    pub merge_train: bool,
 }
 
 impl Fields {
@@ -41,6 +44,7 @@ impl Fields {
             change_requesters: ee && since((17, 11)),
             approval_rules: ee,
             review_time: since((19, 3)),
+            merge_train: ee && since((17, 2)),
         }
     }
 
@@ -84,6 +88,9 @@ impl Fields {
                 (Some("UserMergeRequestInteraction"), Some("updatedAt")) if self.review_time => {
                     next.review_time = false
                 }
+                (Some("MergeRequest"), Some("mergeTrainCar")) if self.merge_train => {
+                    next.merge_train = false
+                }
                 _ => return false,
             }
         }
@@ -119,6 +126,9 @@ impl Fields {
         }
         if self.change_requesters {
             fields.push_str(" changeRequesters(first: 100) { nodes { username bot } }");
+        }
+        if self.merge_train {
+            fields.push_str(" mergeTrainCar { index status }");
         }
         fields.push_str(" }");
         fields

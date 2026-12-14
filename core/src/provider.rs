@@ -157,7 +157,7 @@ impl Capabilities {
         team_requests: false,
         mergeability: true,
         change_size: true,
-        merge_queue: false,
+        merge_queue: true,   // merge trains, Premium and 17.2+; narrowed per host
         native_stacks: true, // 19.1+; narrowed per host
         review_request_times: false,
         commits_since_review: false,

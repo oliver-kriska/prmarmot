@@ -8,8 +8,9 @@ use serde_json::Value;
 
 use super::{invalid, valid_gid, Fields, Search};
 use crate::board::{
-    self, BoardConfig, BoardRow, Category, Ci, FailedCheck, MergeState, Mode, QueueProvenance,
-    ReviewDecision, ReviewState, ReviewSummary, ReviewVerdict, StackInfo, Turns,
+    self, BoardConfig, BoardRow, Category, Ci, FailedCheck, MergeQueue, MergeQueueState,
+    MergeState, Mode, QueueProvenance, ReviewDecision, ReviewState, ReviewSummary, ReviewVerdict,
+    StackInfo, Turns,
 };
 use crate::github::GhError;
 use crate::provider::Capabilities;
@@ -125,6 +126,7 @@ pub(super) fn row(
     let mut row = BoardRow {
         capabilities: Capabilities {
             native_stacks: fields.stack,
+            merge_queue: fields.merge_train,
             reviewer_requests: mr["reviewers"]["nodes"].is_array(),
             ..Capabilities::GITLAB
         },
@@ -152,6 +154,7 @@ pub(super) fn row(
         labels,
         stack,
         conflict,
+        merge_queue: merge_train(&mr["mergeTrainCar"]),
         merge_state: Some(merge_state),
         mergeable_unknown: !conflict && merge_state == MergeState::Unknown,
         ci,
@@ -328,7 +331,47 @@ pub(super) fn annotate(row: &mut BoardRow, mr: &Value) {
         }
         _ => {}
     }
+    // The shared Note names GitHub's merge queue; a GitLab row names its
+    // train. Last, after turns and every other rewrite of the Note.
+    #[cfg(feature = "providers")]
+    if let Some(queue) = row.merge_queue {
+        let shared = format!("— {}", board::merge_queue_text(queue));
+        let train = format!("— {}", merge_train_text(queue));
+        row.note = row.note.replacen(&shared, &train, 1);
+    }
 }
+
+/// A merge request's car on its merge train, read as the row's merge queue.
+/// Only a car GitLab calls active is on the train: a merged car, or a status
+/// this build does not know, claims nothing. `index` is zero-based (the
+/// schema says so, and the one car seen live on gitlab.com read 0), so the
+/// position is one more, and there is none when GitLab gave none.
+fn merge_train(car: &Value) -> Option<MergeQueue> {
+    let state = match car["status"].as_str()? {
+        "IDLE" => MergeQueueState::Queued,
+        "STALE" | "FRESH" => MergeQueueState::AwaitingChecks,
+        "MERGING" => MergeQueueState::Locked,
+        _ => return None,
+    };
+    Some(MergeQueue {
+        state,
+        position: car["index"].as_u64().and_then(|i| i.checked_add(1)),
+    })
+}
+
+/// What the Note says of a merge request on a merge train (design ruling,
+/// hub 1705): "on the merge train, position 2", or without a position when
+/// GitLab gave none. Never a position counted from the board's rows.
+#[cfg(feature = "providers")]
+pub(crate) fn merge_train_text(queue: MergeQueue) -> String {
+    match queue.position {
+        Some(position) => format!("{ON_THE_MERGE_TRAIN}, position {position}"),
+        None => ON_THE_MERGE_TRAIN.to_owned(),
+    }
+}
+
+#[cfg(feature = "providers")]
+const ON_THE_MERGE_TRAIN: &str = "on the merge train";
 
 fn job_url(mr_url: &str, path: &str) -> Option<String> {
     if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {

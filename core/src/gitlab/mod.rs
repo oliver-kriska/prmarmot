@@ -520,13 +520,20 @@ impl GitlabProvider {
         }
     }
 
+    /// The fields remembered for this server, copied out so the lock is
+    /// released before the caller reads them: one statement that locked it
+    /// twice would wait on itself.
+    fn known(&self) -> Option<Fields> {
+        *self.fields.lock().unwrap()
+    }
+
     fn remember(&self, fields: Fields) -> Fields {
         *self.fields.lock().unwrap() = Some(fields);
         fields
     }
 
     fn fields(&self) -> Result<Fields, GhError> {
-        if let Some(fields) = *self.fields.lock().unwrap() {
+        if let Some(fields) = self.known() {
             return Ok(fields);
         }
         let body = checked(self.transport.graphql(query::VERSION, &[])?)?;
@@ -805,8 +812,8 @@ impl GitlabProvider {
         board.truncated = pagination.cursors.iter().any(|c| c.more)
             || board.access.pull_requests > 0
             || pagination.tracked_truncated;
-        let known = *self.fields.lock().unwrap();
-        if let (Some(rows), Some(fields)) = (watched.filter(|rows| !rows.is_empty()), known) {
+        if let (Some(rows), Some(fields)) = (watched.filter(|rows| !rows.is_empty()), self.known())
+        {
             self.stack_rows(
                 &mut rows.iter_mut().collect::<Vec<_>>(),
                 fields,
@@ -919,8 +926,10 @@ impl Provider for GitlabProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let known = self.known();
         Capabilities {
-            native_stacks: self.fields.lock().unwrap().is_some_and(|f| f.stack),
+            native_stacks: known.is_some_and(|f| f.stack),
+            merge_queue: known.is_some_and(|f| f.merge_train),
             ..Capabilities::GITLAB
         }
     }
@@ -1163,8 +1172,7 @@ impl Provider for GitlabProvider {
         cfg: &BoardConfig,
     ) -> Result<TrackedFetch, GhError> {
         let mut fetch = self.tracked(ids, true, me, cfg, false)?;
-        let known = *self.fields.lock().unwrap();
-        if let Some(fields) = known {
+        if let Some(fields) = self.known() {
             let mut rows: Vec<_> = fetch
                 .tracked
                 .iter_mut()

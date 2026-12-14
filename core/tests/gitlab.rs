@@ -387,6 +387,7 @@ fn old_community_hosts_and_unknown_schema_do_not_claim_paid_or_unchecked_facts()
                         "changeRequesters(",
                         "resolvableDiscussionsCount",
                         "reviewState updatedAt",
+                        "mergeTrainCar",
                     ] {
                         assert!(!q.contains(absent), "{absent}");
                     }
@@ -432,7 +433,9 @@ fn old_community_hosts_and_unknown_schema_do_not_claim_paid_or_unchecked_facts()
                 && row.unresolved_capped
                 && row.size.is_none()
         );
-        assert!(!p.capabilities().native_stacks);
+        let capabilities = p.capabilities();
+        assert!(!capabilities.native_stacks);
+        assert_eq!(capabilities.merge_queue, !known);
     }
 }
 
