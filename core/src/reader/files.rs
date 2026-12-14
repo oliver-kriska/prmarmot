@@ -129,18 +129,20 @@ pub fn no_match_text(query: &str) -> String {
     format!("No loaded files match \u{201c}{}\u{201d}.", query.trim())
 }
 
-/// Previous/Next file: steps from `current`, stopping at the ends rather
-/// than wrapping (spec R15). With no current file, Next is the first file
-/// and Previous the last.
-pub fn step(len: usize, current: Option<usize>, forward: bool) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    match (current, forward) {
-        (None, true) => Some(0),
-        (None, false) => Some(len - 1),
-        (Some(at), true) => (at + 1 < len).then_some(at + 1),
-        (Some(at), false) => at.checked_sub(1),
+/// Previous/Next file in manifest order, without wrapping (spec R15).
+/// `kept` limits destinations, never the starting position: marking the
+/// current file Viewed can hide it under Unviewed only.
+pub fn step(
+    len: usize,
+    current: Option<usize>,
+    kept: Option<&[bool]>,
+    forward: bool,
+) -> Option<usize> {
+    let matches = |&at: &usize| kept.is_none_or(|mask| mask.get(at) == Some(&true));
+    if forward {
+        (current.map_or(0, |at| at + 1)..len).find(matches)
+    } else {
+        (0..current.unwrap_or(len)).rfind(matches)
     }
 }
 
@@ -756,12 +758,29 @@ mod tests {
 
     #[test]
     fn stepping_stops_at_the_ends() {
-        assert_eq!(step(3, None, true), Some(0));
-        assert_eq!(step(3, None, false), Some(2));
-        assert_eq!(step(3, Some(2), true), None);
-        assert_eq!(step(3, Some(0), false), None);
-        assert_eq!(step(3, Some(1), true), Some(2));
-        assert_eq!(step(0, None, true), None);
+        assert_eq!(step(3, None, None, true), Some(0));
+        assert_eq!(step(3, None, None, false), Some(2));
+        assert_eq!(step(3, Some(2), None, true), None);
+        assert_eq!(step(3, Some(0), None, false), None);
+        assert_eq!(step(3, Some(1), None, true), Some(2));
+        assert_eq!(step(0, None, None, true), None);
+    }
+
+    #[test]
+    fn stepping_skips_filtered_files_even_when_the_current_file_is_hidden() {
+        let kept = [false, true, false, false, true, false];
+        let next = |current, forward| step(kept.len(), current, Some(&kept), forward);
+        assert_eq!(next(None, true), Some(1));
+        assert_eq!(next(None, false), Some(4));
+        assert_eq!(next(Some(1), false), None);
+        assert_eq!(next(Some(4), true), None);
+        assert_eq!(next(Some(1), true), Some(4));
+        assert_eq!(next(Some(4), false), Some(1));
+        assert_eq!(next(Some(2), true), Some(4));
+        assert_eq!(next(Some(2), false), Some(1));
+        for forward in [false, true] {
+            assert_eq!(step(3, Some(1), Some(&[false; 3]), forward), None);
+        }
     }
 
     #[test]

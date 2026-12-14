@@ -837,7 +837,8 @@ here. **Open in browser** takes you to GitHub for any of that.
   line. Comment text is shown as rich Markdown, as in
   [the overview](#the-overview); a picture in a comment reads as its words.
 - **Move around:** `[` / `]` previous and next change (it says when it wraps),
-  `,` / `.` previous and next file, `Shift+P` / `Shift+N` previous and next
+  `,` / `.` previous and next file matching the **Files** filters,
+  `Shift+P` / `Shift+N` previous and next
   thread, `p` / `n` the previous and next layer of a stacked PR, `/` find a file
   by path, and `⌘F` (`Ctrl+F` on Linux) to find text in the loaded changes.
   More → **Keyboard shortcuts** lists them all.

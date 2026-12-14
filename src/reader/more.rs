@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use gpui::{px, App, Context, ParentElement, Styled, Window};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::ActiveTheme;
-use prmarmot_core::reader::{copy, files};
+use prmarmot_core::reader::copy;
 
 use super::{threads, Body, Comments, ReaderEvent, ReaderView};
 
@@ -542,8 +542,7 @@ impl ReaderView {
     pub(super) fn more_bounds(&self, cx: &App) -> Bounds {
         let (ready, files) = match &self.body {
             Body::Ready(ready) => {
-                let len = ready.entries.len();
-                let step = |forward| files::step(len, ready.current, forward).is_some();
+                let step = |forward| self.file_destination(ready, forward).is_some();
                 (true, (step(false), step(true)))
             }
             _ => (false, (false, false)),

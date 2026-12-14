@@ -1104,6 +1104,53 @@ fn tree_follow_under_find_file() {
     follow_scene("light", STEPS, "find");
 }
 
+/// The file keys cross a folder excluded by the path filter and skip a
+/// viewed file. Marking the destination Viewed hides it, but Previous
+/// still starts there. Clearing the query restores the intervening folder.
+#[test]
+fn file_keys_follow_both_files_filters() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::View("src/board/g001.rs")),
+        Follow::Do(TreeOp::UnviewedOnly),
+        Follow::Do(TreeOp::Filter("board")),
+        Follow::Do(TreeOp::FocusCode),
+        Follow::Do(TreeOp::CodeTo("lib/atlas/board/b040.ex", 1)),
+        Follow::Do(TreeOp::Press(".")),
+        Follow::Expect {
+            label: "next",
+            current: "src/board/g002.rs",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Hidden(true),
+        Follow::Do(TreeOp::Press(",")),
+        Follow::Expect {
+            label: "previous",
+            current: "lib/atlas/board/b040.ex",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+        Follow::Do(TreeOp::Filter("no-such-path")),
+        Follow::Do(TreeOp::Press(".")),
+        Follow::Expect {
+            label: "empty",
+            current: "lib/atlas/board/b040.ex",
+            mark: Want::Unmarked,
+            shown: None,
+        },
+        Follow::Do(TreeOp::Filter("")),
+        Follow::Do(TreeOp::Press(".")),
+        Follow::Expect {
+            label: "cleared",
+            current: "lib/atlas/turns/t001.ex",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+    ];
+    follow_scene("light", STEPS, "file-keys");
+}
+
 /// Unviewed only: a viewed current file has left the tree, so no row
 /// carries the mark, and the list says the filter hides it.
 #[test]
