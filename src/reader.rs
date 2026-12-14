@@ -114,7 +114,7 @@ pub enum ReaderEvent {
     /// Switch to another layer of the stack or tree (R49): the window
     /// saves this reader's place, releases it and opens that PR.
     OpenLayer(u64),
-    /// Include resolved changed: the menu bar's tick follows it.
+    /// The menu bar follows the tick and availability of Include resolved.
     ResolvedChanged,
     /// Read the current request's description without leaving the diff.
     ShowDescription,
@@ -372,6 +372,8 @@ pub struct ReaderView {
     thread_entry_focus: FocusHandle,
     /// Review threads, loaded beside the code and never before it (R24).
     review: threads::Review,
+    /// A visit-only list filter, independent of the cards on the code.
+    pub(crate) your_turn_only: bool,
     nav: threads::Nav,
     _review: Option<Task<()>>,
     _replies: Option<Task<()>>,
@@ -921,6 +923,15 @@ impl ReaderView {
         self._refresh.is_none() && self.review.status == threads::Status::Loaded
     }
 
+    pub(crate) fn shots_show_threads(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.show_list(threads::Nav::Threads, window);
+        cx.notify();
+    }
+
+    pub(crate) fn shots_thread_steps(&self, cx: &App) -> (bool, bool) {
+        self.more_bounds(cx).threads
+    }
+
     /// Choose an entry of More, as its row does.
     pub(crate) fn shots_more(
         &mut self,
@@ -1223,6 +1234,7 @@ impl ReaderView {
             card_focus: cx.focus_handle(),
             thread_entry_focus: cx.focus_handle(),
             review: threads::Review::default(),
+            your_turn_only: false,
             nav: threads::Nav::Files,
             visit: places::Visit::default(),
             resumed: false,
@@ -2202,6 +2214,9 @@ impl ReaderView {
     }
 
     pub fn set_include_resolved(&mut self, include: bool, cx: &mut Context<Self>) {
+        if self.your_turn_only {
+            return;
+        }
         self.review.include_resolved = include;
         cx.emit(ReaderEvent::ResolvedChanged);
         cx.notify();
@@ -2256,22 +2271,29 @@ impl ReaderView {
     /// a file-level card, never to a control that no longer exists (hub
     /// 1219 A).
     pub(crate) fn hide_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let id = id.to_owned();
-        let mut took = true;
-        self.hold_line(cx, |this| took = this.review.folds.hide(&id));
+        let hidden = self
+            .hideables(cx)
+            .into_iter()
+            .find(|thread| thread.id == id);
+        let took = if hidden
+            .as_ref()
+            .is_some_and(|t| t.at() == threads::ShowAt::Threads)
+        {
+            self.review.folds.hide(id)
+        } else {
+            let mut took = true;
+            self.hold_line(cx, |this| took = this.review.folds.hide(id));
+            took
+        };
         if !took {
             // Refused at the cap: the card stays, so focus stays on it.
             self.say_card_states_full(cx);
             return;
         }
         let row = |path: &str, side, line| self.drawn_row(path, side, line);
-        let after = self
-            .hideables(cx)
-            .into_iter()
-            .find(|thread| thread.id == id)
-            .map_or(threads::FocusAfter::Code, |thread| {
-                threads::after_hide(&thread, &self.review.folds, &row)
-            });
+        let after = hidden.map_or(threads::FocusAfter::Code, |thread| {
+            threads::after_hide(&thread, &self.review.folds, &row)
+        });
         self.focus_to(after, window, cx);
         cx.notify();
     }

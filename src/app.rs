@@ -3645,7 +3645,11 @@ impl RootView {
             .collect();
         let reading = self.reader.as_ref().map(|(reader, _)| {
             let reader = reader.read(cx);
-            (reader.include_resolved(), reader.comments())
+            (
+                reader.include_resolved(),
+                reader.your_turn_only,
+                reader.comments(),
+            )
         });
         let reads_changes = state.transport.reads_changes();
         let opens_links = self.opens_links(cx);
@@ -4839,7 +4843,7 @@ impl Render for RootView {
 type MenuKey = (
     Mode,
     bool,
-    Option<(bool, crate::reader::Comments)>,
+    Option<(bool, bool, crate::reader::Comments)>,
     Vec<String>,
     // Reads changes, opens links, offers the selected row's overview.
     (bool, bool, bool),
