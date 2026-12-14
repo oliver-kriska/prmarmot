@@ -48,6 +48,11 @@ pub struct ReaderTree {
     pub empty: Option<String>,
     /// The way out beside `current_hidden` or `empty`.
     pub action: Option<String>,
+    /// Destinations in manifest order, including matches in closed folders.
+    #[uniffi(default = None)]
+    pub previous_file: Option<String>,
+    #[uniffi(default = None)]
+    pub next_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -179,6 +184,15 @@ impl ReaderTreeInput {
         } else {
             None
         };
+        // Reuse the tree's mask for both commands. A hidden file still
+        // anchors a step, but a path from a stale listing cannot.
+        let destination = |forward| {
+            if self.current.is_some() && current.is_none() {
+                return None;
+            }
+            let at = files::step(listed, current, Some(&shown), forward)?;
+            Some(items[at].path.to_owned())
+        };
         ReaderTree {
             rows: project_rows(state, rows, self.filtered(), partial),
             matching: matching as u32,
@@ -191,6 +205,8 @@ impl ReaderTreeInput {
                 .map(|e| e.action.into())
                 .or_else(|| hidden.then(|| copy::CLEAR_FILTERS.into())),
             empty: empty.map(|e| e.text),
+            previous_file: destination(false),
+            next_file: destination(true),
         }
     }
 }
@@ -304,6 +320,47 @@ mod tests {
             current: Some(path.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn file_steps_follow_filters_but_ignore_disclosure_and_do_not_wrap() {
+        let s = opened(&Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]));
+        let first = "Cargo.lock";
+        let middle = "docs/a.md";
+        let last = "src/turns.rs";
+        let step = |req, forward| {
+            let tree = s.tree(req, false);
+            if forward {
+                tree.next_file
+            } else {
+                tree.previous_file
+            }
+        };
+        assert_eq!(step(Default::default(), true).as_deref(), Some(first));
+        assert_eq!(step(Default::default(), false).as_deref(), Some(last));
+        assert_eq!(step(input(first), false), None);
+        assert_eq!(step(input(last), true), None);
+        assert_eq!(step(input("gone"), true), None);
+
+        let mut req = input(first);
+        req.query = " SRC/ ".into();
+        s.set_tree_folder(req.clone(), "src".into(), false);
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.query = "absent".into();
+        assert_eq!(step(req, true), None);
+
+        s.toggle_viewed(middle.into()).unwrap();
+        let mut req = input(middle);
+        req.unviewed_only = true;
+        assert_eq!(step(req.clone(), false).as_deref(), Some(first));
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.current = Some(first.into());
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.query = "docs".into();
+        assert_eq!(step(req, true), None);
     }
 
     #[test]

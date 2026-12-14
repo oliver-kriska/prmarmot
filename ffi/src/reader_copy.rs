@@ -4,7 +4,10 @@
 //! draws the same constants. Fields are added, never renamed.
 
 use prmarmot_core::provider::GITHUB_NAME;
+use prmarmot_core::reader::place::Side;
 use prmarmot_core::reader::{copy, description, tree};
+
+use crate::places::ReadingSide;
 
 /// One field per label or sentence; each is the core constant named in
 /// [`reader_copy`].
@@ -224,9 +227,39 @@ pub fn reader_copy() -> ReaderCopy {
     }
 }
 
+#[uniffi::export]
+pub fn reader_jump_back() -> String {
+    copy::JUMP_BACK.into()
+}
+
+/// The spoken destination of the return from a review thread.
+#[uniffi::export]
+pub fn reader_jump_back_name(path: String, side: ReadingSide, line: u32) -> String {
+    let side = match side {
+        ReadingSide::Old => Side::Old,
+        ReadingSide::New => Side::New,
+    };
+    copy::jump_back_name(&path, side, line as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_back_uses_the_core_label() {
+        assert_eq!(reader_jump_back(), copy::JUMP_BACK);
+    }
+
+    #[test]
+    fn jump_back_names_the_same_side_and_line_as_core() {
+        for (side, expected) in [(ReadingSide::Old, Side::Old), (ReadingSide::New, Side::New)] {
+            assert_eq!(
+                reader_jump_back_name("src/a.rs".into(), side, 43),
+                copy::jump_back_name("src/a.rs", expected, 43)
+            );
+        }
+    }
 
     /// Every field is its core constant. The destructuring names every
     /// field, so a field added here without a constant beside it does not
