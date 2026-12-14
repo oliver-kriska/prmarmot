@@ -105,20 +105,140 @@ index 1110010..1110011 100644
     let _ = std::fs::remove_dir_all(fixture);
 }
 
-#[test]
-fn jump_back_after_following_threads() {
+fn long_deletion(name: &str) -> PathBuf {
     let atlas = atlas("atlas-128");
     let mut diff = std::fs::read_to_string(atlas.join("compare.diff")).unwrap();
     diff.push_str("@@ -20,81 +29,1 @@\n // Old thresholds\n");
     for i in 1..=80 {
         diff.push_str(&format!("-export const LIMIT_{i} = {i};\n"));
     }
-    let fixture = fixture_variant(
+    fixture_variant(
         &atlas,
-        "jump-back",
+        name,
         |pull| pull["deletions"] = 105.into(),
         Some(&diff),
+    )
+}
+
+fn board_root() -> gpui::Entity<crate::app::RootView> {
+    crate::app::SHOTS_ROOT
+        .with(|slot| slot.borrow().clone())
+        .and_then(|weak| weak.upgrade())
+        .expect("board")
+}
+
+fn resume(
+    board: &mut OpenPrBoard,
+    place: prmarmot_core::reader::place::Place,
+) -> gpui::Entity<crate::reader::ReaderView> {
+    let root = board_root();
+    let view = board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            root.update(cx, |app, cx| {
+                app.open_place(place, window, cx);
+                app.shots_reader().unwrap()
+            })
+        })
+        .unwrap();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        let reader = view.read(cx);
+        reader.shown() && reader.shots_review_loaded()
+    });
+    assert!(board.cx.update(|cx| view.read(cx).shots_review_loaded()));
+    HoldProbe {
+        any: board.window,
+        view: &view,
+    }
+    .draw(&mut board.cx);
+    view
+}
+
+fn deletion_place(start: u32, limit: u32) {
+    use prmarmot_core::reader::place::Side;
+    use prmarmot_local::reading_state::ReadingState;
+
+    let fixture = long_deletion("deletion-place");
+    let mut board = open_pr_board(&fixture, false);
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    let path = "web/src/board.ts";
+    let mut place = saved_place(&pull, path);
+    let id = place.pr_id.clone();
+    place.anchor = crate::reader::places::line_anchor(path, Side::Old, start, None);
+    let old_top = |cx: &mut HeadlessAppContext, view: &gpui::Entity<crate::reader::ReaderView>| {
+        let (_, _, old) = cx.update(|cx| view.read(cx).shots_follow(cx));
+        old.strip_prefix("board.ts:")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+    };
+    // A known-good place, including one the viewport cannot bring to its top.
+    let view = resume(&mut board, place);
+    let top = old_top(&mut board.cx, &view);
+    if start == 60 {
+        assert!((57..=60).contains(&top), "middle: {top}");
+    } else {
+        assert!((61..90).contains(&top), "clamped end: {top}");
+    }
+
+    // A deliberate move replaces the supplied place, even on the same file.
+    let any = board.window;
+    board
+        .cx
+        .update_window(any, |_, window, cx| {
+            view.update(cx, |r, cx| {
+                r.shots_find(&format!("LIMIT_{limit}"), window, cx)
+            });
+        })
+        .unwrap();
+    HoldProbe { any, view: &view }.draw(&mut board.cx);
+    let visible = old_top(&mut board.cx, &view);
+    assert_ne!(visible, top, "Find moved to the other part of the deletion");
+    let root = board_root();
+    board
+        .cx
+        .update_window(any, |_, window, cx| {
+            root.update(cx, |app, cx| app.shots_close_reader(window, cx));
+        })
+        .unwrap();
+    let saved = board.cx.update(|cx| {
+        board.state.update(cx, |state, _| {
+            let store = state.reading.as_mut().unwrap();
+            let now = chrono::Utc::now();
+            let restored = ReadingState::from_bytes(
+                store.namespace().clone(),
+                &store.to_bytes().unwrap(),
+                now,
+            )
+            .unwrap();
+            restored.places.get(&id, now).unwrap().clone()
+        })
+    });
+    assert_eq!(saved.anchor.path, path);
+    assert_eq!(
+        (saved.anchor.side, saved.anchor.line),
+        (Some(Side::Old), Some(visible))
     );
+    let reopened = resume(&mut board, saved);
+    // scroll_to_line leaves up to three rows for the pinned header.
+    assert!((visible - 3..=visible).contains(&old_top(&mut board.cx, &reopened)));
+    board.finish();
+    let _ = std::fs::remove_dir_all(fixture);
+}
+
+#[test]
+fn resume_deletion_in_the_middle() {
+    deletion_place(100, 40);
+}
+
+#[test]
+fn resume_deletion_at_the_clamped_end() {
+    deletion_place(60, 80);
+}
+
+#[test]
+fn jump_back_after_following_threads() {
+    let fixture = long_deletion("jump-back");
     let file = fixture.join("threads.json");
     let mut threads: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();

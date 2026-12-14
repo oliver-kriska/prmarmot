@@ -2442,7 +2442,10 @@ impl ReaderView {
 
     /// The line at the top of the code, or the current file's header.
     fn top_anchor(&self, ready: &Ready, cx: &App) -> Option<prmarmot_core::reader::place::Anchor> {
-        let code = match ready.top_line(cx) {
+        let line = ready
+            .jump_line(self.painted.borrow().top_file(), cx)
+            .or_else(|| ready.top_line(cx));
+        let code = match line {
             Some(top) => {
                 let side = places::side(top.side());
                 let blob = ready

@@ -1025,6 +1025,8 @@ values in the code. New features get the next free number in their area.
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
   viewed marks for owner/repo#N on this computer." _since v0.25.0_
+  Inside a long deletion, **Resume** keeps the removed line you were reading instead of jumping back to the
+  last unchanged line above it. _unreleased_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
   (default), **Review**, **Blue/orange** (added in blue, removed in orange, for red–green colour vision), or your own
   scheme, `reader_colors` = `app` | `review` | `blue-orange` | `user:<file name>`. A scheme is a JSON file in
