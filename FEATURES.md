@@ -1157,8 +1157,8 @@ values in the code. New features get the next free number in their area.
   GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
   public repository's pictures load by their own addresses and send no such request, unless one of its uploads was
   deleted (that costs one such request per visit, two if GitHub still names an address for it that it then refuses,
-  and the upload says "Couldn't load image" with **Open on GitHub**). The addresses are kept in memory only, are
-  dropped when the overview closes, and carry no sign-in: nothing is sent to the picture's host but the address. An
+  and the upload says "Couldn't load image" with **Open on GitHub**). The addresses are kept in memory only and
+  dropped when the overview closes. PR Marmot sends no GitHub sign-in token, cookie or referrer to the picture's host. An
   address is used only while it lasts (five minutes): a picture that has to be fetched after that (shown for the first
   time, in a folded section just opened, or scrolled back to after it was let go), or one whose address is refused,
   asks GitHub once more. Nothing is asked on a timer or when the board refreshes: an overview whose pictures are all
