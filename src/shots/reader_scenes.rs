@@ -500,6 +500,47 @@ fn reader_load_remaining() {
     }
 }
 
+#[test]
+fn find_reveals_a_folded_match_without_unmarking_or_fetching() {
+    let fixture = atlas("atlas-128");
+    let mut board = open_pr_board(&fixture, false);
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    // Count both REST and GraphQL reads in the same log.
+    let previous = std::env::var_os("PRMARMOT_DEMO_ANSWERED");
+    std::env::set_var("PRMARMOT_DEMO_ANSWERED", &board.log);
+    let view = resume(&mut board, saved_place(&pull, "src/turns.rs"));
+    let path = "docs/turns.md";
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        view.read(cx).shots_viewed() == [path]
+    });
+    assert_eq!(board.cx.update(|cx| view.read(cx).shots_folded(cx)), [path]);
+    let before = std::fs::read_to_string(&board.log).unwrap();
+    assert!(before.contains("/compare/") && before.contains("graphql"));
+    let any = board.window;
+    board
+        .cx
+        .update_window(any, |_, window, cx| {
+            view.update(cx, |r, cx| {
+                r.shots_find("groups rows by that turn", window, cx)
+            });
+        })
+        .unwrap();
+    HoldProbe { any, view: &view }.draw(&mut board.cx);
+    let after = std::fs::read_to_string(&board.log).unwrap();
+    match previous {
+        Some(value) => std::env::set_var("PRMARMOT_DEMO_ANSWERED", value),
+        None => std::env::remove_var("PRMARMOT_DEMO_ANSWERED"),
+    }
+    board.cx.update(|cx| {
+        let reader = view.read(cx);
+        assert_eq!(reader.shots_follow(cx).0.as_deref(), Some(path));
+        assert!(reader.shots_folded(cx).is_empty());
+        assert_eq!(reader.shots_viewed(), [path]);
+    });
+    assert_eq!(before, after);
+    board.finish();
+}
+
 /// Open PR… with the demo pull request's address typed in.
 #[test]
 fn reader_open_pr_sheet() {
