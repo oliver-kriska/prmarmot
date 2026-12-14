@@ -952,6 +952,9 @@ values in the code. New features get the next free number in their area.
   `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
   within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser move into
   **More**, the file list becomes a picker over the code, and the footer drops its line count. _since v0.23.0_
+  When a nearby insertion or deletion shifts an edit in a small block, word highlights follow the edit.
+  If two lines fit equally well or unrelated words would appear highlighted opposite each other, the reader
+  highlights only the changed lines. _unreleased_
 - **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
   Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at

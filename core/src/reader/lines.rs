@@ -448,6 +448,53 @@ mod tests {
     }
 
     #[test]
+    fn opposite_word_marks_in_split_belong_to_the_same_edit() {
+        use crate::reader::{place::Side, words::changed_words};
+
+        for count in 1..=6 {
+            for at in 0..=count {
+                for extra in ['-', '+'] {
+                    let mut old = Vec::new();
+                    let mut new = Vec::new();
+                    for i in 0..count {
+                        old.push(format!("-setting_{i} = 1\n"));
+                        new.push(format!("+setting_{i} = 2\n"));
+                    }
+                    let longer = if extra == '-' { &mut old } else { &mut new };
+                    longer.insert(at, format!("{extra}unrelated\n"));
+                    let patch = format!(
+                        "--- a/x\n+++ b/x\n@@ -5,{} +7,{} @@\n{}{}",
+                        old.len(),
+                        new.len(),
+                        old.concat(),
+                        new.concat()
+                    );
+                    let rows = parse(&patch).unwrap();
+                    let marks = changed_words(&patch);
+                    let marked =
+                        |side, line| marks.iter().any(|s| s.side == side && s.line == line);
+                    for row in split_rows(&rows) {
+                        let (Some(left), Some(right)) = (row.old, row.new) else {
+                            continue;
+                        };
+                        let (a, b) = (&rows[left as usize], &rows[right as usize]);
+                        if marked(Side::Old, a.old) && marked(Side::New, b.new) {
+                            assert_eq!(
+                                a.text(&patch).split_once(' ').unwrap().0,
+                                b.text(&patch).split_once(' ').unwrap().0,
+                                "{patch}"
+                            );
+                        }
+                    }
+                    if at == count {
+                        assert_eq!(marks.len(), 2 * count, "{patch}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn split_pairs_each_changed_run_in_order() {
         let rows = parse(PATCH).unwrap();
         let split = split_rows(&rows);
