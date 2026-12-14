@@ -1042,7 +1042,12 @@ fn pushin_board(theme: &str) {
 
     // Settings offer nothing the provider cannot serve and name the
     // requested section as the board does.
+    // Settings reads its own copy of the config on opening. Give that copy
+    // a stable host for the pictures, leaving the live connector alone.
+    let file = board.home.join("prmarmot/config.toml");
+    std::fs::write(&file, config(theme, PICTURE_HOST, "repo", "")).unwrap();
     assert!(board.act(Box::new(crate::app::OpenSettings)), "Settings");
+    std::fs::write(file, config(theme, &fixture.host(), "repo", "")).unwrap();
     let drawn = board.drawn();
     println!("shots: pushin settings drew {drawn:?}");
     assert!(!drawn.contains("reviewer-suggestions"));
