@@ -62,6 +62,49 @@ fn readme_reader() {
     }
 }
 
+/// One shifted edit, two shifted edits, then two equally plausible
+/// replacements. Only the first block should have word marks.
+#[test]
+fn shifted_word_marks() {
+    let diff = "diff --git a/src/client.rs b/src/client.rs
+index 1110010..1110011 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1 +1,2 @@
+-let timeout_ms = 1500;
++let retries = 3;
++let timeout_ms = 2000;
+@@ -12,2 +13,3 @@
+-let timeout_ms = 1500;
+-let backoff_ms = 100;
++let retries = 3;
++let timeout_ms = 2000;
++let backoff_ms = 250;
+@@ -24 +26,2 @@
+-set_limit(10);
++set_limit(20);
++set_limit(30);
+";
+    let fixture = fixture_variant(
+        &atlas("atlas-128"),
+        "shifted-words",
+        |pull| {
+            pull["title"] = "Retry slow requests".into();
+            pull["changed_files"] = 1.into();
+            pull["additions"] = 7.into();
+            pull["deletions"] = 4.into();
+        },
+        Some(diff),
+    );
+    std::fs::write(fixture.join("threads.json"), "[]").expect("threads");
+    for (layout, split) in [("unified", false), ("split", true)] {
+        let mut view = scene("light", Act::Nothing, format!("reader-shifted-{layout}"));
+        view.split = split;
+        reader(view, &fixture);
+    }
+    let _ = std::fs::remove_dir_all(fixture);
+}
+
 #[test]
 fn reader_syntax_rust_and_elixir() {
     for theme in THEMES {

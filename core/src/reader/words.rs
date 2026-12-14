@@ -5,8 +5,8 @@
 //! runs while the reader scrolls or steps through Find.
 //!
 //! Bounded on purpose and kept apart so it can go the day the renderer
-//! offers its own ranges to the application: removed lines pair with the
-//! added lines that follow them, in order; a pair whose lines share too
+//! offers its own ranges to the application: lines pair in order within a
+//! changed run, allowing gaps in small unequal runs. Lines that share too
 //! little, a line over [`MAX_WORD_LINE_BYTES`] or over [`MAX_WORD_TOKENS`],
 //! and an unpaired line stay row-only. No whole-file alignment.
 
@@ -81,7 +81,7 @@ pub fn changed_words(patch: &str) -> Vec<Span> {
 /// rest of the file stays row-only; nothing once `cancelled`.
 pub fn changed_words_within(patch: &str, cells: usize, cancelled: &dyn Fn() -> bool) -> Vec<Span> {
     let mut work = Work {
-        cells,
+        cells: Some(cells),
         cancelled,
         stopped: false,
     };
@@ -95,10 +95,18 @@ pub fn changed_words_within(patch: &str, cells: usize, cancelled: &dyn Fn() -> b
 
 /// What a file's word pass may still spend.
 struct Work<'c> {
-    /// Token pairs left to compare.
-    cells: usize,
+    /// Token pairs left. `Some(0)` completed the last comparison exactly;
+    /// `None` means a comparison would have overspent and was skipped.
+    cells: Option<usize>,
     cancelled: &'c dyn Fn() -> bool,
     stopped: bool,
+}
+
+impl Work<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.stopped |= (self.cancelled)();
+        self.stopped
+    }
 }
 
 fn pass(patch: &str, work: &mut Work) -> Vec<Span> {
@@ -122,10 +130,7 @@ fn pass(patch: &str, work: &mut Work) -> Vec<Span> {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         match line.as_bytes().first() {
             Some(b'-') => {
-                // A removal after additions starts a new block.
-                if !added.is_empty() {
-                    pair_block(&mut removed, &mut added, &mut spans, work);
-                }
+                // Split collects the entire changed run, even if + and - alternate.
                 removed.push((old, &line[1..]));
                 old += 1;
             }
@@ -170,46 +175,113 @@ fn pair_block<'a>(
     spans: &mut Vec<Span>,
     work: &mut Work,
 ) {
-    if !removed.is_empty() && !added.is_empty() && (work.cancelled)() {
-        work.stopped = true;
-    }
-    if work.stopped {
-        removed.clear();
-        added.clear();
-        return;
-    }
-    for (&(old_line, old_text), &(new_line, new_text)) in removed.iter().zip(added.iter()) {
-        if let Some((old_ranges, new_ranges)) =
-            line_words_within(old_text, new_text, &mut work.cells)
-        {
-            spans.extend(old_ranges.into_iter().map(|range| Span {
-                side: Side::Old,
-                line: old_line,
-                range,
-            }));
-            spans.extend(new_ranges.into_iter().map(|range| Span {
-                side: Side::New,
-                line: new_line,
-                range,
-            }));
+    if !work.stopped && !removed.is_empty() && !added.is_empty() {
+        if removed.len() == added.len() {
+            for (&(old_line, old), &(new_line, new)) in removed.iter().zip(added.iter()) {
+                if work.cancelled() || spans.len() >= MAX_WORD_SPANS {
+                    break;
+                }
+                if let Some(pair) = line_words_within(old, new, &mut work.cells) {
+                    pair.mark(old_line, new_line, spans);
+                }
+            }
+        } else if !work.cancelled() {
+            shifted_pairs(removed, added, spans, work);
         }
     }
     removed.clear();
     added.clear();
 }
 
+struct Pair {
+    shared: usize,
+    old: Ranges,
+    new: Ranges,
+}
+
+impl Pair {
+    fn mark(&self, old: u32, new: u32, spans: &mut Vec<Span>) {
+        for (side, line, ranges) in [(Side::Old, old, &self.old), (Side::New, new, &self.new)] {
+            spans.extend(
+                ranges
+                    .iter()
+                    .cloned()
+                    .map(|range| Span { side, line, range }),
+            );
+        }
+    }
+}
+
+/// A nearby insertion or deletion can shift every edit. Only mark mutual,
+/// unique best matches in order. Score by unchanged bytes, so two versions
+/// of the same assignment tie even when their new values differ in length.
+fn shifted_pairs(
+    removed: &[(u32, &str)],
+    added: &[(u32, &str)],
+    spans: &mut Vec<Span>,
+    work: &mut Work,
+) {
+    // Bound even comparisons whose common ends leave no billable cells.
+    const MAX_CANDIDATES: usize = 64;
+    if removed.len().saturating_mul(added.len()) > MAX_CANDIDATES {
+        return;
+    }
+    let mut candidates = Vec::new();
+    for &(old_line, old) in removed {
+        for &(new_line, new) in added {
+            // Do not guess from a partial search or match a repeated
+            // unchanged line with a different neighbour.
+            if work.cancelled() || work.cells == Some(0) || old == new {
+                return;
+            }
+            if let Some(pair) = line_words_within(old, new, &mut work.cells) {
+                candidates.push((old_line, new_line, pair));
+            } else if work.cells.is_none() {
+                return;
+            }
+        }
+    }
+    let matches: Vec<_> = candidates
+        .iter()
+        .filter(|(old, new, pair)| {
+            !candidates.iter().any(|(o, n, other)| {
+                let competes = (old == o && new != n) || (new == n && old != o);
+                competes && other.shared >= pair.shared
+            })
+        })
+        .collect();
+    if matches.windows(2).any(|w| w[0].1 >= w[1].1) {
+        return;
+    }
+    // Split still pairs rows by position. Opposite marks from different
+    // edits would suggest a replacement that never happened.
+    for &(old, _, pair) in &matches {
+        if !pair.old.is_empty()
+            && matches.iter().any(|(other, new, candidate)| {
+                old != other && old - removed[0].0 == new - added[0].0 && !candidate.new.is_empty()
+            })
+        {
+            return;
+        }
+    }
+    for (old, new, pair) in matches {
+        pair.mark(*old, *new, spans);
+    }
+}
+
 /// The changed ranges of a removed and an added line, or `None` when the
 /// pair stays row-only (too long, too many tokens, too different).
 pub fn line_words(old: &str, new: &str) -> Option<(Ranges, Ranges)> {
-    let mut unbounded = usize::MAX;
-    line_words_within(old, new, &mut unbounded)
+    let mut unbounded = Some(usize::MAX);
+    line_words_within(old, new, &mut unbounded).map(|pair| (pair.old, pair.new))
 }
 
 /// The same, charging the pairs it compares to `cells`; a pair that would
 /// overspend stays row-only and spends the rest, so the file's later pairs
 /// do too (S4).
-fn line_words_within(old: &str, new: &str, cells: &mut usize) -> Option<(Ranges, Ranges)> {
-    if *cells == 0
+fn line_words_within(old: &str, new: &str, cells: &mut Option<usize>) -> Option<Pair> {
+    let remaining = (*cells)?;
+    if remaining == 0
         || old.len() > MAX_WORD_LINE_BYTES
         || new.len() > MAX_WORD_LINE_BYTES
         || old == new
@@ -246,11 +318,8 @@ fn line_words_within(old: &str, new: &str, cells: &mut usize) -> Option<(Ranges,
         &b_ids[start..b_ids.len() - end],
     );
     let cost = a_mid.len() * b_mid.len();
-    if cost > *cells {
-        *cells = 0;
-        return None;
-    }
-    *cells -= cost;
+    *cells = remaining.checked_sub(cost);
+    (*cells)?;
     let (mid_a, mid_b) = common(a_mid, b_mid);
     let kept = |len: usize, mid: Vec<bool>| -> Vec<bool> {
         let mut all = vec![true; start];
@@ -271,7 +340,11 @@ fn line_words_within(old: &str, new: &str, cells: &mut usize) -> Option<(Ranges,
     if total == 0 || (shared as f64) / (total as f64) < MIN_WORD_SIMILARITY {
         return None;
     }
-    Some((runs(old, &a, &kept_a), runs(new, &b, &kept_b)))
+    Some(Pair {
+        shared,
+        old: runs(old, &a, &kept_a),
+        new: runs(new, &b, &kept_b),
+    })
 }
 
 fn is_space(text: &str) -> bool {
@@ -467,6 +540,87 @@ mod tests {
         let spans = changed_words(patch);
         assert!(spans.iter().all(|s| s.line == 2), "{spans:?}");
         assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn an_insertion_before_an_edit_does_not_steal_its_word_marks() {
+        let patch =
+            "@@ -1 +1,2 @@\n-let timeout_ms = 1500;\n+let retries = 3;\n+let timeout_ms = 2000;\n";
+        assert_eq!(
+            changed_words(patch),
+            [
+                Span {
+                    side: Side::Old,
+                    line: 1,
+                    range: 17..21
+                },
+                Span {
+                    side: Side::New,
+                    line: 2,
+                    range: 17..21
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deletion_before_an_edit_keeps_each_sides_line_numbers_and_bytes() {
+        let patch = "@@ -9,2 +20 @@\n-discard\n-\tlet č = \"ü1\";\n+\tlet č = \"ü2\";\n";
+        assert_eq!(
+            changed_words(patch),
+            [
+                Span {
+                    side: Side::Old,
+                    line: 10,
+                    range: 11..14
+                },
+                Span {
+                    side: Side::New,
+                    line: 20,
+                    range: 11..14
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn two_edits_shifted_by_one_line_stay_row_only() {
+        for patch in [
+            "@@ -1,2 +1,3 @@\n-timeout 1\n-backoff 2\n+extra\n+timeout 3\n+backoff 4\n",
+            "@@ -1,3 +1,2 @@\n-extra\n-timeout 1\n-backoff 2\n+timeout 3\n+backoff 4\n",
+            "@@ -1,2 +1,3 @@\n-timeout 1\n+extra\n+timeout 3\n-backoff 2\n+backoff 4\n",
+        ] {
+            assert!(changed_words(patch).is_empty(), "{patch}");
+        }
+        // Equal runs still pair positionally, even when all candidates tie.
+        let equal = "@@ -1,2 +1,2 @@\n-limit 1\n-limit 2\n+limit 3\n+limit 4\n";
+        assert_eq!(changed_words(equal).len(), 4);
+    }
+
+    #[test]
+    fn ambiguous_or_crossed_edits_stay_row_only() {
+        for patch in [
+            "@@ -1 +1,2 @@\n-limit = 1\n+limit = 2\n+limit = 30\n",
+            "@@ -1,2 +1 @@\n-limit = 1\n-limit = 1\n+limit = 2\n",
+            "@@ -1 +1,2 @@\n-limit = 1\n+limit = 2\n+limit = 1\n",
+            "@@ -1,2 +1,3 @@\n-limit = 1\n-delay = 2\n+delay = 3\n+other\n+limit = 4\n",
+        ] {
+            assert!(changed_words(patch).is_empty(), "{patch}");
+        }
+    }
+
+    #[test]
+    fn shifted_edits_need_a_complete_search_within_the_budget() {
+        let patch = "@@ -1 +1,2 @@\n-limit = 1\n+limit = 2\n+extra\n";
+        // One cell for the edit and five for the other candidate.
+        assert!(changed_words_within(patch, 5, &|| false).is_empty());
+        assert_eq!(changed_words_within(patch, 6, &|| false).len(), 2);
+        assert!(changed_words_within(patch, 6, &|| true).is_empty());
+        let large = format!(
+            "@@ -1 +1,65 @@\n-limit = 1\n+limit = 2\n{}",
+            "+extra\n".repeat(64)
+        );
+        assert!(changed_words(&large).is_empty());
     }
 
     #[test]
