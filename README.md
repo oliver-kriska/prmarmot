@@ -851,12 +851,26 @@ here. **Open in browser** takes you to GitHub for any of that.
   kept on this computer, never sent to GitHub, and a file whose content changes
   loses its mark ("Changed since viewed."). Files you marked Viewed on GitHub
   are read and ticked when the PR opens.
+- **Mark a folder:** right-click a folder in **Files** or use its **⋯** menu
+  to mark its files viewed or unviewed. Press `v` on the folder to mark the
+  rest viewed, or all unviewed if you've viewed them all. With a filter on,
+  only matching files change. **Undo** in the footer reverses the whole change.
+- **Review progress:** the footer shows how many files you've viewed ("2 of 6
+  viewed"), with a bar when there's room. The total includes binary files and
+  files the reader can't open. Filtering the list doesn't change it. While the
+  list is still loading, you see "2 viewed among 40 loaded" instead of a bar.
 - **Your place is kept:** after you move, pick a thread or tick Viewed, the
   reader remembers where you were, for up to 32 PRs per account and 30 days.
   **Resume** returns to the same line when the commits prove it is the same,
   and otherwise says where it took you instead. The View menu's **Recent reads**
   lists your places and can clear them. Places hold paths, line numbers and
   commit ids, never code or comment text.
+- **Done reading** (in **More**, or in the footer when it fits) returns to the
+  board even if you haven't viewed every file. **Read changes** replaces
+  **Continue reading**. The next time you open the PR you start at the first
+  file, with your Viewed marks kept. If you had a saved place, the board says
+  which PR it removed from **Continue** and **Recent reads**. **Undo** in that
+  notice restores your place without opening the PR.
 - **Big PRs stay readable:** lockfiles, minified and generated files, and any
   file over 2,000 lines or 256 KB stay closed until you click **Load file**,
   or **Load remaining files** beside the footer's count for every one that
