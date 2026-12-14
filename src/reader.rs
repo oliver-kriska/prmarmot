@@ -4535,15 +4535,8 @@ impl ReaderView {
         };
         let remaining = remaining.filter(|_| !narrow);
         let jump_back = ready.jump_target().filter(|_| fit.jump_back).map(|origin| {
-            let side = match origin.side() {
-                DiffSide::Original => "old",
-                DiffSide::Modified => "new",
-            };
-            let name = format!(
-                "Jump back to {}, line {} ({side} side)",
-                origin.path(),
-                origin.line()
-            );
+            let name =
+                copy::jump_back_name(origin.path(), places::side(origin.side()), origin.line());
             Button::new("reader-jump-back")
                 .xsmall()
                 .ghost()

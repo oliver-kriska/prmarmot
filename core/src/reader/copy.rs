@@ -423,6 +423,14 @@ pub fn thread_place(
     }
 }
 
+fn side_name(side: crate::reader::place::Side) -> &'static str {
+    use crate::reader::place::Side;
+    match side {
+        Side::Old => "old side",
+        Side::New => "new side",
+    }
+}
+
 /// Where an outdated thread was written (design 1169 #7f): "Earlier
 /// version · line 120 (new side)", "lines 12–14 (old side)"; unknown parts
 /// are left out.
@@ -431,12 +439,7 @@ pub fn earlier_place(
     start: Option<u32>,
     end: Option<u32>,
 ) -> String {
-    use crate::reader::place::Side;
-    let side = match side {
-        Some(Side::Old) => Some("old side"),
-        Some(Side::New) => Some("new side"),
-        None => None,
-    };
+    let side = side.map(side_name);
     let line = match (start, end) {
         (Some(start), Some(end)) if start < end => Some(format!("lines {start}\u{2013}{end}")),
         (_, Some(end)) => Some(format!("line {end}")),
@@ -875,6 +878,12 @@ pub const NEXT_FILE: &str = "Next file";
 pub const PREVIOUS_THREAD: &str = "Previous thread";
 pub const NEXT_THREAD: &str = "Next thread";
 pub const JUMP_BACK: &str = "Jump back";
+
+/// Tooltip and spoken destination of Jump back after following a thread.
+pub fn jump_back_name(path: &str, side: crate::reader::place::Side, line: usize) -> String {
+    format!("{JUMP_BACK} to {path}, line {line} ({})", side_name(side))
+}
+
 /// The Files path filter, and the action that focuses it.
 pub const FIND_FILE: &str = "Find file by path";
 /// The find bar over the code, and the action that opens it: its scope is
@@ -1352,6 +1361,19 @@ mod tests {
     }
     use crate::github::diff::ReaderError;
     use crate::github::GhError;
+
+    #[test]
+    fn jump_back_names_the_path_line_and_side() {
+        use crate::reader::place::Side;
+        assert_eq!(
+            jump_back_name("src/lib.rs", Side::Old, 42),
+            "Jump back to src/lib.rs, line 42 (old side)"
+        );
+        assert_eq!(
+            jump_back_name("docs/guide.md", Side::New, 7),
+            "Jump back to docs/guide.md, line 7 (new side)"
+        );
+    }
 
     #[test]
     fn an_earlier_place_says_line_and_side_and_leaves_out_what_is_unknown() {
