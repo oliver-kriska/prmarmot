@@ -43,6 +43,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
     Window,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{
     Diff, DiffEvent, DiffFile, DiffGutterMarker, DiffInlineUnit, DiffLinePosition, DiffMode,
@@ -115,6 +116,8 @@ pub enum ReaderEvent {
     OpenLayer(u64),
     /// Include resolved changed: the menu bar's tick follows it.
     ResolvedChanged,
+    /// Read the current request's description without leaving the diff.
+    ShowDescription,
     /// More → Keyboard shortcuts: the window's sheet, reader rows first.
     ShowShortcuts,
     /// Settings, scrolled to Reading changes (hub 1198 #5), with the More
@@ -144,8 +147,8 @@ pub enum ReaderEvent {
 /// minimum is 900 pt, so the switch has to sit above it (proposal: 1100).
 const NARROW: f32 = 1100.;
 
-/// Below [`NARROW`] points wide, the toolbar folds Reload and Open in
-/// browser into More (Amp, hub 1169 #7a: 1099 is narrow, 1100 is not).
+/// Below [`NARROW`] points wide, the toolbar folds the request actions
+/// into More (Amp, hub 1169 #7a: 1099 is narrow, 1100 is not).
 fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
@@ -1101,6 +1104,11 @@ impl ReaderView {
         self.run_find(true, cx);
     }
 
+    pub(crate) fn shots_find_state(&self, cx: &App) -> Option<(String, Option<usize>)> {
+        let bar = self.find.as_ref()?;
+        Some((bar.input.read(cx).value().to_string(), bar.current))
+    }
+
     /// Select lines `start..=end` of `path` on one side, as a drag does.
     pub(crate) fn shots_select(
         &mut self,
@@ -1307,8 +1315,7 @@ impl ReaderView {
         }
     }
 
-    /// The prepared diff, for a measurement build to check it is released.
-    #[cfg(feature = "perf")]
+    /// A sheet can refer back to the same diff without keeping it alive.
     pub fn diff_state(&self) -> Option<gpui::WeakEntity<DiffState>> {
         match &self.body {
             Body::Ready(ready) => Some(ready.state.downgrade()),
@@ -4026,6 +4033,12 @@ impl ReaderView {
                 self.open_filter(window, cx);
                 true
             }
+            "i" if self.provider.reads_descriptions() => {
+                if !event.is_held {
+                    cx.emit(ReaderEvent::ShowDescription);
+                }
+                true
+            }
             // Mark the current file viewed, or unmark it.
             "v" => {
                 if let Body::Ready(ready) = &self.body {
@@ -4185,7 +4198,21 @@ impl ReaderView {
                             })),
                     ),
             )
-            // Narrow: these two move into More (design 1169 #6).
+            // Narrow: the request actions move into More.
+            .when(!narrow && self.provider.reads_descriptions(), |bar| {
+                let label = prmarmot_core::reader::description::DESCRIPTION;
+                bar.child(
+                    Button::new("reader-description")
+                        .small()
+                        .ghost()
+                        .child(crate::app::chrome::hinted_label(label, "i", cx))
+                        .accessibility_label(label)
+                        .tooltip("Toggle description (i)")
+                        .keep_text_selection("description-selection")
+                        .children(crate::app::shots_probe("reader-description"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::ShowDescription))),
+                )
+            })
             .when(!narrow, |bar| {
                 bar.child(
                     Button::new("reader-reload")
@@ -4229,6 +4256,8 @@ impl ReaderView {
                     .small()
                     .ghost()
                     .label(copy::MORE)
+                    .keep_text_selection("more-selection")
+                    .children(crate::app::shots_probe("reader-more"))
                     .dropdown_caret(true)
                     .dropdown_menu(move |menu, window, cx| {
                         let bounds = view.upgrade().map(|v| v.read(cx).more_bounds(cx));
