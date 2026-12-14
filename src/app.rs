@@ -3536,6 +3536,9 @@ impl RootView {
             window,
             |this, _reader, event: &crate::reader::ReaderEvent, window, cx| match event {
                 crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
+                crate::reader::ReaderEvent::ShowDescription => {
+                    this.show_reader_description(window, cx);
+                }
                 crate::reader::ReaderEvent::ShowShortcuts => {
                     if !window.has_active_dialog(cx) {
                         this.show_shortcuts(window, cx);

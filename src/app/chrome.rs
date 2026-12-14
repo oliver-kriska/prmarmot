@@ -2149,6 +2149,9 @@ impl RootView {
             // (spec §4: the sheet takes focus ahead of the reader).
             let mut reader_lines =
                 crate::reader::more::shortcut_lines(cfg!(target_os = "macos"), noun);
+            if reads_descriptions {
+                reader_lines.insert(0, ("Toggle description", "i"));
+            }
             // Open PR… only where the provider's links open.
             let open_pr = prmarmot_core::reader::copy::open_request(noun);
             lines.retain(|(what, _)| opens_links || *what != open_pr);
@@ -2205,20 +2208,7 @@ impl RootView {
             let list = div()
                 .relative()
                 .child(rows)
-                .child({
-                    // The standing thumb is the cue, so it stands at 3:1
-                    // against the sheet (design); the app's other
-                    // scrollbars keep the colour set's thumb.
-                    let (rest, hover) = crate::design::sheet_thumb(cx.theme());
-                    gpui_component::scroll::Scrollbar::vertical(&scroll)
-                        .mode(gpui_component::scroll::ScrollbarMode::Always)
-                        .styles(|styles| {
-                            styles
-                                .thumb(|thumb| thumb.bg(rest))
-                                .thumb_hover(|thumb| thumb.bg(hover))
-                                .thumb_active(|thumb| thumb.bg(hover))
-                        })
-                })
+                .child(sheet_scrollbar(&scroll, cx))
                 .children(crate::app::shots_probe("shortcut-list"));
             let keys = scroll.clone();
             // The keys scroll the list wherever focus is in the sheet (Done
@@ -2364,8 +2354,8 @@ pub(super) fn keycap(key: impl Into<SharedString>, cx: &App) -> Div {
         .child(key.into())
 }
 
-/// Glacier: a button's word with its key as a keycap beside it.
-fn hinted_label(label: &'static str, key: &'static str, cx: &App) -> Div {
+/// A command's name with its key as a keycap beside it.
+pub(crate) fn hinted_label(label: &'static str, key: &'static str, cx: &App) -> Div {
     h_flex()
         .gap_1p5()
         .items_center()
@@ -3474,11 +3464,22 @@ pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> R
 /// One section's rows of the shortcut sheet: what, then its keys.
 pub(crate) type SheetLines<'a> = Vec<(&'a str, &'a str)>;
 
-/// The shortcut sheet's sections in order, each under its heading (none for
-/// the board's own when it comes first): the reader's keys first while
-/// reading, after the board's otherwise, and not at all where the provider
-/// has no reader (its board lines already leave out the ways in).
-/// The shortcut sheet's list scrolled by a key: a line with ↑ and ↓, a
+/// In a sheet the standing thumb is the cue that more follows, so it
+/// stands at 3:1 against the sheet even when the pointer is elsewhere.
+/// Keep it easy to grab even on a long description in a short window.
+pub(super) fn sheet_scrollbar(scroll: &gpui::ScrollHandle, cx: &App) -> impl IntoElement {
+    let (rest, hover) = crate::design::sheet_thumb(cx.theme());
+    gpui_component::scroll::Scrollbar::vertical(scroll)
+        .mode(gpui_component::scroll::ScrollbarMode::Always)
+        .styles(|styles| {
+            styles
+                .thumb(|thumb| thumb.bg(rest).min_length(px(72.)))
+                .thumb_hover(|thumb| thumb.bg(hover))
+                .thumb_active(|thumb| thumb.bg(hover))
+        })
+}
+
+/// Scroll a sheet by a key: a line with ↑ and ↓, a
 /// page with Page Up and Page Down, the ends with Home and End. True when
 /// the key is one of them (even at an end, so it does nothing else).
 pub(crate) fn sheet_scroll_key(scroll: &gpui::ScrollHandle, key: &gpui::Keystroke) -> bool {
@@ -3512,6 +3513,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The shortcut sheet's sections in order, each under its heading (none for
+/// the board's own when it comes first): the reader's keys first while
+/// reading, after the board's otherwise, and not at all where the provider
+/// has no reader (its board lines already leave out the ways in).
 pub(crate) fn sheet_sections<'a>(
     reading: bool,
     reads_changes: bool,

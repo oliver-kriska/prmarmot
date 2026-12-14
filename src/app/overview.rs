@@ -8,6 +8,8 @@ use super::*;
 use gpui::{KeyDownEvent, ScrollHandle};
 use prmarmot_core::reader::description::{self, Description, Key, Loads, Shown, Step};
 
+mod peek;
+
 /// The open overview: which row, whether its facts are shown, and where it
 /// is scrolled. The board under it is kept as it was.
 pub(super) struct OverviewPage {
@@ -24,6 +26,8 @@ pub(super) struct OverviewPage {
 #[derive(Default)]
 pub(super) struct Descriptions {
     pub(super) loads: Loads,
+    /// The reader asks only while its Description sheet is open.
+    in_reader: bool,
     /// The connection the loads belong to (`AppState::connection`): every
     /// sign-in starts over, so one account's descriptions never show to
     /// another.
@@ -160,18 +164,19 @@ impl Descriptions {
 /// line stays within about 80 characters at 13.5 px.
 const READING_COLUMN: f32 = 660.;
 
-/// Which description a row is, for the signed-in account.
-pub(super) fn key_for(row: &BoardRow, me: Option<&str>) -> Key {
-    let host = row
-        .url
-        .split("://")
+fn description_host(url: &str) -> String {
+    url.split("://")
         .nth(1)
         .and_then(|rest| rest.split('/').next())
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Which description a row is, for the signed-in account.
+pub(super) fn key_for(row: &BoardRow, me: Option<&str>) -> Key {
     Key {
         account: me.unwrap_or_default().to_owned(),
-        host,
+        host: description_host(&row.url),
         repo: row.repo.clone(),
         number: row.number,
         updated_at: row.updated_at.clone(),
@@ -189,14 +194,31 @@ pub(super) fn exact_title(row: &BoardRow) -> &str {
 }
 
 impl RootView {
-    /// The one description wanted now: the overview's, or with Details open
-    /// on one selected row, that row's. `None` asks for nothing.
+    /// The topmost description: the reader's sheet, Overview or Details.
     fn description_target(&self, cx: &App) -> Option<Key> {
         let state = self.state.read(cx);
         if !state.transport.reads_descriptions() {
             return None;
         }
         let me = state.me.as_deref();
+        if self.descriptions.in_reader {
+            // A layer switch or Open PR can leave a different row selected.
+            let target = self.reader.as_ref()?.0.read(cx).target();
+            let row = state
+                .rows
+                .iter()
+                .find(|row| row.number == target.number && row.repo == target.repo);
+            return Some(match row {
+                Some(row) => key_for(row, me),
+                None => Key {
+                    account: me.unwrap_or_default().to_owned(),
+                    host: description_host(&target.url),
+                    repo: target.repo.clone(),
+                    number: target.number,
+                    updated_at: None,
+                },
+            });
+        }
         if let Some(page) = &self.overview {
             return Some(key_for(&page.row, me));
         }
@@ -942,6 +964,11 @@ impl RootView {
                 _ => String::new(),
             })
         });
+        let with_pictures = |found: &Description| {
+            crate::reader::media::with_pictures(&pictures, || {
+                render_description(&row.id, found, provider, cx)
+            })
+        };
         let description_body: AnyElement = match &shown {
             Shown::Idle | Shown::Loading => {
                 quiet(description::standing_line(&shown, provider).unwrap_or_default())
@@ -976,7 +1003,7 @@ impl RootView {
                     )
                     .into_any_element()
             }
-            Shown::Ready(found) => render_description(&row.id, found, provider, &pictures, cx),
+            Shown::Ready(found) => with_pictures(found),
             // The version already read, as it was, under the heading's one
             // quiet line: the refresh failed (with Try again), or it is read
             // again. Try again stays where it was while its read runs, so
@@ -1020,7 +1047,7 @@ impl RootView {
                                 )
                             }),
                     )
-                    .child(render_description(&row.id, found, provider, &pictures, cx))
+                    .child(with_pictures(found))
                     .into_any_element()
             }
         };
@@ -1092,13 +1119,7 @@ impl RootView {
 /// The whole description through the inert renderer, an image-only
 /// paragraph as the design's dashed placeholder, and a note when GitHub's
 /// body was longer than kept.
-fn render_description(
-    id: &str,
-    found: &Description,
-    provider: &str,
-    pictures: &crate::reader::media::Pictures,
-    cx: &App,
-) -> AnyElement {
+fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let blocks = found.blocks();
     #[cfg(all(test, feature = "shots"))]
@@ -1121,9 +1142,11 @@ fn render_description(
         .gap(px(10.))
         .text_size(px(13.5))
         .line_height(px(21.6))
-        .child(crate::reader::media::with_pictures(pictures, || {
-            crate::reader::markdown::render_description(&format!("overview-md-{id}"), blocks, cx)
-        }))
+        .child(crate::reader::markdown::render_description(
+            &format!("overview-md-{id}"),
+            blocks,
+            cx,
+        ))
         .when(found.truncated, |body| {
             body.child(
                 div()

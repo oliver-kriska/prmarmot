@@ -1163,6 +1163,10 @@ values in the code. New features get the next free number in their area.
   once more. An upload GitHub draws as a video says "video preview unavailable", and one it does not draw as a picture
   (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as a link stays a link. A private
   repository's own files (not uploads) still say "Couldn't load image". GitHub only. _since v0.25.0_
+- **F-reader-29** While reading changes, press `i` or choose **Description** (under **More** in a narrow window)
+  to read the current PR's description over the diff. It scrolls separately and stays open until you press `i`
+  again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. Pictures read as
+  words. The sheet shares the description with Details and the overview and never asks for comments. _unreleased_
 
 ## Platform notes
 

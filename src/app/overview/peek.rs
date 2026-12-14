@@ -1,0 +1,182 @@
+//! A description over the live diff. Only the sheet scrolls; the reader
+//! stays mounted, even when it was opened over a different PR's Overview.
+
+use super::*;
+use gpui_component::dialog::DialogEntrance;
+
+struct DescriptionSheet {
+    root: Entity<RootView>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    reference: String,
+    url: String,
+}
+
+impl RootView {
+    pub(crate) fn show_reader_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || !self.reads_descriptions(cx) {
+            return;
+        }
+        let Some((reader, _)) = &self.reader else {
+            return;
+        };
+        // The kit clears gutter selections when focus moves into a dialog.
+        // Restore only on the same diff, never on a replacement after reload.
+        let selection = reader.read(cx).diff_state().and_then(|diff| {
+            let lines = diff.upgrade()?.read(cx).selected_lines()?;
+            Some((diff, lines))
+        });
+        let target = reader.read(cx).target();
+        let reference = format!("{}{}{}", target.repo, self.noun(cx).prefix(), target.number);
+        let url = target.url.clone();
+        let root = cx.entity();
+        let sheet = cx.new(|cx| {
+            // Loads, including a delayed or retried read, belong to the window.
+            cx.observe(&root, |_, _, cx| cx.notify()).detach();
+            DescriptionSheet {
+                root,
+                focus: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
+                reference,
+                url,
+            }
+        });
+        self.descriptions.in_reader = true;
+        self.refresh_description(true, cx);
+        let focus = self.return_focus(cx);
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let focus = focus.clone();
+            let view = view.clone();
+            let selection = selection.clone();
+            dialog
+                .title(description::DESCRIPTION)
+                .entrance(DialogEntrance::None)
+                .w(px(READING_COLUMN + 48.))
+                .close_button(false)
+                .child(sheet.clone())
+                .on_close(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.descriptions.in_reader = false;
+                        this.refresh_description(false, cx);
+                    });
+                    focus.focus(window, cx);
+                    if let Some((diff, lines)) = selection.clone() {
+                        window.defer(cx, move |window, cx| {
+                            if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+                                return;
+                            }
+                            // Switching back to the window scope clears selection
+                            // once more. Do it before restoring the gutter range.
+                            gpui_base::TextSelection::activate_scope(
+                                Default::default(),
+                                window,
+                                cx,
+                            );
+                            let _ = diff.update(cx, |state, cx| {
+                                state.set_selected_lines(Some(lines), cx);
+                            });
+                        });
+                    }
+                })
+        });
+    }
+}
+
+impl Render for DescriptionSheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = self.root.read(cx);
+        let provider = root.state.read(cx).transport.display_name();
+        let descriptions = &root.descriptions;
+        let shown = descriptions.loads.shown_at(descriptions.peek(cx));
+        let line = match &shown {
+            // Waiting for the one in-flight request or the request budget.
+            Shown::Idle => Some(description::LOADING.to_owned()),
+            _ => description::standing_line(&shown, provider),
+        };
+        let body = match &shown {
+            Shown::Ready(found) | Shown::Outdated { found, .. } | Shown::Updating { found, .. } => {
+                Some(render_description(&self.reference, found, provider, cx))
+            }
+            _ => None,
+        };
+        let retry = matches!(shown, Shown::Failed { .. } | Shown::Outdated { .. });
+        let url = self.url.clone();
+        let scroll = self.scroll.clone();
+        let page = v_flex()
+            .id("reader-description-body")
+            // Enter should not launch the browser when the sheet first opens.
+            .track_focus(&self.focus)
+            .role(gpui::Role::ScrollView)
+            .aria_label(format!("{} {}", self.reference, description::DESCRIPTION))
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .max_h((window.viewport_size().height - px(180.)).min(px(640.)))
+            .pr(px(14.))
+            .gap_2()
+            .when_some(line, |page, line| {
+                page.child(div().text_color(cx.theme().muted_foreground).child(line))
+            })
+            .children(body);
+        v_flex()
+            .on_key_down(move |event, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "i" && !key.modifiers.modified() {
+                    if !event.is_held {
+                        window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
+                    }
+                    cx.stop_propagation();
+                } else if chrome::sheet_scroll_key(&scroll, key) {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+            .child(
+                div()
+                    .relative()
+                    .child(page)
+                    .child(chrome::sheet_scrollbar(&self.scroll, cx)),
+            )
+            .child(
+                h_flex()
+                    .mt_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(type_size::SMALL)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.reference.clone()),
+                    )
+                    .when(retry, |footer| {
+                        footer.child(
+                            crate::skin::quiet(Button::new("retry-description"), cx)
+                                .label(description::TRY_AGAIN)
+                                .children(crate::app::shots_probe("retry-description"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus.focus(window, cx);
+                                    this.root.update(cx, |app, cx| app.retry_description(cx));
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("description-browser")
+                            .ghost()
+                            .label(prmarmot_core::reader::copy::OPEN_IN_BROWSER)
+                            .on_click(move |_, _, cx| {
+                                crate::open::open_web_url(cx, &url);
+                            }),
+                    )
+                    .child(
+                        crate::skin::quiet(Button::new("description-done"), cx)
+                            .label("Done")
+                            .children(crate::app::shots_probe("description-done"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
+                            }),
+                    ),
+            )
+    }
+}

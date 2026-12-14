@@ -90,7 +90,7 @@ impl Board {
     }
 
     /// The conversation requests the demo `gh` answered, in order.
-    fn conversation_requests(&self) -> Vec<String> {
+    pub(super) fn conversation_requests(&self) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
@@ -131,7 +131,7 @@ impl Board {
         self.cx.run_until_parked();
     }
 
-    fn probe(&mut self, key: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    pub(super) fn probe(&mut self, key: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
         crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
         self.drawn_overview();
         crate::app::SHOTS_BOUNDS.with(|map| map.borrow().get(key).copied())

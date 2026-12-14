@@ -187,7 +187,7 @@ impl Board {
     }
 
     /// A click in the middle of `bounds`.
-    fn click(&mut self, bounds: Bounds<Pixels>) {
+    pub(super) fn click(&mut self, bounds: Bounds<Pixels>) {
         let position = bounds.center();
         self.mouse_at(true, position);
         self.mouse_at(false, position);

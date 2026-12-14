@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui::{px, App, Context, ParentElement, Styled, Window};
+use gpui_base::ElementExt as _;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::ActiveTheme;
 use prmarmot_core::reader::copy;
@@ -50,6 +51,9 @@ pub(crate) fn fill_menu(
             }
         };
         let (enabled, checked) = state(item);
+        if item == MoreItem::Description && !enabled {
+            continue;
+        }
         // Open PR… is left out where it could never open anything, and
         // with it the separator it would leave doubled.
         if item == MoreItem::OpenPr && !enabled {
@@ -57,10 +61,16 @@ pub(crate) fn fill_menu(
             continue;
         }
         let choose = choose.clone();
-        let entry = if item == MoreItem::DoneReading {
-            done_reading_item(noun)
-        } else {
-            PopupMenuItem::new(item.label_for(noun)).checked(checked)
+        let entry = match item {
+            MoreItem::DoneReading => done_reading_item(noun),
+            MoreItem::Description => PopupMenuItem::element(move |_, cx| {
+                crate::app::chrome::hinted_label(item.label(), "i", cx)
+                    .w_full()
+                    .keep_text_selection("description-selection")
+                    .children(crate::app::shots_probe("more-description"))
+            })
+            .accessibility_label(item.label()),
+            _ => PopupMenuItem::new(item.label_for(noun)).checked(checked),
         };
         menu = menu.item(
             entry
@@ -127,6 +137,7 @@ pub enum MoreItem {
     ExpandComments,
     CollapseComments,
     HideComments,
+    Description,
     Reload,
     OpenInBrowser,
     /// Settings, at Reading changes (hub 1198 #5).
@@ -170,6 +181,7 @@ pub fn more_entries(narrow: bool) -> Vec<MoreEntry> {
         entries.splice(
             at..at,
             [
+                MoreEntry::Item(MoreItem::Description),
                 MoreEntry::Item(MoreItem::Reload),
                 MoreEntry::Item(MoreItem::OpenInBrowser),
                 MoreEntry::RecentReads,
@@ -439,6 +451,7 @@ impl MoreItem {
             Self::ExpandComments => copy::EXPAND_ALL_COMMENTS,
             Self::CollapseComments => copy::COLLAPSE_ALL_COMMENTS,
             Self::HideComments => copy::HIDE_ALL_COMMENTS,
+            Self::Description => prmarmot_core::reader::description::DESCRIPTION,
             Self::Reload => copy::RELOAD_CHANGES,
             Self::OpenInBrowser => copy::OPEN_IN_BROWSER,
             Self::ReadingSettings => copy::READING_SETTINGS,
@@ -513,6 +526,7 @@ fn step_pair(previous: &str, next: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct Bounds {
     pub ready: bool,
+    pub descriptions: bool,
     /// Open PR… opens this provider's requests (`Provider::opens_links`).
     pub links: bool,
     pub files: (bool, bool),
@@ -532,6 +546,7 @@ pub fn enabled(item: MoreItem, bounds: Bounds) -> bool {
         | MoreItem::OpenInBrowser
         | MoreItem::Shortcuts
         | MoreItem::DoneReading => true,
+        MoreItem::Description => bounds.descriptions,
         MoreItem::OpenPr => bounds.links,
         MoreItem::FindFile
         | MoreItem::FindInChanges
@@ -569,6 +584,7 @@ impl ReaderView {
         let thread = |forward| threads::step(&items, current, forward).is_some();
         Bounds {
             ready,
+            descriptions: self.provider.reads_descriptions(),
             links: self.provider.opens_links(),
             files,
             threads: (thread(false), thread(true)),
@@ -597,6 +613,7 @@ impl ReaderView {
             MoreItem::ExpandComments => self.set_comments(super::Comments::Expanded, window, cx),
             MoreItem::CollapseComments => self.set_comments(super::Comments::Collapsed, window, cx),
             MoreItem::HideComments => self.set_comments(super::Comments::Hidden, window, cx),
+            MoreItem::Description => cx.emit(ReaderEvent::ShowDescription),
             MoreItem::Reload => self.reload(window, cx),
             MoreItem::OpenInBrowser => {
                 crate::open::open_web_url(cx, &self.target.url);
@@ -635,6 +652,7 @@ mod tests {
     fn a_direction_is_disabled_at_its_bound() {
         let middle = Bounds {
             ready: true,
+            descriptions: true,
             links: true,
             files: (true, true),
             threads: (true, true),
@@ -651,6 +669,13 @@ mod tests {
         };
         assert!(!enabled(MoreItem::OpenPr, no_links));
         assert!(enabled(MoreItem::OpenInBrowser, no_links));
+        assert!(!enabled(
+            MoreItem::Description,
+            Bounds {
+                descriptions: false,
+                ..middle
+            }
+        ));
         let first = Bounds {
             files: (false, true),
             threads: (false, true),
@@ -671,6 +696,7 @@ mod tests {
         // Before the code is in, only what works without it is offered.
         let loading = Bounds {
             ready: false,
+            descriptions: true,
             links: true,
             files: (false, false),
             threads: (false, false),
@@ -685,6 +711,7 @@ mod tests {
         assert_eq!(
             offered,
             [
+                "Description",
                 "Reload changes",
                 "Open in browser",
                 "Open PR\u{2026}",
@@ -745,11 +772,15 @@ mod tests {
             "Keyboard shortcuts",
         ];
         assert_eq!(labels(false), [&head[..], &tail[..]].concat());
-        // Narrow: Reload, Open in browser and Recent reads move in, in the
-        // group of Open PR….
+        // Narrow: the request actions move in beside Open PR….
         let narrow = [
             &head[..],
-            &["Reload changes", "Open in browser", "Recent reads >"][..],
+            &[
+                "Description",
+                "Reload changes",
+                "Open in browser",
+                "Recent reads >",
+            ][..],
             &tail[..],
         ]
         .concat();
@@ -772,6 +803,7 @@ mod tests {
     fn the_active_comments_mode_is_checked() {
         let bounds = Bounds {
             ready: true,
+            descriptions: true,
             links: true,
             files: (true, true),
             threads: (true, true),

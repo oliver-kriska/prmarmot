@@ -13,6 +13,7 @@ use prmarmot_core::reader::description::{self, Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
 
+mod peek;
 mod pictures;
 mod readme;
 use crate::app::RootView;
@@ -311,6 +312,7 @@ impl Board {
             "PRMARMOT_DEMO_NOW",
             "PRMARMOT_DEMO_EDITED",
             "PRMARMOT_DEMO_OVERVIEW",
+            "PRMARMOT_DEMO_READER",
             "PRMARMOT_DEMO_GH_LOG",
             "PRMARMOT_DEMO_DESCRIPTION",
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",

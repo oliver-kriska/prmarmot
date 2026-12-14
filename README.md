@@ -836,6 +836,9 @@ here. **Open in browser** takes you to GitHub for any of that.
   be verified is listed in Threads with the reason, never placed on a guessed
   line. Comment text is shown as rich Markdown, as in
   [the overview](#the-overview); a picture in a comment reads as its words.
+- Press `i` or choose **Description** (under **More** in a narrow window) to
+  read the PR description over the diff. Press `i` again or `Esc` to return
+  to the same line.
 - **Move around:** `[` / `]` previous and next change (it says when it wraps),
   `,` / `.` previous and next file matching the **Files** filters,
   `Shift+P` / `Shift+N` previous and next
