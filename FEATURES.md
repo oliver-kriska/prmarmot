@@ -1128,11 +1128,13 @@ values in the code. New features get the next free number in their area.
   **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
   "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
   computer, for up to 1,000 files per PR. _since v0.25.0_
-- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed", full at "All 6 files
-  viewed". It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
+- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed".
+  It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
   no longer counts; filters and loading files don't change the numbers. While the file list is still loading
   there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
   goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _since v0.25.0_
+  Progress also appears beside **Files** and **Threads**. Viewing the last file replaces both bars with a
+  circled check and "All 6 files viewed". This leaves open threads and **Done reading** alone. _unreleased_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
