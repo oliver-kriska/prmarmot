@@ -998,6 +998,8 @@ values in the code. New features get the next free number in their area.
   hidden, and its conversation opened in the browser. Labels say "Your turn", "You replied last", "Resolved", "New
   since last thread visit". Comment text is drawn from Markdown (paragraphs, emphasis, lists, quotes, code, links,
   suggested changes); images are never loaded and links open in the browser. _since v0.23.0_
+  - When **Open thread in browser** is available, **Thread actions → Copy thread link** copies that same link
+    without leaving your place. _unreleased_
 - **F-reader-12** **Threads** lists the review threads, with **Include resolved**
   (`reader_resolved`) and **Load more threads**. A thread whose line can't be verified is listed with the reason
   ("This thread's line couldn't be verified.", "This thread is in a file that hasn't been loaded.", …), never placed
