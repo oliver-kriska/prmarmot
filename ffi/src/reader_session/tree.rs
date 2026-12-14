@@ -48,6 +48,11 @@ pub struct ReaderTree {
     pub empty: Option<String>,
     /// The way out beside `current_hidden` or `empty`.
     pub action: Option<String>,
+    /// Destinations in manifest order, including matches in closed folders.
+    #[uniffi(default = None)]
+    pub previous_file: Option<String>,
+    #[uniffi(default = None)]
+    pub next_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -179,6 +184,15 @@ impl ReaderTreeInput {
         } else {
             None
         };
+        // Reuse the tree's mask for both commands. A hidden file still
+        // anchors a step, but a path from a stale listing cannot.
+        let destination = |forward| {
+            if self.current.is_some() && current.is_none() {
+                return None;
+            }
+            let at = files::step(listed, current, Some(&shown), forward)?;
+            Some(items[at].path.to_owned())
+        };
         ReaderTree {
             rows: project_rows(state, rows, self.filtered(), partial),
             matching: matching as u32,
@@ -191,6 +205,8 @@ impl ReaderTreeInput {
                 .map(|e| e.action.into())
                 .or_else(|| hidden.then(|| copy::CLEAR_FILTERS.into())),
             empty: empty.map(|e| e.text),
+            previous_file: destination(false),
+            next_file: destination(true),
         }
     }
 }
@@ -281,19 +297,6 @@ impl ReaderSession {
         input.project(&mut self.lock(), follow, None)
     }
 
-    /// Step in manifest order, including matches inside closed folders.
-    /// A hidden file is still a starting point; a stale path is not.
-    pub fn file_destination(&self, input: ReaderTreeInput, forward: bool) -> Option<String> {
-        let state = self.lock();
-        let current = match input.current.as_deref() {
-            Some(path) => Some(state.entries.iter().position(|entry| entry.path == path)?),
-            None => None,
-        };
-        let kept = input.filtered().then(|| input.shown(&state));
-        let at = files::step(state.entries.len(), current, kept.as_deref(), forward)?;
-        Some(state.entries[at].path.clone())
-    }
-
     /// A manual disclosure, including core's hold around the current file.
     pub fn set_tree_folder(&self, input: ReaderTreeInput, path: String, open: bool) -> ReaderTree {
         input.project(&mut self.lock(), false, Some((&path, open)))
@@ -328,7 +331,14 @@ mod tests {
         let first = "Cargo.lock";
         let middle = "docs/a.md";
         let last = "src/turns.rs";
-        let step = |req, forward| s.file_destination(req, forward);
+        let step = |req, forward| {
+            let tree = s.tree(req, false);
+            if forward {
+                tree.next_file
+            } else {
+                tree.previous_file
+            }
+        };
         assert_eq!(step(Default::default(), true).as_deref(), Some(first));
         assert_eq!(step(Default::default(), false).as_deref(), Some(last));
         assert_eq!(step(input(first), false), None);
