@@ -18,6 +18,10 @@ use gpui_component::IndexPath;
 pub(crate) const REFRESH_REPOS: &str = "Refresh repositories";
 /// The heading over the pinned repositories.
 pub(crate) const PINNED: &str = "Pinned";
+/// The heading over the All row, the board's widest scope.
+pub(crate) const BOARD_SCOPE: &str = "Board scope";
+/// The heading over the actions until discovery has a count to show.
+pub(crate) const ACTIONS: &str = "Actions";
 
 /// Whether the picker may look the account's repositories up now:
 /// `signed_in` is how this run connected, `None` until a board is ready.
@@ -125,6 +129,15 @@ impl PickerWords {
         )
     }
 
+    /// The heading over the names that are not pinned: "Repositories".
+    pub(crate) fn group(self) -> String {
+        let mut chars = self.many.chars();
+        chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    }
+
     /// The pin action's label for the open repository or project.
     pub(crate) fn pin_label(self, pinned: bool) -> &'static str {
         if pinned {
@@ -197,6 +210,44 @@ impl SearchableListItem for RepoChoice {
     fn value(&self) -> &String {
         &self.value
     }
+
+    /// In the headless shots, the title with its laid-out bounds recorded;
+    /// the kit's default (the title alone) everywhere else.
+    #[cfg(all(test, feature = "shots"))]
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        shots_probed(self.title.clone(), format!("row:{}", self.title))
+    }
+}
+
+#[cfg(all(test, feature = "shots"))]
+thread_local! {
+    /// Laid-out bounds of the picker's section titles ("title:…") and row
+    /// titles ("row:…") from the last frame, for the headless shots.
+    pub(crate) static SHOTS_PICKER: std::cell::RefCell<
+        std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `text` in a box whose laid-out bounds are recorded under `key`.
+#[cfg(all(test, feature = "shots"))]
+fn shots_probed(text: SharedString, key: String) -> AnyElement {
+    use gpui::{ParentElement as _, Styled as _};
+    gpui::div()
+        .relative()
+        .child(text)
+        .child(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    SHOTS_PICKER.with(|map| map.borrow_mut().insert(key.clone(), bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 /// What the picker holds.
@@ -217,7 +268,7 @@ pub(crate) struct RepoListInput<'a> {
     pub current: Option<(&'a str, bool)>,
 }
 
-/// The picker's sections; a section's title is drawn over it when it has one.
+/// The picker's sections, each under its heading.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RepoList {
     sections: Vec<(Option<SharedString>, Vec<RepoChoice>)>,
@@ -230,11 +281,14 @@ pub(crate) struct RepoList {
 
 impl RepoList {
     pub(crate) fn new<'a>(input: &RepoListInput<'a>, chosen: Rc<Cell<Option<RepoAction>>>) -> Self {
-        // No All row where the provider shows one repository at a time
-        // (design ruling, 2026-12-11).
+        // The list measures the first visible heading for every group.
+        // A search can put any group first, so none can be untitled.
         let mut sections = Vec::new();
         if input.all {
-            sections.push((None, vec![RepoChoice::repo(input.words.all)]));
+            sections.push((
+                Some(BOARD_SCOPE.into()),
+                vec![RepoChoice::repo(input.words.all)],
+            ));
         }
         let mut seen: Vec<&str> = vec![input.words.all];
         // Each repository once, in the first group that has it.
@@ -255,7 +309,7 @@ impl RepoList {
             sections.push((Some(PINNED.into()), pinned));
         }
         if !rest.is_empty() {
-            sections.push((None, rest));
+            sections.push((Some(input.words.group().into()), rest));
         }
         let mut actions = Vec::new();
         if input.discovery {
@@ -268,8 +322,12 @@ impl RepoList {
             ));
         }
         if !actions.is_empty() {
-            let title = (!input.count.is_empty()).then(|| input.count.to_owned().into());
-            sections.push((title, actions));
+            let title = if input.count.is_empty() {
+                ACTIONS
+            } else {
+                input.count
+            };
+            sections.push((Some(title.to_owned().into()), actions));
         }
         let mut list = Self {
             sections,
@@ -326,10 +384,16 @@ impl SearchableListDelegate for RepoList {
     #[allow(deprecated)]
     fn section(&self, section: usize) -> Option<AnyElement> {
         let (ix, _) = self.matched.get(section)?;
-        self.sections[*ix]
-            .0
-            .clone()
-            .map(|title| title.into_any_element())
+        self.sections[*ix].0.clone().map(|title| {
+            #[cfg(all(test, feature = "shots"))]
+            {
+                shots_probed(title.clone(), format!("title:{title}"))
+            }
+            #[cfg(not(all(test, feature = "shots")))]
+            {
+                title.into_any_element()
+            }
+        })
     }
 
     fn items_count(&self, section: usize) -> usize {
@@ -507,7 +571,10 @@ mod tests {
         assert_eq!(
             outline(&[], false),
             [
-                (None, names(&["acme/api", "acme/web"])),
+                (
+                    Some("Repositories".into()),
+                    names(&["acme/api", "acme/web"])
+                ),
                 (Some("2 repositories".into()), names(&[REFRESH_REPOS])),
             ]
         );
@@ -515,7 +582,10 @@ mod tests {
             outline(&names(&["acme/web"]), false)[0],
             (Some(PINNED.into()), names(&["acme/web"]))
         );
-        assert_eq!(outline(&[], true)[0], (None, names(&["All repositories"])));
+        assert_eq!(
+            outline(&[], true)[0],
+            (Some(BOARD_SCOPE.into()), names(&["All repositories"]))
+        );
     }
 
     /// The GitLab list: All projects first, then Refresh projects and the
@@ -543,7 +613,14 @@ mod tests {
             (true, "Unpin current project"),
         ] {
             let outline = list(pinned);
-            assert_eq!(outline[0], (None, names(&["All projects"])));
+            assert_eq!(
+                outline[0],
+                (Some(BOARD_SCOPE.into()), names(&["All projects"]))
+            );
+            assert_eq!(
+                outline[1],
+                (Some("Projects".into()), names(&["acme/api", "acme/web"]))
+            );
             assert_eq!(
                 outline.last(),
                 Some(&(Some("2 projects".into()), names(&["Refresh projects", pin])))
@@ -620,9 +697,9 @@ mod tests {
         assert_eq!(
             with(Some(("acme/docs", false))),
             [
-                (None, names(&["All repositories"])),
+                (Some(BOARD_SCOPE.into()), names(&["All repositories"])),
                 (Some(PINNED.into()), names(&["acme/web", "acme/api"])),
-                (None, names(&["acme/docs"])),
+                (Some("Repositories".into()), names(&["acme/docs"])),
                 (
                     Some("3 repositories".into()),
                     names(&[REFRESH_REPOS, "Pin current repository"])
@@ -663,16 +740,19 @@ mod tests {
         assert_eq!(
             list(&repos, "2 repositories", true).outline(),
             [
-                (None, names(&["All repositories"])),
-                (None, names(&["acme/api", "acme/web"])),
+                (Some(BOARD_SCOPE.into()), names(&["All repositories"])),
+                (
+                    Some("Repositories".into()),
+                    names(&["acme/api", "acme/web"])
+                ),
                 (Some("2 repositories".into()), names(&[REFRESH_REPOS])),
             ]
         );
-        // Before discovery has counted anything the action has no heading;
-        // a provider that cannot list repositories has no action.
+        // Before discovery has counted anything the action sits under
+        // Actions; a provider that cannot list repositories has no action.
         assert_eq!(
             list(&repos, "", true).outline().pop(),
-            Some((None, names(&[REFRESH_REPOS])))
+            Some((Some(ACTIONS.into()), names(&[REFRESH_REPOS])))
         );
         assert_eq!(list(&repos, "", false).outline().len(), 2);
     }
@@ -711,6 +791,9 @@ mod tests {
         let repos = names(&["acme/api", "acme/web"]);
         let mut list = list(&repos, "2 repositories", true);
         list.search("WEB");
-        assert_eq!(list.outline(), [(None, names(&["acme/web"]))]);
+        assert_eq!(
+            list.outline(),
+            [(Some("Repositories".into()), names(&["acme/web"]))]
+        );
     }
 }

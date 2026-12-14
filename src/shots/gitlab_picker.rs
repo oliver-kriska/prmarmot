@@ -68,7 +68,7 @@ fn picker(theme: &str) {
         .and_then(|weak| weak.upgrade())
         .expect("the board's view");
     // Discovery runs after the first board: five projects, the current one
-    // among them.
+    // among them, the actions under their count.
     let root_read = root.clone();
     settle(&mut cx, Duration::from_secs(20), |cx| {
         let app = root_read.read(cx);
@@ -76,12 +76,19 @@ fn picker(theme: &str) {
             && app
                 .shots_repo_outline(cx)
                 .last()
-                .is_some_and(|(title, _)| title.is_some())
+                .and_then(|(title, _)| title.as_deref())
+                .is_some_and(|title| title.starts_with(|c: char| c.is_ascii_digit()))
     });
     let outline = cx.update(|cx| root.read(cx).shots_repo_outline(cx));
     println!("shots: gitlab picker {outline:?}");
     let words = PickerWords::PROJECT;
-    assert_eq!(outline[0], (None, vec![words.all.to_owned()]));
+    assert_eq!(
+        outline[0],
+        (
+            Some(crate::app::repo_list::BOARD_SCOPE.to_owned()),
+            vec![words.all.to_owned()]
+        )
+    );
     assert!(outline
         .iter()
         .any(|(_, rows)| rows.iter().any(|row| row == "demo-labs/design/tokens")));
@@ -153,12 +160,19 @@ fn github_picker_keeps_repositories() {
                 && app
                     .shots_repo_outline(cx)
                     .last()
-                    .is_some_and(|(title, _)| title.is_some())
+                    .and_then(|(title, _)| title.as_deref())
+                    .is_some_and(|title| title.starts_with(|c: char| c.is_ascii_digit()))
         });
         let outline = board.cx.update(|cx| root.read(cx).shots_repo_outline(cx));
         println!("shots: github picker {outline:?}");
         let words = PickerWords::REPOSITORY;
-        assert_eq!(outline[0], (None, vec![words.all.to_owned()]));
+        assert_eq!(
+            outline[0],
+            (
+                Some(crate::app::repo_list::BOARD_SCOPE.to_owned()),
+                vec![words.all.to_owned()]
+            )
+        );
         let (title, actions) = outline.last().expect("actions");
         assert!(
             title
@@ -204,4 +218,27 @@ fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui
         .expect("click");
         cx.run_until_parked();
     }
+}
+
+/// The picker's group headings on a GitLab board, measured as
+/// `picker_headings` measures them: no heading over the first row under
+/// it, unfiltered and with the All row filtered out.
+#[test]
+fn gitlab_picker_headings_do_not_overlap() {
+    let mut overlaps = Vec::new();
+    for theme in ["light", "dark"] {
+        let config =
+            config(theme).replace("[auth]", "pinned_repos = [\"demo-labs/docs\"]\n\n[auth]");
+        for (query, case) in [("", "all"), (super::picker_headings::HIDES_ALL, "filtered")] {
+            overlaps.extend(super::picker_headings::measure(
+                &config,
+                query,
+                &format!("gitlab-picker-headings-{case}-{theme}"),
+            ));
+        }
+    }
+    assert!(
+        overlaps.is_empty(),
+        "headings drawn over their first row: {overlaps:#?}"
+    );
 }

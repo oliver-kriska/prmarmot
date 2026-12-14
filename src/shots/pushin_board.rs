@@ -1024,7 +1024,7 @@ fn pushin_board(theme: &str) {
     assert_eq!(
         outline[0],
         (
-            None,
+            Some("Repositories".to_owned()),
             vec![
                 "demo-labs/atlas".to_owned(),
                 "demo-labs/docs".to_owned(),
