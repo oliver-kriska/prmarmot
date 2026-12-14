@@ -54,7 +54,7 @@ pub fn find<'a>(
         // Each line is folded once and searched with the standard library's
         // linear (two-way) search, so a keystroke costs work in proportion
         // to the text, never text times query (N16).
-        let folded = Folded::of(text);
+        let mut folded = Folded::of(text);
         let mut from = 0;
         while let Some(span) = folded.find(&needle, from) {
             if found.hits.len() == max_hits {
@@ -71,40 +71,53 @@ pub fn find<'a>(
 /// Every character in lower case. Characters whose lower case is more than
 /// one character (such as `İ`) become that whole sequence.
 fn fold_all(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
+    }
+    folded
 }
 
 /// A line in lower case, with where each of its characters starts in both
 /// the folded and the original text.
 struct Folded<'a> {
-    text: &'a str,
+    /// Non-ASCII source until the first candidate needs its byte offsets.
+    unmapped: Option<&'a str>,
     folded: String,
-    /// `(folded start, original start)` per character, then both ends;
-    /// empty for ASCII text, whose offsets are the same in both.
+    /// `(folded start, original start)` per character, then both ends.
     starts: Vec<(usize, usize)>,
 }
 
 impl<'a> Folded<'a> {
     fn of(text: &'a str) -> Self {
-        if text.is_ascii() {
-            return Folded {
-                text,
-                folded: text.to_ascii_lowercase(),
-                starts: Vec::new(),
+        let ascii = text.is_ascii();
+        Folded {
+            unmapped: (!ascii).then_some(text),
+            folded: if ascii {
+                text.to_ascii_lowercase()
+            } else {
+                fold_all(text)
+            },
+            starts: Vec::new(),
+        }
+    }
+
+    fn map_offsets(&mut self, text: &str) {
+        self.starts.reserve(text.len() + 1);
+        let mut folded = 0;
+        for (at, ch) in text.char_indices() {
+            self.starts.push((folded, at));
+            folded += if ch.is_ascii() {
+                1
+            } else {
+                ch.to_lowercase().map(char::len_utf8).sum()
             };
         }
-        let mut folded = String::with_capacity(text.len());
-        let mut starts = Vec::with_capacity(text.len() + 1);
-        for (at, ch) in text.char_indices() {
-            starts.push((folded.len(), at));
-            folded.extend(ch.to_lowercase());
-        }
-        starts.push((folded.len(), text.len()));
-        Folded {
-            text,
-            folded,
-            starts,
-        }
+        self.starts.push((folded, text.len()));
     }
 
     /// The original byte offset where a folded offset starts a character.
@@ -121,19 +134,19 @@ impl<'a> Folded<'a> {
     /// The first match of `needle` (already folded) starting at or after
     /// original byte `from`, as an original byte range. A match must start
     /// and end on whole characters of the line.
-    fn find(&self, needle: &str, from: usize) -> Option<Range<usize>> {
+    fn find(&mut self, needle: &str, from: usize) -> Option<Range<usize>> {
         let mut at = if self.starts.is_empty() {
             from
         } else {
             let i = self.starts.partition_point(|&(_, o)| o < from);
             self.starts.get(i)?.0
         };
-        if self.text.len() < from {
-            return None;
-        }
         while at <= self.folded.len() {
             let start = at + self.folded.get(at..)?.find(needle)?;
             let end = start + needle.len();
+            if let Some(text) = self.unmapped.take() {
+                self.map_offsets(text);
+            }
             if let (Some(s), Some(e)) = (self.original(start), self.original(end)) {
                 return Some(s..e);
             }
@@ -216,6 +229,18 @@ mod tests {
         let found = find([line], "retry", 10).unwrap();
         let span = found.hits[0].span.clone();
         assert_eq!(&line[span], "Retry");
+    }
+
+    #[test]
+    fn matches_need_both_boundaries_of_an_expanded_lowercase_character() {
+        let line = "İiİKİ";
+        assert_eq!(spans(&find([line], "i", 10).unwrap()), [(0, 2..3)]);
+        assert!(find([line], "\u{307}", 10).unwrap().hits.is_empty());
+        assert_eq!(
+            spans(&find([line], "i\u{307}", 10).unwrap()),
+            [(0, 0..2), (0, 3..5), (0, 8..10)]
+        );
+        assert_eq!(spans(&find([line], "k", 10).unwrap()), [(0, 5..8)]);
     }
 
     #[test]
