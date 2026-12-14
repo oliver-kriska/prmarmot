@@ -3089,11 +3089,20 @@ impl ReaderView {
         cx.notify();
     }
 
+    fn file_destination(&self, ready: &Ready, forward: bool) -> Option<usize> {
+        files::step(
+            ready.entries.len(),
+            ready.current,
+            self.tree_kept(ready).as_deref().map(Vec::as_slice),
+            forward,
+        )
+    }
+
     fn step_file(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &self.body else {
             return;
         };
-        if let Some(at) = files::step(ready.entries.len(), ready.current, forward) {
+        if let Some(at) = self.file_destination(ready, forward) {
             self.go_to_file(at, window, cx);
         }
     }
@@ -6573,10 +6582,12 @@ mod emphasis_tests {
         ];
         let index = index_of(&entries);
         let current = rail_follows(&index, Some("src/a.rs"), None);
-        assert_eq!(step(entries.len(), current, true), Some(1));
+        let kept = [true, true, false];
+        assert_eq!(step(entries.len(), current, Some(&kept), true), Some(1));
         let current = rail_follows(&index, Some("Cargo.lock"), current);
-        assert_eq!(step(entries.len(), current, true), Some(2));
-        assert_eq!(step(entries.len(), current, false), Some(0));
+        assert_eq!(step(entries.len(), current, Some(&kept), true), None);
+        assert_eq!(step(entries.len(), current, None, true), Some(2));
+        assert_eq!(step(entries.len(), current, None, false), Some(0));
     }
 
     /// R13: the rail marks the file at the top of the view, keeps its mark
