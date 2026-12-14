@@ -753,6 +753,179 @@ fn find_reveals_a_folded_match_without_unmarking_or_fetching() {
     board.finish();
 }
 
+/// Add Rust and TypeScript to Atlas, with both ASCII and non-ASCII lines.
+/// Successive prefixes of `turnsx` narrow the results all the way to a miss.
+/// Even the large case fits automatic admission, without a budget override.
+fn find_fixture(files: usize, lines: usize) -> PathBuf {
+    let base = atlas("atlas-128");
+    let mut diff = std::fs::read_to_string(base.join("compare.diff")).unwrap();
+    for file in 0..files {
+        let (ext, ty) = if file % 2 == 0 {
+            ("rs", ": &str")
+        } else {
+            ("ts", "")
+        };
+        let path = format!("labels/regions_{file}.{ext}");
+        diff.push_str(&format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..ab{file:05x}\n\
+             --- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"
+        ));
+        for n in 0..lines {
+            let label = match n % 100 {
+                0 => "İzmir Turns",
+                1 => "東京 turn",
+                2 => "München turbine",
+                3 => "tuple",
+                4..=51 => "Málaga",
+                _ => "London",
+            };
+            diff.push_str(&format!("+const LABEL_{n}{ty} = \"{label}\";\n"));
+        }
+    }
+    fixture_variant(
+        &base,
+        "find-typing",
+        |pull| {
+            pull["changed_files"] = (pull["changed_files"].as_u64().unwrap() + files as u64).into();
+            pull["additions"] =
+                (pull["additions"].as_u64().unwrap() + (files * lines) as u64).into();
+        },
+        Some(&diff),
+    )
+}
+
+/// GPUI's test mode flushes InputEvent::Change and draws dirty windows
+/// before update_window returns. An explicit draw would time a second frame.
+fn find_key(
+    board: &mut OpenPrBoard,
+    key: &str,
+    query: &str,
+    status: Option<&str>,
+) -> (Duration, Duration) {
+    use crate::reader::SHOTS_FIND;
+    let stroke = gpui::Keystroke {
+        modifiers: Default::default(),
+        key: key.into(),
+        key_char: (key.len() == 1).then(|| key.into()),
+    };
+    SHOTS_FIND.set(None);
+    let start = std::time::Instant::now();
+    let dispatch = board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            window.dispatch_keystroke(stroke, cx);
+            start.elapsed()
+        })
+        .expect("dispatch Find key");
+    let drawn = start.elapsed();
+    let (text, shown) = SHOTS_FIND.take().expect("Find was not painted with focus");
+    assert_eq!(text, query, "after {key}");
+    assert_eq!(shown.as_deref(), status, "Find {query:?} after {key}");
+    board.cx.run_until_parked();
+    (dispatch, drawn)
+}
+
+/// `cargo test -p prmarmot --features shots shots::reader_scenes::find_typing -- --exact --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "headless Find input-to-draw measurement; run alone by name"]
+fn find_typing() {
+    use prmarmot_core::reader::{admission::MAX_FIND_HITS, find};
+
+    const QUERY: &str = "turnsx";
+    println!(
+        "Find wall ms: key dispatch / through GPUI update and draw, including the paint probe. \
+         No frame wait, GPU present or readback. One warm-up round excluded."
+    );
+    for (case, files, lines) in [("ordinary", 2, 100), ("large", 10, 1_900)] {
+        let fixture = find_fixture(files, lines);
+        let mut board = themed_board(&fixture, "light");
+        let pull =
+            serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+        let view = resume(&mut board, saved_place(&pull, "src/turns.rs"));
+        let used = board.cx.update(|cx| view.read(cx).shots_used());
+        // Independent oracle for these fixtures: only hunk source lines, no
+        // file headers. The ASCII needle never splits a folded character.
+        let diff = std::fs::read_to_string(fixture.join("compare.diff")).unwrap();
+        let source: Vec<_> = diff
+            .lines()
+            .filter(|s| {
+                s.starts_with(['+', '-', ' ']) && !s.starts_with("+++ ") && !s.starts_with("--- ")
+            })
+            .map(str::to_lowercase)
+            .collect();
+        assert_eq!(used.lines, source.len(), "all patch lines admitted");
+        println!(
+            "{case}: {} lines, {} patch bytes, {W}x{H}",
+            used.lines, used.bytes
+        );
+        let mut statuses = vec![None];
+        for end in 1..=QUERY.len() {
+            let prefix = &QUERY[..end];
+            let count: usize = source.iter().map(|line| line.matches(prefix).count()).sum();
+            println!("  {prefix}: {count} hits before cap");
+            statuses.push(find::status_text(
+                count.min(MAX_FIND_HITS),
+                count > MAX_FIND_HITS,
+                None,
+                (count > 0).then_some(0),
+            ));
+        }
+        assert!(
+            statuses.windows(2).all(|pair| pair[0] != pair[1]),
+            "each key must change the displayed status"
+        );
+        board.dispatch(Box::new(crate::app::FocusSearch));
+        HoldProbe {
+            any: board.window,
+            view: &view,
+        }
+        .draw(&mut board.cx);
+        assert_eq!(
+            crate::reader::SHOTS_FIND.take(),
+            Some((String::new(), None)),
+            "Find opened empty and focused"
+        );
+        let mut typed = Vec::new();
+        let mut erased = Vec::new();
+        for round in 0..=20 {
+            for (end, status) in statuses.iter().enumerate().skip(1) {
+                let sample = find_key(
+                    &mut board,
+                    &QUERY[end - 1..end],
+                    &QUERY[..end],
+                    status.as_deref(),
+                );
+                if round > 0 {
+                    typed.push(sample);
+                }
+            }
+            for (end, status) in statuses.iter().enumerate().rev().skip(1) {
+                let sample = find_key(&mut board, "backspace", &QUERY[..end], status.as_deref());
+                if round > 0 {
+                    erased.push(sample);
+                }
+            }
+        }
+        for (action, samples) in [("type", typed), ("backspace", erased)] {
+            let (dispatch, drawn): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+            for (metric, mut times) in [("dispatch", dispatch), ("dispatch_to_draw", drawn)] {
+                times.sort_unstable();
+                let n = times.len();
+                let ms = |p: usize| times[(n * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
+                println!(
+                    "{case} {action} {metric}_ms n={n} p50={:.3} p95={:.3} p99={:.3} max={:.3}",
+                    ms(50),
+                    ms(95),
+                    ms(99),
+                    ms(100)
+                );
+            }
+        }
+        board.finish();
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+}
+
 /// Open PR… with the demo pull request's address typed in.
 #[test]
 fn reader_open_pr_sheet() {
