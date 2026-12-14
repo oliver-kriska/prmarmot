@@ -955,7 +955,7 @@ values in the code. New features get the next free number in their area.
   When a nearby insertion or deletion shifts an edit in a small block, word highlights follow the edit.
   With as many lines added as removed, the reader pairs lines by position unless another line matches better.
   If a shift is ambiguous or would highlight unrelated words opposite each other, the reader highlights only
-  the changed lines. _unreleased_
+  the changed lines. _since v0.26.0_
 - **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
   Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at
@@ -1006,10 +1006,10 @@ values in the code. New features get the next free number in their area.
   file by path; `⌘F` / `Ctrl+F` find in loaded changes, then Enter and `Shift+Enter` for the next and previous
   match; `Esc` closes Find, the picker, or the reader. More → **Keyboard shortcuts** lists them. _since v0.23.0_
   **Previous file** and **Next file** (keys, More and footer) follow the path and **Unviewed only** filters.
-  If marking a file Viewed hides it, you can still step from its place in the list. _unreleased_
+  If marking a file Viewed hides it, you can still step from its place in the list. _since v0.26.0_
   After you follow a thread into the code, **Jump back** (`⌘[` on macOS, `Alt+←` on Linux, More → Navigate
   or the footer when it fits) returns once to the line you left. Following more threads keeps that first line.
-  Choosing a different file, change or Find match, reloading or leaving the comparison clears it. _unreleased_
+  Choosing a different file, change or Find match, reloading or leaving the comparison clears it. _since v0.26.0_
 - **F-reader-14** **Find in loaded changes** matches literal text, ignoring case, in loaded code, including folded
   files, but skips headers and review comments: "Match 3 of 41", up to 1,000 matches. Revealing a match unfolds
   its file, keeps its Viewed mark and fetches nothing. _since v0.23.0_
@@ -1028,7 +1028,7 @@ values in the code. New features get the next free number in their area.
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
   viewed marks for owner/repo#N on this computer." _since v0.25.0_
   Inside a long deletion, **Resume** keeps the removed line you were reading instead of jumping back to the
-  last unchanged line above it. _unreleased_
+  last unchanged line above it. _since v0.26.0_
 - **F-reader-17** Settings → **Reading changes** → **Diff colours** colours only the reader: **Use app colours**
   (default), **Review**, **Blue/orange** (added in blue, removed in orange, for red–green colour vision), or your own
   scheme, `reader_colors` = `app` | `review` | `blue-orange` | `user:<file name>`. A scheme is a JSON file in
@@ -1170,7 +1170,7 @@ values in the code. New features get the next free number in their area.
 - **F-reader-29** While reading changes, press `i` or choose **Description** (under **More** in a narrow window)
   to read the current PR's description over the diff. It scrolls separately and stays open until you press `i`
   again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. Pictures read as
-  words. The sheet shares the description with Details and the overview and never asks for comments. _unreleased_
+  words. The sheet shares the description with Details and the overview and never asks for comments. _since v0.26.0_
 
 ## Platform notes
 
