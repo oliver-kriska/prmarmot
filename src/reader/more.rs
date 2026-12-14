@@ -232,7 +232,7 @@ pub fn footer_text(
 ) -> String {
     let mut parts = vec![footer_shown(footer)];
     parts.extend(footer_rest(footer, narrow));
-    parts.extend(footer_progress(progress, FooterFit::WHOLE).0);
+    parts.extend(footer_progress(progress, FooterFit::WHOLE));
     parts.join(" \u{b7} ")
 }
 
@@ -249,7 +249,7 @@ pub struct FooterWidths {
     pub jump_back: f32,
     /// "· 12,006 lines" with its gap; 0 when there is none.
     pub lines: f32,
-    /// The 84 × 4 track with its gap; 0 while pages remain.
+    /// The track or completion check with its gap; 0 while pages remain.
     pub bar: f32,
     /// "2 of 6 viewed" and "2/6 viewed", with their gap.
     pub count: f32,
@@ -266,7 +266,7 @@ pub struct FooterFit {
     pub jump_back: bool,
     /// The line count.
     pub lines: bool,
-    /// The 84 × 4 track.
+    /// Space for the track or completion check.
     pub bar: bool,
     /// The count beside it; it gives way only to the footer's notice.
     pub count: bool,
@@ -338,22 +338,18 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
     fit
 }
 
-/// The footer's progress: its words while the count is drawn, and the
-/// bar's fill when a bar is drawn (never while pages remain: the share of
-/// an unknown whole is not drawn; core's `Progress::fraction`).
+/// The visible count; the spoken value always keeps the full wording.
 pub fn footer_progress(
     progress: &prmarmot_core::reader::progress::Progress,
     fit: FooterFit,
-) -> (Option<String>, Option<f32>) {
-    if !fit.count {
-        return (None, None);
-    }
-    let text = if fit.short {
-        progress.short_text()
+) -> Option<String> {
+    if !fit.count || progress.total == 0 {
+        None
+    } else if fit.short {
+        Some(progress.short_text())
     } else {
-        progress.viewed_text()
-    };
-    (Some(text), progress.fraction().filter(|_| fit.bar))
+        Some(progress.viewed_text())
+    }
 }
 
 /// The progress of `viewed` among `listed` of `total` files (tests).
@@ -837,8 +833,7 @@ mod tests {
         );
     }
 
-    /// Design: one bar beside the count with Done reading, never for an
-    /// unknown whole; "All 6 files viewed" fills the bar. Jump back goes
+    /// The track and completion check share one slot. Jump back goes
     /// first, then the line count, then the track, then the count shortens,
     /// then Done reading leaves; the steps never. The footer's notice may
     /// take the count's place, never the steps'.
@@ -903,26 +898,31 @@ mod tests {
                 ..without_count
             }
         );
-        let (text, fill) = footer_progress(&six(2, 6), FooterFit::WHOLE);
-        assert_eq!(text.as_deref(), Some("2 of 6 viewed"));
-        assert!((fill.unwrap() - 2. / 6.).abs() < 1e-6);
+        assert_eq!(
+            footer_progress(&six(2, 6), FooterFit::WHOLE).as_deref(),
+            Some("2 of 6 viewed")
+        );
         assert_eq!(
             footer_progress(&six(2, 6), at(570.)),
-            (Some("2/6 viewed".to_owned()), None)
+            Some("2/6 viewed".to_owned())
         );
         assert_eq!(
             footer_progress(&six(6, 6), FooterFit::WHOLE),
-            (Some("All 6 files viewed".to_owned()), Some(1.))
+            Some("All 6 files viewed".to_owned())
         );
-        assert_eq!(footer_progress(&six(2, 6), without_count), (None, None));
-        // Pages still to come: the sentence as before, no bar.
+        assert_eq!(footer_progress(&six(2, 6), without_count), None);
+        assert_eq!(
+            footer_progress(&progress_of(0, 0, 0), FooterFit::WHOLE),
+            None
+        );
+        // Pages still to come: the sentence keeps its qualifier.
         assert_eq!(
             footer_progress(&six(2, 4), FooterFit::WHOLE),
-            (Some("2 viewed among 4 loaded".to_owned()), None)
+            Some("2 viewed among 4 loaded".to_owned())
         );
         assert_eq!(
             footer_progress(&six(2, 4), at(570.)),
-            (Some("2 viewed among 4 loaded".to_owned()), None)
+            Some("2 viewed among 4 loaded".to_owned())
         );
     }
 

@@ -131,16 +131,7 @@ fn resume(
     board: &mut OpenPrBoard,
     place: prmarmot_core::reader::place::Place,
 ) -> gpui::Entity<crate::reader::ReaderView> {
-    let root = board_root();
-    let view = board
-        .cx
-        .update_window(board.window, |_, window, cx| {
-            root.update(cx, |app, cx| {
-                app.open_place(place, window, cx);
-                app.shots_reader().unwrap()
-            })
-        })
-        .unwrap();
+    let view = open_place(board, place);
     settle(&mut board.cx, Duration::from_secs(30), |cx| {
         let reader = view.read(cx);
         reader.shown() && reader.shots_review_loaded()
@@ -152,6 +143,270 @@ fn resume(
     }
     .draw(&mut board.cx);
     view
+}
+
+fn open_place(
+    board: &mut OpenPrBoard,
+    place: prmarmot_core::reader::place::Place,
+) -> gpui::Entity<crate::reader::ReaderView> {
+    let root = board_root();
+    board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            root.update(cx, |app, cx| {
+                app.open_place(place, window, cx);
+                app.shots_reader().unwrap()
+            })
+        })
+        .unwrap()
+}
+
+/// Last mark, away from the file being read: the unresolved discussion
+/// stays on screen, and losing a mark immediately brings the track back.
+#[test]
+fn review_progress_at_the_last_file() {
+    use crate::app::{SHOTS_BOUNDS, SHOTS_DRAWN};
+    let fixture = find_fixture(50, 1);
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    let diff = std::fs::read_to_string(fixture.join("compare.diff")).unwrap();
+    let last = "web/src/board.ts";
+    let viewed: Vec<_> = diff
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("diff --git ")?
+                .split_once(" b/")
+                .map(|(_, path)| path)
+        })
+        .filter(|path| *path != last)
+        .collect();
+    assert_eq!(viewed.len(), 55);
+    std::fs::write(
+        fixture.join("viewed.json"),
+        serde_json::to_vec(&viewed).unwrap(),
+    )
+    .unwrap();
+    for (width, name) in [(1100., "rail"), (1099., "launcher")] {
+        let mut board = open_pr_board_at(&fixture, false, width);
+        let any = board.window;
+        let view = resume(&mut board, saved_place(&pull, "src/turns.rs"));
+        let cx = &mut board.cx;
+        settle(cx, Duration::from_secs(30), |cx| {
+            view.read(cx).shots_viewed().len() == 55
+        });
+        // Mark an already folded file to isolate the progress change from
+        // the diff's own repositioning when a file collapses.
+        cx.update(|cx| view.update(cx, |reader, cx| reader.shots_fold_file(last, true, cx)));
+        let probe = HoldProbe { any, view: &view };
+        let step = |cx: &mut HeadlessAppContext, op| {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.shots_tree(op, window, cx));
+            })
+            .unwrap();
+            probe.draw(cx);
+        };
+        step(cx, TreeOp::Jump("src/turns.rs"));
+        step(cx, TreeOp::ScrollCode(5));
+        let before = cx.update(|cx| view.read(cx).shots_follow(cx));
+        assert!(before.1.starts_with("turns.rs:"), "{before:?}");
+        let capture = |cx: &mut HeadlessAppContext, suffix, done| {
+            SHOTS_DRAWN.with(|set| set.borrow_mut().clear());
+            SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+            probe.draw(cx);
+            cx.update(|cx| {
+                let reader = view.read(cx);
+                assert_eq!(reader.shots_viewed().len(), if done { 56 } else { 55 });
+                assert!(!reader.shots_finished());
+            });
+            SHOTS_DRAWN.with(|set| {
+                let set = set.borrow();
+                for key in ["progress-top-check", "progress-footer-check"] {
+                    assert_eq!(set.contains(key), done, "{key}");
+                }
+                for key in ["progress-top-track", "progress-footer-track"] {
+                    assert_eq!(set.contains(key), !done, "{key}");
+                }
+            });
+            SHOTS_BOUNDS.with(|map| {
+                let top = map.borrow()["reader-top-count"];
+                let right = if width == 1100. { 280. } else { width };
+                assert!(
+                    (f32::from(top.right()) - (right - 8.)).abs() <= 1.,
+                    "{top:?}"
+                );
+            });
+            shoot(cx, any, &format!("reader-progress-{name}-{suffix}"));
+        };
+        capture(cx, "55", false);
+        step(cx, TreeOp::View(last));
+        assert_eq!(cx.update(|cx| view.read(cx).shots_follow(cx)), before);
+        capture(cx, "56", true);
+        step(cx, TreeOp::Changed(last));
+        assert_eq!(cx.update(|cx| view.read(cx).shots_follow(cx)), before);
+        capture(cx, "changed", false);
+        step(cx, TreeOp::View(last));
+        if width < 1100. {
+            step(cx, TreeOp::Picker);
+        }
+        step(cx, TreeOp::UnviewedOnly);
+        capture(cx, "filtered", true);
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |reader, cx| reader.shots_show_threads(window, cx));
+        })
+        .unwrap();
+        capture(cx, "threads", true);
+        board.finish();
+    }
+    let _ = std::fs::remove_dir_all(fixture);
+}
+
+#[test]
+fn review_progress_without_a_rail() {
+    use crate::app::{SHOTS_BOUNDS, SHOTS_DRAWN};
+    let diff = "diff --git a/label.rs b/label.rs\nindex 1111111..2222222 100644\n--- a/label.rs\n+++ b/label.rs\n@@ -1 +1 @@\n-const OPEN: bool = false;\n+const OPEN: bool = true;\n";
+    for count in [0, 1] {
+        let fixture = fixture_variant(
+            &atlas("atlas-128"),
+            "one-or-none",
+            |pull| {
+                pull["changed_files"] = count.into();
+                pull["additions"] = count.into();
+                pull["deletions"] = count.into();
+            },
+            Some(if count == 0 { "" } else { diff }),
+        );
+        for file in ["threads.json", "viewed.json"] {
+            std::fs::write(fixture.join(file), "[]").unwrap();
+        }
+        let pull =
+            serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+        let mut board = open_pr_board(&fixture, false);
+        let any = board.window;
+        let place = saved_place(&pull, "label.rs");
+        SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        if count == 0 {
+            let view = open_place(&mut board, place);
+            settle(&mut board.cx, Duration::from_secs(30), |cx| {
+                view.read(cx).shots_settled()
+            });
+            assert!(board
+                .cx
+                .update(|cx| view.read(cx).shots_empty_sentence().is_some()));
+            shoot(&mut board.cx, any, "reader-progress-empty");
+            SHOTS_BOUNDS.with(|map| {
+                assert!(!map.borrow().contains_key("reader-top-count"));
+                assert!(!map.borrow().contains_key("reader-footer-count"));
+            });
+        } else {
+            let view = resume(&mut board, place);
+            let probe = HoldProbe { any, view: &view };
+            shoot(&mut board.cx, any, "reader-progress-single");
+            SHOTS_DRAWN.with(|set| set.borrow_mut().clear());
+            board
+                .cx
+                .update_window(any, |_, window, cx| {
+                    view.update(cx, |reader, cx| {
+                        reader.shots_tree(TreeOp::View("label.rs"), window, cx)
+                    });
+                })
+                .unwrap();
+            probe.draw(&mut board.cx);
+            SHOTS_DRAWN.with(|set| assert!(set.borrow().contains("progress-top-check")));
+            shoot(&mut board.cx, any, "reader-progress-single-viewed");
+        }
+        board.finish();
+        let _ = std::fs::remove_dir_all(fixture);
+    }
+}
+
+/// The same thousand marks on a complete manifest and on one where the
+/// next page failed. A faint custom accent should still show against its track.
+#[test]
+fn review_progress_on_a_paged_comparison() {
+    use crate::app::{SHOTS_BOUNDS, SHOTS_DRAWN};
+    let paths: Vec<_> = (0..1000).map(|n| format!("labels/file{n:04}.rs")).collect();
+    let diff: String = paths
+        .iter()
+        .map(|path| format!("diff --git a/{path} b/{path}\n"))
+        .collect();
+    for (total, name) in [(1000, "long"), (3000, "partial")] {
+        let fixture = fixture_variant(
+            &atlas("atlas-128"),
+            name,
+            |pull| {
+                pull["changed_files"] = total.into();
+            },
+            Some(&diff),
+        );
+        std::fs::write(fixture.join("threads.json"), "[]").unwrap();
+        std::fs::write(
+            fixture.join("viewed.json"),
+            serde_json::to_vec(&paths).unwrap(),
+        )
+        .unwrap();
+        for (i, page) in paths.chunks(100).enumerate() {
+            let files: Vec<_> = page
+                .iter()
+                .map(|path| {
+                    serde_json::json!({
+                        "filename": path, "sha": "a".repeat(40), "additions": 1, "deletions": 1,
+                        "patch": "@@ -1 +1 @@\n-// Old label\n+// New label"
+                    })
+                })
+                .collect();
+            std::fs::write(
+                fixture.join(format!("files-{}.json", i + 1)),
+                serde_json::to_vec(&files).unwrap(),
+            )
+            .unwrap();
+        }
+        let pull =
+            serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+        let mut board = open_pr_board(&fixture, false);
+        let any = board.window;
+        if total > 1000 {
+            std::env::set_var("PRMARMOT_DEMO_READER_FAIL_PAGE", "11");
+        }
+        let view = resume(&mut board, saved_place(&pull, &paths[0]));
+        std::env::remove_var("PRMARMOT_DEMO_READER_FAIL_PAGE");
+        let cx = &mut board.cx;
+        settle(cx, Duration::from_secs(30), |cx| {
+            view.read(cx).shots_viewed().len() == 1000
+        });
+        assert_eq!(cx.update(|cx| view.read(cx).shots_viewed().len()), 1000);
+        SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+        SHOTS_DRAWN.with(|set| set.borrow_mut().clear());
+        cx.update(|cx| {
+            gpui_component::Theme::update(cx, |theme| {
+                theme.colors.primary = theme.colors.border;
+                theme.colors.success = theme.colors.background;
+            })
+        });
+        let probe = HoldProbe { any, view: &view };
+        probe.draw(cx);
+        SHOTS_DRAWN.with(|set| {
+            assert_eq!(set.borrow().contains("progress-top-check"), total == 1000);
+            assert_eq!(
+                set.borrow().contains("progress-footer-check"),
+                total == 1000
+            );
+            assert!(!set.borrow().contains("progress-footer-track"));
+            assert!(!set.borrow().contains("progress-top-track"));
+        });
+        SHOTS_BOUNDS.with(|map| assert!(map.borrow().contains_key("reader-footer-count")));
+        shoot(cx, any, &format!("reader-progress-{name}"));
+        if total == 1000 {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_tree(TreeOp::Changed("labels/file0999.rs"), window, cx)
+                });
+            })
+            .unwrap();
+            probe.draw(cx);
+            shoot(cx, any, "reader-progress-long-changed");
+        }
+        board.finish();
+        let _ = std::fs::remove_dir_all(fixture);
+    }
 }
 
 fn deletion_place(start: u32, limit: u32) {

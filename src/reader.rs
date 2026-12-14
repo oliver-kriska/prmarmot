@@ -18,6 +18,7 @@ pub(crate) mod markdown;
 pub mod media;
 pub mod more;
 pub mod places;
+mod progress;
 mod syntax;
 mod threads;
 mod top_file;
@@ -59,6 +60,7 @@ use prmarmot_core::reader::admission::{self, Admission, Budget, Used};
 use prmarmot_core::reader::comparison::{Evidence, PullIdentity};
 use prmarmot_core::reader::files::{self, FileEntry, FileState};
 use prmarmot_core::reader::find;
+use prmarmot_core::reader::progress::Progress;
 use prmarmot_core::reader::review;
 use prmarmot_core::reader::{anchor, copy, marks, tree};
 
@@ -153,16 +155,12 @@ fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
 const RAIL_WIDTH: f32 = 280.;
-/// The footer's review progress track, width × height (design).
-const PROGRESS_TRACK: (f32, f32) = (84., 4.);
 /// The footer's side padding, its gap between parts, an xsmall ghost
-/// button's own padding and border, and the progress group's lead and
-/// inner gap (`ml_2`, `gap_2`), for measuring what fits.
+/// button's own padding and border, and the progress group's lead.
 const FOOTER_PAD_X: f32 = 12.;
 const FOOTER_GAP: f32 = 4.;
 const FOOTER_BUTTON_PAD: f32 = 10.;
 const FOOTER_PROGRESS_LEAD: f32 = 8.;
-const FOOTER_PROGRESS_GAP: f32 = 8.;
 /// The extra room before Done reading, so it does not read as part of
 /// the count (design: about 8 pt).
 const FOOTER_DONE_GAP: f32 = 8.;
@@ -4371,6 +4369,7 @@ impl ReaderView {
 
     fn render_status(
         &self,
+        progress: Progress,
         narrow: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -4379,14 +4378,6 @@ impl ReaderView {
             return None;
         };
         let theme = cx.theme().clone();
-        // Against GitHub's own count, not what the pages delivered.
-        let progress = prmarmot_core::reader::progress::Progress::of(
-            &ready.entries,
-            ready.pull.changed_files,
-            ready.paged,
-            &self.viewed,
-            &self.viewed_changed,
-        );
         let footer = more::Footer {
             shown: progress.shown,
             of: progress.total,
@@ -4416,15 +4407,16 @@ impl ReaderView {
         // Measured with the footer's own font: what gives way is decided by
         // the room there is, not by a fixed window width (design).
         let fit = {
-            let style = window.text_style();
-            let size = gpui::rems(0.75).to_pixels(window.rem_size());
-            let measure = |text: &str| {
-                f32::from(
-                    window
-                        .text_system()
-                        .layout_line(text, size, &[style.to_run(text.len())], None)
-                        .width,
-                )
+            let measure =
+                |text: &str| progress::measure(window, text, 0.75, gpui::FontWeight::NORMAL);
+            let count = |text: &str| {
+                progress::measure(
+                    window,
+                    text,
+                    0.75,
+                    progress::Position::Footer.weight(progress),
+                ) + FOOTER_PROGRESS_LEAD
+                    + FOOTER_GAP
             };
             let button = |label: &str| measure(label) + FOOTER_BUTTON_PAD + FOOTER_GAP;
             let mut fixed = button(&shown_text) + FOOTER_SAFETY;
@@ -4451,11 +4443,9 @@ impl ReaderView {
                     0.
                 },
                 lines: lines.first().map_or(0., |text| dotted(text)),
-                bar: progress
-                    .fraction()
-                    .map_or(0., |_| PROGRESS_TRACK.0 + FOOTER_PROGRESS_GAP),
-                count: measure(&progress.viewed_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
-                count_short: measure(&progress.short_text()) + FOOTER_PROGRESS_LEAD + FOOTER_GAP,
+                bar: progress::footer_mark_width(progress),
+                count: count(&progress.viewed_text()),
+                count_short: count(&progress.short_text()),
                 done: button(copy::DONE_READING) + FOOTER_DONE_GAP,
                 notice: notice.as_ref().map(|notice| {
                     measure(&notice.text)
@@ -4468,37 +4458,11 @@ impl ReaderView {
                 }),
             })
         };
-        let (progress_text, fill) = more::footer_progress(&progress, fit);
         let mut rest: Vec<String> = notes;
         if fit.lines {
             rest.splice(0..0, lines);
         }
         let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
-        // Review progress: one quiet determinate bar, 84 × 4, its fill and
-        // its count changed together once per action, never animated; no
-        // bar while pages remain. Done reading beside it where it fits.
-        let bar = fill.map(|fill| {
-            div()
-                .id("reader-progress-bar")
-                .role(gpui::Role::ProgressIndicator)
-                .aria_label(copy::REVIEW_PROGRESS)
-                .aria_min_numeric_value(0.)
-                .aria_max_numeric_value(progress.total as f64)
-                .aria_numeric_value(progress.viewed.min(progress.total) as f64)
-                .aria_value(progress_text.clone().unwrap_or_default())
-                .flex_none()
-                .w(px(PROGRESS_TRACK.0))
-                .h(px(PROGRESS_TRACK.1))
-                .rounded(px(PROGRESS_TRACK.1 / 2.))
-                .bg(theme.border)
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(PROGRESS_TRACK.0 * fill))
-                        .rounded(px(PROGRESS_TRACK.1 / 2.))
-                        .bg(theme.muted_foreground),
-                )
-        });
         #[cfg(all(test, feature = "shots"))]
         SHOTS_DONE_AT.with(|at| at.set(None));
         let done = fit.done.then(|| {
@@ -4615,18 +4579,7 @@ impl ReaderView {
                 .child(shown)
                 .children(remaining)
                 .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
-                .when(progress_text.is_some(), |row| {
-                    row.child(
-                        h_flex()
-                            .relative()
-                            .flex_none()
-                            .gap_2()
-                            .ml_2()
-                            .children(bar)
-                            .children(progress_text)
-                            .children(crate::app::shots_probe("reader-footer-count")),
-                    )
-                })
+                .children(progress::footer(progress, fit, cx))
                 .children(done)
                 .children(slot)
                 .child(div().flex_1())
@@ -4697,6 +4650,7 @@ impl ReaderView {
     fn render_files(
         &self,
         picker: bool,
+        progress: Progress,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -4972,6 +4926,16 @@ impl ReaderView {
                 "reader-nav-threads",
                 copy::THREADS,
                 threads::Nav::Threads,
+                cx,
+            ))
+            .children(progress::top(
+                progress,
+                if picker {
+                    progress::Row::Picker
+                } else {
+                    progress::Row::Rail
+                },
+                window,
                 cx,
             ));
         let close = picker.then(|| {
@@ -5790,14 +5754,25 @@ impl Render for ReaderView {
             .into_any_element(),
             Body::Ready(ready) => self.render_diff(ready, cx),
         };
+        // Both counts cover the whole comparison, regardless of tree filters.
+        let progress = match &self.body {
+            Body::Ready(ready) => Progress::of(
+                &ready.entries,
+                ready.pull.changed_files,
+                ready.paged,
+                &self.viewed,
+                &self.viewed_changed,
+            ),
+            _ => Progress::default(),
+        };
         // One-file comparisons need no permanent rail (R14).
         let rail = if !narrow && many {
-            self.render_files(false, window, cx)
+            self.render_files(false, progress, window, cx)
         } else {
             None
         };
         let picker = if (narrow || !many) && self.picker_open {
-            self.render_files(true, window, cx)
+            self.render_files(true, progress, window, cx)
         } else {
             None
         };
@@ -5831,14 +5806,21 @@ impl Render for ReaderView {
             });
         let buttons = (files_button.is_some() || threads_button.is_some()).then(|| {
             h_flex()
-                .px_3()
+                .pl_3()
+                .pr_2()
                 .py_0p5()
                 .gap_1()
                 .children(files_button)
                 .children(threads_button)
+                .children(progress::top(
+                    progress,
+                    progress::Row::Launcher { files: many },
+                    window,
+                    cx,
+                ))
         });
         let notice = self.render_notice(cx);
-        let status = self.render_status(narrow, window, cx);
+        let status = self.render_status(progress, narrow, window, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")
