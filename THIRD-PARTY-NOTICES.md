@@ -3995,11 +3995,11 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- gimli 0.34.0 (<https://github.com/gimli-rs/gimli>)
+- gimli 0.34.1 (<https://github.com/gimli-rs/gimli>)
 - heck 0.5.0 (<https://github.com/withoutboats/heck>)
 - unicode-bidi 0.3.18 (<https://github.com/servo/unicode-bidi>)
 - unicode-id 0.3.7 (<https://github.com/Boshen/unicode-id>)
-- unicode-segmentation 1.13.3 (<https://github.com/unicode-rs/unicode-segmentation>)
+- unicode-segmentation 1.14.0 (<https://github.com/unicode-rs/unicode-segmentation>)
 - unicode-width 0.2.3 (<https://github.com/unicode-rs/unicode-width>)
 
 ```text
@@ -4274,7 +4274,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- rustls 0.23.46 (<https://github.com/rustls/rustls>)
+- rustls 0.23.49 (<https://github.com/rustls/rustls>)
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -4375,7 +4375,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- indexmap 2.14.2 (<https://github.com/indexmap-rs/indexmap>)
+- indexmap 2.15.0 (<https://github.com/indexmap-rs/indexmap>)
 
 ```text
 Copyright (c) 2016--2017
@@ -5346,8 +5346,8 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- tracing-attributes 0.1.31 (<https://github.com/tokio-rs/tracing>)
-- tracing-core 0.1.36 (<https://github.com/tokio-rs/tracing>)
+- tracing-attributes 0.1.32 (<https://github.com/tokio-rs/tracing>)
+- tracing-core 0.1.37 (<https://github.com/tokio-rs/tracing>)
 - tracing 0.1.44 (<https://github.com/tokio-rs/tracing>)
 
 ```text
@@ -5555,7 +5555,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - const-oid 0.10.3 (<https://github.com/RustCrypto/formats>)
-- cpufeatures 0.3.1 (<https://github.com/RustCrypto/utils>)
+- cpufeatures 0.3.2 (<https://github.com/RustCrypto/utils>)
 
 ```text
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -5689,7 +5689,7 @@ THE SOFTWARE.
 
 Used by:
 
-- hybrid-array 0.4.15 (<https://github.com/RustCrypto/hybrid-array>)
+- hybrid-array 0.4.16 (<https://github.com/RustCrypto/hybrid-array>)
 
 ```text
 Copyright (c) 2022-2026 The RustCrypto Project Developers
@@ -6089,7 +6089,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- ureq-proto 0.7.1 (<https://github.com/algesten/ureq-proto>)
+- ureq-proto 0.7.2 (<https://github.com/algesten/ureq-proto>)
 
 ```text
 Copyright 2022 Martin Algesten
@@ -7334,9 +7334,9 @@ Used by:
 - rustversion 1.0.23 (<https://github.com/dtolnay/rustversion>)
 - semver 1.0.28 (<https://github.com/dtolnay/semver>)
 - serde-saphyr 1.3.0 (<https://github.com/bourumir-wyngs/serde-saphyr>)
-- serde 1.0.229 (<https://github.com/serde-rs/serde>)
-- serde_core 1.0.229 (<https://github.com/serde-rs/serde>)
-- serde_derive 1.0.229 (<https://github.com/serde-rs/serde>)
+- serde 1.0.230 (<https://github.com/serde-rs/serde>)
+- serde_core 1.0.230 (<https://github.com/serde-rs/serde>)
+- serde_derive 1.0.230 (<https://github.com/serde-rs/serde>)
 - serde_derive_internals 0.30.0 (<https://github.com/serde-rs/serde>)
 - serde_json 1.0.157 (<https://github.com/serde-rs/json>)
 - serde_repr 0.1.21 (<https://github.com/dtolnay/serde-repr>)
@@ -7413,7 +7413,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- siphasher 1.0.4 (<https://github.com/jedisct1/rust-siphash>)
+- siphasher 1.0.5 (<https://github.com/jedisct1/rust-siphash>)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -7502,7 +7502,7 @@ SOFTWARE.
 
 Used by:
 
-- tracing-core 0.1.36 (<https://github.com/tokio-rs/tracing>)
+- tracing-core 0.1.37 (<https://github.com/tokio-rs/tracing>)
 
 ```text
 The MIT License (MIT)
@@ -7595,7 +7595,7 @@ SOFTWARE.
 
 Used by:
 
-- chrono 0.4.45 (<https://github.com/chronotope/chrono>)
+- chrono 0.4.46 (<https://github.com/chronotope/chrono>)
 
 ```text
 The MIT License (MIT)
@@ -7693,8 +7693,8 @@ Used by:
 - encoding_rs_io 0.1.8 (<https://github.com/BurntSushi/encoding_rs_io>)
 - globset 0.4.22 (<https://github.com/BurntSushi/ripgrep/tree/master/crates/globset>)
 - ignore 0.4.35 (<https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore>)
-- jiff-core 1.1.0 (<https://github.com/BurntSushi/jiff>)
-- jiff 1.1.0 (<https://github.com/BurntSushi/jiff>)
+- jiff-core 1.1.1 (<https://github.com/BurntSushi/jiff>)
+- jiff 1.1.1 (<https://github.com/BurntSushi/jiff>)
 - memchr 2.8.4 (<https://github.com/BurntSushi/memchr>)
 - walkdir 2.5.1 (<https://github.com/BurntSushi/walkdir>)
 
@@ -8103,7 +8103,7 @@ SOFTWARE.
 Used by:
 
 - tree-sitter-language 0.1.9 (<https://github.com/tree-sitter/tree-sitter>)
-- tree-sitter 0.27.2 (<https://github.com/tree-sitter/tree-sitter>)
+- tree-sitter 0.27.3 (<https://github.com/tree-sitter/tree-sitter>)
 
 ```text
 The MIT License (MIT)
@@ -8166,7 +8166,7 @@ SOFTWARE.
 
 Used by:
 
-- roxmltree 0.21.1 (<https://github.com/RazrFalcon/roxmltree>)
+- roxmltree 0.21.3 (<https://github.com/RazrFalcon/roxmltree>)
 
 ```text
 The MIT License (MIT)
