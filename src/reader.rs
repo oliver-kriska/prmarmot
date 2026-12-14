@@ -297,6 +297,8 @@ thread_local! {
     /// Where the footer's Done reading was drawn last, if it was.
     static SHOTS_DONE_AT: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
         const { std::cell::Cell::new(None) };
+    /// The focused field's query and the status passed to the painted Find row.
+    pub(crate) static SHOTS_FIND: Cell<Option<(String, Option<String>)>> = const { Cell::new(None) };
 }
 
 pub struct ReaderView {
@@ -3805,6 +3807,25 @@ impl ReaderView {
         let theme = cx.theme();
         let status = Self::find_status(bar);
         let none = bar.hits.is_empty();
+        let field = div().w(px(320.)).child(Input::new(&bar.input).small());
+        #[cfg(all(test, feature = "shots"))]
+        let field = {
+            let input = bar.input.clone();
+            let shown = status.clone();
+            field.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let input = input.read(cx);
+                        if input.focus_handle(cx).is_focused(window) {
+                            SHOTS_FIND.set(Some((input.value().to_string(), shown)));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        };
         Some(
             h_flex()
                 .w_full()
@@ -3813,7 +3834,7 @@ impl ReaderView {
                 .py_1()
                 .border_b_1()
                 .border_color(theme.border)
-                .child(div().w(px(320.)).child(Input::new(&bar.input).small()))
+                .child(field)
                 .children(status.map(|text| {
                     div()
                         .text_sm()
