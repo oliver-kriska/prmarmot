@@ -2442,7 +2442,10 @@ impl ReaderView {
 
     /// The line at the top of the code, or the current file's header.
     fn top_anchor(&self, ready: &Ready, cx: &App) -> Option<prmarmot_core::reader::place::Anchor> {
-        let code = match ready.top_line(cx) {
+        let line = ready
+            .jump_line(self.painted.borrow().top_file(), cx)
+            .or_else(|| ready.top_line(cx));
+        let code = match line {
             Some(top) => {
                 let side = places::side(top.side());
                 let blob = ready
@@ -4532,15 +4535,8 @@ impl ReaderView {
         };
         let remaining = remaining.filter(|_| !narrow);
         let jump_back = ready.jump_target().filter(|_| fit.jump_back).map(|origin| {
-            let side = match origin.side() {
-                DiffSide::Original => "old",
-                DiffSide::Modified => "new",
-            };
-            let name = format!(
-                "Jump back to {}, line {} ({side} side)",
-                origin.path(),
-                origin.line()
-            );
+            let name =
+                copy::jump_back_name(origin.path(), places::side(origin.side()), origin.line());
             Button::new("reader-jump-back")
                 .xsmall()
                 .ghost()
