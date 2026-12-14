@@ -281,6 +281,19 @@ impl ReaderSession {
         input.project(&mut self.lock(), follow, None)
     }
 
+    /// Step in manifest order, including matches inside closed folders.
+    /// A hidden file is still a starting point; a stale path is not.
+    pub fn file_destination(&self, input: ReaderTreeInput, forward: bool) -> Option<String> {
+        let state = self.lock();
+        let current = match input.current.as_deref() {
+            Some(path) => Some(state.entries.iter().position(|entry| entry.path == path)?),
+            None => None,
+        };
+        let kept = input.filtered().then(|| input.shown(&state));
+        let at = files::step(state.entries.len(), current, kept.as_deref(), forward)?;
+        Some(state.entries[at].path.clone())
+    }
+
     /// A manual disclosure, including core's hold around the current file.
     pub fn set_tree_folder(&self, input: ReaderTreeInput, path: String, open: bool) -> ReaderTree {
         input.project(&mut self.lock(), false, Some((&path, open)))
@@ -304,6 +317,40 @@ mod tests {
             current: Some(path.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn file_steps_follow_filters_but_ignore_disclosure_and_do_not_wrap() {
+        let s = opened(&Script::new(vec![
+            answer(200, pull(3).as_bytes(), false),
+            answer(200, DIFF.as_bytes(), false),
+        ]));
+        let first = "Cargo.lock";
+        let middle = "docs/a.md";
+        let last = "src/turns.rs";
+        let step = |req, forward| s.file_destination(req, forward);
+        assert_eq!(step(Default::default(), true).as_deref(), Some(first));
+        assert_eq!(step(Default::default(), false).as_deref(), Some(last));
+        assert_eq!(step(input(first), false), None);
+        assert_eq!(step(input(last), true), None);
+        assert_eq!(step(input("gone"), true), None);
+
+        let mut req = input(first);
+        req.query = " SRC/ ".into();
+        s.set_tree_folder(req.clone(), "src".into(), false);
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.query = "absent".into();
+        assert_eq!(step(req, true), None);
+
+        s.toggle_viewed(middle.into()).unwrap();
+        let mut req = input(middle);
+        req.unviewed_only = true;
+        assert_eq!(step(req.clone(), false).as_deref(), Some(first));
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.current = Some(first.into());
+        assert_eq!(step(req.clone(), true).as_deref(), Some(last));
+        req.query = "docs".into();
+        assert_eq!(step(req, true), None);
     }
 
     #[test]
