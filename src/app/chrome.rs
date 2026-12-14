@@ -2117,25 +2117,61 @@ impl RootView {
         let scroll = gpui::ScrollHandle::new();
         #[cfg(all(test, feature = "shots"))]
         SHOTS_SHEET_SCROLL.with(|slot| *slot.borrow_mut() = Some(scroll.clone()));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_SHORTCUTS));
+        let field = input.clone();
+        let body_focus = cx.focus_handle();
+        let changes = window.subscribe(&input, cx, {
+            let scroll = scroll.clone();
+            move |_, event: &InputEvent, window, _| {
+                if matches!(event, InputEvent::Change) {
+                    scroll.set_offset(gpui::Point::default());
+                    window.refresh();
+                }
+            }
+        });
+        // The input's own bindings consume page and arrow keys before a
+        // key-down listener sees them. Limit interception to this sheet.
+        let keys = cx.intercept_keystrokes({
+            let scroll = scroll.clone();
+            let input = input.clone();
+            let body = body_focus.clone();
+            move |event, window, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.modified()
+                    || event.input_preference == gpui::InputPreference::CharacterInput
+                    || !body.contains_focused(window, cx)
+                    || input.read(cx).is_composing()
+                {
+                    return;
+                }
+                let editing = input.focus_handle(cx).is_focused(window);
+                let empty = input.read(cx).value().is_empty();
+                match key.key.as_str() {
+                    "escape" if !empty => clear_shortcuts(&input, window, cx),
+                    "enter" if editing => {}
+                    "home" | "end" if editing && !empty => return,
+                    _ if sheet_scroll_key(&scroll, key) => window.refresh(),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }
+        });
         window.open_dialog(cx, move |dialog, window, cx| {
-            // As tall as the window allows: the whole list (about 1,140 pt)
-            // fits a tall window, and the smallest one (560 pt) keeps 280 pt
-            // of it with the thumb and the keys for the rest. The title,
-            // notes, Done and the dialog's margins take about 244 pt: left
-            // less, the dialog's own body overflows and takes the wheel from
-            // the list. The key column keeps its width and the words give way.
-            let max_h = (window.viewport_size().height - px(280.)).max(px(120.));
+            // Drop both subscriptions with the dialog. Only the rows scroll;
+            // reserve the title, field, notes and Done even at 560 pt.
+            let _subscriptions = (&changes, &keys);
+            let max_h = (window.viewport_size().height - px(300.)).max(px(120.));
             let mut rows = v_flex()
                 .id("shortcut-list")
                 .role(gpui::Role::ScrollView)
                 .aria_label("Keyboard shortcuts list")
                 .track_scroll(&scroll)
                 .overflow_y_scroll()
-                .max_h(max_h)
+                .h(max_h)
                 // The thumb's own lane (gpui-base: 6 pt, 8 pt while dragged,
                 // 4 pt from the edge), so it never covers a keycap.
                 .pr(px(14.))
-                .gap(px(6.))
+                .gap(px(5.))
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
             let mut lines = offers.sheet_lines(board_sheet_lines(
@@ -2156,7 +2192,16 @@ impl RootView {
             let open_pr = prmarmot_core::reader::copy::open_request(noun);
             lines.retain(|(what, _)| opens_links || *what != open_pr);
             reader_lines.retain(|(what, _)| opens_links || *what != open_pr);
-            let sections = sheet_sections(reading, reads_changes, lines, reader_lines);
+            let mut sections = sheet_sections(reading, reads_changes, lines, reader_lines);
+            let query = field.read(cx).value();
+            filter_shortcuts(&mut sections, &query);
+            if sections.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No matching shortcuts."),
+                );
+            }
             #[cfg(all(test, feature = "shots"))]
             crate::app::SHOTS_SHEET.with(|sheet| {
                 *sheet.borrow_mut() = sections
@@ -2210,19 +2255,31 @@ impl RootView {
                 .child(rows)
                 .child(sheet_scrollbar(&scroll, cx))
                 .children(crate::app::shots_probe("shortcut-list"));
-            let keys = scroll.clone();
-            // The keys scroll the list wherever focus is in the sheet (Done
-            // has it on opening, inside this column); Tab, Enter and Esc are
-            // left to the sheet.
+            let filter = Input::new(&field)
+                .small()
+                .aria_label(FILTER_SHORTCUTS)
+                .prefix(
+                    gpui::svg()
+                        .path("icons/search.svg")
+                        .size(px(13.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .when(!query.is_empty(), |input| {
+                    let field = field.clone();
+                    input.suffix(
+                        Button::new("clear-shortcuts")
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(false)
+                            .icon(gpui_component::IconName::Close)
+                            .accessibility_label("Clear filter")
+                            .tooltip("Clear filter")
+                            .on_click(move |_, window, cx| clear_shortcuts(&field, window, cx)),
+                    )
+                });
             let body = v_flex()
-                .on_key_down(move |event, window, cx| {
-                    if sheet_scroll_key(&keys, &event.keystroke) {
-                        cx.stop_propagation();
-                        // The handle is read by the dialog's frame, not a view
-                        // that is told: draw the window again.
-                        window.refresh();
-                    }
-                })
+                .track_focus(&body_focus)
+                .child(div().mb_2().child(filter))
                 .child(list)
                 .child(
                     div()
@@ -2252,6 +2309,7 @@ impl RootView {
                 .child(body)
                 .on_close(move |_, window, cx| focus.focus(window, cx))
         });
+        input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     /// PR Marmot → About PR Marmot: the version, and where the project lives.
@@ -3464,6 +3522,64 @@ pub(crate) fn reader_footer(reads_changes: bool, multi: bool, caret: Caret) -> R
 /// One section's rows of the shortcut sheet: what, then its keys.
 pub(crate) type SheetLines<'a> = Vec<(&'a str, &'a str)>;
 
+const FILTER_SHORTCUTS: &str = "Filter shortcuts";
+
+fn clear_shortcuts(field: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    field.update(cx, |input, cx| {
+        input.clean(window, cx);
+        input.focus(window, cx);
+    });
+}
+
+fn filter_shortcuts(sections: &mut Vec<(Option<&str>, SheetLines<'_>)>, query: &str) {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return;
+    }
+    let chord = |text: &str| {
+        text.replace("command", "cmd")
+            .replace('⌘', "cmd")
+            .replace("control", "ctrl")
+            .replace("escape", "esc")
+            .replace("return", "enter")
+            .replace('⏎', "enter")
+            .replace('←', "left")
+            .replace('→', "right")
+            .replace('↑', "up")
+            .replace('↓', "down")
+            .replace('⌫', "backspace")
+            .replace("delete", "backspace")
+            .replace(['+', ' '], "")
+    };
+    let key = chord(&query);
+    sections.retain_mut(|(_, rows)| {
+        rows.retain(|(label, keys)| {
+            let keys = keys.to_lowercase();
+            label.to_lowercase().contains(&query)
+                || keys.contains(&query)
+                || (!key.is_empty() && chord(&keys).contains(&key))
+        });
+        !rows.is_empty()
+    });
+}
+
+#[test]
+fn shortcut_filter_finds_symbols_by_key_name() {
+    let rows = [("", "←"), ("", "→"), ("", "↑"), ("", "↓"), ("", "⌫")];
+    for (name, symbol) in [
+        ("left", "←"),
+        ("right", "→"),
+        ("up", "↑"),
+        ("down", "↓"),
+        ("backspace", "⌫"),
+        ("delete", "⌫"),
+    ] {
+        let mut sections = vec![(None, rows.to_vec())];
+        filter_shortcuts(&mut sections, name);
+        assert_eq!(sections, [(None, vec![("", symbol)])], "{name}");
+    }
+}
+
 /// In a sheet the standing thumb is the cue that more follows, so it
 /// stands at 3:1 against the sheet even when the pointer is elsewhere.
 /// Keep it easy to grab even on a long description in a short window.
@@ -3678,10 +3794,7 @@ pub(crate) fn shortcut_notes(noun: RequestNoun) -> [&'static str; 2] {
             "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
             "Clicking a label, author, or project in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
         ),
-        noun.choose(
-            "Typing in search, the repository picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
-            "Typing in search, the project picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
-        ),
+        "Dashboard shortcuts pause while you type. Arrow keys, Enter, and Space act on the focused control.",
     ]
 }
 
@@ -3763,11 +3876,11 @@ mod project_word_tests {
             shortcut_notes(RequestNoun::Pull),
             [
                 "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
-                "Typing in search, the repository picker, or Settings never triggers dashboard shortcuts. Arrow keys, Enter, and Space act on the focused control.",
+                "Dashboard shortcuts pause while you type. Arrow keys, Enter, and Space act on the focused control.",
             ]
         );
         let gitlab = shortcut_notes(RequestNoun::Merge);
         assert!(gitlab[0].starts_with("Clicking a label, author, or project in the table"));
-        assert!(gitlab[1].starts_with("Typing in search, the project picker, or Settings"));
+        assert_eq!(gitlab[1], shortcut_notes(RequestNoun::Pull)[1]);
     }
 }

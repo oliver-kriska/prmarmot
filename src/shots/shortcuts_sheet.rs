@@ -171,10 +171,74 @@ impl Sheet {
         shoot(&mut self.cx, self.any, name);
     }
 
+    fn type_keys(&mut self, keys: &[&'static str]) {
+        for key in keys {
+            self.cx
+                .update_window(self.any, |_, window, cx| {
+                    window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                })
+                .expect("type into the filter");
+            self.cx.run_until_parked();
+        }
+    }
+
     fn finish(self) {
         std::env::remove_var("PRMARMOT_DEMO_NOW");
         let _ = std::fs::remove_dir_all(self.home);
     }
+}
+
+#[test]
+fn filtering_is_a_reference_and_never_runs_a_shortcut() {
+    let mut sheet = open("light", 560.);
+    let rows = || crate::app::SHOTS_SHEET.with(|slot| slot.borrow().clone());
+    let all = rows();
+    let list = sheet.list();
+    sheet.press("end");
+    sheet.type_keys(&["c", "m", "d", "space", "f"]);
+    let matches = rows();
+    assert_eq!(
+        matches.len(),
+        2,
+        "board search and reader Find: {matches:?}"
+    );
+    assert_eq!(matches[0].0, None);
+    assert_eq!(matches[1].0, Some("Reader"));
+    assert_eq!(sheet.place().0, 0.);
+    assert_eq!(sheet.list(), list);
+    sheet.shoot("keys-sheet-filter-light");
+    sheet.press("enter");
+    assert!(sheet.open_now());
+    sheet.type_keys(&["/", "?", "q", "space"]);
+    assert!(sheet.open_now() && rows().is_empty());
+    assert_eq!(sheet.list(), list);
+    sheet.shoot("keys-sheet-empty-light");
+    sheet.press("tab");
+    sheet.press("escape");
+    assert!(sheet.open_now() && rows() == all);
+    sheet.type_keys(&["j", "u", "m", "p"]);
+    assert_eq!(rows().len(), 1);
+    assert_eq!(rows()[0].1, "Jump back after a thread");
+    sheet.press("tab");
+    sheet.press("shift-tab");
+    sheet.press("enter");
+    assert!(sheet.open_now());
+    sheet.press("tab");
+    sheet.press("space");
+    assert!(!sheet.open_now());
+    sheet.show();
+    assert_eq!(rows(), all);
+    sheet.press("escape");
+    assert!(!sheet.open_now());
+    let root =
+        crate::app::SHOTS_ROOT.with(|slot| slot.borrow().as_ref().unwrap().upgrade().unwrap());
+    sheet
+        .cx
+        .update_window(sheet.any, |_, window, cx| {
+            assert_eq!(root.read(cx).shots_focused(window, cx), "table");
+        })
+        .unwrap();
+    sheet.finish();
 }
 
 /// A list longer than the sheet shows a thumb at rest, light and dark,
@@ -195,11 +259,11 @@ fn the_sheet_shows_there_is_more_below() {
         sheet.shoot(&format!("keys-sheet-thumb-{theme}"));
         sheet.finish();
     }
-    // The smallest window the app allows: 280 pt of the list, the thumb
+    // The smallest window the app allows: 260 pt of the list, the thumb
     // shorter, the rest a key or a scroll away.
     let mut sheet = open("light", 560.);
     let list = sheet.list();
-    assert_eq!(f32::from(list.size.height), 280., "280 pt of the list");
+    assert_eq!(f32::from(list.size.height), 260., "260 pt of the list");
     assert!(sheet.place().1 > 600., "most of it below");
     let run = sheet.right_edge_run();
     assert!(

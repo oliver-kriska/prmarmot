@@ -76,7 +76,30 @@ fn the_description_keeps_the_live_diff_and_its_place() {
             *section == Some("Reader") && label == "Toggle description" && key == "i"
         }))
     );
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            for key in ["e", "s", "c", "a", "p", "e"] {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            }
+        })
+        .unwrap();
+    board.cx.run_until_parked();
+    crate::app::SHOTS_SHEET.with(|sheet| {
+        let rows = sheet.borrow();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, Some("Reader"));
+        assert_eq!(rows[1].0, Some("Board"));
+    });
     board.press("escape");
+    assert!(board.has_sheet(), "clear the filter first");
+    board.press("escape");
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            assert_eq!(reader.read(cx).shots_focus(window, cx), "code");
+        })
+        .unwrap();
     board.press("/");
     board.press("i");
     assert!(!board.has_sheet(), "typing in Find file by path");

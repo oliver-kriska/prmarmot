@@ -705,6 +705,8 @@ values in the code. New features get the next free number in their area.
   of running off it. _since v0.20.0_ Choosing a
   repository in the picker gives the keyboard back to the board, and the footer names `Space` for Details.
   _since v0.15.1_ The footer says `⏎` opens in the browser. _since v0.24.0_
+  Type an action or key in **Filter shortcuts** to narrow the list. `Enter` in the field never runs a shortcut.
+  `Esc` clears the filter, then closes the list. _unreleased_
 - **F-settings-7** Quit from the app menu or with `⌘Q` / `Ctrl+Q`, which works everywhere, even in text fields.
   _since v0.5.0_ Plain `q` no longer quits: it was one stray key away from losing the board (critique 2026-10-21).
   _since v0.20.0_ Closing the window (the red button, `⌘W`)
