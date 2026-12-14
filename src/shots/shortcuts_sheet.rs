@@ -259,11 +259,11 @@ fn the_sheet_shows_there_is_more_below() {
         sheet.shoot(&format!("keys-sheet-thumb-{theme}"));
         sheet.finish();
     }
-    // The smallest window the app allows: 280 pt of the list, the thumb
+    // The smallest window the app allows: 260 pt of the list, the thumb
     // shorter, the rest a key or a scroll away.
     let mut sheet = open("light", 560.);
     let list = sheet.list();
-    assert_eq!(f32::from(list.size.height), 280., "280 pt of the list");
+    assert_eq!(f32::from(list.size.height), 260., "260 pt of the list");
     assert!(sheet.place().1 > 600., "most of it below");
     let run = sheet.right_edge_run();
     assert!(

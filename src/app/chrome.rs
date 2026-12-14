@@ -2160,7 +2160,7 @@ impl RootView {
             // Drop both subscriptions with the dialog. Only the rows scroll;
             // reserve the title, field, notes and Done even at 560 pt.
             let _subscriptions = (&changes, &keys);
-            let max_h = (window.viewport_size().height - px(280.)).max(px(120.));
+            let max_h = (window.viewport_size().height - px(300.)).max(px(120.));
             let mut rows = v_flex()
                 .id("shortcut-list")
                 .role(gpui::Role::ScrollView)
@@ -2171,7 +2171,7 @@ impl RootView {
                 // The thumb's own lane (gpui-base: 6 pt, 8 pt while dragged,
                 // 4 pt from the edge), so it never covers a keycap.
                 .pr(px(14.))
-                .gap(px(6.))
+                .gap(px(5.))
                 .text_size(type_size::BODY);
             let views = format!("{first_view} / Review queue / All open");
             let mut lines = offers.sheet_lines(board_sheet_lines(
@@ -3544,8 +3544,11 @@ fn filter_shortcuts(sections: &mut Vec<(Option<&str>, SheetLines<'_>)>, query: &
             .replace("return", "enter")
             .replace('⏎', "enter")
             .replace('←', "left")
+            .replace('→', "right")
             .replace('↑', "up")
             .replace('↓', "down")
+            .replace('⌫', "backspace")
+            .replace("delete", "backspace")
             .replace(['+', ' '], "")
     };
     let key = chord(&query);
@@ -3558,6 +3561,23 @@ fn filter_shortcuts(sections: &mut Vec<(Option<&str>, SheetLines<'_>)>, query: &
         });
         !rows.is_empty()
     });
+}
+
+#[test]
+fn shortcut_filter_finds_symbols_by_key_name() {
+    let rows = [("", "←"), ("", "→"), ("", "↑"), ("", "↓"), ("", "⌫")];
+    for (name, symbol) in [
+        ("left", "←"),
+        ("right", "→"),
+        ("up", "↑"),
+        ("down", "↓"),
+        ("backspace", "⌫"),
+        ("delete", "⌫"),
+    ] {
+        let mut sections = vec![(None, rows.to_vec())];
+        filter_shortcuts(&mut sections, name);
+        assert_eq!(sections, [(None, vec![("", symbol)])], "{name}");
+    }
 }
 
 /// In a sheet the standing thumb is the cue that more follows, so it
@@ -3774,7 +3794,7 @@ pub(crate) fn shortcut_notes(noun: RequestNoun) -> [&'static str; 2] {
             "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
             "Clicking a label, author, or project in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
         ),
-        "Dashboard shortcuts pause while you type in a field.",
+        "Dashboard shortcuts pause while you type. Arrow keys, Enter, and Space act on the focused control.",
     ]
 }
 
@@ -3856,7 +3876,7 @@ mod project_word_tests {
             shortcut_notes(RequestNoun::Pull),
             [
                 "Clicking a label, author, or repository in the table adds it to the search. Quote values with spaces: label:\"help wanted\".",
-                "Dashboard shortcuts pause while you type in a field.",
+                "Dashboard shortcuts pause while you type. Arrow keys, Enter, and Space act on the focused control.",
             ]
         );
         let gitlab = shortcut_notes(RequestNoun::Merge);
