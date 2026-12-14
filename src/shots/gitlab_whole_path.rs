@@ -1474,16 +1474,29 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
         board.act(Box::new(crate::app::OpenPr)),
         "⌘O opens the sheet"
     );
-    let link = format!("{base}/{ATLAS}/-/merge_requests/7/diffs");
-    let (sentence, open) = board.type_in_sheet(&link);
-    println!("shots: gitlab open link {sentence:?} {open}");
-    assert_eq!(sentence, None);
-    assert!(open, "a merge request link on this host is offered");
+    // Preview on a stable port, then type and open the actual fixture link.
+    let sheet = board.sheet();
+    let host = board
+        .cx
+        .update(|cx| sheet.update(cx, |s, _| s.shots_swap_host(PICTURE_HOST.into())));
+    assert_eq!(host, fixture.host());
+    let path = format!("/{ATLAS}/-/merge_requests/7/diffs");
+    assert_eq!(
+        board.type_in_sheet(&format!("https://{PICTURE_HOST}{path}")),
+        (None, true)
+    );
     shoot(
         &mut board.cx,
         board.any,
         &format!("{prefix}-open-link-{theme}"),
     );
+    board
+        .cx
+        .update(|cx| sheet.update(cx, |s, _| s.shots_swap_host(host)));
+    let link = format!("{base}{path}");
+    assert_eq!(board.type_in_sheet(&link), (None, true));
+    assert_eq!(board.cx.update(|cx| sheet.read(cx).shots_value(cx)), link);
+    drop(sheet);
     board.press_open();
     let (repo, number, url) = board.reader_shown();
     step("Open MR… with a link", &fixture, &mut requests);
@@ -1750,6 +1763,30 @@ fn assert_screen(board: &mut Board, title: &str, sentence: &str, retry: bool, ca
     assert_eq!(offered, retry, "{case}: Retry drawn");
 }
 
+/// The real host has already been checked. Change just the sentence for
+/// one frame, then put it back before a Retry can run.
+fn sign_in_picture(board: &mut Board, picture: &str) {
+    let original = board.cx.update(|cx| {
+        board.state.update(cx, |state, cx| {
+            let SetupStatus::NotAuthenticated(text) = &mut state.setup else {
+                panic!("expected a sign-in screen");
+            };
+            let host = &state.gitlab_sign_in.host;
+            assert!(host.starts_with("127.0.0.1:"));
+            let stable = text.replace(host, PICTURE_HOST);
+            cx.notify();
+            std::mem::replace(text, stable)
+        })
+    });
+    shoot(&mut board.cx, board.any, picture);
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, cx| {
+            state.setup = SetupStatus::NotAuthenticated(original);
+            cx.notify();
+        })
+    });
+}
+
 /// One refused sign-in, drawn: the status, the title, sentence and Retry
 /// button on the screen, then the picture.
 fn assert_refused(board: &mut Board, title: &str, sentence: &str, retry: bool, picture: &str) {
@@ -1761,7 +1798,7 @@ fn assert_refused(board: &mut Board, title: &str, sentence: &str, retry: bool, p
         "{picture}"
     );
     assert_screen(board, title, sentence, retry, picture);
-    shoot(&mut board.cx, board.any, picture);
+    sign_in_picture(board, picture);
 }
 
 fn glab_refusals(theme: &str) {
@@ -1788,11 +1825,7 @@ fn glab_refusals(theme: &str) {
         "signed out",
     );
     assert_sent(&fixture, 0, 1);
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-glab-signed-out-{theme}"),
-    );
+    sign_in_picture(&mut board, &format!("gitlab-glab-signed-out-{theme}"));
     board.finish();
     fixture.stop();
 
@@ -1830,11 +1863,7 @@ fn glab_refusals(theme: &str) {
         "missing",
     );
     assert_sent(&fixture, 0, 0);
-    shoot(
-        &mut board.cx,
-        board.any,
-        &format!("gitlab-glab-missing-auto-{theme}"),
-    );
+    sign_in_picture(&mut board, &format!("gitlab-glab-missing-auto-{theme}"));
     board.finish();
     fixture.stop();
 
@@ -2039,7 +2068,7 @@ fn glab_refusals(theme: &str) {
         } else {
             "gitlab-glab-401"
         };
-        shoot(&mut board.cx, board.any, &format!("{name}-{theme}"));
+        sign_in_picture(&mut board, &format!("{name}-{theme}"));
         // Retry, answered as nobody.
         let before = fixture.api().len();
         fixture.control().nobody_next = true;

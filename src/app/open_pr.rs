@@ -273,6 +273,11 @@ impl Render for OpenPrSheet {
 
 #[cfg(all(test, feature = "shots"))]
 impl OpenPrSheet {
+    /// Change only the host the field accepts, never the provider it uses.
+    pub(crate) fn shots_swap_host(&mut self, host: String) -> String {
+        std::mem::replace(&mut self.host, host)
+    }
+
     /// What the field holds.
     pub(crate) fn shots_value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()

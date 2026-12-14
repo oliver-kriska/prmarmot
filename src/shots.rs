@@ -50,6 +50,10 @@ mod saved_filters;
 mod shortcuts_sheet;
 mod tree_follow;
 
+/// Five digits like the fixture's ephemeral port, for display only. No
+/// listener binds this address and no request uses it.
+const PICTURE_HOST: &str = "127.0.0.1:41234";
+
 /// Where the PNGs go.
 fn out_dir() -> PathBuf {
     let dir = std::env::var_os("PRMARMOT_SHOTS_DIR")
