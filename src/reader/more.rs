@@ -11,7 +11,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::ActiveTheme;
 use prmarmot_core::reader::copy;
 
-use super::{threads, Body, Comments, ReaderEvent, ReaderView};
+use super::{Body, Comments, ReaderEvent, ReaderView};
 
 /// Fills More's menu from [`more_entries`]: a heading names its group and is
 /// never chosen (the menu's arrow keys pass over it), and the menu scrolls
@@ -580,8 +580,7 @@ impl ReaderView {
             _ => (false, (false, false), false),
         };
         let items = self.thread_items(cx);
-        let current = self.review.current.as_deref();
-        let thread = |forward| threads::step(&items, current, forward).is_some();
+        let thread = |forward| self.thread_destination(&items, forward).is_some();
         Bounds {
             ready,
             descriptions: self.provider.reads_descriptions(),

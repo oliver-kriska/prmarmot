@@ -196,7 +196,11 @@ fn fixture() -> Fixture {
 }
 
 /// A left click at `at`, the pointer moved there first.
-fn click(cx: &mut HeadlessAppContext, any: AnyWindowHandle, at: gpui::Point<gpui::Pixels>) {
+pub(super) fn click(
+    cx: &mut HeadlessAppContext,
+    any: AnyWindowHandle,
+    at: gpui::Point<gpui::Pixels>,
+) {
     cx.update_window(any, |_, window, cx| {
         let moved = gpui::MouseMoveEvent {
             position: at,

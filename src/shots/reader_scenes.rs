@@ -237,6 +237,139 @@ fn resume_deletion_at_the_clamped_end() {
 }
 
 #[test]
+fn your_turn_only_steps_from_a_filtered_out_thread() {
+    let fixture = fixture_variant(&atlas("atlas-128"), "your-turn", |_| {}, None);
+    let mut threads = Vec::new();
+    for (line, id, latest, body) in [
+        (5, "first", Some("alex"), "Can we check the empty queue?"),
+        (8, "current", Some("demo-user"), "I added the missing case."),
+        (12, "unknown", None, "Please check the order."),
+        (14, "resolved", Some("alex"), "Looks good now."),
+        (20, "last", Some("sam"), "Should we count pending checks?"),
+    ] {
+        threads.push(serde_json::json!({
+            "id": id, "path": "src/turns.rs", "diffSide": "RIGHT", "line": line,
+            "isResolved": id == "resolved", "isOutdated": matches!(id, "unknown" | "last"),
+            "comments": [
+                {"id": format!("root-{id}"), "author": "demo-user", "body": body, "createdAt": "2026-12-09T10:00:00Z"},
+                {"id": format!("reply-{id}"), "author": latest, "body": "Updated.", "createdAt": "2026-12-09T11:00:00Z"}
+            ]
+        }));
+    }
+    std::fs::write(
+        fixture.join("threads.json"),
+        serde_json::to_vec(&threads).unwrap(),
+    )
+    .unwrap();
+    for (name, width) in [("wide", W), ("narrow", 680.)] {
+        let mut view = scene("light", Act::YourTurn, format!("reader-your-turn-{name}"));
+        view.width = width;
+        view.height = 640.;
+        reader(view, &fixture);
+    }
+    let _ = std::fs::remove_dir_all(fixture);
+}
+
+pub(super) fn your_turn(
+    cx: &mut HeadlessAppContext,
+    any: AnyWindowHandle,
+    view: &gpui::Entity<crate::reader::ReaderView>,
+    scene: &Reader,
+) {
+    // Capture the checkmark, not the first frame of its fade-in.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let probe = HoldProbe { any, view };
+    settle(cx, Duration::from_secs(30), |cx| {
+        view.read(cx).shots_review_loaded()
+    });
+    let press = |cx: &mut HeadlessAppContext, key, expected| {
+        cx.update_window(any, |_, window, cx| {
+            view.update(cx, |reader, cx| reader.shots_press(key, window, cx));
+        })
+        .unwrap();
+        probe.draw(cx);
+        assert_eq!(
+            cx.update(|cx| view.read(cx).shots_notice_and_thread().1)
+                .as_deref(),
+            Some(expected)
+        );
+    };
+    let toggle = |cx: &mut HeadlessAppContext| {
+        let before = cx.update(|cx| view.read(cx).shots_follow(cx));
+        let row = crate::app::SHOTS_BOUNDS.with(|map| map.borrow()["reader-your-turn-only"]);
+        tree_follow::click(cx, any, gpui::point(row.left() + px(20.), row.center().y));
+        probe.draw(cx);
+        assert_eq!(cx.update(|cx| view.read(cx).shots_follow(cx)), before);
+    };
+    press(cx, "shift-n", "first");
+    press(cx, "shift-n", "current");
+    cx.update_window(any, |_, window, cx| {
+        view.update(cx, |reader, cx| {
+            assert!(!reader.your_turn_only);
+            reader.set_include_resolved(true, cx);
+            reader.shots_show_threads(window, cx);
+        })
+    })
+    .unwrap();
+    probe.draw(cx);
+    shoot(cx, any, &format!("{}-all", scene.name));
+    toggle(cx);
+    cx.update(|cx| {
+        view.update(cx, |reader, cx| {
+            assert!(reader.your_turn_only);
+            reader.set_include_resolved(false, cx);
+            assert!(reader.include_resolved());
+            assert_eq!(
+                reader.shots_notice_and_thread().1.as_deref(),
+                Some("current")
+            );
+            assert_eq!(reader.shots_thread_steps(cx), (true, true));
+        })
+    });
+    if scene.width == W {
+        shoot(cx, any, &format!("{}-filtered", scene.name));
+        press(cx, "shift-n", "last");
+        assert_eq!(
+            cx.update(|cx| view.read(cx).shots_thread_steps(cx)),
+            (true, false)
+        );
+        press(cx, "shift-p", "first");
+        assert_eq!(
+            cx.update(|cx| view.read(cx).shots_thread_steps(cx)),
+            (false, true)
+        );
+        toggle(cx);
+        assert!(cx.update(|cx| view.read(cx).include_resolved()));
+        press(cx, "shift-n", "current");
+        toggle(cx);
+        let before = cx.update(|cx| view.read(cx).shots_follow(cx));
+        for (id, stays_filtered) in [("last", true), ("unknown", false)] {
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| reader.hide_card(id, window, cx));
+            })
+            .unwrap();
+            probe.draw(cx);
+            cx.update_window(any, |_, window, cx| {
+                view.update(cx, |reader, cx| {
+                    reader.shots_show_hidden(&[id.into()], window, cx)
+                });
+            })
+            .unwrap();
+            probe.draw(cx);
+            cx.update_window(any, |_, window, cx| {
+                let reader = view.read(cx);
+                assert_eq!(reader.your_turn_only, stays_filtered);
+                assert!(reader.include_resolved());
+                assert_eq!(reader.shots_notice_and_thread().1.as_deref(), Some(id));
+                assert_eq!(reader.shots_focus(window, cx), "thread entry");
+                assert_eq!(reader.shots_follow(cx), before);
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn jump_back_after_following_threads() {
     let fixture = long_deletion("jump-back");
     let file = fixture.join("threads.json");

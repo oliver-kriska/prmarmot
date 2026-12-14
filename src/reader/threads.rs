@@ -635,6 +635,18 @@ impl Review {
         counts
     }
 
+    fn list_status(&self, no_turns: bool) -> Option<String> {
+        if !no_turns || self.status != Status::Loaded {
+            return self.coverage_text();
+        }
+        match self.coverage_text() {
+            Some(coverage) if self.index.capped || !self.index.complete => {
+                Some(format!("{coverage} {}", copy::NO_YOUR_TURN_SHOWN))
+            }
+            _ => Some(copy::NO_YOUR_TURN.into()),
+        }
+    }
+
     /// The sentence under the list's heading, if any (spec §5, T rows).
     pub fn coverage_text(&self) -> Option<String> {
         match &self.status {
@@ -1254,6 +1266,35 @@ impl super::ReaderView {
         self.moved_to_code(cx);
     }
 
+    fn matches_turn_filter(&self, id: &str) -> bool {
+        !self.your_turn_only
+            || self.review.thread(id).and_then(|t| self.turn_of(t)) == Some(Turn::YourTurn)
+    }
+
+    fn set_your_turn_only(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.your_turn_only = checked;
+        cx.emit(super::ReaderEvent::ResolvedChanged);
+        cx.notify();
+    }
+
+    /// Start in the full order: the current thread may have just been filtered out.
+    pub(super) fn thread_destination<'a>(
+        &self,
+        items: &'a [Item],
+        forward: bool,
+    ) -> Option<&'a Item> {
+        let at = step(items, self.review.current.as_deref(), forward)?;
+        if forward {
+            items[at..]
+                .iter()
+                .find(|item| self.matches_turn_filter(&item.id))
+        } else {
+            items[..=at]
+                .iter()
+                .rfind(|item| self.matches_turn_filter(&item.id))
+        }
+    }
+
     /// Shift+N / Shift+P: the next or previous thread in the list (R28).
     pub(super) fn step_thread(
         &mut self,
@@ -1262,9 +1303,8 @@ impl super::ReaderView {
         cx: &mut Context<Self>,
     ) {
         let items = self.thread_items(cx);
-        match step(&items, self.review.current.as_deref(), forward) {
-            Some(at) => {
-                let item = items[at].clone();
+        match self.thread_destination(&items, forward) {
+            Some(item) => {
                 self.go_to_thread(
                     &item.id,
                     item.placement,
@@ -1352,18 +1392,32 @@ impl super::ReaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids = ids.to_vec();
-        self.hold_line(cx, |this| {
-            for id in &ids {
+        let threads = self.hideables(cx);
+        let show = |this: &mut Self| {
+            for id in ids {
                 this.review.folds.show(id);
             }
-        });
+        };
+        // List-only cards don't change the code's height. Re-anchoring
+        // its first visible line would scroll the diff under the reader.
+        if threads
+            .iter()
+            .any(|t| t.at() == ShowAt::Code && ids.contains(&t.id))
+        {
+            self.hold_line(cx, show);
+        } else {
+            show(self);
+        }
         let first = ids
             .first()
-            .and_then(|id| self.hideables(cx).into_iter().find(|t| &t.id == id));
+            .and_then(|id| threads.into_iter().find(|t| &t.id == id));
         match (show_route(first.as_ref(), go), first) {
             (ShowRoute::Code, Some(thread)) => self.scroll_to_hideable(&thread, cx),
             (ShowRoute::ThreadsEntry(id), _) => {
+                // The header's explicit Show must have a row to focus.
+                if !self.matches_turn_filter(&id) {
+                    self.set_your_turn_only(false, cx);
+                }
                 // Its entry in Threads, as it is: no replies are loaded and
                 // the visit is untouched (not a choice, not a move).
                 self.review.current = Some(id);
@@ -1378,7 +1432,7 @@ impl super::ReaderView {
             }
             _ => {}
         }
-        self.focus_to(after_show(&ids), window, cx);
+        self.focus_to(after_show(ids), window, cx);
         cx.notify();
     }
 
@@ -1440,7 +1494,8 @@ impl super::ReaderView {
     pub(super) fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let view = cx.entity().downgrade();
-        let items = self.thread_items(cx);
+        let mut items = self.thread_items(cx);
+        items.retain(|item| self.matches_turn_filter(&item.id));
         let entry_focus = self.thread_entry_focus.clone();
         let include = self.review.include_resolved;
         let mut list = v_flex().gap_0p5();
@@ -1584,7 +1639,9 @@ impl super::ReaderView {
                     }),
             );
         }
-        let coverage = self.review.coverage_text();
+        let coverage = self
+            .review
+            .list_status(self.your_turn_only && items.is_empty());
         // A refusal offers Try again, a denial Check sign-in (T row), and a
         // refusal for size the browser (N10).
         let retry = match &self.review.status {
@@ -1612,12 +1669,26 @@ impl super::ReaderView {
             .overflow_y_scroll()
             .pb_2()
             .child(
-                // A checkbox: its state shows as a mark, not colour, and is
-                // the control's accessible value.
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        Checkbox::new("reader-your-turn-only")
+                            .small()
+                            .checked(self.your_turn_only)
+                            .label(copy::YOUR_TURN_ONLY)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_your_turn_only(*checked, cx);
+                            })),
+                    )
+                    .children(crate::app::shots_probe("reader-your-turn-only")),
+            )
+            .child(
                 h_flex().px_3().py_1().child(
                     Checkbox::new("reader-include-resolved")
                         .small()
                         .checked(include)
+                        .disabled(self.your_turn_only)
                         .label(copy::INCLUDE_RESOLVED)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.set_include_resolved(*checked, cx);
@@ -2668,6 +2739,45 @@ mod tests {
         assert!(whole.index.complete);
     }
 
+    #[test]
+    fn an_empty_turn_filter_keeps_coverage_and_recovery() {
+        let mut review = Review::default();
+        assert_eq!(
+            review.list_status(true).as_deref(),
+            Some(copy::LOADING_THREADS)
+        );
+        review.add_page(Ok(page(vec![], Some("next"), "h")), true);
+        assert_eq!(
+            review.list_status(true).unwrap(),
+            format!("{} {}", copy::MORE_THREADS, copy::NO_YOUR_TURN_SHOWN)
+        );
+        assert_eq!(review.next.as_deref(), Some("next"));
+        review.add_page(Ok(page(vec![], None, "h")), false);
+        assert_eq!(
+            review.list_status(true).as_deref(),
+            Some(copy::NO_YOUR_TURN)
+        );
+        assert_eq!(review.list_status(false).as_deref(), Some(copy::NO_THREADS));
+        review.index.note_partial();
+        assert_eq!(
+            review.list_status(true).unwrap(),
+            format!("{} {}", copy::PARTIAL_THREADS, copy::NO_YOUR_TURN_SHOWN)
+        );
+        let mut capped = Review::default();
+        let full = (0..MAX_THREADS_PER_READER)
+            .map(|n| thread(&format!("r{n}"), "x.rs", 1, true))
+            .collect();
+        capped.add_page(Ok(page(full, Some("next"), "h")), true);
+        assert_eq!(
+            capped.list_status(true).unwrap(),
+            format!(
+                "{} {}",
+                copy::first_threads_shown(MAX_THREADS_PER_READER),
+                copy::NO_YOUR_TURN_SHOWN
+            )
+        );
+    }
+
     /// Review nit: a full last page GitHub answered only in part reads
     /// as partial, not "first 100 shown"; an empty partial page never
     /// claims there are no threads.
@@ -2728,6 +2838,10 @@ mod tests {
                 denied: true,
                 retry: false,
             }
+        );
+        assert_eq!(
+            review.list_status(true).as_deref(),
+            Some(copy::THREADS_DENIED)
         );
         assert!(review.counts().is_empty(), "unknown is not zero");
     }

@@ -198,6 +198,8 @@ pub const REPLIES_FAILED: &str = "Couldn’t load replies.";
 pub const THREADS_DENIED: &str = "This sign-in can’t read review threads.";
 pub const NO_UNRESOLVED: &str = "No unresolved review threads.";
 pub const NO_THREADS: &str = "No review threads.";
+pub const NO_YOUR_TURN: &str = "No threads marked ‘Your turn’.";
+pub const NO_YOUR_TURN_SHOWN: &str = "No threads marked ‘Your turn’ in the threads shown.";
 pub const NO_MATCHING_THREADS: &str = "No matching threads loaded yet.";
 pub const MORE_THREADS: &str = "More threads are available.";
 /// GitHub answered the last page only in part: the list is not all of them.
@@ -894,6 +896,7 @@ pub const NEXT_MATCH: &str = "Next match";
 /// The two lists beside the code.
 pub const FILES: &str = "Files";
 pub const THREADS: &str = "Threads";
+pub const YOUR_TURN_ONLY: &str = "Your turn only";
 /// The Threads list's switch for resolved threads.
 pub const INCLUDE_RESOLVED: &str = "Include resolved";
 pub const RECENT_READS: &str = "Recent reads";

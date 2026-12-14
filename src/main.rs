@@ -183,9 +183,8 @@ pub(crate) fn set_app_menus(
     mode: Mode,
     all_repos: bool,
     first_view: &'static str,
-    // While a reader is open: whether it lists resolved threads, and how
-    // its comments are drawn.
-    reading: Option<(bool, reader::Comments)>,
+    // The reader's Include resolved choice, Your turn only filter and comment mode.
+    reading: Option<(bool, bool, reader::Comments)>,
     recent: &[String],
     // Whether this provider has a reader at all, whether Open PR… opens
     // its links, and whether the selected row's overview can open.
@@ -549,7 +548,7 @@ fn view_menu_items(
     mode: Mode,
     all_repos: bool,
     first_view: &'static str,
-    reading: Option<(bool, reader::Comments)>,
+    reading: Option<(bool, bool, reader::Comments)>,
     recent: &[String],
     reads_changes: (bool, bool, bool),
     noun: RequestNoun,
@@ -577,11 +576,12 @@ fn view_menu_items(
             disabled: recent.is_empty(),
         }),
     ];
-    if let Some((resolved, comments)) = reading {
+    if let Some((resolved, your_turn_only, comments)) = reading {
         items.extend([
             MenuItem::separator(),
             MenuItem::action("Include Resolved Threads", app::ToggleIncludeResolved)
-                .checked(resolved),
+                .checked(resolved)
+                .disabled(your_turn_only),
             MenuItem::action("Expand All Comments", app::ExpandAllComments)
                 .checked(comments == reader::Comments::Expanded),
             MenuItem::action("Collapse All Comments", app::CollapseAllComments)
@@ -704,11 +704,12 @@ mod cli_tests {
             Mode::Review,
             false,
             "My PRs",
-            Some((false, reader::Comments::Expanded)),
+            Some((false, true, reader::Comments::Expanded)),
             &recent,
             (true, true, false),
             RequestNoun::Pull,
         );
+        assert!(reading[11].is_disabled());
         let tail: Vec<String> = names(&reading).split_off(10);
         assert_eq!(
             tail,

@@ -1002,6 +1002,8 @@ values in the code. New features get the next free number in their area.
   (`reader_resolved`) and **Load more threads**. A thread whose line can't be verified is listed with the reason
   ("This thread's line couldn't be verified.", "This thread is in a file that hasn't been loaded.", …), never placed
   on a guessed line; threads on an earlier version are grouped under "Earlier versions". _since v0.23.0_
+  **Your turn only** limits the list and previous/next thread controls to open threads marked "Your turn" for
+  this visit. Inline cards stay visible. Clear the filter to return to your **Include resolved** choice. _unreleased_
 - **F-reader-13** Keys in the code: `[` / `]` previous and next change, which say "First change" or "Last change"
   when they wrap and "No other change" when there is nowhere to go; `,` / `.` previous and next file; `Shift+P` /
   `Shift+N` previous and next thread; `p` / `n` the previous and next layer of a stacked PR; `v` Viewed; `/` find a
