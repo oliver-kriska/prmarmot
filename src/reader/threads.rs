@@ -1892,7 +1892,6 @@ pub(super) fn render_card(
             .icon(gpui_component::IconName::Ellipsis)
             .accessibility_label(copy::thread_menu_name(&card.location))
             .tooltip(copy::THREAD_MENU)
-            .children(crate::app::shots_probe("thread-menu"))
             .dropdown_menu(move |mut menu, _, _| {
                 for entry in &entries {
                     menu = match entry {
@@ -1940,6 +1939,13 @@ pub(super) fn render_card(
                 menu
             })
     };
+    // Even an absolute child makes Button switch from icon to label sizing.
+    #[cfg(all(test, feature = "shots"))]
+    let menu = div()
+        .relative()
+        .flex_none()
+        .child(menu)
+        .children(crate::app::shots_probe("thread-menu"));
     let replies_view = view.clone();
     let more = (card.expanded && card.more_replies).then(|| {
         let id = id.clone();
