@@ -1796,16 +1796,7 @@ impl ReaderView {
             }
             places::Toggle::Marked => {
                 Rc::make_mut(&mut self.viewed_changed).remove(&entry.path);
-                let current = ready.current == Some(at);
-                ready.state.update(cx, |state, cx| {
-                    state.set_file_collapsed(&path, true, cx);
-                    // Folding the file being read keeps its header in view,
-                    // with the next file under it.
-                    if current {
-                        state.scroll_to_file(&path, cx);
-                    }
-                });
-                own_scroll(ready);
+                refold(ready, &[path], true, &self.painted.borrow(), cx);
             }
             places::Toggle::Unmarked | places::Toggle::UnmarkedThisVisit => {
                 if toggle == places::Toggle::UnmarkedThisVisit {
@@ -1819,12 +1810,10 @@ impl ReaderView {
                     });
                 }
                 if entry.note().is_none() {
-                    ready
-                        .state
-                        .update(cx, |state, cx| state.set_file_collapsed(&path, false, cx));
+                    refold(ready, &[path], false, &self.painted.borrow(), cx);
+                } else {
+                    own_scroll(ready);
                 }
-                // Unfolding is ours too: never a move (1200).
-                own_scroll(ready);
             }
         }
         // An actual toggle makes this a visit, saved at that file (1169 #1).
@@ -1929,13 +1918,7 @@ impl ReaderView {
                 fold.push(SharedString::from(entry.path.clone()));
             }
         }
-        // Folding the file being read holds its header; folding others
-        // holds the line at the top.
-        let reading: Option<SharedString> = current
-            .and_then(|at| ready.entries.get(at))
-            .map(|e| e.path.clone().into())
-            .filter(|path| fold.contains(path));
-        refold(ready, &fold, true, reading, cx);
+        refold(ready, &fold, true, &self.painted.borrow(), cx);
         self.mark_undo = Some(MarkUndo { point, folded });
         self.notice = Some(Notice {
             text: copy::folder_marked(batch.changed, on, batch.refused, batch.not_kept).into(),
@@ -1973,13 +1956,8 @@ impl ReaderView {
         let (close, open): (Vec<_>, Vec<_>) = undo.folded.into_iter().partition(|(_, f)| *f);
         let close: Vec<SharedString> = close.into_iter().map(|(p, _)| p).collect();
         let open: Vec<SharedString> = open.into_iter().map(|(p, _)| p).collect();
-        let reading: Option<SharedString> = ready
-            .current
-            .and_then(|at| ready.entries.get(at))
-            .map(|e| e.path.clone().into())
-            .filter(|path| close.contains(path) || open.contains(path));
-        refold(ready, &close, true, reading.clone(), cx);
-        refold(ready, &open, false, reading, cx);
+        refold(ready, &close, true, &self.painted.borrow(), cx);
+        refold(ready, &open, false, &self.painted.borrow(), cx);
         self.notice = None;
         if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
             self.visit.toggled_viewed(&entry.path);
@@ -5283,7 +5261,7 @@ impl ReaderView {
             // where the kit pins the top file's header (hub 1318).
             .child(
                 canvas(
-                    move |bounds, _, _| begin.borrow_mut().begin(bounds.top()),
+                    move |bounds, _, _| begin.borrow_mut().begin(bounds.top(), bounds.bottom()),
                     |_, _, _, _| {},
                 )
                 .absolute()
@@ -5343,26 +5321,30 @@ fn loaded_paths(
         .collect()
 }
 
-/// Fold (`collapsed`) or unfold `paths` in one update of the code, the
-/// reader's own scroll: when `reading` (the file being read) is among
-/// them its header holds; otherwise the line at the top does, as every
-/// fold keeps the row at the top where it was.
+/// The kit anchors a rebuild to a source line. At a file boundary that
+/// puts the first lines under the pinned bar. Restore the actual header
+/// there, or when the fold removes the code at the top. A held selection
+/// near the end of the diff may be a different file entirely.
 fn refold(
     ready: &mut Ready,
     paths: &[SharedString],
     collapsed: bool,
-    reading: Option<SharedString>,
+    painted: &top_file::Painted,
     cx: &mut Context<ReaderView>,
 ) {
     if paths.is_empty() {
         return;
     }
+    let header = painted
+        .top_file()
+        .or(ready.current)
+        .and_then(|at| ready.entries.get(at))
+        .map(|entry| entry.path.as_str())
+        .filter(|path| painted.at_header() || (collapsed && paths.iter().any(|p| p == *path)));
     ready.state.update(cx, |state, cx| {
-        for path in paths {
-            state.set_file_collapsed(path, collapsed, cx);
-        }
-        if let Some(path) = reading.filter(|path| paths.contains(path)) {
-            state.scroll_to_file(&path, cx);
+        state.set_files_collapsed(paths.iter().cloned(), collapsed, cx);
+        if let Some(path) = header {
+            state.scroll_to_file(path, cx);
         }
     });
     own_scroll(ready);
@@ -5618,11 +5600,12 @@ fn header(
         .child(
             canvas(
                 move |bounds, window, _| {
-                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    let clip = window.content_mask().bounds;
                     painted.borrow_mut().record(top_file::PaintedHeader {
                         file: at,
                         bounds,
-                        visible,
+                        visible: bounds.intersect(&clip),
+                        clip_bottom: clip.bottom(),
                     });
                 },
                 |_, _, _, _| {},
