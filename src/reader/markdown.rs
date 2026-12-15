@@ -239,14 +239,20 @@ fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
         Block::Paragraph(inlines) => paragraph(id, inlines, Marks::default(), prose, cx),
-        // Drawn as the paragraph it reads as until media are drawn.
-        Block::Media { media, kind, .. } => paragraph(
-            id,
-            &comment::media_inlines(media, *kind),
-            Marks::default(),
-            prose,
-            cx,
-        ),
+        Block::Media { media, kind, .. } => {
+            let link = paragraph(
+                id,
+                &comment::media_inlines(media, *kind),
+                Marks::default(),
+                prose,
+                cx,
+            );
+            if *kind == MediaKind::Attachment && prose {
+                super::media::attachment(id, media, link, cx)
+            } else {
+                link
+            }
+        }
         Block::Heading(inlines) => paragraph(
             id,
             inlines,
@@ -338,6 +344,26 @@ fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
     }
 }
 
+/// Only a lone upload link may become a video, never a link in prose or
+/// a picture that happens to link to an upload.
+fn cell_upload(cell: &[Inline]) -> Option<prmarmot_core::reader::media::MediaRef> {
+    use prmarmot_core::reader::media;
+    let [Inline::Link { label, url }] = cell else {
+        return None;
+    };
+    media::attachment_uuid(url)?;
+    let words = flatten(label, Marks::default());
+    if words.spans.iter().any(|(_, marks)| marks.image) {
+        return None;
+    }
+    let alt = if words.text == *url {
+        String::new()
+    } else {
+        words.text
+    };
+    media::media_ref(url, alt, None, None)
+}
+
 /// A table as a grid that wraps: each column's share of the width follows
 /// its widest cell (3 to 40 characters' worth), and a cell too long for its
 /// share wraps inside it, so nothing is cut off or scrolled. The header is
@@ -359,6 +385,14 @@ fn table(
             all()
                 .map(|row| {
                     row.get(c).map_or(0, |cell| {
+                        // A video needs the same room whether the author
+                        // wrote a bare address or a short caption.
+                        if prose
+                            && cell_upload(cell)
+                                .is_some_and(|m| super::media::known_video(&m.url, cx))
+                        {
+                            return 40;
+                        }
                         flatten(cell, Marks::default()).text.chars().count()
                     })
                 })
@@ -399,8 +433,9 @@ fn table(
                         Some(Align::Center) => slot.text_center(),
                         _ => slot,
                     };
-                    slot.child(paragraph(
-                        &format!("{id}-{r}-{c}"),
+                    let id = format!("{id}-{r}-{c}");
+                    let text = paragraph(
+                        &id,
                         cell,
                         Marks {
                             strong: head,
@@ -408,7 +443,13 @@ fn table(
                         },
                         prose,
                         cx,
-                    ))
+                    );
+                    if prose {
+                        if let Some(media) = cell_upload(cell) {
+                            return slot.child(super::media::attachment(&id, &media, text, cx));
+                        }
+                    }
+                    slot.child(text)
                 }))
         }));
     v_flex()

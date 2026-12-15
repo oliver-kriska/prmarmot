@@ -13,6 +13,7 @@ use gpui::{px, Bounds, Entity, Pixels};
 use prmarmot_core::reader::media::fetch::client::MediaFetch;
 use prmarmot_core::reader::media::fetch::{Fetched, LoadTicket, SlotAction, TooLarge, Unsupported};
 use prmarmot_core::reader::media::header::ImageKind;
+use prmarmot_core::reader::media::video::{Format, Video};
 
 use super::{open, Board, Setup};
 use crate::reader::media::MediaCache;
@@ -57,6 +58,7 @@ fn picture(width: u32, height: u32, tint: [u8; 3]) -> Fetched {
 struct Mock {
     answers: Mutex<HashMap<String, Fetched>>,
     seen: Mutex<Vec<(String, Option<String>)>>,
+    probes: Mutex<Vec<String>>,
     hold: Mutex<bool>,
     wake: Condvar,
 }
@@ -87,6 +89,11 @@ impl Mock {
 }
 
 impl MediaFetch for Mock {
+    fn probe(&self, ticket: &LoadTicket, left: &dyn Fn() -> Duration) -> Fetched {
+        self.probes.lock().unwrap().push(ticket.url().to_owned());
+        self.fetch(ticket, left)
+    }
+
     fn fetch(&self, ticket: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
         self.seen.lock().unwrap().push((
             ticket.url().to_owned(),
@@ -268,8 +275,7 @@ fn gallery_body() -> String {
 
 /// The GitHub addresses the gallery asks for by itself.
 fn gallery_github() -> Vec<String> {
-    // Not upload(12): a video is never fetched.
-    [1, 2, 3, 8, 9, 4, 10, 5, 6, 7, 11, 13]
+    [1, 2, 3, 8, 9, 4, 10, 5, 6, 7, 11, 12, 13]
         .into_iter()
         .map(upload)
         .chain([SVG.to_owned()])
@@ -297,8 +303,15 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
         // upload(7): GitHub answers 404 for a private upload without a
         // signed address (the mock's default).
         (SVG.to_owned(), Fetched::Unsupported(Unsupported::Svg)),
-        // An image address whose bytes are a video.
-        (upload(11), Fetched::Unsupported(Unsupported::Video)),
+        // An image address whose bytes are a video, and a failed video.
+        (upload(11), Fetched::Video(CLIP)),
+        (
+            upload(12),
+            Fetched::Failed {
+                status: Some(503),
+                retry: true,
+            },
+        ),
         // A GitHub address that redirects to another site.
         (
             upload(13),
@@ -315,7 +328,7 @@ fn gallery_answers() -> Vec<(String, Fetched)> {
 /// one stacked, a tall one at its 360 pt cap with its words beside it, a
 /// linked picture, a host to ask about, a failure to try again, one too
 /// large, a private upload and an SVG as words, each words slot 60 pt; a
-/// video (never fetched) and an image whose bytes are a video, both named
+/// failed video and an image whose bytes are a video, both named
 /// as a video; and a GitHub picture that moved to another site, which
 /// asks before anything is sent there. Only GitHub's addresses are fetched, each once and
 /// with nothing but its address; the asked host only after Load, and then
@@ -350,12 +363,13 @@ fn pictures_in_the_description() {
                 .update(|cx| media.read(cx).shots_ended(url, alt))
                 .unwrap_or_else(|| panic!("{url} ended"))
         };
-        let recording = ended(&mut board, &upload(11), "Screen recording");
         assert_eq!(
-            recording.words,
-            "Screen recording (video preview unavailable)"
+            board
+                .cx
+                .update(|cx| media.read(cx).shots_video(&upload(11))),
+            Some(CLIP)
         );
-        assert_eq!(recording.action, SlotAction::OpenOnProvider);
+        assert_eq!(*mock.probes.lock().unwrap(), [upload(12)]);
         let moved = ended(&mut board, &upload(13), "Moved picture");
         assert_eq!(
             moved.action,
@@ -409,6 +423,111 @@ fn pictures_in_the_description() {
         assert_eq!(board.cx.update(|cx| media.read(cx).shots_pictures()), 0);
         board.finish();
     }
+}
+
+const CLIP: Video = Video {
+    format: Format::Mp4,
+    seconds: Some(65),
+    bytes: Some(2_204_284),
+};
+
+#[test]
+fn video_uploads_in_reading_order() {
+    let body = format!(
+        "{}\n\n[Sync after restart]({})\n\n\
+        | Before | After |\n| --- | --- |\n| {} | [No connection]({}) |\n\n\
+        <video src=\"{}\" title=\"Full recording\"></video>\n\n\
+        [Download the trace]({})\n\nSee [the build]({}) for details.\n\n\
+        <details><summary>Older builds</summary>\n\n{}\n\n</details>",
+        upload(1),
+        upload(2),
+        upload(3),
+        upload(4),
+        upload(5),
+        upload(6),
+        upload(7),
+        upload(8)
+    );
+    for (theme, width) in [("light", 1120.), ("dark", 640.)] {
+        let webm = Video {
+            format: Format::WebM,
+            bytes: Some(191_825),
+            seconds: None,
+        };
+        let mov = Video {
+            format: Format::Mov,
+            bytes: Some(37_984_172),
+            seconds: Some(8),
+        };
+        let mock = Mock::new(vec![
+            (upload(1), Fetched::Video(CLIP)),
+            (upload(2), Fetched::Video(mov)),
+            (upload(3), Fetched::Video(webm)),
+            (upload(4), Fetched::Video(CLIP)),
+            (
+                upload(5),
+                Fetched::Video(Video {
+                    bytes: Some(130_000_000),
+                    ..mov
+                }),
+            ),
+            (upload(6), Fetched::Unsupported(Unsupported::Other)),
+        ]);
+        mock.hold(true);
+        let mut board = overview_at(&body, theme, &mock, width, 1160.);
+        board.shoot(&format!("overview-videos-loading-{theme}"));
+        mock.hold(false);
+        board.settle_pictures();
+        let mut probes = mock.probes.lock().unwrap().clone();
+        probes.sort();
+        assert_eq!(probes, (1..=6).map(upload).collect::<Vec<_>>());
+        assert_eq!(mock.seen().len(), 6);
+        let media = board.media();
+        for (n, video) in [(1, CLIP), (2, mov), (3, webm), (4, CLIP)] {
+            assert_eq!(
+                board.cx.update(|cx| media.read(cx).shots_video(&upload(n))),
+                Some(video)
+            );
+        }
+        assert_eq!(board.slot(&upload(3)).top(), board.slot(&upload(4)).top());
+        assert!(board.slot(&upload(3)).right() < board.slot(&upload(4)).left());
+        assert_eq!(
+            board.slot(&upload(3)).size.width,
+            board.slot(&upload(4)).size.width
+        );
+        assert_eq!(board.stats().decoded, 0);
+        board.shoot(&format!("overview-videos-{theme}"));
+        board.finish();
+    }
+}
+
+#[test]
+fn repeated_upload_links_wait_for_visibility_and_share_one_renewal() {
+    let url = upload(22);
+    let refused = signed(22, "mp4", PINNED + 300);
+    let next = signed(22, "mp4", PINNED + 290);
+    let video = |src: &str| rendered_answer(&[format!("<video src=\"{src}\"></video>")]);
+    let (bodies, _guard) = Bodies::install(vec![Some(video(&refused)), Some(video(&next))]);
+    let mock = Mock::new(vec![
+        (refused.clone(), Fetched::Expired),
+        (next.clone(), Fetched::Video(CLIP)),
+    ]);
+    let body = format!("{}{url}\n\n[Replay]({url})", "A line.\n\n".repeat(24));
+    let mut board = overview(&body, "light", &mock, 640.);
+    board.settle_pictures();
+    assert!(mock.seen().is_empty());
+    assert_eq!(bodies.asked(), 0);
+    let top = f32::from(board.slot(&url).top());
+    board.scroll_page(top - 300.);
+    board.settle_pictures();
+    assert_eq!(*mock.probes.lock().unwrap(), [url.clone(), refused, next]);
+    assert_eq!(bodies.asked(), 2);
+    let media = board.media();
+    assert_eq!(
+        board.cx.update(|cx| media.read(cx).shots_video(&url)),
+        Some(CLIP)
+    );
+    board.finish();
 }
 
 /// While GitHub has not answered, each picture keeps its place under
@@ -896,6 +1015,7 @@ fn a_private_upload_loads_through_its_signed_address() {
     let mock = Mock::new(vec![
         (a.clone(), picture(1600, 900, [72, 120, 200])),
         (b.clone(), picture(640, 360, [90, 170, 110])),
+        (signed(23, "mp4", fresh), Fetched::Video(CLIP)),
     ]);
     let mut board = overview(&private_body(), "light", &mock, 1600.);
     board.settle_pictures();
@@ -912,22 +1032,24 @@ fn a_private_upload_loads_through_its_signed_address() {
             ("name".to_string(), "atlas".to_string())
         ]
     );
-    // Each signed address once, nothing accepted; the video never; an
+    // Each signed address once, nothing accepted; the video probed; an
     // upload's own address at most once.
     let seen = mock.seen();
     for address in [&a, &b] {
         assert_eq!(seen.iter().filter(|(u, _)| u == address).count(), 1);
     }
     assert!(seen.iter().all(|(_, host)| host.is_none()));
-    assert!(!seen
-        .iter()
-        .any(|(u, _)| u.ends_with(".mp4") || u.contains(".mp4?")));
+    assert_eq!(*mock.probes.lock().unwrap(), [signed(23, "mp4", fresh)]);
     for n in 21..=24 {
         assert!(seen.iter().filter(|(u, _)| *u == upload(n)).count() <= 1);
     }
-    let recording = board.ended_slot(&upload(23), "Recording");
-    assert_eq!(recording.words, "Recording (video preview unavailable)");
-    assert_eq!(recording.action, SlotAction::OpenOnProvider);
+    let media = board.media();
+    assert_eq!(
+        board
+            .cx
+            .update(|cx| media.read(cx).shots_video(&upload(23))),
+        Some(CLIP)
+    );
     let notes = board.ended_slot(&upload(24), "Notes");
     assert_eq!(notes.words, "Couldn\u{2019}t load image");
     assert_eq!(notes.action, SlotAction::OpenOnProvider);

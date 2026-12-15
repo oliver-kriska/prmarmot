@@ -294,8 +294,31 @@ pub fn svg_unavailable(alt: &str) -> String {
     }
 }
 
-/// A video, kept as words: it is never fetched or played here. Its alt
-/// text (or title) and why.
+pub const VIDEO_LOADING: &str = "Loading video details…";
+
+/// Unknown fields are omitted, including the duration of WebM uploads.
+pub fn video_details(video: super::media::video::Video) -> String {
+    use super::media::video::Format;
+    let mut parts = vec![match video.format {
+        Format::Mp4 => "MP4",
+        Format::Mov => "MOV",
+        Format::WebM => "WebM",
+    }
+    .to_owned()];
+    if let Some(seconds) = video.seconds {
+        parts.push(format!("{}:{:02}", seconds / 60, seconds % 60));
+    }
+    if let Some(bytes) = video.bytes {
+        parts.push(match bytes {
+            0..1000 => format!("{bytes} B"),
+            1000..1_000_000 => format!("{} kB", bytes / 1000),
+            _ => format!("{:.1} MB", bytes as f64 / 1_000_000.),
+        });
+    }
+    parts.join(" · ")
+}
+
+/// A video whose details could not be read.
 pub fn video_unavailable(alt: &str) -> String {
     let alt = alt.trim();
     if alt.is_empty() {

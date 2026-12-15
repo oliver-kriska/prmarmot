@@ -37,7 +37,7 @@
 
 use serde_json::Value;
 
-use super::fetch::{Fetched, Unsupported};
+use super::fetch::Fetched;
 use super::MAX_MEDIA_PER_BODY;
 use super::{classify, decide, signed_for, signed_urls, Decision, MediaKind, MediaOrigin};
 use super::{SignedKey, SignedMedia};
@@ -170,6 +170,12 @@ fn upload_uuid(url: &str) -> Option<String> {
 }
 
 impl Rendered {
+    /// An upload written as an image or a plain link can be a movie.
+    pub fn is_video(&self, url: &str) -> bool {
+        matches!(&self.phase, Phase::Known { media, .. }
+            if signed_for(url, media).is_some_and(|s| s.kind == MediaKind::Video))
+    }
+
     /// What to do for `url`, a body's address, at `now` (seconds since the
     /// Unix epoch).
     pub fn decide(&self, url: &str, now: u64) -> Rendering {
@@ -190,9 +196,6 @@ impl Rendered {
             Phase::Known { media, .. } => match signed_for(url, media) {
                 None if refused => Rendering::Ended(NOT_DRAWN),
                 None => direct(),
-                Some(signed) if signed.kind == MediaKind::Video => {
-                    Rendering::Ended(Fetched::Unsupported(Unsupported::Video))
-                }
                 Some(_) => match decide(url, media, Some(now)) {
                     Decision::Renew => self.ask_or_end(),
                     decision => Rendering::Decided(decision),
@@ -496,11 +499,13 @@ mod tests {
                 expires_at: Some(NOW + 300)
             })
         );
-        // Drawn as a video: words, nothing fetched.
+        // Drawn as a video: probe by its signed address, with the same renewal margin.
+        assert!(rendered.is_video(&upload(VIDEO)));
         assert_eq!(
-            rendered.decide(&upload(VIDEO), NOW),
-            Rendering::Ended(Fetched::Unsupported(Unsupported::Video))
+            loads(&rendered.decide(&upload(VIDEO), NOW)),
+            signed(VIDEO, "mp4", NOW + 300)
         );
+        assert_eq!(rendered.decide(&upload(VIDEO), NOW + 270), Rendering::Ask);
         // Not drawn as media (a file): words with Open on GitHub.
         assert_eq!(
             rendered.decide(&upload(FILE), NOW),

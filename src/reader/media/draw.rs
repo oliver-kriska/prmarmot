@@ -24,9 +24,9 @@ use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::media::fetch::{Slot, SlotAction};
-use prmarmot_core::reader::media::{MediaKind, MediaRef};
+use prmarmot_core::reader::media::{MediaKind, MediaOrigin, MediaRef, MAX_MEDIA_PER_BODY};
 
-use super::{MediaCache, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
+use super::{MediaCache, State, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
 
 /// The column a tall picture must leave free for its words beside it.
 pub const SIDE_TEXT_ROOM: f32 = 240.;
@@ -47,8 +47,14 @@ pub struct Pictures {
     pub provider: SharedString,
 }
 
+struct Drawing {
+    pictures: Pictures,
+    videos: usize,
+    items: usize,
+}
+
 thread_local! {
-    static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
+    static PICTURES: RefCell<Option<Drawing>> = const { RefCell::new(None) };
 }
 
 #[cfg(all(test, feature = "shots"))]
@@ -61,14 +67,19 @@ thread_local! {
 /// Draw `f` with pictures: the description's Markdown drawing reads them
 /// from here, so the comment drawing it shares never sees them.
 pub fn with_pictures<R>(pictures: &Pictures, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Pictures>);
+    struct Restore(Option<Drawing>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
             PICTURES.with(|p| *p.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(PICTURES.with(|p| p.replace(Some(pictures.clone()))));
+    let drawing = Drawing {
+        pictures: pictures.clone(),
+        videos: 0,
+        items: 0,
+    };
+    let _restore = Restore(PICTURES.with(|p| p.replace(Some(drawing))));
     f()
 }
 
@@ -172,7 +183,7 @@ fn rows(blocks: &[Block], active: bool) -> Vec<(usize, &[Block])> {
 /// sit side by side, 8 pt apart; the rest wrap in reading order, never
 /// shrunk to make a pair.
 pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
-    let pictures = PICTURES.with(|p| p.borrow().clone())?;
+    let pictures = PICTURES.with_borrow(|p| p.as_ref().map(|d| d.pictures.clone()))?;
     if let [Block::Media {
         media,
         kind: MediaKind::Video,
@@ -206,16 +217,133 @@ pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
     )
 }
 
-/// A video: words with Open on GitHub, never fetched and never played.
-fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElement {
-    let text = copy::video_unavailable(&media.alt);
-    let item = Item {
-        alt: media.alt.clone(),
-        src: Some(media.clone()),
-        link: None,
+/// Keep the authored link (including its formatting) unless we know it is a movie.
+pub fn attachment(id: &str, media: &MediaRef, link: AnyElement, cx: &App) -> AnyElement {
+    let pictures = PICTURES.with_borrow(|p| p.as_ref().map(|d| d.pictures.clone()));
+    let Some(pictures) = pictures else {
+        return link;
     };
-    let open = open_button(id, "video", &item, media, pictures);
-    words(id, &text, Some(&text), Some(open), None, cx)
+    if known_video(&media.url, cx) {
+        return video(id, media, &pictures, cx);
+    }
+    if !can_probe(media, &pictures) {
+        return link;
+    }
+    div()
+        .relative()
+        .w_full()
+        .child(link)
+        .child(probe(&pictures.cache, media, true))
+        .into_any_element()
+}
+
+fn can_probe(media: &MediaRef, pictures: &Pictures) -> bool {
+    pictures.provider.as_ref() == "GitHub"
+        && media.origin.github_served()
+        && media.url.starts_with("https://")
+        && reserve_item()
+}
+
+// Lone links in table cells are inlines, so share the parser's media
+// budget across cells, pictures and standalone uploads in reading order.
+fn reserve_item() -> bool {
+    PICTURES.with_borrow_mut(|p| {
+        let drawing = p.as_mut().expect("drawing a description");
+        drawing.items += 1;
+        drawing.items <= MAX_MEDIA_PER_BODY
+    })
+}
+
+pub fn known_video(url: &str, cx: &App) -> bool {
+    PICTURES.with_borrow(|p| {
+        p.as_ref().is_some_and(|drawing| {
+            let cache = drawing.pictures.cache.read(cx);
+            matches!(cache.states.get(url), Some(State::Probed(Some(_))))
+                || cache.rendered.is_video(url)
+        })
+    })
+}
+
+fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElement {
+    let number = PICTURES.with_borrow_mut(|p| {
+        let drawing = p.as_mut().expect("drawing a description");
+        drawing.videos += 1;
+        drawing.videos
+    });
+    let name = if media.alt.trim().is_empty() {
+        format!("Video {number}")
+    } else {
+        media.alt.trim().to_owned()
+    };
+    let allowed = can_probe(media, pictures);
+    let details = match pictures.cache.read(cx).states.get(&media.url) {
+        Some(State::Probed(Some(video))) => Some(copy::video_details(*video)),
+        None | Some(State::Queued { .. } | State::Fetching { .. }) if allowed => {
+            Some(copy::VIDEO_LOADING.to_owned())
+        }
+        _ => None,
+    };
+    let url = match &media.origin {
+        MediaOrigin::GithubAttachment { uuid }
+            if media.url.starts_with("https://private-user-images.") =>
+        {
+            format!("https://github.com/user-attachments/assets/{uuid}")
+        }
+        _ => media.url.clone(),
+    };
+    let label = copy::open_on(&pictures.provider);
+    let open = Button::new(SharedString::from(format!("mdp-video-{id}")))
+        .link()
+        .small()
+        .role(gpui::Role::Link)
+        .accessibility_label(format!("{label}: {name}"))
+        .label(label)
+        .on_click(move |_, _, cx| {
+            crate::open::open_web_url(cx, &url);
+        });
+    let title = if details.is_some() {
+        name
+    } else {
+        copy::video_unavailable(&media.alt)
+    };
+    let theme = cx.theme();
+    let row = h_flex()
+        .id(SharedString::from(format!("mdv-{id}")))
+        .role(gpui::Role::Group)
+        .w_full()
+        .min_h(px(WORDS_HEIGHT))
+        .flex_wrap()
+        .justify_between()
+        .gap(px(6.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(theme.muted)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            v_flex()
+                .min_w_0()
+                .max_w_full()
+                .text_left()
+                .line_height(px(18.))
+                .child(div().text_size(px(13.)).child(title))
+                .children(details.map(|text| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                })),
+        )
+        .child(open);
+    div()
+        .relative()
+        .w_full()
+        .child(row)
+        .when(allowed, |row| {
+            row.child(probe(&pictures.cache, media, true))
+        })
+        .into_any_element()
 }
 
 /// Where a click on a loaded picture goes: the author's link around it,
@@ -264,6 +392,13 @@ fn slot(
     cx: &App,
 ) -> AnyElement {
     let cache = pictures.cache.read(cx);
+    if known_video(&media.url, cx) {
+        return video(id, media, pictures, cx);
+    }
+    if !reserve_item() {
+        let text = copy::image_not_loaded(&item.alt);
+        return words(id, &text, Some(&text), None, None, cx);
+    }
     let look = cache.look(media);
     let (width, height) = cache.size_of(media);
     let own = cache.sizes.get(&media.url).copied();
@@ -279,7 +414,7 @@ fn slot(
                 None => d.w_full().h(px(height)),
             })
             .child(body)
-            .child(probe(&pictures.cache, media))
+            .child(probe(&pictures.cache, media, false))
             .into_any_element()
     };
     match look {
@@ -302,7 +437,7 @@ fn slot(
                 disclosure(&slot),
                 cx,
             ))
-            .child(probe(&pictures.cache, media))
+            .child(probe(&pictures.cache, media, false))
             .into_any_element(),
         Look::Loading => reserved(loading(id, cx)),
         Look::Picture(image) => {
@@ -346,18 +481,20 @@ fn slot(
 
 /// Records where the slot was laid out and asks for its picture once it is
 /// near the reader.
-fn probe(cache: &Entity<MediaCache>, media: &MediaRef) -> AnyElement {
+fn probe(cache: &Entity<MediaCache>, media: &MediaRef, metadata: bool) -> AnyElement {
     let cache = cache.clone();
     let media = media.clone();
     canvas(
         move |bounds, window, cx| {
             let viewport = window.content_mask().bounds;
             let scale = window.scale_factor();
-            let wanted = cache.update(cx, |c, _| c.record(&media, bounds, viewport, scale));
+            let wanted = cache.update(cx, |c, _| {
+                c.record(&media, metadata, bounds, viewport, scale)
+            });
             if wanted {
                 let cache = cache.clone();
                 window.defer(cx, move |window, cx| {
-                    cache.update(cx, |c, cx| c.want(&media, window, cx));
+                    cache.update(cx, |c, cx| c.want(&media, metadata, window, cx));
                 });
             }
         },

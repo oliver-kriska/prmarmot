@@ -7,7 +7,9 @@
 //! One [`MediaCache`] per window, held by its root view. A picture is
 //! asked for when its slot is drawn within one viewport of the visible
 //! part of the page (a prepaint probe), never before, so a picture inside a
-//! folded `<details>` is not fetched until it is opened.
+//! folded `<details>` is not fetched until it is opened. A video or a lone
+//! upload link waits until it is visible. Its probe shares the picture
+//! queue and keeps only the format, size and duration, never the bytes.
 //!
 //! Bounds, and the worst case each allows:
 //! - Fetches: at most [`MAX_FETCHES`] per window in flight, each on its own
@@ -31,9 +33,9 @@
 //!   three viewports of pictures, each at most 660 × 360 pt at the
 //!   screen's scale).
 //! - Remembered sizes: at most [`MAX_SIZES`]; ended fetches (failures, too
-//!   large, a host to ask about) at most [`MAX_FAILURES`], the oldest
-//!   forgotten first. Failures are cleared when the board refreshes and
-//!   otherwise never retried by themselves.
+//!   large, a host to ask about, video probe results) at most [`MAX_FAILURES`],
+//!   the oldest forgotten first. A board refresh clears picture failures
+//!   but keeps probe results so non-video links are not checked again.
 //!
 //! Keeping the reader's place: a slot changes height twice, when its
 //! picture's size becomes known (at fetch, from the header) and when its
@@ -80,6 +82,7 @@ use prmarmot_core::reader::media::fetch::{
 };
 use prmarmot_core::reader::media::header::ImageKind;
 use prmarmot_core::reader::media::rendered::{After, Rendered, Rendering, Unread};
+use prmarmot_core::reader::media::video::Video;
 use prmarmot_core::reader::media::{decide, Decision, MediaRef, SignedMedia};
 
 pub(crate) mod demo;
@@ -89,7 +92,7 @@ pub use demo::DemoFetch;
 use draw::Look;
 #[cfg(all(test, feature = "shots"))]
 pub use draw::SHOTS_FOCUS;
-pub use draw::{picture_run, runs, with_pictures, Pictures};
+pub use draw::{attachment, known_video, picture_run, runs, with_pictures, Pictures};
 
 /// Fetches in flight per window, fetched pictures waiting for a decode
 /// included.
@@ -226,9 +229,11 @@ pub struct Stats {
 
 enum State {
     /// Waiting for a fetch.
-    Queued(LoadTicket),
+    Queued { ticket: LoadTicket, probe: bool },
     /// `signed`: by a signed address from the rendered body.
-    Fetching { signed: bool },
+    Fetching { signed: bool, probe: bool },
+    /// No movie bytes retained. An unrecognised upload stays a link.
+    Probed(Option<Video>),
     /// Fetched; waiting for or in a decode.
     Decoding,
     Ready {
@@ -417,6 +422,7 @@ impl MediaCache {
     fn record(
         &mut self,
         media: &MediaRef,
+        probe: bool,
         bounds: Bounds<Pixels>,
         viewport: Bounds<Pixels>,
         scale: f32,
@@ -433,7 +439,11 @@ impl MediaCache {
                 attrs: (media.width, media.height),
             },
         );
-        let reach = viewport.size.height;
+        let reach = if probe {
+            gpui::px(0.)
+        } else {
+            viewport.size.height
+        };
         let near =
             bounds.bottom() >= viewport.top() - reach && bounds.top() <= viewport.bottom() + reach;
         if !near {
@@ -444,6 +454,12 @@ impl MediaCache {
             self.near.clear();
         }
         self.near.insert(media.url.clone(), self.tick);
+        // The same upload may be both a link and an authored image. A
+        // negative video probe is not a failed image request.
+        if !probe && matches!(self.states.get(&media.url), Some(State::Probed(None))) {
+            self.states.remove(&media.url);
+            self.ended.retain(|url| url != &media.url);
+        }
         !self.states.contains_key(&media.url)
             && matches!(
                 self.plan(media),
@@ -452,7 +468,7 @@ impl MediaCache {
     }
 
     /// Ask for a picture near the reader.
-    pub fn want(&mut self, media: &MediaRef, window: &mut Window, cx: &mut Context<Self>) {
+    fn want(&mut self, media: &MediaRef, probe: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.states.contains_key(&media.url) || self.queue.len() >= MAX_QUEUE {
             return;
         }
@@ -466,7 +482,7 @@ impl MediaCache {
             Plan::Wait | Plan::Decided(_) => return,
         };
         self.states
-            .insert(media.url.clone(), State::Queued(ticket.clone()));
+            .insert(media.url.clone(), State::Queued { ticket, probe });
         self.queue.push_back(media.url.clone());
         self.pump(window, cx);
         cx.notify();
@@ -514,7 +530,7 @@ impl MediaCache {
             let Some(url) = self.queue.pop_front() else {
                 break;
             };
-            let Some(State::Queued(ticket)) = self.states.get(&url) else {
+            let Some(State::Queued { ticket, probe }) = self.states.get(&url) else {
                 continue;
             };
             // A signed address that ran out while it waited is never sent:
@@ -526,7 +542,7 @@ impl MediaCache {
                 continue;
             }
             let ticket = ticket.clone();
-            self.start_fetch(url, ticket, window, cx);
+            self.start_fetch(url, ticket, *probe, window, cx);
         }
     }
 
@@ -534,6 +550,7 @@ impl MediaCache {
         &mut self,
         url: String,
         ticket: LoadTicket,
+        probe: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -541,6 +558,7 @@ impl MediaCache {
             url.clone(),
             State::Fetching {
                 signed: ticket.expires_at().is_some(),
+                probe,
             },
         );
         self.fetching += 1;
@@ -557,7 +575,12 @@ impl MediaCache {
             .spawn(move || {
                 let deadline = Instant::now() + FETCH_TIME;
                 let remaining = move || deadline.saturating_duration_since(Instant::now());
-                let _ = tx.send_blocking(fetcher.fetch(&ticket, &remaining));
+                let result = if probe {
+                    fetcher.probe(&ticket, &remaining)
+                } else {
+                    fetcher.fetch(&ticket, &remaining)
+                };
+                let _ = tx.send_blocking(result);
             })
             .is_ok();
         let generation = self.generation;
@@ -591,17 +614,17 @@ impl MediaCache {
         }
         self.tasks.remove(&url);
         self.fetching = self.fetching.saturating_sub(1);
-        let signed = matches!(
-            self.states.get(&url),
-            Some(State::Fetching { signed: true })
-        );
+        let Some(State::Fetching { signed, probe }) = self.states.remove(&url) else {
+            return;
+        };
         if self.rendered.ended(&url, signed, &result) == After::Again {
             // Decided again once the rendered body is read.
-            self.states.remove(&url);
             self.pump(window, cx);
             return cx.notify();
         }
         match result {
+            Fetched::Video(details) => self.finish(url, State::Probed(Some(details))),
+            _ if probe => self.finish(url, State::Probed(None)),
             Fetched::Loaded {
                 bytes,
                 kind,
@@ -739,16 +762,25 @@ impl MediaCache {
     }
 
     fn end(&mut self, url: String, result: Fetched) {
+        self.finish(url, State::Ended(result));
+    }
+
+    fn finish(&mut self, url: String, state: State) {
         if self.ended.len() >= MAX_FAILURES {
             if let Some(oldest) = self.ended.pop_front() {
-                if matches!(self.states.get(&oldest), Some(State::Ended(_))) {
+                if matches!(
+                    self.states.get(&oldest),
+                    Some(State::Ended(_) | State::Probed(_))
+                ) {
                     self.states.remove(&oldest);
                 }
             }
         }
         self.ended.push_back(url.clone());
-        self.keep_place(&url, WORDS_HEIGHT);
-        self.states.insert(url, State::Ended(result));
+        if !matches!(state, State::Probed(None)) {
+            self.keep_place(&url, WORDS_HEIGHT);
+        }
+        self.states.insert(url, state);
     }
 
     fn remember_size(&mut self, url: &str, size: (u32, u32)) {
@@ -825,7 +857,7 @@ impl MediaCache {
         // board's request, and an open Overview adds none by itself.
         self.states
             .retain(|_, state| !matches!(state, State::Ended(_)));
-        self.ended.clear();
+        self.ended.retain(|url| self.states.contains_key(url));
         if self.states.len() != before {
             cx.notify();
         }
@@ -889,6 +921,13 @@ impl MediaCache {
 
     pub fn shots_ready(&self, url: &str) -> bool {
         matches!(self.states.get(url), Some(State::Ready { .. }))
+    }
+
+    pub fn shots_video(&self, url: &str) -> Option<Video> {
+        match self.states.get(url) {
+            Some(State::Probed(details)) => *details,
+            _ => None,
+        }
     }
 
     /// Whether anything is under way.

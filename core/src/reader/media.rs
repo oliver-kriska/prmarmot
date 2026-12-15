@@ -13,6 +13,7 @@ pub mod fetch;
 pub mod header;
 pub mod network;
 pub mod rendered;
+pub mod video;
 
 use super::comment::{html_attribute_of, safe_link, MAX_INLINE_SCAN};
 

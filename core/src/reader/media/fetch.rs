@@ -13,13 +13,14 @@
 //! accept ([`Fetched::accept`]).
 //!
 //! What is sent: a `User-Agent` (with the app's version only to GitHub and
-//! its storage), an `Accept` naming the kinds below, and the `Host`. Never a
+//! its storage), an `Accept` naming the kinds below, the `Host`, and a
+//! `Range` for a video probe. Never a
 //! token, a cookie, a `Referer` or an `Accept-Encoding`.
 //!
 //! Known limits for this version: SVG stays words (badges from CI bots
 //! will), and AVIF and BMP are not decoded; each ends as
-//! [`Fetched::Unsupported`]. A video's first bytes are recognised and the
-//! download stops there.
+//! [`Fetched::Unsupported`]. Video probes read only a prefix and, when
+//! needed for duration, a suffix.
 //!
 //! The network half ([`client`]) is behind the `http` feature; the ticket,
 //! the results and the hop rule here are pure.
@@ -151,6 +152,8 @@ pub enum Fetched {
         width: u32,
         height: u32,
     },
+    /// Only the details, never the movie bytes.
+    Video(super::video::Video),
     /// Too large to show here.
     TooLarge(TooLarge),
     /// Not a picture this reader shows.
@@ -264,7 +267,7 @@ pub fn fetched_slot(result: &Fetched, alt: &str) -> Option<Slot> {
         })
     };
     match result {
-        Fetched::Loaded { .. } => None,
+        Fetched::Loaded { .. } | Fetched::Video(_) => None,
         Fetched::TooLarge(_) => Some(Slot {
             words: copy::IMAGE_TOO_LARGE.to_owned(),
             action: SlotAction::OpenOnProvider,

@@ -14,8 +14,8 @@
 //! a turn and before every request, each request gets at most that long
 //! (and never more than [`REQUEST_TIMEOUT`]), and at zero the fetch ends as
 //! a failure worth retrying with no further request. [`CONNECT_TIMEOUT`]
-//! bounds resolving and connecting. A fetch makes at most
-//! `MAX_REDIRECTS + 1` requests and waits for its turn among
+//! bounds resolving and connecting. Each range makes at most
+//! `MAX_REDIRECTS + 1` requests. A fetch waits for its turn among
 //! [`MAX_CONCURRENT_FETCHES`] only within its time.
 
 use std::io::Read;
@@ -31,6 +31,7 @@ use ureq::Body;
 
 use super::super::header::{sniff, Sniffed};
 use super::super::network::is_public;
+use super::super::video::{inspect, HEAD, TAIL};
 use super::hop::{first_hop, next_hop, Hop};
 use super::{
     Fetched, LoadTicket, Refused, TooLarge, Unsupported, MAX_CONCURRENT_FETCHES,
@@ -56,6 +57,11 @@ pub trait MediaFetch: Send + Sync {
     /// request; each request gets at most that long, and at zero the fetch
     /// ends as a failure worth retrying, with no further request.
     fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched;
+
+    /// Check an upload for a video without downloading a picture or file.
+    fn probe(&self, _: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
+        Fetched::Unsupported(Unsupported::Other)
+    }
 }
 
 /// The `ureq` fetcher. It holds no credential and is given none.
@@ -88,6 +94,7 @@ impl UreqFetch {
         url: &str,
         github: bool,
         limit: Duration,
+        range: Option<&str>,
     ) -> Result<Response<Body>, ureq::Error> {
         #[cfg(test)]
         let wire = if self.plain_http {
@@ -102,72 +109,171 @@ impl UreqFetch {
         } else {
             OTHER_AGENT
         };
-        self.agent
-            .get(wire)
-            .header("User-Agent", agent)
-            .header("Accept", ACCEPT)
-            .config()
-            .timeout_global(Some(limit))
-            .build()
-            .call()
+        let request = self.agent.get(wire).header("User-Agent", agent);
+        let request = match range {
+            Some(range) => request.header("Range", range).header("Accept", "*/*"),
+            None => request.header("Accept", ACCEPT),
+        };
+        request.config().timeout_global(Some(limit)).build().call()
     }
-}
 
-impl MediaFetch for UreqFetch {
-    fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
-        let out_of_time = Fetched::Failed {
-            status: None,
-            retry: true,
-        };
+    fn request(
+        &self,
+        ticket: &LoadTicket,
+        remaining: &dyn Fn() -> Duration,
+        range: Option<&str>,
+    ) -> Result<Response<Body>, Fetched> {
         let mut hop = first_hop(ticket);
-        if let Hop::Stop(result) = hop {
-            return result;
-        }
-        let left = remaining();
-        if left.is_zero() {
-            return out_of_time;
-        }
-        let Some(_turn) = self.gate.enter(self.wait.min(left)) else {
-            return out_of_time;
-        };
         for redirects in 0..=MAX_REDIRECTS {
             let (url, github) = match hop {
                 Hop::Go { url, github } => (url, github),
-                Hop::Stop(result) => return result,
+                Hop::Stop(result) => return Err(result),
             };
             let left = remaining();
             if left.is_zero() {
-                return out_of_time;
+                return Err(FAILED);
             }
-            let response = match self.send(&url, github, left.min(self.wait)) {
-                Ok(response) => response,
-                Err(e) => return transport_error(e),
-            };
+            let response = self
+                .send(&url, github, left.min(self.wait), range)
+                .map_err(transport_error)?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects == MAX_REDIRECTS {
-                    return Fetched::Refused(Refused::TooManyRedirects);
+                    return Err(Fetched::Refused(Refused::TooManyRedirects));
                 }
                 let Some(location) = response
                     .headers()
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                 else {
-                    return Fetched::Failed {
+                    return Err(Fetched::Failed {
                         status: Some(status),
                         retry: false,
-                    };
+                    });
                 };
                 hop = next_hop(ticket, &url, location);
                 continue;
             }
             if (200..300).contains(&status) {
-                return read(response);
+                return Ok(response);
             }
-            return refused_status(ticket, status);
+            return Err(refused_status(ticket, status));
         }
-        Fetched::Refused(Refused::TooManyRedirects)
+        Err(Fetched::Refused(Refused::TooManyRedirects))
     }
+
+    fn load(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration, probe: bool) -> Fetched {
+        let left = remaining();
+        if left.is_zero() {
+            return FAILED;
+        }
+        let Some(_turn) = self.gate.enter(self.wait.min(left)) else {
+            return FAILED;
+        };
+        let response = match self.request(ticket, remaining, probe.then_some("bytes=0-65535")) {
+            Ok(response) => response,
+            Err(result) => return result,
+        };
+        let partial = response.status() == 206;
+        let total = if partial {
+            let Some(size) = range_size(&response, false) else {
+                return FAILED;
+            };
+            Some(size)
+        } else {
+            response.body().content_length()
+        };
+        let inspect_video = |head: &[u8]| {
+            let mut expired = false;
+            let video = inspect(head, total, || {
+                let total = total?;
+                if probe && !partial {
+                    return None; // The server ignored Range.
+                }
+                let response = match self.request(ticket, remaining, Some("bytes=-131072")) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        expired = error == Fetched::Expired;
+                        return None;
+                    }
+                };
+                if response.status() != 206 || range_size(&response, true)? != total {
+                    return None;
+                }
+                prefix(response, total.min(TAIL), true).ok()
+            });
+            if expired {
+                Fetched::Expired
+            } else {
+                video.map_or_else(
+                    || {
+                        let kind = if sniff(head) == Sniffed::Video {
+                            Unsupported::Video
+                        } else {
+                            Unsupported::Other
+                        };
+                        Fetched::Unsupported(kind)
+                    },
+                    Fetched::Video,
+                )
+            }
+        };
+        if probe {
+            match prefix(response, total.unwrap_or(HEAD).min(HEAD), partial) {
+                Ok(head) => inspect_video(&head),
+                Err(error) => error,
+            }
+        } else {
+            read(response, ticket.accepted_host().is_none(), inspect_video)
+        }
+    }
+}
+
+const FAILED: Fetched = Fetched::Failed {
+    status: None,
+    retry: true,
+};
+
+impl MediaFetch for UreqFetch {
+    fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
+        self.load(ticket, remaining, false)
+    }
+
+    fn probe(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
+        self.load(ticket, remaining, true)
+    }
+}
+
+/// A 206 length is the part's, not the file's. Only combine exact ranges.
+fn range_size(response: &Response<Body>, tail: bool) -> Option<u64> {
+    let value = response.headers().get("content-range")?.to_str().ok()?;
+    let (range, size) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let size = size.parse::<u64>().ok()?;
+    let (start, end) = if tail {
+        (size.saturating_sub(TAIL), size.checked_sub(1)?)
+    } else {
+        (0, size.min(HEAD).checked_sub(1)?)
+    };
+    (range == format!("{start}-{end}")
+        && response
+            .body()
+            .content_length()
+            .is_none_or(|n| n == end - start + 1))
+    .then_some(size)
+}
+
+fn prefix(response: Response<Body>, limit: u64, exact: bool) -> Result<Vec<u8>, Fetched> {
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FAILED)?;
+    if exact && bytes.len() as u64 != limit {
+        return Err(FAILED);
+    }
+    Ok(bytes)
 }
 
 /// The agent's settings. `env_proxy`: take a proxy from the environment,
@@ -228,7 +334,7 @@ fn transport_error(e: ureq::Error) -> Fetched {
 
 /// The body, read within [`MAX_IMAGE_WIRE_BYTES`] and stopped as soon as
 /// its first bytes say it is not a picture we show.
-fn read(response: Response<Body>) -> Fetched {
+fn read(response: Response<Body>, github: bool, video: impl FnOnce(&[u8]) -> Fetched) -> Fetched {
     let html = response
         .headers()
         .get("content-type")
@@ -242,12 +348,9 @@ fn read(response: Response<Body>) -> Fetched {
         return Fetched::Unsupported(Unsupported::Html);
     }
     let body = response.into_body();
-    if body
+    let oversized = body
         .content_length()
-        .is_some_and(|declared| declared > MAX_IMAGE_WIRE_BYTES)
-    {
-        return Fetched::TooLarge(TooLarge::Bytes);
-    }
+        .is_some_and(|declared| declared > MAX_IMAGE_WIRE_BYTES);
     let mut reader = body
         .into_with_config()
         .limit(MAX_IMAGE_WIRE_BYTES + 1)
@@ -256,7 +359,12 @@ fn read(response: Response<Body>) -> Fetched {
     let mut chunk = vec![0u8; CHUNK];
     let mut image = None;
     loop {
-        let n = match reader.read(&mut chunk) {
+        let limit = if bytes.len() < 12 {
+            CHUNK - bytes.len()
+        } else {
+            CHUNK
+        };
+        let n = match reader.read(&mut chunk[..limit]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -267,7 +375,18 @@ fn read(response: Response<Body>) -> Fetched {
             return Fetched::TooLarge(TooLarge::Bytes);
         }
         if image.is_none() {
-            match sniff(&bytes) {
+            let found = sniff(&bytes);
+            if github && found == Sniffed::Video {
+                let left = HEAD - bytes.len() as u64;
+                if reader.take(left).read_to_end(&mut bytes).is_err() {
+                    return FAILED;
+                }
+                return video(&bytes);
+            }
+            if oversized && bytes.len() >= 12 {
+                return Fetched::TooLarge(TooLarge::Bytes);
+            }
+            match found {
                 Sniffed::NeedMore => {}
                 found => match judged(found) {
                     Ok(size) => image = Some(size),
@@ -593,7 +712,7 @@ mod tests {
                 let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
                 for name in &names {
                     assert!(
-                        matches!(*name, "host" | "user-agent" | "accept"),
+                        matches!(*name, "host" | "user-agent" | "accept" | "range"),
                         "{name} sent to {} {}",
                         request.host,
                         request.path
@@ -682,13 +801,18 @@ mod tests {
             .find(|(n, _)| n == "host")
             .map(|(_, v)| v.split(':').next().unwrap_or("").to_owned())
             .unwrap_or_default();
+        let route = format!("{host}{path}");
+        let ranged = headers
+            .iter()
+            .find(|(key, _)| key == "range")
+            .and_then(|(_, range)| routes.get(&format!("{route} {range}")));
         seen.lock().unwrap().push(Seen {
             host: host.clone(),
             path: path.clone(),
             headers,
         });
-        let reply = routes
-            .get(&format!("{host}{path}"))
+        let reply = ranged
+            .or_else(|| routes.get(&route))
             .map_or_else(|| status(404), |route| route());
         let _ = match reply {
             Reply::Full {
@@ -766,6 +890,130 @@ mod tests {
             } => assert_eq!((*k, *w, *h), (kind, width, height)),
             other => panic!("not loaded: {other:?}"),
         }
+    }
+
+    fn partial(start: usize, total: usize, body: Vec<u8>) -> Reply {
+        let end = start + body.len() - 1;
+        Reply::Full {
+            status: 206,
+            headers: vec![("Content-Range", format!("bytes {start}-{end}/{total}"))],
+            body,
+            length: true,
+        }
+    }
+
+    fn movie() -> Vec<u8> {
+        let mut clip = b"\0\0\0\x10ftypisom\0\0\0\0\0\0\0\x24moov\0\0\0\x1cmvhd".to_vec();
+        clip.extend([0; 12]);
+        clip.extend(1000u32.to_be_bytes());
+        clip.extend(65_725u32.to_be_bytes());
+        clip
+    }
+
+    #[test]
+    fn probes_only_the_ranges_needed_and_never_decodes_a_link_as_a_picture() {
+        use super::super::super::video::{Format, Video};
+        let clip = movie();
+        let mut late = clip[..16].to_vec();
+        late.extend(240_000u32.to_be_bytes());
+        late.extend(b"mdat");
+        late.resize(240_016, 0);
+        late.extend(&clip[16..]);
+        let total = late.len();
+        let head = || partial(0, total, late[..65536].to_vec());
+        let tail = total - 131072;
+        let webm = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm".to_vec();
+        let server = Server::start(vec![
+            (
+                "github.com/early bytes=0-65535",
+                partial(0, clip.len(), clip.clone()),
+            ),
+            (
+                "github.com/late",
+                redirect(&format!("https://{STORAGE}/video")),
+            ),
+            (&format!("{STORAGE}/video bytes=0-65535"), head()),
+            (
+                &format!("{STORAGE}/video bytes=-131072"),
+                partial(tail, total, late[tail..].to_vec()),
+            ),
+            ("github.com/ignored", ok(late.clone())),
+            ("github.com/bad", partial(1, total, late[..65536].to_vec())),
+            ("github.com/changed bytes=0-65535", head()),
+            (
+                "github.com/changed bytes=-131072",
+                partial(tail + 1, total + 1, late[tail..].to_vec()),
+            ),
+            ("github.com/webm", partial(0, webm.len(), webm.clone())),
+            ("github.com/image", ok(picture(8, 8))),
+            ("github.com/blocked", redirect("https://example.com/movie")),
+            ("github.com/disguised", ok(clip.clone())),
+        ]);
+        let fetch = server.fetcher(&[]);
+        let probe = |path: &str| {
+            fetch.probe(&ticket(&format!("https://github.com/{path}")), &|| {
+                Duration::from_secs(5)
+            })
+        };
+        let mp4 = |n, seconds| {
+            Fetched::Video(Video {
+                format: Format::Mp4,
+                bytes: Some(n as u64),
+                seconds,
+            })
+        };
+        assert_eq!(probe("early"), mp4(clip.len(), Some(65)));
+        assert_eq!(probe("late"), mp4(total, Some(65)));
+        assert_eq!(server.requests_to(STORAGE), 2);
+        assert_eq!(probe("ignored"), mp4(total, None));
+        assert_eq!(probe("bad"), FAILED);
+        assert_eq!(probe("changed"), mp4(total, None));
+        assert_eq!(
+            probe("webm"),
+            Fetched::Video(Video {
+                format: Format::WebM,
+                bytes: Some(12),
+                seconds: None
+            })
+        );
+        assert_eq!(probe("image"), Fetched::Unsupported(Unsupported::Other));
+        assert!(matches!(probe("blocked"), Fetched::AskHost { .. }));
+        assert_eq!(server.requests_to("example.com"), 0);
+        assert_eq!(server.seen().len(), 12);
+        assert_eq!(
+            get(&fetch, &ticket("https://github.com/disguised")),
+            mp4(clip.len(), Some(65))
+        );
+        server.assert_clean();
+    }
+
+    #[test]
+    fn a_movie_header_must_fit_its_parent_and_supply_a_finite_duration() {
+        let duration = |clip: &[u8]| {
+            inspect(clip, Some(clip.len() as u64), || panic!("whole file"))
+                .unwrap()
+                .seconds
+        };
+        let mut clip = movie();
+        for n in 16..clip.len() {
+            assert_eq!(duration(&clip[..n]), None);
+        }
+        for (at, value) in [(16, 35), (24, 7), (44, 0), (48, u32::MAX)] {
+            let mut bad = clip.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(duration(&bad), None);
+        }
+        clip[8..12].copy_from_slice(b"qt  ");
+        clip.truncate(16);
+        clip.extend(b"\0\0\0\x01moov");
+        clip.extend(56u64.to_be_bytes());
+        clip.extend(b"\0\0\0\x28mvhd\x01");
+        clip.extend([0; 19]);
+        clip.extend(100_000_000u32.to_be_bytes());
+        clip.extend(6_100_000_000u64.to_be_bytes());
+        assert_eq!(duration(&clip), Some(61));
+        clip[24..32].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(duration(&clip), None);
     }
 
     /// GitHub's attachment address redirects to its storage, which serves
