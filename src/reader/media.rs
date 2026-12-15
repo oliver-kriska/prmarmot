@@ -42,10 +42,8 @@
 //! fetch ends in words ([`WORDS_HEIGHT`]). When that slot lies wholly above
 //! the visible part of the page, the difference is added to an anchor that
 //! the next frame applies to the scroll offset, so the first visible line
-//! stays put. The anchor is held back, not dropped, while the reader is
-//! moving the page: a wheel or trackpad scroll since the last frame, or the
-//! left mouse button held (a drag on the scroll bar or a selection). It is
-//! applied on the first frame after that; under half a point is ignored.
+//! stays put. Video promotions use the measured height of the entire row.
+//! Drop corrections during a scroll or drag, never catching up afterward.
 //!
 //! Two Overview windows: each has its own cache and bounds; only the fetch
 //! gate is shared, so the worst case is twice the drawn and decode bounds
@@ -85,6 +83,7 @@ use prmarmot_core::reader::media::rendered::{After, Rendered, Rendering, Unread}
 use prmarmot_core::reader::media::video::Video;
 use prmarmot_core::reader::media::{decide, Decision, MediaRef, SignedMedia};
 
+mod anchor;
 pub(crate) mod demo;
 mod draw;
 #[cfg(target_os = "macos")]
@@ -96,7 +95,7 @@ pub use demo::DemoFetch;
 use draw::Look;
 #[cfg(all(test, feature = "shots"))]
 pub use draw::SHOTS_FOCUS;
-pub use draw::{attachment, known_video, picture_run, runs, with_pictures, Pictures};
+pub use draw::{attachment, picture_run, runs, upload_row, video_stage, with_pictures, Pictures};
 
 /// Fetches in flight per window, fetched pictures waiting for a decode
 /// included.
@@ -252,6 +251,7 @@ enum State {
 struct Slotted {
     bounds: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
+    probe: bool,
     attrs: (Option<u32>, Option<u32>),
 }
 
@@ -290,7 +290,7 @@ pub struct MediaCache {
     slots: HashMap<String, Slotted>,
     scale: f32,
     anchor: f32,
-    scrolled: bool,
+    last_scroll: Option<Instant>,
     pressed: bool,
     generation: u64,
     tasks: HashMap<String, Task<()>>,
@@ -349,7 +349,7 @@ impl MediaCache {
             slots: HashMap::new(),
             scale: 2.,
             anchor: 0.,
-            scrolled: false,
+            last_scroll: None,
             pressed: false,
             generation: 0,
             tasks: HashMap::new(),
@@ -444,6 +444,7 @@ impl MediaCache {
             Slotted {
                 bounds,
                 viewport,
+                probe,
                 attrs: (media.width, media.height),
             },
         );
@@ -741,7 +742,7 @@ impl MediaCache {
         let Some(slotted) = self.slots.get(url).copied() else {
             return;
         };
-        if slotted.bounds.bottom() > slotted.viewport.top() {
+        if slotted.probe || slotted.bounds.bottom() > slotted.viewport.top() {
             return;
         }
         self.anchor += height - f32::from(slotted.bounds.size.height);
@@ -905,7 +906,7 @@ impl MediaCache {
         self.decoded_once.clear();
         self.slots.clear();
         self.anchor = 0.;
-        self.scrolled = false;
+        self.last_scroll = None;
         self.pressed = false;
         // The signed addresses go with the Overview.
         self.rendered = Rendered::default();
@@ -915,11 +916,14 @@ impl MediaCache {
 
     /// Called as the Overview is drawn: how far to move the page so the
     /// reader's place holds, unless the reader is moving it.
-    pub fn take_anchor(&mut self) -> Option<f32> {
+    fn take_anchor(&mut self, row_growth: f32) -> Option<f32> {
         self.frame_start = self.tick;
-        let anchor = std::mem::take(&mut self.anchor);
-
-        let moving = std::mem::take(&mut self.scrolled) || self.pressed;
+        let anchor = std::mem::take(&mut self.anchor) + row_growth;
+        // A metadata response can arrive between successive momentum events.
+        let moving = self.pressed
+            || self
+                .last_scroll
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
         anchor_move(anchor, moving)
     }
 }
@@ -978,7 +982,7 @@ pub fn watch_scroll<E: InteractiveElement>(element: E, cache: &Entity<MediaCache
     let up = cache.clone();
     let out = cache.clone();
     element
-        .on_scroll(move |_, _, cx| wheel.update(cx, |c, _| c.scrolled = true))
+        .on_scroll(move |_, _, cx| wheel.update(cx, |c, _| c.last_scroll = Some(Instant::now())))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             down.update(cx, |c, _| c.pressed = true)
         })

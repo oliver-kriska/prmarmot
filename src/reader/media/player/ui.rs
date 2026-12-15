@@ -65,7 +65,8 @@ impl RenderOnce for Play {
             .small()
             .label(label)
             .track_focus(&focus)
-            .accessibility_label(format!("{label}: {}. {DISCLOSURE}", self.clip.name))
+            .accessibility_label(format!("{label}: {}", self.clip.name))
+            .when(!self.selected, |button| button.tooltip(DISCLOSURE))
             .on_click(move |_, w, cx| {
                 self.cache.update(cx, |cache, cx| {
                     if self.selected {
@@ -223,6 +224,9 @@ impl Render for Player {
             .label(action)
             .track_focus(&self.primary)
             .accessibility_label(format!("{status}. {action}: {}", self.name))
+            .when(matches!(phase, Phase::Ready | Phase::Failed), |button| {
+                button.tooltip(DISCLOSURE)
+            })
             .on_click(move |_, w, cx| {
                 let _ = owner.update(cx, |cache, cx| {
                     let Some(active) = &cache.active else { return };

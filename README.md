@@ -770,9 +770,14 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
   too: its own address answers 404 there, so the overview asks GitHub for the
   description as GitHub draws it and loads the upload through the short-lived
   address named there, kept in memory only. Other files in a private
-  repository say "Couldn’t load image" with **Open on GitHub**. A video reads
-  as a video, with **Open on GitHub**. Pictures in comments and in Details
-  read as their words.
+  repository say "Couldn’t load image" with **Open on GitHub**. Pictures in
+  comments and in Details read as their words.
+- **Videos:** when a GitHub video upload comes into view, the description
+  shows its format, duration and size when known, with **Open on GitHub**.
+  This works for a link on its own or alone in a table cell, too. On an
+  Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and
+  starts it muted. Playing a video saves a temporary copy, even for private
+  uploads. Choose **Close player** or press `Esc` to remove the copy.
 - **The conversation:** comments and review summaries, oldest to newest, as
   cards with the time, the author, a review's decision with its coloured dot,
   and "edited" when the text was changed. A bot's post shows one line with its
@@ -1178,7 +1183,7 @@ time, up to 10 MB each, without your token; a picture on another site is
 fetched only when you click **Load image from HOST**. An upload whose own
 address answers 404, as in a private repository, costs one more request
 (1 point) for the description as GitHub draws it. It is sent again only when
-a picture must be fetched after the address it named has run out or was
+an upload must be fetched after the address it named has run out or was
 refused, at most 12 times while the overview is open, never on a timer or by
 a refresh.
 Reviewer, label, thread, and stack information is subject to the GraphQL

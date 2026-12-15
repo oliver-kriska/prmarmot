@@ -23,9 +23,8 @@ use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
-use prmarmot_core::reader::media::fetch::client::MAX_VIDEO_BYTES;
 use prmarmot_core::reader::media::fetch::{Slot, SlotAction};
-use prmarmot_core::reader::media::video::{Format, Video};
+use prmarmot_core::reader::media::video::{Format, Video, MAX_VIDEO_BYTES};
 use prmarmot_core::reader::media::{MediaKind, MediaOrigin, MediaRef, MAX_MEDIA_PER_BODY};
 
 use super::{MediaCache, State, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
@@ -47,6 +46,7 @@ pub(super) enum Look {
 pub struct Pictures {
     pub cache: Entity<MediaCache>,
     pub provider: SharedString,
+    pub rows: std::rc::Rc<super::anchor::Rows>,
 }
 
 struct Drawing {
@@ -192,7 +192,8 @@ pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
         ..
     }] = run
     {
-        return Some(video(id, media, &pictures, None, cx));
+        let row = video(id, media, &pictures, None, cx);
+        return Some(upload_row(id, video_stage(&media.url, cx), row));
     }
     let mut items = Vec::new();
     for block in run {
@@ -231,18 +232,105 @@ pub fn attachment(
     let Some(pictures) = pictures else {
         return link;
     };
-    if known_video(&media.url, cx) {
-        return video(id, media, &pictures, table, cx);
-    }
-    if !can_probe(media, &pictures) {
+    let standalone = table.is_none();
+    let stage = video_stage(&media.url, cx);
+    let row = if stage > 0 {
+        video(id, media, &pictures, table, cx)
+    } else if can_probe(media, &pictures) {
+        div()
+            .id(SharedString::from(format!("mdv-{id}")))
+            .relative()
+            .w_full()
+            .child(UploadLink {
+                id: format!("mdp-video-{id}").into(),
+                url: media.url.clone(),
+                label: if media.alt.is_empty() {
+                    media.url.clone()
+                } else {
+                    media.alt.clone()
+                },
+                content: LinkContent::Authored(link),
+            })
+            .child(probe(&pictures.cache, media, true))
+            .into_any_element()
+    } else {
         return link;
+    };
+    if standalone {
+        upload_row(id, stage, row)
+    } else {
+        row
     }
-    div()
-        .relative()
-        .w_full()
-        .child(link)
-        .child(probe(&pictures.cache, media, true))
-        .into_any_element()
+}
+
+pub fn upload_row(id: &str, stage: usize, child: AnyElement) -> AnyElement {
+    let Some(rows) = PICTURES.with_borrow(|p| p.as_ref().map(|d| d.pictures.rows.clone())) else {
+        return child;
+    };
+    super::anchor::Row {
+        id: format!("upload-{id}").into(),
+        child,
+        rows,
+        stage,
+    }
+    .into_any_element()
+}
+
+/// Keep the same tab stop when the authored link becomes Open on GitHub.
+#[derive(IntoElement)]
+struct UploadLink {
+    id: SharedString,
+    url: String,
+    label: String,
+    content: LinkContent,
+}
+
+enum LinkContent {
+    Authored(AnyElement),
+    OpenVideo(String),
+}
+
+impl RenderOnce for UploadLink {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_FOCUS.with_borrow_mut(|map| map.insert(format!("open:{}", self.url), focus.clone()));
+        match self.content {
+            LinkContent::Authored(link) => {
+                let ring = focus.is_focused(window) && window.last_input_was_keyboard();
+                div()
+                    .id(self.id)
+                    .role(gpui::Role::Link)
+                    .aria_label(self.label)
+                    .track_focus(&focus)
+                    .when(ring, |d| d.bg(cx.theme().accent))
+                    .on_click(move |event, _, cx| {
+                        // InteractiveText handles pointer clicks on the link itself.
+                        if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                            crate::open::open_web_url(cx, &self.url);
+                        }
+                    })
+                    .child(link)
+                    .into_any_element()
+            }
+            LinkContent::OpenVideo(name) => Button::new(self.id)
+                .link()
+                .small()
+                .role(gpui::Role::Link)
+                .track_focus(&focus)
+                .accessibility_label(format!("{}: {name}", self.label))
+                .label(self.label)
+                .on_click(move |_, _, cx| {
+                    crate::open::open_web_url(cx, &self.url);
+                })
+                .into_any_element(),
+        }
+    }
 }
 
 fn can_probe(media: &MediaRef, pictures: &Pictures) -> bool {
@@ -262,20 +350,24 @@ fn reserve_item() -> bool {
     })
 }
 
-pub fn known_video(url: &str, cx: &App) -> bool {
+/// An upload can turn into a video in two steps: GitHub's rendered body
+/// identifies it first, then the probe adds the details and controls.
+pub fn video_stage(url: &str, cx: &App) -> usize {
     PICTURES.with_borrow(|p| {
-        p.as_ref().is_some_and(|drawing| {
+        p.as_ref().map_or(0, |drawing| {
             let cache = drawing.pictures.cache.read(cx);
-            matches!(cache.states.get(url), Some(State::Probed(Some(_))))
-                || cache.rendered.is_video(url)
+            if matches!(cache.states.get(url), Some(State::Probed(Some(_)))) {
+                2
+            } else {
+                usize::from(cache.rendered.is_video(url))
+            }
         })
     })
 }
 
-pub(super) const LARGE: &str = "Exceeds the 100 MiB limit";
-#[cfg(target_os = "macos")]
+pub(super) const LARGE: &str = "Too large to play here (100 MiB max)";
 pub(super) const DISCLOSURE: &str =
-    "Playing saves a temporary copy on this Mac, including private uploads.";
+    "Playing a video saves a temporary copy on this Mac, even for private uploads.";
 
 #[derive(Debug, PartialEq)]
 enum Offer {
@@ -356,19 +448,17 @@ fn video(
                 dest,
                 cx,
             );
-            (Some(button), Some(DISCLOSURE))
+            pictures.rows.playable.set(true);
+            (Some(button), None)
         }
         _ => (None::<AnyElement>, None),
     };
-    let open = Button::new(SharedString::from(format!("mdp-video-{id}")))
-        .link()
-        .small()
-        .role(gpui::Role::Link)
-        .accessibility_label(format!("{label}: {spoken}"))
-        .label(label)
-        .on_click(move |_, _, cx| {
-            crate::open::open_web_url(cx, &url);
-        });
+    let open = UploadLink {
+        id: format!("mdp-video-{id}").into(),
+        label,
+        url,
+        content: LinkContent::OpenVideo(spoken),
+    };
     let title = if details.is_some() {
         name
     } else {
@@ -484,7 +574,7 @@ fn slot(
     cx: &App,
 ) -> AnyElement {
     let cache = pictures.cache.read(cx);
-    if known_video(&media.url, cx) {
+    if video_stage(&media.url, cx) > 0 {
         return video(id, media, pictures, None, cx);
     }
     if !reserve_item() {

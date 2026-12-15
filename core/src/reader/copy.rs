@@ -309,10 +309,20 @@ pub fn video_details(video: super::media::video::Video) -> String {
         parts.push(format!("{}:{:02}", seconds / 60, seconds % 60));
     }
     if let Some(bytes) = video.bytes {
+        use super::media::video::MAX_VIDEO_BYTES;
+        const MIB: u64 = 1024 * 1024;
         parts.push(match bytes {
-            0..1000 => format!("{bytes} B"),
-            1000..1_000_000 => format!("{} kB", bytes / 1000),
-            _ => format!("{:.1} MB", bytes as f64 / 1_000_000.),
+            0..1024 => format!("{bytes} B"),
+            1024..MIB => format!("{} KiB", bytes / 1024),
+            // Half a tenth of a MiB either side rounds to the limit.
+            MAX_VIDEO_BYTES => "100 MiB".to_owned(),
+            n if n.abs_diff(MAX_VIDEO_BYTES) <= MIB / 20 => if n < MAX_VIDEO_BYTES {
+                "Just under 100 MiB"
+            } else {
+                "Just over 100 MiB"
+            }
+            .to_owned(),
+            _ => format!("{:.1} MiB", bytes as f64 / MIB as f64),
         });
     }
     parts.join(" · ")
@@ -1233,6 +1243,32 @@ mod syntax_note_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn video_sizes_distinguish_both_sides_of_the_playback_limit() {
+        use crate::reader::media::video::{Format, Video};
+        for (bytes, expected) in [
+            (1023, "1023 B"),
+            (1024, "1 KiB"),
+            (1_048_576, "1.0 MiB"),
+            (102_000_000, "97.3 MiB"),
+            (104_805_171, "99.9 MiB"),
+            (104_857_599, "Just under 100 MiB"),
+            (104_857_600, "100 MiB"),
+            (104_857_601, "Just over 100 MiB"),
+            (104_910_029, "100.1 MiB"),
+        ] {
+            let clip = Video {
+                format: Format::Mp4,
+                bytes: Some(bytes),
+                seconds: Some(65),
+            };
+            assert_eq!(
+                super::video_details(clip),
+                format!("MP4 · 1:05 · {expected}")
+            );
+        }
+    }
 
     /// A denied read names GitLab's project; GitHub's sentence and every
     /// other failure read as [`failure`] gives them.
