@@ -34,14 +34,16 @@ pub(crate) struct PaintedHeader {
     pub file: usize,
     pub bounds: Bounds<Pixels>,
     pub visible: Bounds<Pixels>,
+    pub clip_bottom: Pixels,
 }
 
 /// What the code pane painted in its last frame, and what the reader last
 /// made of it.
 #[derive(Debug, Default)]
 pub(crate) struct Painted {
-    /// The code pane's top edge, where the pinned bar sits.
+    /// The code pane's edges, before the pinned bar clips its own content.
     pub top: Option<Pixels>,
+    bottom: Pixels,
     /// Every header instance, in paint order (the pinned copy last).
     pub headers: VecDeque<PaintedHeader>,
     /// The top file the reader last looked at.
@@ -52,8 +54,9 @@ pub(crate) struct Painted {
 
 impl Painted {
     /// A new frame of the code pane starts at `top`.
-    pub fn begin(&mut self, top: Pixels) {
+    pub fn begin(&mut self, top: Pixels, bottom: Pixels) {
         self.top = Some(top);
+        self.bottom = bottom;
         self.headers.clear();
     }
 
@@ -72,6 +75,14 @@ impl Painted {
     pub fn top_file(&self) -> Option<usize> {
         self.top?;
         top_header(&self.headers)
+    }
+
+    /// The list clips header rows to the inside of the diff's one-point
+    /// border. The pinned copy, painted last, clips to its own bar instead.
+    pub fn at_header(&self) -> bool {
+        self.headers
+            .back()
+            .is_some_and(|h| h.clip_bottom >= self.bottom - gpui::px(1.))
     }
 
     /// Whether the reader should look again after this frame.
@@ -175,6 +186,7 @@ mod tests {
         PaintedHeader {
             file,
             bounds,
+            clip_bottom: px(clip.1),
             visible: Bounds::new(
                 point(px(0.), px(top)),
                 size(px(900.), px((bottom - top).max(0.))),
@@ -281,7 +293,7 @@ mod tests {
     #[test]
     fn the_record_is_bounded() {
         let mut painted = Painted::default();
-        painted.begin(px(0.));
+        painted.begin(px(0.), px(10.));
         for file in 0..MAX_PAINTED_HEADERS + 5 {
             painted.record(header(file, 0., 10., (0., 10.)));
         }
@@ -299,18 +311,20 @@ mod tests {
         // 70 folded headers of 30 pt from the pane's top at 0, then the
         // pinned copy of file 0 painted last over the top slot.
         let mut painted = Painted::default();
-        painted.begin(px(0.));
+        painted.begin(px(-1.), px(2101.));
         for file in 0..70 {
             let y = file as f32 * 30.;
             painted.record(header(file, y, 30., (0., 2100.)));
         }
+        assert!(painted.at_header());
         painted.record(header(0, 0., 30., (0., 30.)));
+        assert!(!painted.at_header());
         assert_eq!(painted.headers.len(), MAX_PAINTED_HEADERS);
         assert_eq!(painted.top_file(), Some(0));
         // A pane scrolled by 15 pt with no pinned copy: file 0's row shows
         // half, file 1 below. The top-most rows were not evicted.
         let mut painted = Painted::default();
-        painted.begin(px(0.));
+        painted.begin(px(0.), px(2100.));
         for file in 0..70 {
             let y = file as f32 * 30. - 16.;
             painted.record(header(file, y, 30., (0., 2100.)));

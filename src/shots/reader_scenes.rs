@@ -161,6 +161,89 @@ fn open_place(
         .unwrap()
 }
 
+impl HoldProbe<'_> {
+    fn step(&self, cx: &mut HeadlessAppContext, op: TreeOp) {
+        cx.update_window(self.any, |_, window, cx| {
+            self.view
+                .update(cx, |reader, cx| reader.shots_tree(op, window, cx));
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+}
+
+/// A logical first line can stay the same while it slides under the pinned
+/// header. Measure where the next header actually lands after the short file.
+#[test]
+fn viewed_keeps_the_reading_position() {
+    let fixture = atlas("atlas-128");
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    let mut board = open_pr_board_at(&fixture, false, 1100.);
+    let any = board.window;
+    let short = "src/lib.rs";
+    let group = "src/board/group.rs";
+    let view = resume(&mut board, saved_place(&pull, short));
+    let cx = &mut board.cx;
+    let probe = HoldProbe { any, view: &view };
+    let next_header = |cx: &mut HeadlessAppContext| {
+        let (top, headers) = cx.update(|cx| view.read(cx).shots_headers());
+        headers
+            .iter()
+            .find(|h| h.0 == "src/turns.rs")
+            .expect("next header")
+            .1
+            - top
+    };
+    probe.step(cx, TreeOp::Jump(short));
+    let before = next_header(cx);
+    shoot(cx, any, "reader-fold-start");
+    for (path, name) in [
+        ("web/src/board.ts", "reader-fold-below"),
+        (group, "reader-fold-above"),
+    ] {
+        probe.step(cx, TreeOp::View(path));
+        assert!(cx.update(|cx| view.read(cx).shots_collapsed(path, cx)));
+        shoot(cx, any, name);
+        assert_eq!(next_header(cx), before, "folding {path}");
+        probe.step(cx, TreeOp::View(path));
+        assert_eq!(next_header(cx), before, "unfolding {path}");
+    }
+    board.finish();
+}
+
+/// The tree can still hold a chosen file while the pane shows another.
+/// Folding the visible code must keep its header, without changing the hold.
+#[test]
+fn viewed_keeps_the_folded_header() {
+    let fixture = atlas("atlas-128");
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    let mut board = open_pr_board_at(&fixture, false, 1100.);
+    let any = board.window;
+    let held = "web/src/board.ts";
+    let group = "src/board/group.rs";
+    let view = resume(&mut board, saved_place(&pull, held));
+    let cx = &mut board.cx;
+    let probe = HoldProbe { any, view: &view };
+    probe.step(cx, TreeOp::Jump(held));
+    probe.step(cx, TreeOp::CodeTo(group, 10));
+    let before = cx.update(|cx| view.read(cx).shots_top_line(cx)).unwrap();
+    assert!(before.0 == group && before.1 > 1, "{before:?}");
+    probe.step(cx, TreeOp::View("src/lib.rs"));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shots_top_line(cx)),
+        Some(before)
+    );
+    shoot(cx, any, "reader-fold-middle");
+    probe.step(cx, TreeOp::View(group));
+    assert!(cx.update(|cx| view.read(cx).shots_collapsed(group, cx)));
+    shoot(cx, any, "reader-fold-current");
+    let (hold, current, top) = probe.state(cx);
+    assert_eq!(hold.as_deref(), Some(held));
+    assert_eq!(current.as_deref(), Some(held));
+    assert_eq!(top.as_deref(), Some(group));
+    board.finish();
+}
+
 /// Last mark, away from the file being read: the unresolved discussion
 /// stays on screen, and losing a mark immediately brings the track back.
 #[test]
@@ -193,19 +276,9 @@ fn review_progress_at_the_last_file() {
         settle(cx, Duration::from_secs(30), |cx| {
             view.read(cx).shots_viewed().len() == 55
         });
-        // Mark an already folded file to isolate the progress change from
-        // the diff's own repositioning when a file collapses.
-        cx.update(|cx| view.update(cx, |reader, cx| reader.shots_fold_file(last, true, cx)));
         let probe = HoldProbe { any, view: &view };
-        let step = |cx: &mut HeadlessAppContext, op| {
-            cx.update_window(any, |_, window, cx| {
-                view.update(cx, |reader, cx| reader.shots_tree(op, window, cx));
-            })
-            .unwrap();
-            probe.draw(cx);
-        };
-        step(cx, TreeOp::Jump("src/turns.rs"));
-        step(cx, TreeOp::ScrollCode(5));
+        probe.step(cx, TreeOp::Jump("src/turns.rs"));
+        assert!(!cx.update(|cx| view.read(cx).shots_collapsed(last, cx)));
         let before = cx.update(|cx| view.read(cx).shots_follow(cx));
         assert!(before.1.starts_with("turns.rs:"), "{before:?}");
         let capture = |cx: &mut HeadlessAppContext, suffix, done| {
@@ -237,17 +310,17 @@ fn review_progress_at_the_last_file() {
             shoot(cx, any, &format!("reader-progress-{name}-{suffix}"));
         };
         capture(cx, "55", false);
-        step(cx, TreeOp::View(last));
+        probe.step(cx, TreeOp::View(last));
         assert_eq!(cx.update(|cx| view.read(cx).shots_follow(cx)), before);
         capture(cx, "56", true);
-        step(cx, TreeOp::Changed(last));
+        probe.step(cx, TreeOp::Changed(last));
         assert_eq!(cx.update(|cx| view.read(cx).shots_follow(cx)), before);
         capture(cx, "changed", false);
-        step(cx, TreeOp::View(last));
+        probe.step(cx, TreeOp::View(last));
         if width < 1100. {
-            step(cx, TreeOp::Picker);
+            probe.step(cx, TreeOp::Picker);
         }
-        step(cx, TreeOp::UnviewedOnly);
+        probe.step(cx, TreeOp::UnviewedOnly);
         capture(cx, "filtered", true);
         cx.update_window(any, |_, window, cx| {
             view.update(cx, |reader, cx| reader.shots_show_threads(window, cx));
