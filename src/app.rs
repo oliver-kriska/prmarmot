@@ -1110,6 +1110,7 @@ impl RootView {
     ) -> Self {
         // Ordinary quit flushes the open reader's place (R38).
         cx.on_app_quit(|this: &mut Self, cx| {
+            this.media.update(cx, |media, cx| media.stop_video(cx));
             if let Some((reader, _)) = this.reader.as_ref() {
                 let place = reader.read(cx).place(cx);
                 if let (Some(place), Some(account)) = (place, this.reader_account.clone()) {
@@ -3597,6 +3598,7 @@ impl RootView {
                 }),
             })
         });
+        self.media.update(cx, |media, cx| media.stop_video(cx));
         self.reader = Some((reader, subscription));
         self.sync_menus(cx);
         // The board is hidden from now on, not from the next tick: its

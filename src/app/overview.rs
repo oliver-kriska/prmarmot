@@ -630,7 +630,8 @@ impl RootView {
             focus,
         });
         let asker = self.rendered_body_asker(cx);
-        self.media.update(cx, |media, _| media.open_body(asker));
+        self.media
+            .update(cx, |media, cx| media.open_body(asker, cx));
         self.refresh_description(true, cx);
         self.open_conversation(cx);
         self.sync_menus(cx);
@@ -668,7 +669,7 @@ impl RootView {
         if self.overview.take().is_none() {
             return;
         }
-        self.media.update(cx, |media, _| media.clear(window));
+        self.media.update(cx, |media, cx| media.clear(window, cx));
         self.table.focus_handle(cx).focus(window, cx);
         self.refresh_description(false, cx);
         self.open_conversation(cx);
@@ -1051,6 +1052,9 @@ impl RootView {
                     .into_any_element()
             }
         };
+        #[cfg(target_os = "macos")]
+        self.media
+            .update(cx, |media, cx| media.check_video_drawn(cx));
         let description_section = v_flex()
             .py(px(20.))
             .border_b_1()
@@ -1081,8 +1085,15 @@ impl RootView {
             .track_focus(&page.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
-                    this.close_overview(window, cx);
                     cx.stop_propagation();
+                    #[cfg(target_os = "macos")]
+                    if this
+                        .media
+                        .update(cx, |media, cx| media.close_video(window, cx))
+                    {
+                        return;
+                    }
+                    this.close_overview(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {

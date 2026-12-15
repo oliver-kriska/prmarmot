@@ -1,0 +1,302 @@
+//! Only the headless test platform and a hand-drawn frame source.
+
+use super::{overview_at, upload, Board, Fetched, LoadTicket, Mock, CLIP};
+use prmarmot_core::reader::media::fetch::client::DownloadError;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Movies {
+    seen: Mutex<Vec<String>>,
+    replies: Mutex<Vec<Result<&'static [u8], DownloadError>>>,
+}
+
+impl Movies {
+    pub(super) fn download(
+        &self,
+        mock: &Mock,
+        ticket: &LoadTicket,
+        output: &mut dyn Write,
+    ) -> Result<(), DownloadError> {
+        self.seen.lock().unwrap().push(ticket.url().to_string());
+        let bytes = self.replies.lock().unwrap().pop().unwrap_or(Ok(b"clip"))?;
+        let mut movie = bytes.to_vec();
+        movie.resize(CLIP.bytes.unwrap() as usize, 0);
+        let (first, last) = movie.split_at(movie.len() / 2);
+        output.write_all(first).map_err(|_| DownloadError::Failed)?;
+        let _held = mock
+            .wake
+            .wait_timeout_while(mock.hold.lock().unwrap(), Duration::from_secs(10), |held| {
+                *held
+            })
+            .unwrap();
+        output.write_all(last).map_err(|_| DownloadError::Failed)
+    }
+}
+
+impl Board {
+    fn play_clip(&mut self, n: u32) {
+        let focus = crate::reader::media::SHOTS_FOCUS.with(|map| map.borrow()[&upload(n)].clone());
+        self.cx
+            .update_window(self.any, |_, w, cx| {
+                w.activate_window();
+                focus.focus(w, cx);
+            })
+            .unwrap();
+        self.rest(Duration::from_millis(60));
+        self.press("enter");
+        self.rest(Duration::from_millis(100));
+    }
+
+    fn player(&mut self) -> (String, usize, usize, bool) {
+        let media = self.media();
+        self.cx.update(|cx| media.read(cx).shots_player(cx))
+    }
+
+    fn copies(&self) -> usize {
+        let dir = self.home.join("prmarmot/video-preview");
+        ["0", "1"]
+            .into_iter()
+            .flat_map(|slot| std::fs::read_dir(dir.join(slot)).into_iter().flatten())
+            .count()
+    }
+
+    fn stopped(&mut self, phase: &str, copies: usize) {
+        let before = self.player().1;
+        for _ in 0..3 {
+            self.cx
+                .update_window(self.any, |_, w, cx| w.simulate_next_frame(cx))
+                .unwrap();
+        }
+        let after = self.player();
+        assert_eq!(after.0, phase);
+        assert_eq!(after.1, before, "no more samples");
+        assert!(!after.3, "no pending frame");
+        assert_eq!(self.copies(), copies);
+        if copies == 0 {
+            assert_eq!(after.2, 0);
+        }
+    }
+}
+
+#[test]
+fn the_selected_cell_plays_below_the_table_and_stops_on_escape() {
+    let body = format!(
+        "| Before | After |\n| --- | --- |\n| {} | [No connection]({}) |\n\n{}",
+        upload(1),
+        upload(2),
+        "Notes.\n\n".repeat(32)
+    );
+    for (theme, width) in [("light", 1120.), ("dark", 640.)] {
+        let mock = Mock::new(vec![
+            (upload(1), Fetched::Video(CLIP)),
+            (upload(2), Fetched::Video(CLIP)),
+        ]);
+        let mut board = overview_at(&body, theme, &mock, width, 1120.);
+        board.settle_pictures();
+        assert!(mock.movies.seen.lock().unwrap().is_empty());
+        board.stopped("", 0);
+        mock.hold(true);
+        board.play_clip(2);
+        board.stopped("Downloading", 1);
+        board.shoot(&format!("overview-player-downloading-{theme}"));
+        board.press("space");
+        mock.hold(false);
+        board.rest(Duration::from_millis(100));
+        board.stopped("", 0);
+        assert!(board.picture_focused(&upload(2)));
+
+        mock.hold(true);
+        board.play_clip(2);
+        board.press("tab");
+        mock.hold(false);
+        board.rest(Duration::from_millis(100));
+        board.stopped("Ready", 1);
+        board.shoot(&format!("overview-player-ready-{theme}"));
+        board.press("escape");
+        board.stopped("", 0);
+
+        board.play_clip(2);
+        assert_eq!(board.player().0, "Playing");
+        assert_eq!(board.player().2, 1);
+        board.shoot(&format!("overview-player-playing-{theme}"));
+        let before = board.player().1;
+        for _ in 0..5 {
+            board
+                .cx
+                .update_window(board.any, |_, w, cx| w.simulate_next_frame(cx))
+                .unwrap();
+        }
+        assert_eq!(board.player().1, before + 5);
+        board.press("shift-tab"); // scrubber
+        board.press("shift-tab"); // picture
+        board.press("space");
+        board.stopped("Paused", 1);
+        board.shoot(&format!("overview-player-paused-{theme}"));
+        board.press("tab");
+        for _ in 0..11 {
+            board.press("right");
+        }
+        board.stopped("Ended", 1);
+        board.shoot(&format!("overview-player-ended-{theme}"));
+        board.press("tab");
+        board.press("enter");
+        assert_eq!(board.player().0, "Playing");
+        board.scroll_page(1300.);
+        board.stopped("Paused", 1);
+        board.scroll_page(-1300.);
+        board.stopped("Paused", 1);
+        board.press("escape");
+        board.stopped("", 0);
+        assert!(board.picture_focused(&upload(2)));
+        assert_eq!(*mock.movies.seen.lock().unwrap(), vec![upload(2); 3]);
+        board.finish();
+    }
+}
+
+#[test]
+fn retry_mute_close_and_quit_release_the_player() {
+    let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+    let mut board = overview_at(&upload(1), "light", &mock, 900., 1100.);
+    board.settle_pictures();
+    mock.movies.replies.lock().unwrap().push(Ok(b"wait"));
+    board.play_clip(1);
+    board.stopped("Preparing", 1);
+    board.shoot("overview-player-preparing");
+    board.press("escape");
+    board.rest(Duration::from_millis(240));
+    board.stopped("", 0);
+    mock.movies
+        .replies
+        .lock()
+        .unwrap()
+        .push(Err(DownloadError::Failed));
+    board.play_clip(1);
+    board.stopped("Failed", 0);
+    board.press("enter"); // Try again
+    board.rest(Duration::from_millis(100));
+    assert_eq!(board.player().0, "Playing");
+    let media = board.media();
+    assert!(board.cx.update(|cx| media.read(cx).shots_muted(cx)));
+    board.press("tab");
+    board.press("space"); // Unmute
+    assert!(!board.cx.update(|cx| media.read(cx).shots_muted(cx)));
+    board.press("tab");
+    board.press("enter"); // Close
+    board.stopped("", 0);
+    assert!(board.picture_focused(&upload(1)));
+    board.play_clip(1);
+    assert!(board.cx.update(|cx| media.read(cx).shots_muted(cx)));
+    assert_eq!(board.copies(), 1);
+    board.cx.update(gpui::App::shutdown);
+    let (phase, _, live, pending) = board.player();
+    assert!(phase.is_empty() && !pending);
+    assert_eq!(live, 0);
+    assert_eq!(board.copies(), 0);
+    board.finish();
+}
+
+#[test]
+fn the_player_releases_the_copy_on_failures_replacement_and_reader_entry() {
+    let mock = Mock::new(vec![
+        (upload(1), Fetched::Video(CLIP)),
+        (upload(2), Fetched::Video(CLIP)),
+    ]);
+    let body = format!("[Offline]({})\n\n{}", upload(1), upload(2));
+    let mut board = overview_at(&body, "light", &mock, 900., 1100.);
+    board.settle_pictures();
+    *mock.movies.replies.lock().unwrap() = vec![
+        Ok(b"live"),
+        Ok(b"bad"),
+        Err(DownloadError::TooLarge),
+        Err(DownloadError::Failed),
+    ];
+    for phase in ["Failed", "Large", "Unsupported"] {
+        board.play_clip(1);
+        board.stopped(phase, 0);
+        board.shoot(&format!("overview-player-{}", phase.to_lowercase()));
+        board.press("escape");
+    }
+    board.play_clip(1);
+    assert_eq!(board.player().0, "Playing");
+    board.shoot("overview-player-unknown-duration");
+    board.play_clip(2);
+    assert_eq!(board.player().2, 1);
+    assert_eq!(board.copies(), 1);
+    let fixture = crate::shots::fixture_variant(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/demo/reader/atlas-128").as_ref(),
+        "description",
+        |pull| {
+            pull["number"] = 284.into();
+            pull["html_url"] = "https://github.com/demo-labs/atlas/pull/284".into();
+        },
+        None,
+    );
+    std::env::set_var("PRMARMOT_DEMO_READER", &fixture);
+    board
+        .cx
+        .update_window(board.any, |_, w, cx| {
+            board.root.update(cx, |app, cx| app.open_reader(w, cx))
+        })
+        .unwrap();
+    board.cx.run_until_parked();
+    assert!(board
+        .cx
+        .update(|cx| board.root.read(cx).shots_reader().is_some()));
+    board.stopped("", 0);
+    board.finish();
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
+fn one_renewal_for_a_private_clip_and_no_restart_after_folding() {
+    use super::{rendered_answer, signed, Bodies, PINNED};
+    let first = signed(8, "mp4", PINNED + 300);
+    let second = signed(8, "mp4", PINNED + 290);
+    let answer = |url: &str| Some(rendered_answer(&[format!("<video src=\"{url}\"></video>")]));
+    let (bodies, _guard) = Bodies::install(vec![answer(&first), answer(&second)]);
+    let mock = Mock::new(vec![(first.clone(), Fetched::Video(CLIP))]);
+    mock.movies
+        .replies
+        .lock()
+        .unwrap()
+        .push(Err(DownloadError::Expired));
+    let body = format!(
+        "Steps.\n\n<details>\n<summary>Clips</summary>\n\n{}\n\n</details>",
+        upload(8)
+    );
+    let mut board = overview_at(&body, "light", &mock, 900., 1100.);
+    let id = format!("overview-md-{}-1", board.id_of(284));
+    let fold = |board: &mut Board| {
+        board
+            .cx
+            .update_window(board.any, |_, w, cx| {
+                crate::reader::markdown::toggle_details(&id, w, cx)
+            })
+            .unwrap();
+        board.settle_pictures();
+    };
+    fold(&mut board);
+    assert_eq!(bodies.asked(), 1);
+    assert!(mock.movies.seen.lock().unwrap().is_empty());
+    board.play_clip(8);
+    board.settle_pictures();
+    assert_eq!(bodies.asked(), 2);
+    assert_eq!(*mock.movies.seen.lock().unwrap(), [first, second]);
+    assert_eq!(board.player().0, "Playing");
+    fold(&mut board);
+    board.stopped("Paused", 1);
+    fold(&mut board);
+    board.stopped("Paused", 1);
+    board
+        .cx
+        .update_window(board.any, |_, w, cx| {
+            board
+                .root
+                .update(cx, |app, cx| app.shots_close_overview(w, cx))
+        })
+        .unwrap();
+    board.stopped("", 0);
+    board.finish();
+}

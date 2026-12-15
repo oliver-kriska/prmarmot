@@ -12,7 +12,8 @@
 //! Time: core reads no clock, so the caller passes the time a picture has
 //! left (`remaining`, from its own clock): it is asked before the wait for
 //! a turn and before every request, each request gets at most that long
-//! (and never more than [`REQUEST_TIMEOUT`]), and at zero the fetch ends as
+//! (pictures and probes are capped at [`REQUEST_TIMEOUT`]; full video
+//! downloads use the caller's deadline), and at zero the fetch ends as
 //! a failure worth retrying with no further request. [`CONNECT_TIMEOUT`]
 //! bounds resolving and connecting. Each range makes at most
 //! `MAX_REDIRECTS + 1` requests. A fetch waits for its turn among
@@ -31,7 +32,7 @@ use ureq::Body;
 
 use super::super::header::{sniff, Sniffed};
 use super::super::network::is_public;
-use super::super::video::{inspect, HEAD, TAIL};
+use super::super::video::{inspect, Format, Video, HEAD, TAIL};
 use super::hop::{first_hop, next_hop, Hop};
 use super::{
     Fetched, LoadTicket, Refused, TooLarge, Unsupported, MAX_CONCURRENT_FETCHES,
@@ -40,8 +41,20 @@ use super::{
 
 /// To resolve a host and to connect to it.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// The whole of one request, its body included.
+/// The whole of one picture or probe request, its body included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most bytes a video may declare or deliver.
+pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadError {
+    /// A refused signed address: ask for a fresh one.
+    Expired,
+    TooLarge,
+    /// Not a supported movie, or no longer the format or size probed.
+    Invalid,
+    Failed,
+}
 
 /// What the reader accepts: the kinds the app decodes.
 const ACCEPT: &str = "image/png, image/jpeg, image/gif, image/webp";
@@ -50,7 +63,14 @@ const OTHER_AGENT: &str = "PR Marmot";
 /// Bytes read at a time.
 const CHUNK: usize = 64 * 1024;
 
-/// Fetches a picture for a [`LoadTicket`].
+#[derive(Clone, Copy)]
+enum Transfer {
+    Image,
+    Probe(&'static str),
+    Download,
+}
+
+/// Fetches media for a [`LoadTicket`].
 pub trait MediaFetch: Send + Sync {
     /// `remaining`: the time this picture has left, from the caller's clock
     /// (core reads none). Asked before the wait for a turn and before every
@@ -62,6 +82,18 @@ pub trait MediaFetch: Send + Sync {
     fn probe(&self, _: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
         Fetched::Unsupported(Unsupported::Other)
     }
+
+    /// Stream a previously identified GitHub movie. The caller owns the
+    /// deadline and writer, and must discard partial output on any error.
+    fn download(
+        &self,
+        _: &LoadTicket,
+        _: Video,
+        _: &dyn Fn() -> Duration,
+        _: &mut dyn std::io::Write,
+    ) -> Result<(), DownloadError> {
+        Err(DownloadError::Failed)
+    }
 }
 
 /// The `ureq` fetcher. It holds no credential and is given none.
@@ -69,7 +101,7 @@ pub struct UreqFetch {
     agent: ureq::Agent,
     github_agent: String,
     gate: Gate,
-    /// The longest one request may take, and the longest wait for a turn.
+    /// The longest picture or probe request, and longest wait for a turn.
     wait: Duration,
     #[cfg(test)]
     plain_http: bool,
@@ -94,7 +126,7 @@ impl UreqFetch {
         url: &str,
         github: bool,
         limit: Duration,
-        range: Option<&str>,
+        transfer: Transfer,
     ) -> Result<Response<Body>, ureq::Error> {
         #[cfg(test)]
         let wire = if self.plain_http {
@@ -110,9 +142,10 @@ impl UreqFetch {
             OTHER_AGENT
         };
         let request = self.agent.get(wire).header("User-Agent", agent);
-        let request = match range {
-            Some(range) => request.header("Range", range).header("Accept", "*/*"),
-            None => request.header("Accept", ACCEPT),
+        let request = match transfer {
+            Transfer::Image => request.header("Accept", ACCEPT),
+            Transfer::Probe(range) => request.header("Range", range).header("Accept", "*/*"),
+            Transfer::Download => request.header("Accept", "*/*"),
         };
         request.config().timeout_global(Some(limit)).build().call()
     }
@@ -121,7 +154,7 @@ impl UreqFetch {
         &self,
         ticket: &LoadTicket,
         remaining: &dyn Fn() -> Duration,
-        range: Option<&str>,
+        transfer: Transfer,
     ) -> Result<Response<Body>, Fetched> {
         let mut hop = first_hop(ticket);
         for redirects in 0..=MAX_REDIRECTS {
@@ -133,8 +166,12 @@ impl UreqFetch {
             if left.is_zero() {
                 return Err(FAILED);
             }
+            let limit = match transfer {
+                Transfer::Download => left,
+                _ => left.min(self.wait),
+            };
             let response = self
-                .send(&url, github, left.min(self.wait), range)
+                .send(&url, github, limit, transfer)
                 .map_err(transport_error)?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -170,7 +207,12 @@ impl UreqFetch {
         let Some(_turn) = self.gate.enter(self.wait.min(left)) else {
             return FAILED;
         };
-        let response = match self.request(ticket, remaining, probe.then_some("bytes=0-65535")) {
+        let transfer = if probe {
+            Transfer::Probe("bytes=0-65535")
+        } else {
+            Transfer::Image
+        };
+        let response = match self.request(ticket, remaining, transfer) {
             Ok(response) => response,
             Err(result) => return result,
         };
@@ -190,7 +232,8 @@ impl UreqFetch {
                 if probe && !partial {
                     return None; // The server ignored Range.
                 }
-                let response = match self.request(ticket, remaining, Some("bytes=-131072")) {
+                let tail = Transfer::Probe("bytes=-131072");
+                let response = match self.request(ticket, remaining, tail) {
                     Ok(response) => response,
                     Err(error) => {
                         expired = error == Fetched::Expired;
@@ -241,6 +284,105 @@ impl MediaFetch for UreqFetch {
 
     fn probe(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
         self.load(ticket, remaining, true)
+    }
+
+    fn download(
+        &self,
+        ticket: &LoadTicket,
+        video: Video,
+        remaining: &dyn Fn() -> Duration,
+        output: &mut dyn std::io::Write,
+    ) -> Result<(), DownloadError> {
+        use DownloadError::{Expired, Failed, Invalid, TooLarge};
+
+        if ticket.accepted_host().is_some() || !matches!(video.format, Format::Mp4 | Format::Mov) {
+            return Err(Invalid);
+        }
+        if video.bytes.is_some_and(|n| n > MAX_VIDEO_BYTES) {
+            return Err(TooLarge);
+        }
+        let left = remaining();
+        if left.is_zero() {
+            return Err(Failed);
+        }
+        let _turn = self.gate.enter(self.wait.min(left)).ok_or(Failed)?;
+        let response = self
+            .request(ticket, remaining, Transfer::Download)
+            .map_err(|error| match error {
+                Fetched::Expired => Expired,
+                _ => Failed,
+            })?;
+        if response.status() != 200 {
+            return Err(Failed);
+        }
+        // Check the wire declaration even when decoding hides the length.
+        let declared = match response.headers().get("content-length") {
+            Some(value) => {
+                let length = value.to_str().map_err(|_| Invalid)?;
+                Some(length.parse::<u64>().map_err(|_| Invalid)?)
+            }
+            None => None,
+        };
+        if declared.is_some_and(|n| n > MAX_VIDEO_BYTES) {
+            return Err(TooLarge);
+        }
+        if video.bytes.zip(declared).is_some_and(|(a, b)| a != b) {
+            return Err(Invalid);
+        }
+
+        // Read one byte past the expected end to detect an overrun. Hold
+        // the prefix back until inspected, then reuse it for each chunk.
+        let expected = video.bytes.or(declared);
+        let mut reader = response
+            .into_body()
+            .into_reader()
+            .take(expected.unwrap_or(MAX_VIDEO_BYTES) + 1);
+        let mut chunk = vec![0; HEAD as usize];
+        let mut buffered = 0;
+        let mut written = 0;
+        loop {
+            if remaining().is_zero() {
+                return Err(Failed);
+            }
+            let n = match reader.read(&mut chunk[buffered..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Failed),
+            };
+            buffered += n;
+            let total = written + buffered as u64;
+            if total > MAX_VIDEO_BYTES {
+                return Err(TooLarge);
+            }
+            if expected.is_some_and(|size| total > size || (n == 0 && total != size)) {
+                return Err(Invalid);
+            }
+            if written == 0 {
+                if n != 0 && buffered < chunk.len() {
+                    continue;
+                }
+                let found = inspect(&chunk[..buffered], expected, || None);
+                if found.map(|v| v.format) != Some(video.format) {
+                    return Err(Invalid);
+                }
+            }
+            // Unlike write_all, do not retry an Interrupted cancellation.
+            let mut pending = &chunk[..buffered];
+            while !pending.is_empty() {
+                if remaining().is_zero() {
+                    return Err(Failed);
+                }
+                match output.write(pending) {
+                    Ok(0) | Err(_) => return Err(Failed),
+                    Ok(count) => pending = &pending[count..],
+                }
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            written = total;
+            buffered = 0;
+        }
     }
 }
 
@@ -574,6 +716,8 @@ mod tests {
         },
         /// A body sent one byte at a time, slowly.
         Trickle,
+        /// An MP4 padded to this size without buffering it or declaring a length.
+        Movie(u64),
         /// A reply after a pause.
         Slow(Duration, Vec<u8>),
     }
@@ -760,6 +904,7 @@ mod tests {
                 length: *length,
             },
             Reply::Trickle => Reply::Trickle,
+            Reply::Movie(size) => Reply::Movie(*size),
             Reply::Slow(pause, body) => Reply::Slow(*pause, body.clone()),
         }
     }
@@ -832,6 +977,14 @@ mod tests {
                 stream
                     .write_all(out.as_bytes())
                     .and_then(|()| stream.write_all(&body))
+            }
+            Reply::Movie(size) => {
+                let clip = movie();
+                let mut padding = std::io::repeat(0).take(size - clip.len() as u64);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .and_then(|()| stream.write_all(&clip))
+                    .and_then(|()| std::io::copy(&mut padding, &mut stream).map(|_| ()))
             }
             Reply::Trickle => {
                 let first = png(10, 10);
@@ -910,9 +1063,171 @@ mod tests {
         clip
     }
 
+    const MP4: Video = Video {
+        format: Format::Mp4,
+        bytes: None,
+        seconds: None,
+    };
+
+    #[test]
+    fn downloads_follow_checked_hops_with_one_full_get_each() {
+        let mut clip = movie();
+        clip.resize(2 * CHUNK + 7, 42);
+        let mut mov = movie();
+        mov[8..12].copy_from_slice(b"qt  ");
+        let server = Server::start(vec![
+            ("github.com/clip", redirect(&format!("https://{STORAGE}/a"))),
+            (&format!("{STORAGE}/a"), ok(clip.clone())),
+            ("github.com/mov", ok(mov.clone())),
+            ("github.com/away", redirect("https://a.example/a")),
+            ("a.example/a", ok(movie())),
+            (
+                "github.com/signed",
+                redirect(&format!("https://{STORAGE}/b")),
+            ),
+            (&format!("{STORAGE}/b"), status(403)),
+        ]);
+        let fetch: &dyn MediaFetch = &server.fetcher(&[]);
+        let time = || Duration::from_secs(5);
+        for (path, format, body) in [("clip", Format::Mp4, clip), ("mov", Format::Mov, mov)] {
+            let video = Video {
+                format,
+                bytes: Some(body.len() as u64),
+                seconds: None,
+            };
+            let mut output = Vec::new();
+            let source = ticket(&format!("https://github.com/{path}"));
+            fetch.download(&source, video, &time, &mut output).unwrap();
+            assert_eq!(output, body);
+        }
+        let download = |t: &LoadTicket| fetch.download(t, MP4, &time, &mut std::io::sink());
+        let external = policy("https://a.example/a", None).accept().unwrap();
+        assert!(download(&external).is_err());
+        assert!(download(&ticket("https://github.com/away")).is_err());
+        assert_eq!(server.requests_to("a.example"), 0);
+        let url = "https://github.com/signed";
+        let signed = LoadTicket::for_test(url, Some(1_900_000_000), None);
+        assert_eq!(download(&signed), Err(DownloadError::Expired));
+        assert_eq!(download(&ticket(url)), Err(DownloadError::Failed));
+        assert_eq!(server.seen().len(), 8);
+        for request in server.seen() {
+            assert!(!request.headers.iter().any(|(name, _)| name == "range"));
+            assert!(request.headers.contains(&("accept".into(), "*/*".into())));
+        }
+        server.assert_clean();
+    }
+
+    #[test]
+    fn downloads_reject_partial_changed_or_unsupported_movies_before_writing() {
+        use DownloadError::{Failed, Invalid, TooLarge};
+
+        let size = movie().len() as u64;
+        let declared = Reply::Full {
+            status: 200,
+            headers: vec![("Content-Length", (MAX_VIDEO_BYTES + 1).to_string())],
+            body: movie(),
+            length: false,
+        };
+        let server = Server::start(vec![
+            ("github.com/clip", ok(movie())),
+            ("github.com/partial", partial(0, size as usize, movie())),
+            ("github.com/page", ok(b"<html>".to_vec())),
+            ("github.com/declared", declared),
+            ("github.com/unknown", Reply::Movie(size)),
+        ]);
+        let fetch = server.fetcher(&[]);
+        let time = || Duration::from_secs(5);
+        for (path, format, bytes, why) in [
+            ("clip", Format::WebM, None, Invalid),
+            ("clip", Format::Mp4, Some(MAX_VIDEO_BYTES + 1), TooLarge),
+            ("clip", Format::Mov, None, Invalid),
+            ("clip", Format::Mp4, Some(size + 1), Invalid),
+            ("partial", Format::Mp4, None, Failed),
+            ("page", Format::Mp4, None, Invalid),
+            ("declared", Format::Mp4, None, TooLarge),
+            ("unknown", Format::Mp4, Some(size - 1), Invalid),
+            ("unknown", Format::Mp4, Some(size + 1), Invalid),
+        ] {
+            let video = Video {
+                format,
+                bytes,
+                seconds: None,
+            };
+            let source = ticket(&format!("https://github.com/{path}"));
+            let mut output = Vec::new();
+            let result = fetch.download(&source, video, &time, &mut output);
+            assert_eq!(result, Err(why), "{path} {video:?}");
+            assert!(output.is_empty());
+        }
+        // Neither a WebM probe nor a known oversize triggers a request.
+        assert_eq!(server.seen().len(), 7);
+    }
+
+    #[test]
+    fn downloads_bound_the_actual_bytes_without_a_length() {
+        let server = Server::start(vec![
+            ("github.com/exact", Reply::Movie(MAX_VIDEO_BYTES)),
+            ("github.com/over", Reply::Movie(MAX_VIDEO_BYTES + 1)),
+        ]);
+        let fetch = server.fetcher(&[]);
+        let time = || Duration::from_secs(30);
+        let download = |url| fetch.download(&ticket(url), MP4, &time, &mut std::io::sink());
+        assert_eq!(download("https://github.com/exact"), Ok(()));
+        assert_eq!(
+            download("https://github.com/over"),
+            Err(DownloadError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn downloads_stop_on_writer_interruption_or_deadline() {
+        use std::cell::Cell;
+
+        struct Stop<'a>(&'a Cell<usize>);
+        impl Write for Stop<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= HEAD as usize);
+                self.0.set(self.0.get() + 1);
+                match self.0.get() {
+                    1 => Ok(bytes.len()),
+                    2 => Err(std::io::ErrorKind::Interrupted.into()),
+                    _ => panic!("retried a cancelled write"),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let server = Server::start(vec![("github.com/clip", Reply::Movie(HEAD * 3))]);
+        let fetch = server.fetcher(&[]);
+        let source = ticket("https://github.com/clip");
+        let time = || Duration::from_secs(5);
+        let writes = Cell::new(0);
+        let failed = Err(DownloadError::Failed);
+        assert_eq!(
+            fetch.download(&source, MP4, &time, &mut Stop(&writes)),
+            failed
+        );
+        assert_eq!(writes.replace(0), 2);
+        let deadline = || {
+            if writes.get() == 0 {
+                time()
+            } else {
+                Duration::ZERO
+            }
+        };
+        assert_eq!(
+            fetch.download(&source, MP4, &deadline, &mut Stop(&writes)),
+            failed
+        );
+        assert_eq!(writes.get(), 1);
+        assert_eq!(server.seen().len(), 2);
+    }
+
     #[test]
     fn probes_only_the_ranges_needed_and_never_decodes_a_link_as_a_picture() {
-        use super::super::super::video::{Format, Video};
         let clip = movie();
         let mut late = clip[..16].to_vec();
         late.extend(240_000u32.to_be_bytes());

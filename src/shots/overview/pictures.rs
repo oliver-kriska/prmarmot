@@ -18,6 +18,9 @@ use prmarmot_core::reader::media::video::{Format, Video};
 use super::{open, Board, Setup};
 use crate::reader::media::MediaCache;
 
+#[cfg(target_os = "macos")]
+mod playback;
+
 /// A user-attachments address for picture `n`.
 fn upload(n: u32) -> String {
     format!("https://github.com/user-attachments/assets/{n:08}-5c1e-4b7a-9f2d-3a8e6c1d2b4f")
@@ -59,6 +62,8 @@ struct Mock {
     answers: Mutex<HashMap<String, Fetched>>,
     seen: Mutex<Vec<(String, Option<String>)>>,
     probes: Mutex<Vec<String>>,
+    #[cfg(target_os = "macos")]
+    movies: playback::Movies,
     hold: Mutex<bool>,
     wake: Condvar,
 }
@@ -89,6 +94,17 @@ impl Mock {
 }
 
 impl MediaFetch for Mock {
+    #[cfg(target_os = "macos")]
+    fn download(
+        &self,
+        ticket: &LoadTicket,
+        _: Video,
+        _: &dyn Fn() -> Duration,
+        output: &mut dyn std::io::Write,
+    ) -> Result<(), prmarmot_core::reader::media::fetch::client::DownloadError> {
+        self.movies.download(self, ticket, output)
+    }
+
     fn probe(&self, ticket: &LoadTicket, left: &dyn Fn() -> Duration) -> Fetched {
         self.probes.lock().unwrap().push(ticket.url().to_owned());
         self.fetch(ticket, left)

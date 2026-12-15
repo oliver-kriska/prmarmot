@@ -329,6 +329,8 @@ fn main() {
         eprintln!("prmarmot: could not migrate existing data: {error}");
         std::process::exit(1);
     }
+    #[cfg(target_os = "macos")]
+    reader::media::sweep();
     let (file, config_warnings) = config::ConfigWarnings::load();
     // Resolve the configured provider even if cache protection prevents launch.
     let mut auth_warnings = Vec::new();
