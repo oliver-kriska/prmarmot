@@ -63,8 +63,7 @@ pub(crate) enum Follow {
     /// Whether the footer draws Done reading now.
     DoneShown(bool),
     /// Rest the pointer on the footer's Done reading until its tooltip
-    /// is up (0.5 s and its 0.15 s entrance) and the code's scrollbar has
-    /// faded (2 s idle and its 0.5 s exit): 3.2 s of real time.
+    /// is up (0.5 s and its 0.15 s entrance).
     HoverDone,
     /// Choose Done reading in More.
     MoreDone,
@@ -684,7 +683,7 @@ pub(super) fn run(
                     window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
                 })
                 .expect("hover");
-                let_time_pass(cx, any, Duration::from_millis(3200));
+                let_time_pass(cx, any, Duration::from_millis(800));
                 draw(cx, any);
             }
             Follow::DoneShown(want) => {
@@ -1587,8 +1586,7 @@ fn done_reading_from_the_footer_and_from_more() {
     ];
     folder_scene("light", "classic", 460., MORE_DONE, "done-more");
     // Last, in scenes of their own: the pointer resting on the button,
-    // its tooltip up. The wait outlasts the scrollbar's idle fade, so the
-    // code's scrollbar is fully gone in every run.
+    // its tooltip up.
     const HINT: &[Follow] = &[
         Follow::Do(TreeOp::View("src/lib.rs")),
         Follow::DoneShown(true),
