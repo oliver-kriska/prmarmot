@@ -228,9 +228,15 @@ fn painted_top(headers: &[crate::reader::ShotHeader]) -> Option<String> {
 /// Draws the window's current frame and writes it as `<name>.png`.
 fn shoot(cx: &mut HeadlessAppContext, window: AnyWindowHandle, name: &str) -> PathBuf {
     cx.update_window(window, |_, window, cx| {
+        // The scrollbar checks real time, not the test clock. Draw just this
+        // frame at rest, leaving hovered, dragged and always-on thumbs alone.
+        let scrollbar = &mut gpui_base::Theme::global_mut(cx).scrollbar;
+        let motion = scrollbar.motion().with_idle(Duration::ZERO);
+        let saved = std::mem::replace(scrollbar, scrollbar.clone().with_motion(motion));
         window.refresh();
         let arena = window.draw(cx);
         arena.clear(cx);
+        gpui_base::Theme::global_mut(cx).scrollbar = saved;
     })
     .expect("draw");
     let image = cx.capture_screenshot(window).expect("render to image");
