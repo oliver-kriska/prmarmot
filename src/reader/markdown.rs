@@ -248,7 +248,7 @@ fn render_block(id: &str, block: &Block, prose: bool, cx: &App) -> AnyElement {
                 cx,
             );
             if *kind == MediaKind::Attachment && prose {
-                super::media::attachment(id, media, link, cx)
+                super::media::attachment(id, media, link, None, cx)
             } else {
                 link
             }
@@ -401,6 +401,7 @@ fn table(
                 .clamp(3, 40) as f32
         })
         .collect();
+    let mut player = None;
     let grid = v_flex()
         .id(SharedString::from(format!("mdt-{id}")))
         .role(gpui::Role::Table)
@@ -446,7 +447,18 @@ fn table(
                     );
                     if prose {
                         if let Some(media) = cell_upload(cell) {
-                            return slot.child(super::media::attachment(&id, &media, text, cx));
+                            let column = header
+                                .get(c)
+                                .filter(|_| !head)
+                                .map(|cell| flatten(cell, Marks::default()).text)
+                                .unwrap_or_default();
+                            return slot.child(super::media::attachment(
+                                &id,
+                                &media,
+                                text,
+                                Some((&column, &mut player)),
+                                cx,
+                            ));
                         }
                     }
                     slot.child(text)
@@ -455,6 +467,7 @@ fn table(
     v_flex()
         .gap_0p5()
         .child(grid)
+        .children(player)
         .when_some(copy::table_more(more_rows, more_columns), |column, more| {
             column.child(
                 div()

@@ -87,6 +87,10 @@ use prmarmot_core::reader::media::{decide, Decision, MediaRef, SignedMedia};
 
 pub(crate) mod demo;
 mod draw;
+#[cfg(target_os = "macos")]
+mod player;
+#[cfg(target_os = "macos")]
+pub(crate) use player::sweep;
 
 pub use demo::DemoFetch;
 use draw::Look;
@@ -296,6 +300,8 @@ pub struct MediaCache {
     rendered: Rendered,
     asker: Option<Asker>,
     ask: Option<Task<()>>,
+    #[cfg(target_os = "macos")]
+    active: Option<player::Active>,
 }
 
 /// What a picture with no fetch under way needs.
@@ -351,6 +357,8 @@ impl MediaCache {
             rendered: Rendered::default(),
             asker: None,
             ask: None,
+            #[cfg(target_os = "macos")]
+            active: None,
         }
     }
 
@@ -502,12 +510,14 @@ impl MediaCache {
         let generation = self.generation;
         self.ask = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = cx.background_spawn(async move { asker() }).await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, _window, cx| {
                 if this.generation != generation {
                     return;
                 }
                 this.ask = None;
                 this.rendered.answered(answer);
+                #[cfg(target_os = "macos")]
+                this.continue_video(_window, cx);
                 cx.notify();
             });
         }));
@@ -844,10 +854,19 @@ impl MediaCache {
 
     /// The Overview opened on a pull request: where its rendered body is
     /// read from (`None`: it is not, and uploads that need it fail).
-    pub fn open_body(&mut self, asker: Option<Asker>) {
+    pub fn open_body(&mut self, asker: Option<Asker>, cx: &mut Context<Self>) {
+        self.stop_video(cx);
         self.rendered = Rendered::default();
         self.asker = asker;
         self.ask = None;
+    }
+
+    pub fn stop_video(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(active) = self.active.take() {
+            active.stop(_cx);
+            _cx.notify();
+        }
     }
 
     /// The board refreshed: failed pictures may load now.
@@ -864,7 +883,8 @@ impl MediaCache {
     }
 
     /// The Overview closed: let everything go but the remembered sizes.
-    pub fn clear(&mut self, window: &mut Window) {
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_video(cx);
         self.generation += 1;
         self.tasks.clear();
         for (_, state) in self.states.drain() {

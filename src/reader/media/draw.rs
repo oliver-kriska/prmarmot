@@ -23,7 +23,9 @@ use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::fetch::client::MAX_VIDEO_BYTES;
 use prmarmot_core::reader::media::fetch::{Slot, SlotAction};
+use prmarmot_core::reader::media::video::{Format, Video};
 use prmarmot_core::reader::media::{MediaKind, MediaOrigin, MediaRef, MAX_MEDIA_PER_BODY};
 
 use super::{MediaCache, State, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
@@ -190,7 +192,7 @@ pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
         ..
     }] = run
     {
-        return Some(video(id, media, &pictures, cx));
+        return Some(video(id, media, &pictures, None, cx));
     }
     let mut items = Vec::new();
     for block in run {
@@ -218,13 +220,19 @@ pub fn picture_run(id: &str, run: &[Block], cx: &App) -> Option<AnyElement> {
 }
 
 /// Keep the authored link (including its formatting) unless we know it is a movie.
-pub fn attachment(id: &str, media: &MediaRef, link: AnyElement, cx: &App) -> AnyElement {
+pub fn attachment(
+    id: &str,
+    media: &MediaRef,
+    link: AnyElement,
+    table: Option<(&str, &mut Option<AnyElement>)>,
+    cx: &App,
+) -> AnyElement {
     let pictures = PICTURES.with_borrow(|p| p.as_ref().map(|d| d.pictures.clone()));
     let Some(pictures) = pictures else {
         return link;
     };
     if known_video(&media.url, cx) {
-        return video(id, media, &pictures, cx);
+        return video(id, media, &pictures, table, cx);
     }
     if !can_probe(media, &pictures) {
         return link;
@@ -264,7 +272,37 @@ pub fn known_video(url: &str, cx: &App) -> bool {
     })
 }
 
-fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElement {
+pub(super) const LARGE: &str = "Exceeds the 100 MiB limit";
+#[cfg(target_os = "macos")]
+pub(super) const DISCLOSURE: &str =
+    "Playing saves a temporary copy on this Mac, including private uploads.";
+
+#[derive(Debug, PartialEq)]
+enum Offer {
+    LinkOnly,
+    Note(&'static str),
+    Play(Video),
+}
+
+fn offer(video: Video, native: bool) -> Offer {
+    if !native {
+        Offer::LinkOnly
+    } else if video.format == Format::WebM {
+        Offer::Note("WebM can’t play here")
+    } else if video.bytes.is_some_and(|n| n > MAX_VIDEO_BYTES) {
+        Offer::Note(LARGE)
+    } else {
+        Offer::Play(video)
+    }
+}
+
+fn video(
+    id: &str,
+    media: &MediaRef,
+    pictures: &Pictures,
+    table: Option<(&str, &mut Option<AnyElement>)>,
+    cx: &App,
+) -> AnyElement {
     let number = PICTURES.with_borrow_mut(|p| {
         let drawing = p.as_mut().expect("drawing a description");
         drawing.videos += 1;
@@ -276,7 +314,8 @@ fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElemen
         media.alt.trim().to_owned()
     };
     let allowed = can_probe(media, pictures);
-    let details = match pictures.cache.read(cx).states.get(&media.url) {
+    let state = pictures.cache.read(cx).states.get(&media.url);
+    let details = match state {
         Some(State::Probed(Some(video))) => Some(copy::video_details(*video)),
         None | Some(State::Queued { .. } | State::Fetching { .. }) if allowed => {
             Some(copy::VIDEO_LOADING.to_owned())
@@ -291,12 +330,41 @@ fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElemen
         }
         _ => media.url.clone(),
     };
+    let mut panel: Option<AnyElement> = None;
     let label = copy::open_on(&pictures.provider);
+    let spoken = match &table {
+        Some((column, _)) if !column.is_empty() => format!("{column} · {name}"),
+        _ => name.clone(),
+    };
+    let action = match state {
+        Some(State::Probed(Some(video))) if allowed => offer(*video, cfg!(target_os = "macos")),
+        _ => Offer::LinkOnly,
+    };
+    let (controls, note) = match action {
+        Offer::Note(text) => (None, Some(text)),
+        #[cfg(target_os = "macos")]
+        Offer::Play(video) => {
+            let dest = table.map_or(&mut panel, |(_, dest)| dest);
+            let button = super::player::play(
+                super::player::Clip {
+                    id: id.to_owned(),
+                    name: spoken.clone(),
+                    media: media.clone(),
+                    video,
+                },
+                &pictures.cache,
+                dest,
+                cx,
+            );
+            (Some(button), Some(DISCLOSURE))
+        }
+        _ => (None::<AnyElement>, None),
+    };
     let open = Button::new(SharedString::from(format!("mdp-video-{id}")))
         .link()
         .small()
         .role(gpui::Role::Link)
-        .accessibility_label(format!("{label}: {name}"))
+        .accessibility_label(format!("{label}: {spoken}"))
         .label(label)
         .on_click(move |_, _, cx| {
             crate::open::open_web_url(cx, &url);
@@ -307,14 +375,29 @@ fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElemen
         copy::video_unavailable(&media.alt)
     };
     let theme = cx.theme();
-    let row = h_flex()
+    let info = if note.is_some() {
+        h_flex().flex_wrap().gap_x(px(8.))
+    } else {
+        v_flex()
+    }
+    .min_w_0()
+    .max_w_full()
+    .text_left()
+    .line_height(px(18.))
+    .child(div().text_size(px(13.)).child(title))
+    .children(details.map(|text| {
+        div()
+            .text_size(px(12.))
+            .text_color(theme.muted_foreground)
+            .child(text)
+    }));
+    let row = v_flex()
         .id(SharedString::from(format!("mdv-{id}")))
         .role(gpui::Role::Group)
         .w_full()
         .min_h(px(WORDS_HEIGHT))
-        .flex_wrap()
-        .justify_between()
-        .gap(px(6.))
+        .justify_center()
+        .gap(px(2.))
         .px(px(12.))
         .py(px(8.))
         .rounded(px(6.))
@@ -322,24 +405,33 @@ fn video(id: &str, media: &MediaRef, pictures: &Pictures, cx: &App) -> AnyElemen
         .border_1()
         .border_color(theme.border)
         .child(
-            v_flex()
-                .min_w_0()
-                .max_w_full()
-                .text_left()
-                .line_height(px(18.))
-                .child(div().text_size(px(13.)).child(title))
-                .children(details.map(|text| {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(text)
-                })),
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(6.))
+                .child(info)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(open)
+                        .children(controls),
+                ),
         )
-        .child(open);
-    div()
+        .children(note.map(|text| {
+            div()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_left()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        }));
+    v_flex()
         .relative()
         .w_full()
         .child(row)
+        .children(panel.take())
         .when(allowed, |row| {
             row.child(probe(&pictures.cache, media, true))
         })
@@ -393,7 +485,7 @@ fn slot(
 ) -> AnyElement {
     let cache = pictures.cache.read(cx);
     if known_video(&media.url, cx) {
-        return video(id, media, pictures, cx);
+        return video(id, media, pictures, None, cx);
     }
     if !reserve_item() {
         let text = copy::image_not_loaded(&item.alt);
@@ -678,6 +770,29 @@ fn words(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_requires_a_native_player_a_supported_format_and_a_bounded_size() {
+        let clip = Video {
+            format: Format::Mp4,
+            bytes: Some(100 * 1024 * 1024),
+            seconds: None,
+        };
+        assert_eq!(offer(clip, false), Offer::LinkOnly);
+        assert_eq!(offer(clip, true), Offer::Play(clip));
+        let large = Video {
+            bytes: Some(100 * 1024 * 1024 + 1),
+            ..clip
+        };
+        assert_eq!(offer(large, false), Offer::LinkOnly);
+        assert_eq!(offer(large, true), Offer::Note(LARGE));
+        let webm = Video {
+            format: Format::WebM,
+            ..clip
+        };
+        assert_eq!(offer(webm, false), Offer::LinkOnly);
+        assert_eq!(offer(webm, true), Offer::Note("WebM can’t play here"));
+    }
 
     #[test]
     fn a_tall_picture_has_words_beside_it_when_there_is_room() {

@@ -115,7 +115,13 @@ unicode-segmentation = "1.13"
 mac-usernotifications = "=0.3.1"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSPasteboard", "NSAccessibility", "NSWorkspace"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSData", "NSString"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSData", "NSString", "NSURL", "NSDictionary", "NSValue", "NSNotification"] }
+# Inline video in the Overview. Core Video buffers go straight to GPUI's surface.
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVAsset", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "objc2-core-media", "objc2-core-video", "block2"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMTime", "objc2"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "objc2"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["objc2"] }
+block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
 # CoreText shaping and the offscreen Metal renderer for `shots` only. The
 # same version gpui-fast-platform already builds (bump all GPUI pins together).
 gpui_apple = { package = "gpui-fast-apple", version = "=0.1.22", optional = true, features = ["font-kit", "test-support"] }
