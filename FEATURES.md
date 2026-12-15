@@ -706,7 +706,7 @@ values in the code. New features get the next free number in their area.
   repository in the picker gives the keyboard back to the board, and the footer names `Space` for Details.
   _since v0.15.1_ The footer says `⏎` opens in the browser. _since v0.24.0_
   Type an action or key in **Filter shortcuts** to narrow the list. `Enter` in the field never runs a shortcut.
-  `Esc` clears the filter, then closes the list. _unreleased_
+  `Esc` clears the filter, then closes the list. _since v0.27.0_
 - **F-settings-7** Quit from the app menu or with `⌘Q` / `Ctrl+Q`, which works everywhere, even in text fields.
   _since v0.5.0_ Plain `q` no longer quits: it was one stray key away from losing the board (critique 2026-10-21).
   _since v0.20.0_ Closing the window (the red button, `⌘W`)
@@ -999,13 +999,13 @@ values in the code. New features get the next free number in their area.
   since last thread visit". Comment text is drawn from Markdown (paragraphs, emphasis, lists, quotes, code, links,
   suggested changes); images are never loaded and links open in the browser. _since v0.23.0_
   - When **Open thread in browser** is available, **Thread actions → Copy thread link** copies that same link
-    without leaving your place. _unreleased_
+    without leaving your place. _since v0.27.0_
 - **F-reader-12** **Threads** lists the review threads, with **Include resolved**
   (`reader_resolved`) and **Load more threads**. A thread whose line can't be verified is listed with the reason
   ("This thread's line couldn't be verified.", "This thread is in a file that hasn't been loaded.", …), never placed
   on a guessed line; threads on an earlier version are grouped under "Earlier versions". _since v0.23.0_
   **Your turn only** limits the list and previous/next thread controls to open threads marked "Your turn" for
-  this visit. Inline cards stay visible. Clear the filter to return to your **Include resolved** choice. _unreleased_
+  this visit. Inline cards stay visible. Clear the filter to return to your **Include resolved** choice. _since v0.27.0_
 - **F-reader-13** Keys in the code: `[` / `]` previous and next change, which say "First change" or "Last change"
   when they wrap and "No other change" when there is nowhere to go; `,` / `.` previous and next file; `Shift+P` /
   `Shift+N` previous and next thread; `p` / `n` the previous and next layer of a stacked PR; `v` Viewed; `/` find a
@@ -1134,7 +1134,7 @@ values in the code. New features get the next free number in their area.
   there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
   goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _since v0.25.0_
   Progress also appears beside **Files** and **Threads**. Viewing the last file replaces both bars with a
-  circled check and "All 6 files viewed". This leaves open threads and **Done reading** alone. _unreleased_
+  circled check and "All 6 files viewed". This leaves open threads and **Done reading** alone. _since v0.27.0_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
