@@ -694,13 +694,6 @@ impl RootView {
     ) -> gpui::Stateful<Div> {
         let theme = cx.theme().clone();
         let page = self.overview.as_ref().expect("an open overview");
-        // A picture that took its size above the reader moves the page by
-        // as much, so the reader's place holds.
-        if let Some(dy) = self.media.update(cx, |media, _| media.take_anchor()) {
-            let offset = page.scroll.offset();
-            page.scroll
-                .set_offset(gpui::point(offset.x, offset.y - px(dy)));
-        }
         let row = page.row.clone();
         let noun = self.noun(cx);
         let state = self.state.read(cx);
@@ -713,6 +706,7 @@ impl RootView {
         let pictures = crate::reader::media::Pictures {
             cache: self.media.clone(),
             provider: provider.into(),
+            rows: Default::default(),
         };
 
         let toolbar = h_flex()
@@ -1110,6 +1104,8 @@ impl RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(toolbar)
+            .children(pictures.notice(cx))
+            .child(pictures.anchor(&page.scroll))
             .child(
                 v_flex()
                     .id(SharedString::from(format!("overview-scroll-{}", row.id)))

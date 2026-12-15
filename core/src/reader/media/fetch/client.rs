@@ -32,7 +32,7 @@ use ureq::Body;
 
 use super::super::header::{sniff, Sniffed};
 use super::super::network::is_public;
-use super::super::video::{inspect, Format, Video, HEAD, TAIL};
+use super::super::video::{inspect, Format, Video, HEAD, MAX_VIDEO_BYTES, TAIL};
 use super::hop::{first_hop, next_hop, Hop};
 use super::{
     Fetched, LoadTicket, Refused, TooLarge, Unsupported, MAX_CONCURRENT_FETCHES,
@@ -43,8 +43,6 @@ use super::{
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The whole of one picture or probe request, its body included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most bytes a video may declare or deliver.
-pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadError {

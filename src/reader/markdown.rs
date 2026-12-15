@@ -380,6 +380,8 @@ fn table(
 ) -> AnyElement {
     let theme = cx.theme();
     let all = || std::iter::once(header).chain(rows.iter().map(Vec::as_slice));
+    // A promoted cell can change column widths and rewrap other rows.
+    let mut table_stage = None;
     let shares: Vec<f32> = (0..header.len())
         .map(|c| {
             all()
@@ -387,11 +389,14 @@ fn table(
                     row.get(c).map_or(0, |cell| {
                         // A video needs the same room whether the author
                         // wrote a bare address or a short caption.
-                        if prose
-                            && cell_upload(cell)
-                                .is_some_and(|m| super::media::known_video(&m.url, cx))
-                        {
-                            return 40;
+                        if prose {
+                            if let Some(media) = cell_upload(cell) {
+                                let stage = super::media::video_stage(&media.url, cx);
+                                *table_stage.get_or_insert(0) += stage;
+                                if stage > 0 {
+                                    return 40;
+                                }
+                            }
                         }
                         flatten(cell, Marks::default()).text.chars().count()
                     })
@@ -410,7 +415,7 @@ fn table(
         .rounded(theme.radius)
         .children(all().enumerate().map(|(r, cells)| {
             let head = r == 0;
-            h_flex()
+            let row = h_flex()
                 .id(SharedString::from(format!("mdt-{id}-{r}")))
                 .role(gpui::Role::Row)
                 .items_start()
@@ -463,6 +468,11 @@ fn table(
                     }
                     slot.child(text)
                 }))
+                .into_any_element();
+            match table_stage {
+                Some(stage) => super::media::upload_row(&format!("{id}-{r}"), stage, row),
+                None => row,
+            }
         }));
     v_flex()
         .gap_0p5()

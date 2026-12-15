@@ -1,6 +1,9 @@
 //! Video details from a bounded prefix and, for a movie header after the
 //! media data, one suffix. Never search compressed samples for box names.
 
+/// The most bytes a video may declare or deliver for playback.
+pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Mp4,

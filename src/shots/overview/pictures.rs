@@ -620,6 +620,121 @@ fn long_body(url: &str) -> String {
     body
 }
 
+/// Read a line below a lone upload and two uploads sharing a table row.
+/// The marker is a non-video link, so its own height never changes.
+#[test]
+fn video_promotions_keep_the_line_below_the_table_once() {
+    let body = format!(
+        "[Recording]({})\n\n| Before | After |\n| --- | --- |\n| [Old]({}) | [After reconnecting]({}) |\n\nNotes on the recordings.\n\n[Trace]({})\n\n{}",
+        upload(1), upload(2), upload(3), upload(4), "Paragraph to read.\n\n".repeat(60)
+    );
+    for moving in ["still", "drag", "wheel"] {
+        let mock = Mock::new((1..=3).map(|n| (upload(n), Fetched::Video(CLIP))).collect());
+        mock.hold(true);
+        let mut board = overview_at(&body, "light", &mock, 640., 900.);
+        assert_eq!(mock.probes.lock().unwrap().len(), 4);
+        let marker = upload(4);
+        let root = board.root.clone();
+        let top = board
+            .cx
+            .update(|cx| root.read(cx).shots_overview_viewport_top().unwrap());
+        let down = f32::from(board.slot(&marker).top()) - top - 35.;
+        board.scroll_page(down);
+        let before = board.slot(&marker).top();
+        assert!(board.slot(&upload(2)).bottom() < px(top));
+        let old = board.slot(&upload(2)).size.height;
+        if moving == "drag" {
+            board.mouse(true);
+        } else if moving == "wheel" {
+            board
+                .cx
+                .update_window(board.any, |_, w, cx| {
+                    w.dispatch_event(
+                        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                            position: gpui::point(px(300.), px(400.)),
+                            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-12.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+        }
+        let offset = board.overview_scroll();
+        mock.hold(false);
+        board.settle_pictures();
+        for n in 1..=3 {
+            assert!(
+                board.slot(&upload(n)).size.height > old,
+                "link {n} promoted"
+            );
+        }
+        if moving == "still" {
+            assert!((board.slot(&marker).top() - before).abs() < px(1.));
+            let new_top = board
+                .cx
+                .update(|cx| root.read(cx).shots_overview_viewport_top().unwrap());
+            assert!(
+                new_top > top && px(new_top) < before,
+                "notice above the line"
+            );
+        } else {
+            if moving == "drag" {
+                board.mouse(false);
+            }
+            board.rest(Duration::from_millis(200));
+            assert_eq!(
+                board.overview_scroll(),
+                offset,
+                "no catch-up after {moving}"
+            );
+        }
+        board.finish();
+    }
+}
+
+#[test]
+fn a_partly_visible_upload_expands_in_place_and_keeps_focus_on_open() {
+    let url = upload(1);
+    let body = format!(
+        "[Recording]({url})\n\n{}",
+        "Paragraph to read.\n\n".repeat(60)
+    );
+    let mock = Mock::new(vec![(url.clone(), Fetched::Video(CLIP))]);
+    mock.hold(true);
+    let mut board = overview(&body, "light", &mock, 820.);
+    let key = format!("open:{url}");
+    let focus = crate::reader::media::SHOTS_FOCUS.with_borrow(|map| map[&key].clone());
+    board
+        .cx
+        .update_window(board.any, |_, w, cx| {
+            w.activate_window();
+            focus.focus(w, cx);
+        })
+        .unwrap();
+    let root = board.root.clone();
+    let top = board
+        .cx
+        .update(|cx| root.read(cx).shots_overview_viewport_top().unwrap());
+    let down = f32::from(board.slot(&url).center().y) - top;
+    board.scroll_page(down);
+    let before = board.slot(&url);
+    assert!(before.top() < px(top) && before.bottom() > px(top));
+    assert!(board.picture_focused(&key));
+    crate::open::SHOTS_OPENED.with_borrow_mut(Vec::clear);
+    board.press("enter");
+    mock.hold(false);
+    board.settle_pictures();
+    let after = board.slot(&url);
+    assert!(after.size.height > before.size.height);
+    assert_eq!(after.top(), before.top());
+    assert!(board.picture_focused(&key));
+    assert!(!board.picture_focused(&url));
+    board.press("enter");
+    assert_eq!(crate::open::SHOTS_OPENED.take(), [url.clone(), url]);
+    board.finish();
+}
+
 /// A picture above the reader that loads after the reader scrolled past
 /// it: the page below it stays where it was (the first visible line does
 /// not move), and the page holds still only while the reader is not
