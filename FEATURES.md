@@ -1154,8 +1154,7 @@ values in the code. New features get the next free number in their area.
   **Open on GitHub** beside it. A click, or Return or Space once Tab reaches it, opens a picture on GitHub, or opens
   the link the author put around it. A picture from any other site asks first with **Load image from** its site and
   says what loading it tells that site; the answer holds for that picture until the overview closes and is never
-  saved. A GIF shows its first frame. A video, or an image that turns out to be one, says "video preview unavailable"
-  and an SVG "SVG preview unavailable", each with **Open on GitHub**; videos are not played here. A picture over 10
+  saved. A GIF shows its first frame. An SVG says "SVG preview unavailable" with **Open on GitHub**. A picture over 10
   MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
   uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
   when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
@@ -1172,13 +1171,22 @@ values in the code. New features get the next free number in their area.
   asks GitHub once more. Nothing is asked on a timer or when the board refreshes: an overview whose pictures are all
   shown sends nothing however long it stays open. While GitHub is asked the picture says "Loading image…"; if the
   request fails it says "Couldn't load image" with **Try again**, and only that or opening the overview again asks
-  once more. An upload GitHub draws as a video says "video preview unavailable", and one it does not draw as a picture
-  (a file) says "Couldn't load image" with **Open on GitHub**; an upload written as a link stays a link. A private
-  repository's own files (not uploads) still say "Couldn't load image". GitHub only. _since v0.25.0_
+  once more. A file GitHub cannot draw as a picture or video says "Couldn't load image" with **Open on GitHub**
+  when written as a picture. A private repository's own files (not uploads) still say "Couldn't load image".
+  GitHub only. _since v0.25.0_
 - **F-reader-29** While reading changes, press `i` or choose **Description** (under **More** in a narrow window)
   to read the current PR's description over the diff. It scrolls separately and stays open until you press `i`
   again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. Pictures read as
   words. The sheet shares the description with Details and the overview and never asks for comments. _since v0.26.0_
+- **F-reader-30** When a GitHub upload comes into view in the overview's description, PR Marmot checks for video
+  details. A video shows its format, duration and size when known, with **Open on GitHub**. A link on its own or
+  alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
+  place unless you're scrolling or dragging. GitHub only. _unreleased_
+- **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
+  the overview. A video in a table plays below it. A notice below the toolbar explains that playing a video saves
+  a temporary copy, even for private uploads. **Close player** or `Esc` closes the player and removes the copy.
+  Only one video plays per overview. WebM and larger files keep **Open on GitHub** instead of **Play**.
+  GitHub only. _unreleased_
 
 ## Platform notes
 
