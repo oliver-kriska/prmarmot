@@ -67,7 +67,8 @@ impl RootView {
                 .on_close(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.reader_description.take().is_some() {
-                            this.media.update(cx, |media, _| media.close_sheet(window));
+                            this.media
+                                .update(cx, |media, cx| media.close_sheet(window, cx));
                             this.refresh_description(false, cx);
                         }
                     });
@@ -105,7 +106,8 @@ impl RootView {
     ) {
         if let Some(id) = self.reader_description.take() {
             window.close_dialog_by_id(id, cx);
-            self.media.update(cx, |media, _| media.close_sheet(window));
+            self.media
+                .update(cx, |media, cx| media.close_sheet(window, cx));
         }
         self.media.update(cx, |media, _| media.leave_reader(window));
     }
@@ -138,6 +140,9 @@ impl Render for DescriptionSheet {
         let retry = matches!(shown, Shown::Failed { .. } | Shown::Outdated { .. });
         let url = self.url.clone();
         let scroll = self.scroll.clone();
+        let media = root.media.clone();
+        #[cfg(target_os = "macos")]
+        media.update(cx, |media, cx| media.check_video_drawn(cx));
         let page = v_flex()
             .id("reader-description-body")
             // Enter should not launch the browser when the sheet first opens.
@@ -146,8 +151,8 @@ impl Render for DescriptionSheet {
             .aria_label(format!("{} {}", self.reference, description::DESCRIPTION))
             .track_scroll(&scroll)
             .overflow_y_scroll()
-            .map(|page| crate::reader::media::watch_scroll(page, &root.media))
-            .max_h((window.viewport_size().height - px(180.)).min(px(640.)))
+            .map(|page| crate::reader::media::watch_scroll(page, &media))
+            .min_h_0()
             .pr(px(14.))
             .gap_2()
             .when_some(line, |page, line| {
@@ -158,21 +163,33 @@ impl Render for DescriptionSheet {
             .on_key_down(move |event, window, cx| {
                 let key = &event.keystroke;
                 if matches!(key.key.as_str(), "i" | "escape") && !key.modifiers.modified() {
+                    cx.stop_propagation();
                     if !event.is_held {
+                        #[cfg(target_os = "macos")]
+                        if key.key == "escape"
+                            && media.update(cx, |m, cx| m.close_video(window, cx))
+                        {
+                            return;
+                        }
                         window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
                     }
-                    cx.stop_propagation();
                 } else if chrome::sheet_scroll_key(&scroll, key) {
                     cx.stop_propagation();
                     window.refresh();
                 }
             })
             .child(
-                div()
-                    .relative()
-                    .child(pictures.anchor(&self.scroll))
-                    .child(page)
-                    .child(chrome::sheet_scrollbar(&self.scroll, cx)),
+                v_flex()
+                    .max_h((window.viewport_size().height - px(180.)).min(px(640.)))
+                    .child(
+                        v_flex()
+                            .relative()
+                            .min_h_0()
+                            .child(pictures.anchor(&self.scroll))
+                            .child(page)
+                            .child(chrome::sheet_scrollbar(&self.scroll, cx)),
+                    )
+                    .children(pictures.notice(cx).map(|notice| notice.px_0())),
             )
             .child(
                 h_flex()

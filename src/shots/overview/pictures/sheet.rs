@@ -138,7 +138,7 @@ fn the_sheet_draws_pictures_and_reuses_them_until_leaving_the_diff() {
     crate::reader::media::SHOTS_FOCUS.with_borrow(|map| {
         assert!(map.contains_key(&url), "picture drawn on arrival");
         assert!(map.contains_key(&format!("open:{clip}")));
-        assert!(!map.contains_key(&clip), "no Play button in the sheet");
+        assert_eq!(map.contains_key(&clip), cfg!(target_os = "macos"));
     });
     assert_eq!(mock.seen().len(), 2, "no external fetch");
     board.shoot("reader-description-pictures-dark");

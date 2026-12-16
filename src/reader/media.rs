@@ -920,7 +920,8 @@ impl MediaCache {
         self.open_body(asker, cx);
     }
 
-    pub fn close_sheet(&mut self, window: &mut Window) {
+    pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_video(cx);
         self.cancel_pending();
         for (url, state) in std::mem::take(&mut self.states) {
             if matches!(state, State::Ready { .. }) && !self.accepted.contains_key(&url) {

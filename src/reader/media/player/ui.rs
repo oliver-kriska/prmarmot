@@ -171,7 +171,18 @@ impl Player {
 }
 
 impl Render for Player {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let in_sheet = self
+            .owner
+            .upgrade()
+            .is_some_and(|cache| cache.read(cx).parked.is_some());
+        // The sheet reserves 180 pt for window and dialog chrome. Leave
+        // another 200 for the upload row, notice, title and controls.
+        let height = if in_sheet {
+            (window.viewport_size().height - px(380.)).min(px(MAX_HEIGHT))
+        } else {
+            px(MAX_HEIGHT)
+        };
         let view = cx.weak_entity();
         let visibility = canvas(
             move |bounds, w, cx| {
@@ -261,6 +272,18 @@ impl Render for Player {
         let frame = self.native.as_ref().and_then(|n| n.frame());
         let has_frame = frame.is_some();
         v_flex()
+            .when(in_sheet, |panel| {
+                panel.on_key_down(|event, _, cx| {
+                    // The scrubber gets first refusal. Don't page the sheet
+                    // out from under a focused control.
+                    if matches!(
+                        event.keystroke.key.as_str(),
+                        "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                    ) {
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .w_full()
             .max_w(px(MAX_WIDTH))
             .gap(px(4.))
@@ -285,7 +308,7 @@ impl Render for Player {
                             .aria_label(format!("{action}: {}", self.name))
                             .cursor_pointer()
                             .bg(gpui::black())
-                            .h(px(MAX_HEIGHT))
+                            .h(height)
                             .border_1()
                             .border_color(theme.border)
                             .focus_visible(|s| s.border_color(theme.ring))

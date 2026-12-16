@@ -430,9 +430,7 @@ fn video(
         _ => name.clone(),
     };
     let action = match state {
-        Some(State::Probed(Some(video))) if allowed && cache.parked.is_none() => {
-            offer(*video, cfg!(target_os = "macos"))
-        }
+        Some(State::Probed(Some(video))) if allowed => offer(*video, cfg!(target_os = "macos")),
         _ => Offer::LinkOnly,
     };
     let (controls, note) = match action {

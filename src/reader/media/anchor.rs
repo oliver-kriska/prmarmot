@@ -28,7 +28,7 @@ struct Previous {
 }
 
 impl Pictures {
-    pub fn notice(&self, cx: &App) -> Option<impl IntoElement> {
+    pub fn notice(&self, cx: &App) -> Option<gpui::Div> {
         self.rows.playable.get().then(|| {
             div()
                 .flex_none()
