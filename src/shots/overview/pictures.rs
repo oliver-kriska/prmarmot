@@ -20,6 +20,7 @@ use crate::reader::media::MediaCache;
 
 #[cfg(target_os = "macos")]
 mod playback;
+mod sheet;
 
 /// A user-attachments address for picture `n`.
 fn upload(n: u32) -> String {

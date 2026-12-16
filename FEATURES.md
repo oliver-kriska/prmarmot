@@ -1147,38 +1147,40 @@ values in the code. New features get the next free number in their area.
   it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
   itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
   the footer button's tooltip and accessible description. Nothing is sent to GitHub. _since v0.25.0_
-- **F-reader-27** The overview's description shows its pictures: GitHub's own uploads and repository images load by
+- **F-reader-27** The overview and the reader's Description sheet show pictures. GitHub uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
   otherwise wrap in their order; pictures in separate paragraphs stack. A tall, narrow picture has its words and
   **Open on GitHub** beside it. A click, or Return or Space once Tab reaches it, opens a picture on GitHub, or opens
   the link the author put around it. A picture from any other site asks first with **Load image from** its site and
-  says what loading it tells that site; the answer holds for that picture until the overview closes and is never
+  says what loading it tells that site; the answer holds for that picture until the overview or sheet closes and is never
   saved. A GIF shows its first frame. An SVG says "SVG preview unavailable" with **Open on GitHub**. A picture over 10
   MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
   uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
   when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
   read does not move the page. Comments and Details' preview keep images as words. GitHub only. _since v0.25.0_
-- **F-reader-28** A private repository's uploads show in the overview's description too. GitHub gives them only to a
-  signed-in browser, so when an upload's own address is refused, the overview asks GitHub once for the description as
+- **F-reader-28** A private repository's uploads show in the overview and the Description sheet too. GitHub gives them only to a
+  signed-in browser, so when an upload's own address is refused, PR Marmot asks GitHub once for the description as
   GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
   public repository's pictures load by their own addresses and send no such request, unless one of its uploads was
   deleted (that costs one such request per visit, two if GitHub still names an address for it that it then refuses,
   and the upload says "Couldn't load image" with **Open on GitHub**). The addresses are kept in memory only and
-  dropped when the overview closes. PR Marmot sends no GitHub sign-in token, cookie or referrer to the picture's host. An
+  dropped when the overview or sheet closes. PR Marmot sends no GitHub sign-in token, cookie or referrer to the picture's host. An
   address is used only while it lasts (five minutes): a picture that has to be fetched after that (shown for the first
   time, in a folded section just opened, or scrolled back to after it was let go), or one whose address is refused,
-  asks GitHub once more. Nothing is asked on a timer or when the board refreshes: an overview whose pictures are all
-  shown sends nothing however long it stays open. While GitHub is asked the picture says "Loading image…"; if the
-  request fails it says "Couldn't load image" with **Try again**, and only that or opening the overview again asks
+  asks GitHub once more. Once all pictures are visible, no timer or board refresh asks for another address.
+  While GitHub is asked the picture says "Loading image…"; if the
+  request fails it says "Couldn't load image" with **Try again**, and only that or opening the description again asks
   once more. A file GitHub cannot draw as a picture or video says "Couldn't load image" with **Open on GitHub**
   when written as a picture. A private repository's own files (not uploads) still say "Couldn't load image".
   GitHub only. _since v0.25.0_
 - **F-reader-29** While reading changes, press `i` or choose **Description** (under **More** in a narrow window)
   to read the current PR's description over the diff. It scrolls separately and stays open until you press `i`
-  again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. Pictures read as
-  words. The sheet shares the description with Details and the overview and never asks for comments. _since v0.26.0_
-- **F-reader-30** When a GitHub upload comes into view in the overview's description, PR Marmot checks for video
+  again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. The sheet shares
+  the description with Details and the overview and never asks for comments. _since v0.26.0_
+  The sheet shows pictures as in F-reader-27 and F-reader-28. Reopening it on the same diff reuses GitHub pictures
+  still in memory. Pictures from other sites ask again. Videos open on GitHub. _unreleased_
+- **F-reader-30** When a GitHub upload comes into view in the overview or Description sheet, PR Marmot checks for video
   details. A video shows its format, duration and size when known, with **Open on GitHub**. A link on its own or
   alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
   place unless you're scrolling or dragging. GitHub only. _unreleased_

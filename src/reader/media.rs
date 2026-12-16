@@ -1,4 +1,4 @@
-//! Pictures in a pull request's description, drawn on the Overview only
+//! Pictures in a pull request's description, on the Overview and over a diff
 //! (the `prose` drawing; comments and cards keep words). Core decides what
 //! may load and fetches it ([`prmarmot_core::reader::media`]); this module
 //! asks for the pictures near the reader, decodes each at the size it is
@@ -53,13 +53,15 @@
 //! cancels what was under way (a fetch already sent finishes on its thread
 //! within its time and is thrown away), and forgets every host the reader
 //! accepted: accepting is per picture, in memory only, never written down.
+//! Closing the Description sheet forgets its permissions and signed addresses
+//! too. The reader keeps decoded GitHub pictures across toggles of the sheet
+//! until it leaves that PR. They share the window's single eviction budget.
 //!
 //! A private repository's uploads ([`prmarmot_core::reader::media::rendered`]):
 //! an upload refused by its own address makes the window read the
-//! Overview's rendered body once, through the [`Asker`] the Overview gives
-//! it, and the uploads load by the signed addresses it names. Those live
-//! in the cache's [`Rendered`] and the fetch tickets only, and go with the
-//! Overview like everything else here.
+//! current PR's rendered body once, through its [`Asker`], and the uploads
+//! load by the signed addresses it names. Those live in the cache's
+//! [`Rendered`] and the fetch tickets only, until that description closes.
 //!
 //! No credential reaches this module: core's fetcher holds none and is
 //! given none, and the ticket it is handed carries an address only.
@@ -263,9 +265,22 @@ struct Job {
     height: u32,
 }
 
+/// The overview hidden behind the diff. Only completed results are parked;
+/// any cancelled work starts again when its slot is next drawn.
+struct ParkedOverview {
+    same_pr: bool,
+    states: HashMap<String, State>,
+    ended: VecDeque<String>,
+    accepted: HashMap<String, LoadTicket>,
+    rendered: Rendered,
+    asker: Option<Asker>,
+    anchor: f32,
+}
+
 /// One window's pictures.
 pub struct MediaCache {
     fetcher: Arc<dyn MediaFetch>,
+    parked: Option<ParkedOverview>,
     states: HashMap<String, State>,
     queue: VecDeque<String>,
     decode_queue: VecDeque<Job>,
@@ -330,6 +345,7 @@ impl MediaCache {
     pub fn with_fetcher(fetcher: Arc<dyn MediaFetch>) -> Self {
         Self {
             fetcher,
+            parked: None,
             states: HashMap::new(),
             queue: VecDeque::new(),
             decode_queue: VecDeque::new(),
@@ -752,6 +768,20 @@ impl MediaCache {
     /// and never one near the reader in the latest frame.
     fn evict(&mut self, kept: &str, window: &mut Window) {
         while self.drawn_bytes > MAX_DRAWN_BYTES {
+            // A hidden overview never takes space from the visible sheet.
+            if let Some(overview) = &mut self.parked {
+                let oldest = overview
+                    .states
+                    .iter()
+                    .filter(|(_, s)| matches!(s, State::Ready { .. }))
+                    .min_by_key(|(url, _)| self.near.get(*url).copied().unwrap_or(0))
+                    .map(|(url, _)| url.clone());
+                if let Some(url) = oldest {
+                    let state = overview.states.remove(&url).unwrap();
+                    self.release(state, window);
+                    continue;
+                }
+            }
             let oldest = self
                 .states
                 .iter()
@@ -765,10 +795,15 @@ impl MediaCache {
             let Some(url) = oldest else {
                 break;
             };
-            if let Some(State::Ready { image, bytes }) = self.states.remove(&url) {
-                self.drawn_bytes = self.drawn_bytes.saturating_sub(bytes);
-                let _ = window.drop_image(image);
-            }
+            let state = self.states.remove(&url).unwrap();
+            self.release(state, window);
+        }
+    }
+
+    fn release(&mut self, state: State, window: &mut Window) {
+        if let State::Ready { image, bytes } = state {
+            self.drawn_bytes -= bytes;
+            let _ = window.drop_image(image);
         }
     }
 
@@ -806,7 +841,7 @@ impl MediaCache {
         self.sizes.insert(url.to_owned(), size);
     }
 
-    /// "Load image from HOST": this picture only, until the Overview closes.
+    /// "Load image from HOST": this picture only, until this description closes.
     pub fn accept(&mut self, url: &str, cx: &mut Context<Self>) {
         let ticket = match self.states.get(url) {
             Some(State::Ended(result)) => result.accept(),
@@ -853,13 +888,73 @@ impl MediaCache {
         });
     }
 
-    /// The Overview opened on a pull request: where its rendered body is
-    /// read from (`None`: it is not, and uploads that need it fail).
-    pub fn open_body(&mut self, asker: Option<Asker>, cx: &mut Context<Self>) {
+    /// Where this description's private uploads are read from.
+    pub fn open_body(&mut self, asker: Asker, cx: &mut Context<Self>) {
         self.stop_video(cx);
         self.rendered = Rendered::default();
-        self.asker = asker;
+        self.asker = Some(asker);
         self.ask = None;
+    }
+
+    pub fn open_sheet(&mut self, same_pr: bool, asker: Asker, cx: &mut Context<Self>) {
+        if self.parked.is_none() {
+            self.cancel_pending();
+            let mut states = std::mem::take(&mut self.states);
+            // For the same PR lend the sheet the decoded pictures, never
+            // permission to contact a host the overview's reader accepted.
+            if same_pr {
+                self.states.extend(states.extract_if(|url, state| {
+                    matches!(state, State::Ready { .. }) && !self.accepted.contains_key(url)
+                }));
+            }
+            self.parked = Some(ParkedOverview {
+                same_pr,
+                states,
+                ended: std::mem::take(&mut self.ended),
+                accepted: std::mem::take(&mut self.accepted),
+                rendered: std::mem::take(&mut self.rendered),
+                asker: self.asker.take(),
+                anchor: std::mem::take(&mut self.anchor),
+            });
+        }
+        self.open_body(asker, cx);
+    }
+
+    pub fn close_sheet(&mut self, window: &mut Window) {
+        self.cancel_pending();
+        for (url, state) in std::mem::take(&mut self.states) {
+            if matches!(state, State::Ready { .. }) && !self.accepted.contains_key(&url) {
+                self.states.insert(url, state);
+            } else {
+                self.release(state, window);
+            }
+        }
+        self.accepted.clear();
+        self.ended.clear();
+        self.rendered = Rendered::default();
+        self.asker = None;
+        self.anchor = 0.;
+    }
+
+    /// Called on Back and when replacing one reader target with another.
+    pub fn leave_reader(&mut self, window: &mut Window) {
+        let Some(overview) = self.parked.take() else {
+            return;
+        };
+        let pictures = std::mem::replace(&mut self.states, overview.states);
+        for (url, state) in pictures {
+            if !overview.same_pr {
+                self.release(state, window);
+            } else if let Some(old) = self.states.insert(url, state) {
+                // A successful load in the sheet supersedes an earlier failure.
+                self.release(old, window);
+            }
+        }
+        self.ended = overview.ended;
+        self.accepted = overview.accepted;
+        self.rendered = overview.rendered;
+        self.asker = overview.asker;
+        self.anchor = overview.anchor;
     }
 
     pub fn stop_video(&mut self, _cx: &mut Context<Self>) {
@@ -872,6 +967,14 @@ impl MediaCache {
 
     /// The board refreshed: failed pictures may load now.
     pub fn clear_failures(&mut self, cx: &mut Context<Self>) {
+        if let Some(overview) = &mut self.parked {
+            overview
+                .states
+                .retain(|_, state| !matches!(state, State::Ended(_)));
+            overview
+                .ended
+                .retain(|url| overview.states.contains_key(url));
+        }
         let before = self.states.len();
         // The rendered body is not asked again here: a refresh is the
         // board's request, and an open Overview adds none by itself.
@@ -886,35 +989,40 @@ impl MediaCache {
     /// The Overview closed: let everything go but the remembered sizes.
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video(cx);
+        self.cancel_pending();
+        for state in std::mem::take(&mut self.states).into_values() {
+            self.release(state, window);
+        }
+        self.near.clear();
+        self.ended.clear();
+        self.accepted.clear();
+        self.decoded_once.clear();
+        self.anchor = 0.;
+        self.rendered = Rendered::default();
+        self.asker = None;
+    }
+
+    fn cancel_pending(&mut self) {
         self.generation += 1;
         self.tasks.clear();
-        for (_, state) in self.states.drain() {
-            if let State::Ready { image, .. } = state {
-                let _ = window.drop_image(image);
-            }
+        if self.ask.take().is_some() {
+            self.rendered.answered(Err(Unread));
+            self.rendered.try_again();
         }
+        self.states
+            .retain(|_, s| matches!(s, State::Ready { .. } | State::Ended(_) | State::Probed(_)));
         self.queue.clear();
         self.decode_queue.clear();
         self.fetching = 0;
         self.decoding = 0;
         self.decoding_pixels = 0;
         self.decoding_bytes = 0;
-        self.drawn_bytes = 0;
-        self.near.clear();
-        self.ended.clear();
-        self.accepted.clear();
-        self.decoded_once.clear();
         self.slots.clear();
-        self.anchor = 0.;
         self.last_scroll = None;
         self.pressed = false;
-        // The signed addresses go with the Overview.
-        self.rendered = Rendered::default();
-        self.asker = None;
-        self.ask = None;
     }
 
-    /// Called as the Overview is drawn: how far to move the page so the
+    /// Called as the description is drawn: how far to move the page so the
     /// reader's place holds, unless the reader is moving it.
     fn take_anchor(&mut self, row_growth: f32) -> Option<f32> {
         self.frame_start = self.tick;
@@ -975,7 +1083,7 @@ pub fn anchor_move(anchor: f32, moving: bool) -> Option<f32> {
     (!moving && anchor.abs() >= 0.5).then_some(anchor)
 }
 
-/// Watch the Overview's scrolled page for the reader moving it.
+/// Watch the description's scrolled page for the reader moving it.
 pub fn watch_scroll<E: InteractiveElement>(element: E, cache: &Entity<MediaCache>) -> E {
     let wheel = cache.clone();
     let down = cache.clone();

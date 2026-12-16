@@ -406,7 +406,8 @@ fn video(
         media.alt.trim().to_owned()
     };
     let allowed = can_probe(media, pictures);
-    let state = pictures.cache.read(cx).states.get(&media.url);
+    let cache = pictures.cache.read(cx);
+    let state = cache.states.get(&media.url);
     let details = match state {
         Some(State::Probed(Some(video))) => Some(copy::video_details(*video)),
         None | Some(State::Queued { .. } | State::Fetching { .. }) if allowed => {
@@ -429,7 +430,9 @@ fn video(
         _ => name.clone(),
     };
     let action = match state {
-        Some(State::Probed(Some(video))) if allowed => offer(*video, cfg!(target_os = "macos")),
+        Some(State::Probed(Some(video))) if allowed && cache.parked.is_none() => {
+            offer(*video, cfg!(target_os = "macos"))
+        }
         _ => Offer::LinkOnly,
     };
     let (controls, note) = match action {
@@ -675,8 +678,13 @@ fn probe(cache: &Entity<MediaCache>, media: &MediaRef, metadata: bool) -> AnyEle
             });
             if wanted {
                 let cache = cache.clone();
+                let generation = cache.read(cx).generation;
                 window.defer(cx, move |window, cx| {
-                    cache.update(cx, |c, cx| c.want(&media, metadata, window, cx));
+                    cache.update(cx, |c, cx| {
+                        if c.generation == generation {
+                            c.want(&media, metadata, window, cx);
+                        }
+                    });
                 });
             }
         },
