@@ -6,6 +6,8 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod sheet;
+
 #[derive(Default)]
 pub(super) struct Movies {
     seen: Mutex<Vec<String>>,

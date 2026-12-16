@@ -1,0 +1,224 @@
+//! The same fake player over a live diff. No native player or network.
+
+use super::super::{open, overview, rendered_answer, sheet::show, signed, Bodies, Setup, PINNED};
+use super::*;
+use gpui::{point, px, size, AppContext};
+
+#[test]
+fn player_keys_and_visibility_belong_to_the_sheet() {
+    let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+    let mut board = open(Setup {
+        width: 900.,
+        height: 560.,
+        fetcher: Some(mock.clone()),
+        ..Setup::default()
+    });
+    let reader = board.read_atlas();
+    let line = board.cx.update(|cx| reader.read(cx).shots_top_line(cx));
+    show(
+        &mut board,
+        format!(
+            "{}[Offline maps]({})\n\n{}",
+            "Check the map.\n\n".repeat(6),
+            upload(1),
+            "Check the route.\n\n".repeat(40)
+        ),
+    );
+    board.settle_pictures();
+    assert!(mock.movies.seen.lock().unwrap().is_empty());
+    let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());
+    mock.movies.replies.lock().unwrap().push(Ok(b"tall"));
+    board.play_clip(1);
+    assert_eq!(board.player().0, "Playing");
+    let media = board.media();
+    assert!(board.cx.update(|cx| media.read(cx).shots_muted(cx)));
+    board.shoot("reader-description-playing-short");
+    let frame = board.probe("portrait-frame").unwrap();
+    let controls = board.probe("video-action").unwrap();
+    assert!(frame.size.height > frame.size.width && frame.size.width > px(0.));
+    assert!(frame.top() >= scroll.bounds().top() && frame.bottom() < controls.top());
+    assert!(controls.bottom() <= scroll.bounds().bottom());
+    let before = scroll.offset();
+    board.press("space");
+    board.stopped("Paused", 1);
+    for key in ["down", "pagedown", "up", "pageup", "end", "home"] {
+        board.press(key);
+        assert_eq!(scroll.offset(), before, "{key}");
+    }
+    board.press("shift-tab");
+    board.press("right");
+    board.press("left");
+    board.press("tab");
+    board.press("enter");
+    assert_eq!(board.player().0, "Playing");
+    assert_eq!(scroll.offset(), before);
+    for y in [px(-900.), before.y] {
+        scroll.set_offset(point(px(0.), y));
+        board
+            .cx
+            .update_window(board.any, |_, w, _| w.refresh())
+            .unwrap();
+        board.rest(Duration::from_millis(80));
+        board.stopped("Paused", 1);
+    }
+    board.press("enter");
+    assert_eq!(board.player().0, "Playing");
+    let other = board
+        .cx
+        .open_window(size(px(100.), px(100.)), |_, cx| cx.new(|_| gpui::Empty))
+        .unwrap();
+    for window in [other.into(), board.any] {
+        board
+            .cx
+            .update_window(window, |_, w, _| w.activate_window())
+            .unwrap();
+        board.rest(Duration::from_millis(80));
+        board.stopped("Paused", 1);
+    }
+    board.press("escape");
+    assert!(board.has_sheet() && board.picture_focused(&upload(1)));
+    let after = scroll.offset();
+    board.press("pagedown");
+    assert_eq!(scroll.offset(), after);
+    board.press("escape");
+    assert!(!board.has_sheet());
+    board
+        .cx
+        .update_window(board.any, |_, w, cx| {
+            assert_eq!(reader.read(cx).shots_focus(w, cx), "code");
+            assert_eq!(reader.read(cx).shots_top_line(cx), line);
+        })
+        .unwrap();
+    board.finish();
+}
+
+#[test]
+fn closing_the_sheet_stops_playback_and_cancels_partial_copies() {
+    for pending in [false, true] {
+        for exit in [
+            "player", "escape", "i", "done", "outside", "back", "replace", "account", "window",
+            "quit",
+        ] {
+            let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+            let mut board = open(Setup {
+                fetcher: Some(mock.clone()),
+                ..Setup::default()
+            });
+            let reader = board.read_atlas();
+            show(&mut board, upload(1));
+            board.settle_pictures();
+            mock.hold(pending);
+            board.play_clip(1);
+            assert_eq!(
+                board.player().0,
+                if pending { "Downloading" } else { "Playing" },
+                "{exit}"
+            );
+            assert_eq!(board.copies(), 1);
+            let mut fixture = None;
+            match exit {
+                "player" => board.play_clip(1), // the row now says Close player
+                "escape" | "i" => board.press(exit),
+                "done" => {
+                    let done = board.probe("description-done").unwrap();
+                    board.click(done);
+                }
+                "outside" => board.click(gpui::Bounds::new(
+                    point(px(28.), px(200.)),
+                    size(px(4.), px(4.)),
+                )),
+                "back" => board.cx.update(|cx| {
+                    reader.update(cx, |_, cx| cx.emit(crate::reader::ReaderEvent::Back))
+                }),
+                "replace" => {
+                    fixture = Some(crate::shots::overview::peek::read_selected_atlas(
+                        &mut board,
+                    ))
+                }
+                "account" => board.cx.update(|cx| {
+                    board.state.update(cx, |state, cx| {
+                        assert!(state.reading.take().is_some());
+                        cx.notify();
+                    })
+                }),
+                "window" => board
+                    .cx
+                    .update_window(board.any, |_, w, _| w.remove_window())
+                    .unwrap(),
+                "quit" => board.cx.update(gpui::App::shutdown),
+                _ => unreachable!(),
+            }
+            board.cx.run_until_parked();
+            assert_eq!(board.copies(), 0, "{exit} (pending: {pending})");
+            let samples = board.player().1;
+            mock.hold(false);
+            board.rest(Duration::from_millis(100));
+            assert_eq!(board.player(), (String::new(), samples, 0, false), "{exit}");
+            if !matches!(exit, "window" | "quit") {
+                let still_open = matches!(exit, "escape" | "player");
+                assert_eq!(board.has_sheet(), still_open, "{exit}");
+                if still_open {
+                    assert!(board.picture_focused(&upload(1)));
+                    board.press("i");
+                }
+            }
+            board.finish();
+            if let Some(path) = fixture {
+                std::fs::remove_dir_all(path).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn private_clip_uses_the_diff_pr_and_never_restarts_the_overview() {
+    let address = signed(2, "mp4", PINNED + 300);
+    let (bodies, _guard) = Bodies::install(vec![Some(rendered_answer(&[format!(
+        "<video src=\"{address}\"></video>"
+    )]))]);
+    let mock = Mock::new(vec![
+        (upload(1), Fetched::Video(CLIP)),
+        (address.clone(), Fetched::Video(CLIP)),
+    ]);
+    let mut board = overview(&upload(1), "dark", &mock, 980.);
+    board.settle_pictures();
+    board.play_clip(1);
+    assert_eq!(board.player().0, "Playing");
+    let position = board.overview_scroll();
+    let fixture = crate::shots::overview::peek::read_selected_atlas(&mut board);
+    board.stopped("", 0);
+    board.open_atlas();
+    show(&mut board, upload(2));
+    board.settle_pictures();
+    assert_eq!(bodies.asked(), 1);
+    assert!(bodies.asked.lock().unwrap()[0]
+        .0
+        .contains("pullRequest(number:128)"));
+    board.play_clip(2);
+    assert_eq!(board.player().0, "Playing");
+    assert_eq!(board.copies(), 1);
+    board.shoot("reader-description-playing-dark");
+    assert_unsigned(&board.home, &address);
+    board.press("i");
+    board.press("escape");
+    board.settle_pictures();
+    board.stopped("", 0);
+    assert_eq!(board.overview_scroll(), position);
+    assert_unsigned(&board.home, &address);
+    assert_eq!(*mock.movies.seen.lock().unwrap(), [upload(1), address]);
+    board.finish();
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
+fn assert_unsigned(dir: &std::path::Path, address: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            assert_unsigned(&entry.path(), address);
+        } else if kind.is_file() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(address));
+        }
+    }
+}

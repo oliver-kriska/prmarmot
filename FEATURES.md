@@ -1179,15 +1179,18 @@ values in the code. New features get the next free number in their area.
   again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. The sheet shares
   the description with Details and the overview and never asks for comments. _since v0.26.0_
   The sheet shows pictures as in F-reader-27 and F-reader-28. Reopening it on the same diff reuses GitHub pictures
-  still in memory. Pictures from other sites ask again. Videos open on GitHub. _unreleased_
+  still in memory. Pictures from other sites ask again. With a video open (F-reader-31), `Esc` closes the player
+  first. Press `i` to close both at once. _unreleased_
 - **F-reader-30** When a GitHub upload comes into view in the overview or Description sheet, PR Marmot checks for video
   details. A video shows its format, duration and size when known, with **Open on GitHub**. A link on its own or
   alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
   place unless you're scrolling or dragging. GitHub only. _unreleased_
 - **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
-  the overview. A video in a table plays below it. A notice below the toolbar explains that playing a video saves
-  a temporary copy, even for private uploads. **Close player** or `Esc` closes the player and removes the copy.
-  Only one video plays per overview. WebM and larger files keep **Open on GitHub** instead of **Play**.
+  the overview or Description sheet. A video in a table plays below it. A notice below the overview toolbar or
+  above the sheet footer explains that playing a video saves a temporary copy, even for private uploads.
+  **Close player**, `Esc` or leaving the description removes the copy. Scrolling the video out of view or
+  switching windows pauses it until you resume. Only one video plays per window.
+  WebM and larger files keep **Open on GitHub** instead of **Play**.
   GitHub only. _unreleased_
 
 ## Platform notes

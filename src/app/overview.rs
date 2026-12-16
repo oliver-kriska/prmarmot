@@ -707,6 +707,7 @@ impl RootView {
         let pictures = crate::reader::media::Pictures {
             cache: self.media.clone(),
             provider: provider.into(),
+            sheet_scroll: None,
             rows: Default::default(),
         };
 

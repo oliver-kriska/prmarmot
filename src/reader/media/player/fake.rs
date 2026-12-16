@@ -14,6 +14,7 @@ thread_local! {
 
 pub(super) struct Native {
     clock: Snapshot,
+    portrait: bool,
 }
 
 impl Native {
@@ -24,13 +25,14 @@ impl Native {
             .read_exact(&mut header)
             .unwrap();
         let (phase, duration) = match &header {
-            b"clip" => (Phase::Playing, Some(65.)),
+            b"clip" | b"tall" => (Phase::Playing, Some(65.)),
             b"live" => (Phase::Playing, None),
             b"wait" => (Phase::Preparing, None),
             _ => return Err(()),
         };
         LIVE.set(LIVE.get() + 1);
         Ok(Self {
+            portrait: &header == b"tall",
             clock: Snapshot {
                 phase,
                 elapsed: 12.,
@@ -70,6 +72,28 @@ impl Native {
     pub(super) fn frame(&self) -> Option<AnyElement> {
         if self.clock.phase == Phase::Preparing {
             return None;
+        }
+        if self.portrait {
+            return Some(
+                div()
+                    .size_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .aspect_ratio(9. / 16.)
+                            .bg(rgb(0x183c46))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(0xf4faf8))
+                            .child("Offline maps")
+                            .children(crate::app::shots_probe("portrait-frame")),
+                    )
+                    .into_any_element(),
+            );
         }
         Some(
             div()

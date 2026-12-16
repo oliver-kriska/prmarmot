@@ -776,8 +776,9 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
   shows its format, duration and size when known, with **Open on GitHub**.
   This works for a link on its own or alone in a table cell, too. On an
   Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and
-  starts it muted. Playing a video saves a temporary copy, even for private
-  uploads. Choose **Close player** or press `Esc` to remove the copy.
+  starts it muted in the overview or the **Description** sheet over a diff.
+  Playing a video saves a temporary copy, even for private uploads. Choose
+  **Close player**, press `Esc` or close the sheet to remove the copy.
 - **The conversation:** comments and review summaries, oldest to newest, as
   cards with the time, the author, a review's decision with its coloured dot,
   and "edited" when the text was changed. A bot's post shows one line with its
@@ -844,8 +845,9 @@ here. **Open in browser** takes you to GitHub for any of that.
 - Press `i` or choose **Description** (under **More** in a narrow window) to
   read the PR description over the diff. GitHub pictures load as you scroll,
   including uploads in private repositories. Pictures from other sites ask
-  first each time you open the sheet. Videos open on GitHub. Press `i` again
-  or `Esc` to return to the same line.
+  first each time you open the sheet. Videos work as in [the overview](#the-overview).
+  Press `i` again to return to the same line. `Esc` closes the player first,
+  then the sheet.
 - **Move around:** `[` / `]` previous and next change (it says when it wraps),
   `,` / `.` previous and next file matching the **Files** filters,
   `Shift+P` / `Shift+N` previous and next

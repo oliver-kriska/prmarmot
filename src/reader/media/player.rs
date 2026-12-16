@@ -1,4 +1,4 @@
-//! Exactly one selected clip per Overview. The cache owns the selection
+//! Exactly one selected clip per window. The cache owns the selection
 //! and download; only the small player view repaints as the clock advances.
 
 mod cache;
@@ -33,6 +33,7 @@ pub(super) struct Clip {
     pub name: String,
     pub media: MediaRef,
     pub video: Video,
+    pub sheet_scroll: Option<gpui::ScrollHandle>,
 }
 
 pub(super) struct Active {
@@ -249,7 +250,9 @@ struct Snapshot {
 struct Player {
     owner: WeakEntity<MediaCache>,
     name: String,
-    _subscriptions: [gpui::Subscription; 3],
+    sheet_scroll: Option<gpui::ScrollHandle>,
+    reveal: bool,
+    _subscriptions: [gpui::Subscription; 4],
     primary: FocusHandle,
     seek_focus: FocusHandle,
     phase: Phase,
@@ -286,10 +289,21 @@ impl Player {
                 p.disarm(cx);
             }
         });
+        // The root can outlive its window. Don't leave a private copy
+        // around until the last reference drops or the app quits.
+        let id = window.window_handle().window_id();
+        let cache = owner.clone();
+        let closed = cx.on_window_closed(move |cx, closed| {
+            if closed == id {
+                let _ = cache.update(cx, |media, cx| media.stop_video(cx));
+            }
+        });
         Self {
             owner,
             name: clip.name.clone(),
-            _subscriptions: [blur, activation, visibility],
+            sheet_scroll: clip.sheet_scroll.clone(),
+            reveal: true,
+            _subscriptions: [blur, activation, visibility, closed],
             primary,
             seek_focus: cx.focus_handle().tab_stop(true),
             phase: Phase::Downloading,
@@ -368,6 +382,7 @@ impl Player {
                     return self.fail(Phase::Unsupported, cx);
                 };
                 self.native = Some(native);
+                self.reveal = true;
             }
             Phase::Paused | Phase::Ended => {
                 if let Some(native) = &mut self.native {

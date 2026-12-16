@@ -32,7 +32,7 @@ impl Pictures {
         self.rows.playable.get().then(|| {
             div()
                 .flex_none()
-                .px(px(24.))
+                .px(px(if self.sheet_scroll.is_some() { 0. } else { 24. }))
                 .py(px(6.))
                 .border_b_1()
                 .border_color(cx.theme().border)

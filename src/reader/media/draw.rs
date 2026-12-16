@@ -46,6 +46,7 @@ pub(super) enum Look {
 pub struct Pictures {
     pub cache: Entity<MediaCache>,
     pub provider: SharedString,
+    pub sheet_scroll: Option<gpui::ScrollHandle>,
     pub rows: std::rc::Rc<super::anchor::Rows>,
 }
 
@@ -430,9 +431,7 @@ fn video(
         _ => name.clone(),
     };
     let action = match state {
-        Some(State::Probed(Some(video))) if allowed && cache.parked.is_none() => {
-            offer(*video, cfg!(target_os = "macos"))
-        }
+        Some(State::Probed(Some(video))) if allowed => offer(*video, cfg!(target_os = "macos")),
         _ => Offer::LinkOnly,
     };
     let (controls, note) = match action {
@@ -446,6 +445,7 @@ fn video(
                     name: spoken.clone(),
                     media: media.clone(),
                     video,
+                    sheet_scroll: pictures.sheet_scroll.clone(),
                 },
                 &pictures.cache,
                 dest,
