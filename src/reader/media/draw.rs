@@ -46,6 +46,7 @@ pub(super) enum Look {
 pub struct Pictures {
     pub cache: Entity<MediaCache>,
     pub provider: SharedString,
+    pub sheet_scroll: Option<gpui::ScrollHandle>,
     pub rows: std::rc::Rc<super::anchor::Rows>,
 }
 
@@ -444,6 +445,7 @@ fn video(
                     name: spoken.clone(),
                     media: media.clone(),
                     video,
+                    sheet_scroll: pictures.sheet_scroll.clone(),
                 },
                 &pictures.cache,
                 dest,

@@ -44,6 +44,17 @@ struct Play {
     selected: bool,
 }
 
+// The scrubber gets first refusal. Don't page the sheet out from under
+// a focused control, including the row's Play and Close player button.
+fn keep_sheet_position(event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
+    if matches!(
+        event.keystroke.key.as_str(),
+        "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+    ) {
+        cx.stop_propagation();
+    }
+}
+
 impl RenderOnce for Play {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = SharedString::from(format!("play-{}", self.clip.id));
@@ -67,6 +78,9 @@ impl RenderOnce for Play {
             .track_focus(&focus)
             .accessibility_label(format!("{label}: {}", self.clip.name))
             .when(!self.selected, |button| button.tooltip(DISCLOSURE))
+            .when(self.clip.sheet_scroll.is_some(), |button| {
+                button.on_key_down(keep_sheet_position)
+            })
             .on_click(move |_, w, cx| {
                 self.cache.update(cx, |cache, cx| {
                     if self.selected {
@@ -172,10 +186,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let in_sheet = self
-            .owner
-            .upgrade()
-            .is_some_and(|cache| cache.read(cx).parked.is_some());
+        let in_sheet = self.sheet_scroll.is_some();
         // The sheet reserves 180 pt for window and dialog chrome. Leave
         // another 200 for the upload row, notice, title and controls.
         let height = if in_sheet {
@@ -188,6 +199,20 @@ impl Render for Player {
             move |bounds, w, cx| {
                 let visible = bounds.intersects(&w.content_mask().bounds);
                 let _ = view.update(cx, |p, cx| {
+                    // Reveal Cancel and then the expanded controls once. A
+                    // later scroll away must pause, never pull the user back.
+                    if std::mem::take(&mut p.reveal) {
+                        if let Some(scroll) = &p.sheet_scroll {
+                            let bottom = bounds.bottom() + px(60.); // scrubber and buttons
+                            let dy = bottom - scroll.bounds().bottom();
+                            if dy > px(0.) {
+                                let offset = scroll.offset();
+                                scroll.set_offset(gpui::point(offset.x, offset.y - dy));
+                                w.defer(cx, |w, _| w.refresh());
+                                return;
+                            }
+                        }
+                    }
                     if visible {
                         p.visible = true;
                         // A small download may finish before the first layout.
@@ -234,6 +259,7 @@ impl Render for Player {
             .small()
             .label(action)
             .track_focus(&self.primary)
+            .children(crate::app::shots_probe("video-action"))
             .accessibility_label(format!("{status}. {action}: {}", self.name))
             .when(matches!(phase, Phase::Ready | Phase::Failed), |button| {
                 button.tooltip(DISCLOSURE)
@@ -272,18 +298,7 @@ impl Render for Player {
         let frame = self.native.as_ref().and_then(|n| n.frame());
         let has_frame = frame.is_some();
         v_flex()
-            .when(in_sheet, |panel| {
-                panel.on_key_down(|event, _, cx| {
-                    // The scrubber gets first refusal. Don't page the sheet
-                    // out from under a focused control.
-                    if matches!(
-                        event.keystroke.key.as_str(),
-                        "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
-                    ) {
-                        cx.stop_propagation();
-                    }
-                })
-            })
+            .when(in_sheet, |panel| panel.on_key_down(keep_sheet_position))
             .w_full()
             .max_w(px(MAX_WIDTH))
             .gap(px(4.))

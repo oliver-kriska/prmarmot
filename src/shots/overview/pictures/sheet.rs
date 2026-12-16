@@ -3,7 +3,7 @@
 use super::*;
 use prmarmot_core::reader::description::Description;
 
-fn show(board: &mut Board, body: String) {
+pub(super) fn show(board: &mut Board, body: String) {
     board.hold_descriptions();
     board.press("i");
     assert!(board.has_sheet() && board.holding());

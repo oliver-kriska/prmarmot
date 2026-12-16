@@ -127,6 +127,7 @@ impl Render for DescriptionSheet {
         let pictures = crate::reader::media::Pictures {
             cache: root.media.clone(),
             provider: provider.into(),
+            sheet_scroll: Some(self.scroll.clone()),
             rows: Default::default(),
         };
         let body = match &shown {
@@ -140,6 +141,8 @@ impl Render for DescriptionSheet {
         let retry = matches!(shown, Shown::Failed { .. } | Shown::Outdated { .. });
         let url = self.url.clone();
         let scroll = self.scroll.clone();
+        #[cfg(all(test, feature = "shots"))]
+        chrome::SHOTS_SHEET_SCROLL.with_borrow_mut(|slot| *slot = Some(scroll.clone()));
         let media = root.media.clone();
         #[cfg(target_os = "macos")]
         media.update(cx, |media, cx| media.check_video_drawn(cx));
@@ -189,7 +192,7 @@ impl Render for DescriptionSheet {
                             .child(page)
                             .child(chrome::sheet_scrollbar(&self.scroll, cx)),
                     )
-                    .children(pictures.notice(cx).map(|notice| notice.px_0())),
+                    .children(pictures.notice(cx)),
             )
             .child(
                 h_flex()
