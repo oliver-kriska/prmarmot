@@ -7,8 +7,14 @@ const ATLAS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/demo/reader/at
 
 impl Board {
     /// Leave #284 selected and open a different PR by its full reference.
-    fn read_atlas(&mut self) -> Entity<crate::reader::ReaderView> {
+    pub(super) fn read_atlas(&mut self) -> Entity<crate::reader::ReaderView> {
         self.select(284);
+        let reader = self.open_atlas();
+        assert!(self.requests().is_empty(), "no description prefetch");
+        reader
+    }
+
+    pub(super) fn open_atlas(&mut self) -> Entity<crate::reader::ReaderView> {
         std::env::set_var("PRMARMOT_DEMO_READER", ATLAS);
         self.cx
             .update_window(self.any, |_, window, cx| {
@@ -34,12 +40,11 @@ impl Board {
                 .is_some_and(|reader| reader.read(cx).shots_settled())
         });
         assert!(!self.has_sheet());
-        assert!(self.requests().is_empty(), "no description prefetch");
         self.cx
             .update(|cx| self.root.read(cx).shots_reader().expect("reader"))
     }
 
-    fn has_sheet(&mut self) -> bool {
+    pub(super) fn has_sheet(&mut self) -> bool {
         self.cx
             .update_window(self.any, |_, window, cx| window.has_active_dialog(cx))
             .expect("dialog")
@@ -266,15 +271,7 @@ fn retry_reads_the_open_pr_not_the_selected_row() {
     board.finish();
 }
 
-#[test]
-fn description_already_read_in_details_needs_no_request() {
-    let mut board = open(Setup {
-        width: 1100.,
-        ..Setup::default()
-    });
-    board.select(284);
-    board.open_details();
-    assert!(body(&board.wait_for(284)).contains("Downloaded maps"));
+pub(super) fn read_selected_atlas(board: &mut Board) -> PathBuf {
     let fixture = crate::shots::fixture_variant(
         ATLAS.as_ref(),
         "description",
@@ -293,6 +290,19 @@ fn description_already_read_in_details_needs_no_request() {
         })
         .expect("read changes");
     board.cx.run_until_parked();
+    fixture
+}
+
+#[test]
+fn description_already_read_in_details_needs_no_request() {
+    let mut board = open(Setup {
+        width: 1100.,
+        ..Setup::default()
+    });
+    board.select(284);
+    board.open_details();
+    assert!(body(&board.wait_for(284)).contains("Downloaded maps"));
+    let fixture = read_selected_atlas(&mut board);
     let more = board.probe("reader-more").expect("More");
     assert!(more.right() <= px(1100.));
     board.click_control("reader-description");

@@ -3598,7 +3598,10 @@ impl RootView {
                 }),
             })
         });
-        self.media.update(cx, |media, cx| media.stop_video(cx));
+        self.media.update(cx, |media, cx| {
+            media.leave_reader(window);
+            media.stop_video(cx);
+        });
         self.reader = Some((reader, subscription));
         self.sync_menus(cx);
         // The board is hidden from now on, not from the next tick: its
@@ -3697,6 +3700,7 @@ impl RootView {
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Back flushes the place before the reader goes (R38).
         self.save_reader_place(cx);
+        self.media.update(cx, |media, _| media.leave_reader(window));
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
             // Measurement: say whether Back really released the reader.

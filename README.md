@@ -842,8 +842,10 @@ here. **Open in browser** takes you to GitHub for any of that.
   line. Comment text is shown as rich Markdown, as in
   [the overview](#the-overview); a picture in a comment reads as its words.
 - Press `i` or choose **Description** (under **More** in a narrow window) to
-  read the PR description over the diff. Press `i` again or `Esc` to return
-  to the same line.
+  read the PR description over the diff. GitHub pictures load as you scroll,
+  including uploads in private repositories. Pictures from other sites ask
+  first each time you open the sheet. Videos open on GitHub. Press `i` again
+  or `Esc` to return to the same line.
 - **Move around:** `[` / `]` previous and next change (it says when it wraps),
   `,` / `.` previous and next file matching the **Files** filters,
   `Shift+P` / `Shift+N` previous and next
@@ -1172,7 +1174,7 @@ so the band doesn't use it.
 
 Search and Details' fields operate on the loaded snapshot and make no per-PR
 request. The description is the exception: it is asked for when a selection
-rests 400 ms with Details open, or at once when Details or the overview
+rests 400 ms with Details open, or at once when Details, the overview or the Description sheet
 opens, one request at a time, the first 5 at once and then at most 20 a
 minute; a rate-limited answer pauses them until GitHub's reset. Up to 64
 descriptions are kept. The overview's conversation costs one request when the
@@ -1184,7 +1186,7 @@ fetched only when you click **Load image from HOST**. An upload whose own
 address answers 404, as in a private repository, costs one more request
 (1 point) for the description as GitHub draws it. It is sent again only when
 an upload must be fetched after the address it named has run out or was
-refused, at most 12 times while the overview is open, never on a timer or by
+refused, at most 12 times per overview or sheet visit, never on a timer or by
 a refresh.
 Reviewer, label, thread, and stack information is subject to the GraphQL
 query's per-PR limits. The newest 60 reviews and newest 100 review threads are

@@ -29,10 +29,18 @@ impl RootView {
         let target = reader.read(cx).target();
         let reference = format!("{}{}{}", target.repo, self.noun(cx).prefix(), target.number);
         let url = target.url.clone();
+        let same_pr = self
+            .overview
+            .as_ref()
+            .is_some_and(|page| page.row.repo == target.repo && page.row.number == target.number);
+        let asker = self.rendered_body_asker(target.repo.clone(), target.number, cx);
+        self.media
+            .update(cx, |media, cx| media.open_sheet(same_pr, asker, cx));
         let root = cx.entity();
         let sheet = cx.new(|cx| {
             // Loads, including a delayed or retried read, belong to the window.
             cx.observe(&root, |_, _, cx| cx.notify()).detach();
+            cx.observe(&self.media, |_, _, cx| cx.notify()).detach();
             DescriptionSheet {
                 root,
                 focus: cx.focus_handle().tab_stop(true),
@@ -54,9 +62,13 @@ impl RootView {
                 .entrance(DialogEntrance::None)
                 .w(px(READING_COLUMN + 48.))
                 .close_button(false)
+                // Leave Return to the focused picture or button instead of
+                // confirming the dialog. Handle Escape alongside i below.
+                .keyboard(false)
                 .child(sheet.clone())
                 .on_close(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.media.update(cx, |media, _| media.close_sheet(window));
                         this.descriptions.in_reader = false;
                         this.refresh_description(false, cx);
                     });
@@ -94,9 +106,16 @@ impl Render for DescriptionSheet {
             Shown::Idle => Some(description::LOADING.to_owned()),
             _ => description::standing_line(&shown, provider),
         };
+        let pictures = crate::reader::media::Pictures {
+            cache: root.media.clone(),
+            provider: provider.into(),
+            rows: Default::default(),
+        };
         let body = match &shown {
             Shown::Ready(found) | Shown::Outdated { found, .. } | Shown::Updating { found, .. } => {
-                Some(render_description(&self.reference, found, provider, cx))
+                Some(crate::reader::media::with_pictures(&pictures, || {
+                    render_description(&self.reference, found, provider, cx)
+                }))
             }
             _ => None,
         };
@@ -111,6 +130,7 @@ impl Render for DescriptionSheet {
             .aria_label(format!("{} {}", self.reference, description::DESCRIPTION))
             .track_scroll(&scroll)
             .overflow_y_scroll()
+            .map(|page| crate::reader::media::watch_scroll(page, &root.media))
             .max_h((window.viewport_size().height - px(180.)).min(px(640.)))
             .pr(px(14.))
             .gap_2()
@@ -121,7 +141,7 @@ impl Render for DescriptionSheet {
         v_flex()
             .on_key_down(move |event, window, cx| {
                 let key = &event.keystroke;
-                if key.key == "i" && !key.modifiers.modified() {
+                if matches!(key.key.as_str(), "i" | "escape") && !key.modifiers.modified() {
                     if !event.is_held {
                         window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
                     }
@@ -134,6 +154,7 @@ impl Render for DescriptionSheet {
             .child(
                 div()
                     .relative()
+                    .child(pictures.anchor(&self.scroll))
                     .child(page)
                     .child(chrome::sheet_scrollbar(&self.scroll, cx)),
             )

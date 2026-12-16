@@ -622,6 +622,7 @@ impl RootView {
     ) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let asker = self.rendered_body_asker(row.repo.clone(), row.number, cx);
         self.overview = Some(OverviewPage {
             row_id: row.id.clone(),
             row,
@@ -629,7 +630,6 @@ impl RootView {
             scroll: ScrollHandle::new(),
             focus,
         });
-        let asker = self.rendered_body_asker(cx);
         self.media
             .update(cx, |media, cx| media.open_body(asker, cx));
         self.refresh_description(true, cx);
@@ -638,12 +638,15 @@ impl RootView {
         cx.notify();
     }
 
-    /// Where the overview's rendered body is read from, for a private
+    /// Where the current description's rendered body is read from, for a private
     /// repository's uploads: the provider's reader request (GitHub only;
     /// another provider answers without sending anything).
-    fn rendered_body_asker(&self, cx: &App) -> Option<crate::reader::media::Asker> {
-        let page = self.overview.as_ref()?;
-        let (repo, number) = (page.row.repo.clone(), page.row.number);
+    fn rendered_body_asker(
+        &self,
+        repo: String,
+        number: u64,
+        cx: &App,
+    ) -> crate::reader::media::Asker {
         #[cfg(all(test, feature = "shots"))]
         let asker = {
             let _ = cx;
@@ -660,7 +663,7 @@ impl RootView {
                 rendered::fetch(&graphql, &repo, number)
             })
         };
-        Some(asker)
+        asker
     }
 
     /// Back to the board as it was: selection, filters, scroll and Details
@@ -1123,9 +1126,7 @@ impl RootView {
     }
 }
 
-/// The whole description through the inert renderer, an image-only
-/// paragraph as the design's dashed placeholder, and a note when GitHub's
-/// body was longer than kept.
+/// The whole description, with a note when GitHub's body was longer than kept.
 fn render_description(id: &str, found: &Description, provider: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let blocks = found.blocks();
