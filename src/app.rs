@@ -361,6 +361,8 @@ pub struct RootView {
     /// The open diff reader, shown in place of the board; `None` on the
     /// board. Dropping it releases everything the reader held.
     reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
+    /// The reader's modal belongs to the diff, not to one connection's loads.
+    reader_description: Option<gpui_component::dialog::DialogId>,
     /// The board row the open reader came from, by stable ID.
     reader_row: Option<String>,
     /// The open PR overview, shown in place of the board (under an open
@@ -368,7 +370,7 @@ pub struct RootView {
     overview: Option<overview::OverviewPage>,
     /// Descriptions read for Details and the overview, and their load rule.
     descriptions: overview::Descriptions,
-    /// The Overview's pictures, for this window.
+    /// Pictures shared by the Overview and the reader's Description sheet.
     media: Entity<crate::reader::media::MediaCache>,
     conversations: conversation::Conversations,
     /// The description's and the overview's own controls, for the keyboard
@@ -1335,6 +1337,7 @@ impl RootView {
             notification_clicks: std::collections::VecDeque::new(),
             onboarding,
             reader: None,
+            reader_description: None,
             reader_row: None,
             overview: None,
             descriptions: overview::Descriptions::default(),
@@ -3519,6 +3522,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_reader_description(window, cx);
         let provider = self.state.read(cx).transport.clone();
         let defaults = crate::reader::Defaults {
             mode: self.reader_mode,
@@ -3598,10 +3602,7 @@ impl RootView {
                 }),
             })
         });
-        self.media.update(cx, |media, cx| {
-            media.leave_reader(window);
-            media.stop_video(cx);
-        });
+        self.media.update(cx, |media, cx| media.stop_video(cx));
         self.reader = Some((reader, subscription));
         self.sync_menus(cx);
         // The board is hidden from now on, not from the next tick: its
@@ -3700,7 +3701,7 @@ impl RootView {
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Back flushes the place before the reader goes (R38).
         self.save_reader_place(cx);
-        self.media.update(cx, |media, _| media.leave_reader(window));
+        self.leave_reader_description(window, cx);
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
             // Measurement: say whether Back really released the reader.

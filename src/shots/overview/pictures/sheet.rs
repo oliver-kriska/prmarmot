@@ -11,6 +11,106 @@ fn show(board: &mut Board, body: String) {
 }
 
 #[test]
+fn escape_closes_the_sheet_after_clicking_static_text() {
+    let mut board = open(Setup::default());
+    board.read_atlas();
+    show(&mut board, "Check the map after restarting the app.".into());
+    for target in ["initial", "title", "reference", "paragraph"] {
+        if target != "initial" {
+            board.press("i");
+            let first = board.probe("overview-description-first").unwrap();
+            let y = match target {
+                "title" => first.top() - px(18.),
+                "reference" => board.probe("description-done").unwrap().center().y,
+                _ => first.center().y,
+            };
+            let position = gpui::point(first.left() + px(28.), y);
+            board.mouse_at(true, position);
+            board.mouse_at(false, position);
+        }
+        assert!(board.has_sheet(), "before Escape: {target}");
+        board.press("escape");
+        assert!(!board.has_sheet(), "after Escape: {target}");
+    }
+    board.finish();
+}
+
+#[test]
+fn recent_read_actions_do_not_replace_the_reader_under_the_sheet() {
+    let mut board = open(Setup::default());
+    let reader = board.read_atlas();
+    board.cx.update(|cx| {
+        reader.update(cx, |r, cx| r.shots_toggle_viewed("lib/atlas/board.ex", cx));
+        let place = reader.read(cx).place(cx).unwrap();
+        board.state.update(cx, |state, cx| {
+            state.save_place(&state.reading_account().unwrap(), place, cx);
+            assert!(!state.recent_places().is_empty());
+        });
+    });
+    board.press("i");
+    let actions: [Box<dyn gpui::Action>; 2] = [
+        Box::new(crate::app::ContinueReading),
+        Box::new(crate::app::OpenRecentRead { index: 0 }),
+    ];
+    for action in actions {
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                window.dispatch_action(action, cx)
+            })
+            .unwrap();
+        board.cx.run_until_parked();
+        assert!(board.has_sheet());
+        assert!(board
+            .cx
+            .update(|cx| board.root.read(cx).shots_reader() == Some(reader.clone())));
+    }
+    board.press("escape");
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ContinueReading), cx)
+        })
+        .unwrap();
+    board.cx.run_until_parked();
+    assert!(board
+        .cx
+        .update(|cx| board.root.read(cx).shots_reader() != Some(reader.clone())));
+    board.finish();
+}
+
+#[test]
+fn changing_account_dismisses_the_sheet_before_restoring_the_overview() {
+    let mock = Mock::new(vec![(ASKED.into(), picture(180, 110, [110, 180, 70]))]);
+    let mut board = overview(&format!("![Chart]({ASKED})"), "light", &mock, 820.);
+    let fixture = super::super::peek::read_selected_atlas(&mut board);
+    board.press("i");
+    let media = board.media();
+    board
+        .cx
+        .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+    board.settle_pictures();
+    assert!(board.ready(ASKED));
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, cx| {
+            assert!(state.reading.take().is_some());
+            cx.notify();
+        })
+    });
+    board.cx.run_until_parked();
+    assert!(board
+        .cx
+        .update(|cx| board.root.read(cx).shots_reader().is_none()));
+    assert!(!board.has_sheet());
+    board.settle_pictures();
+    assert!(!board.ready(ASKED), "the overview never accepted this site");
+    assert_eq!(board.stats().drawn_bytes, 0);
+    assert_eq!(mock.seen().len(), 1);
+    board.finish();
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
+#[test]
 fn the_sheet_draws_pictures_and_reuses_them_until_leaving_the_diff() {
     let (url, clip) = (upload(31), upload(32));
     let mock = Mock::new(vec![

@@ -26,8 +26,6 @@ pub(super) struct OverviewPage {
 #[derive(Default)]
 pub(super) struct Descriptions {
     pub(super) loads: Loads,
-    /// The reader asks only while its Description sheet is open.
-    in_reader: bool,
     /// The connection the loads belong to (`AppState::connection`): every
     /// sign-in starts over, so one account's descriptions never show to
     /// another.
@@ -201,7 +199,7 @@ impl RootView {
             return None;
         }
         let me = state.me.as_deref();
-        if self.descriptions.in_reader {
+        if self.reader_description.is_some() {
             // A layer switch or Open PR can leave a different row selected.
             let target = self.reader.as_ref()?.0.read(cx).target();
             let row = state

@@ -49,11 +49,9 @@ impl RootView {
                 url,
             }
         });
-        self.descriptions.in_reader = true;
-        self.refresh_description(true, cx);
         let focus = self.return_focus(cx);
         let view = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let id = window.open_dialog(cx, move |dialog, _, _| {
             let focus = focus.clone();
             let view = view.clone();
             let selection = selection.clone();
@@ -68,9 +66,10 @@ impl RootView {
                 .child(sheet.clone())
                 .on_close(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.media.update(cx, |media, _| media.close_sheet(window));
-                        this.descriptions.in_reader = false;
-                        this.refresh_description(false, cx);
+                        if this.reader_description.take().is_some() {
+                            this.media.update(cx, |media, _| media.close_sheet(window));
+                            this.refresh_description(false, cx);
+                        }
                     });
                     focus.focus(window, cx);
                     if let Some((diff, lines)) = selection.clone() {
@@ -92,6 +91,23 @@ impl RootView {
                     }
                 })
         });
+        self.reader_description = Some(id);
+        self.refresh_description(true, cx);
+    }
+
+    /// An account change can close the reader while the sheet is still up.
+    /// Closing by ID skips on_close, so discard the sheet's permissions here
+    /// before restoring the overview. The departing diff needs no focus back.
+    pub(in crate::app) fn leave_reader_description(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.reader_description.take() {
+            window.close_dialog_by_id(id, cx);
+            self.media.update(cx, |media, _| media.close_sheet(window));
+        }
+        self.media.update(cx, |media, _| media.leave_reader(window));
     }
 }
 
