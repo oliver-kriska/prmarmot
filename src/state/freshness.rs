@@ -73,33 +73,48 @@ impl ReaderCheck {
 }
 
 impl AppState {
+    pub(crate) fn set_return_target(&mut self, id: Option<String>) {
+        self.place_checks.suspended = id;
+    }
+
     pub(super) fn reader_refresh(&mut self, board: &BoardFetch, cx: &mut Context<Self>) {
         self.place_checks.reader_wait = None;
-        let Some(id) = &self.place_checks.active else {
-            return;
-        };
         let Some(started) = self.slot(&self.current_key()).started else {
             return;
         };
         if self.place_checks.verifying_login || self.setup != SetupStatus::Ready {
             return;
         }
-        let revision = board
-            .rows
-            .iter()
-            .chain(board.tracked.iter().filter_map(|t| t.row.as_ref()))
-            .find(|row| &row.id == id)
-            .map(|row| Snapshot {
-                state: PullState::Open,
-                head: row.head_oid.clone(),
-                base: row.base_ref_name.clone(),
-                base_oid: None,
+        let revision = |id: &String| {
+            board
+                .rows
+                .iter()
+                .chain(board.tracked.iter().filter_map(|t| t.row.as_ref()))
+                .find(|row| &row.id == id)
+                .map(|row| Snapshot {
+                    state: PullState::Open,
+                    head: row.head_oid.clone(),
+                    base: row.base_ref_name.clone(),
+                    base_oid: None,
+                })
+        };
+        if let Some(id) = &self.place_checks.active {
+            cx.emit(ReaderRefresh {
+                id: id.clone(),
+                started,
+                revision: revision(id),
             });
-        cx.emit(ReaderRefresh {
-            id: id.clone(),
-            started,
-            revision,
-        });
+        }
+        if let Some(id) = &self.place_checks.suspended {
+            // None asks for a separate check. Only the front reader gets one.
+            if let Some(snapshot) = revision(id) {
+                cx.emit(ReaderRefresh {
+                    id: id.clone(),
+                    started,
+                    revision: Some(snapshot),
+                });
+            }
+        }
     }
 
     pub(crate) fn check_off_board(

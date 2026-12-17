@@ -107,6 +107,49 @@ pub fn parse(input: &str, host: &str, here: Option<&str>) -> Result<PullRef, Ref
     link(input, host)
 }
 
+/// The exact address an OS delivery may name. Inspect the original bytes:
+/// URL normalization can erase dot segments or turn escapes into separators.
+/// The caller must still check the signed-in host before opening it.
+pub fn app_link(input: &str) -> Option<String> {
+    let rest = input.strip_prefix("prmarmot://")?;
+    if input.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/')?;
+    if !authority.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) || !plain_path(path)
+    {
+        return None;
+    }
+    Some(format!("https://{rest}"))
+}
+
+/// Unlike pasted references, clicked links must not lose a destination
+/// such as a comment, a commit, a query or a line within a file.
+pub fn reader_link(input: &str, host: &str) -> bool {
+    if input.len() > MAX_INPUT_BYTES {
+        return false;
+    }
+    let Some((scheme, rest)) = input.split_once("://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && authority.eq_ignore_ascii_case(host)
+        && plain_path(path.strip_suffix("/files").unwrap_or(path))
+}
+
+fn plain_path(path: &str) -> bool {
+    path.rsplit_once("/pull/")
+        .is_some_and(|(repo, n)| valid_repo(repo) && number(n).is_some())
+}
+
 /// A pull request link: `[scheme://]HOST/owner/repo/pull/N[/…][?…][#…]`.
 fn link(input: &str, host: &str) -> Result<PullRef, Refusal> {
     let rest = match input.split_once("://") {
@@ -166,6 +209,74 @@ mod tests {
             repo: repo.into(),
             number,
         })
+    }
+
+    #[test]
+    fn app_deliveries_name_only_a_single_pull_on_an_exact_host() {
+        for bad in [
+            "",
+            "https://github.com/o/r/pull/1",
+            "prmarmot:///o/r/pull/1",
+            "prmarmot://github.com@other.org/o/r/pull/1",
+            "prmarmot://user:pass@github.com/o/r/pull/1",
+            "prmarmot://github.com:443/o/r/pull/1",
+            "prmarmot://git..hub/o/r/pull/1",
+            "prmarmot://github.com./o/r/pull/1",
+            "prmarmot://github.com/o/r/pull/0",
+            "prmarmot://github.com/./r/pull/1",
+            "prmarmot://github.com/o/../pull/1",
+            "prmarmot://github.com/o%2fr/r/pull/1",
+            "prmarmot://github.com/o/r%5C/pull/1",
+            "prmarmot://github.com/o/r/pull/1\n",
+            "prmarmot://github.com/o/r/pull/1/",
+            "prmarmot://github.com/o/r/pull/1/files",
+            "prmarmot://github.com/o/r/pull/1?",
+            "prmarmot://github.com/o/r/pull/1#",
+            "prmarmot://github.com/o/r/pull/+1",
+            "prmarmot://github.com/o/r/pull/18446744073709551616",
+            "prmarmot://github.com/o/r\u{202e}/pull/1",
+            "prmarmot://github.com/o/r/issues/1",
+        ] {
+            assert_eq!(app_link(bad), None, "{bad:?}");
+        }
+        let prefix = "prmarmot://git.example.com/o/";
+        let repo = "r".repeat(MAX_INPUT_BYTES - prefix.len() - "/pull/1".len());
+        assert!(app_link(&format!("{prefix}{repo}/pull/1")).is_some());
+        assert!(app_link(&format!("{prefix}{repo}x/pull/1")).is_none());
+        let url = app_link("prmarmot://Git.Example.com/my-org/r.v2/pull/42").unwrap();
+        assert!(reader_link(&url, "git.example.com"));
+        assert_eq!(parse(&url, "git.example.com", None), pr("my-org/r.v2", 42));
+        assert!(!reader_link(&url, "example.com"));
+    }
+
+    #[test]
+    fn clicks_preserve_destinations_that_paste_can_discard() {
+        let url = "https://github.com/o/r/pull/3";
+        for suffix in [
+            "",
+            "/files",
+            "#comment",
+            "/files#diff-a",
+            "?w=1",
+            "/commits",
+            "/checks",
+            "/files/",
+        ] {
+            let address = format!("{url}{suffix}");
+            assert_eq!(parse(&address, "github.com", None), pr("o/r", 3));
+            assert_eq!(
+                reader_link(&address, "github.com"),
+                matches!(suffix, "" | "/files")
+            );
+        }
+        for other in [
+            "https://www.github.com/o/r/pull/3",
+            "https://example.com/o/r/pull/3",
+            "prmarmot://github.com/o/r/pull/3",
+            "o/r#3",
+        ] {
+            assert!(!reader_link(other, "github.com"));
+        }
     }
 
     #[test]

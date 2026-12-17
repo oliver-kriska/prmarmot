@@ -458,6 +458,8 @@ pub struct ReaderView {
     _word_tasks: VecDeque<(String, Task<()>)>,
     /// Recent reads, drawn by the window that owns the places (R36).
     recent: Option<RecentReads>,
+    pub(crate) link_back: Option<SharedString>,
+    suspended: bool,
     #[cfg_attr(not(feature = "perf"), allow(dead_code))]
     opened: Instant,
     #[cfg(feature = "perf")]
@@ -1274,6 +1276,8 @@ impl ReaderView {
             _checkpoint: None,
             _word_tasks: VecDeque::new(),
             recent: None,
+            link_back: None,
+            suspended: false,
             _review: None,
             _replies: None,
             loads: load::Generations::default(),
@@ -1364,6 +1368,33 @@ impl ReaderView {
             Body::Ready(ready) => Some(ready.state.downgrade()),
             _ => None,
         }
+    }
+
+    /// Keep the diff, but stop multi-request work at the next page. A single
+    /// thread request already sent can finish without moving focus or asking
+    /// for replies until the reader is visible again.
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = true;
+        self._checkpoint = None;
+        self.loads.stop();
+        self._load = None;
+        if self._refresh.take().is_some() {
+            self.notice = self.stopped_notice();
+        }
+        self.seeds.stop();
+    }
+
+    pub(crate) fn resume_after_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.suspended = false;
+        if matches!(self.body, Body::Loading) {
+            self._load = Some(self.spawn_open(window, cx));
+        }
+        if self._viewed_seed.is_some() {
+            self.spawn_viewed_seed(cx);
+        }
+        self.resume_thread(window, cx);
+        self.enter_threads(window, cx);
+        self.next_replies(window, cx);
     }
 
     fn spawn_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
@@ -1801,6 +1832,9 @@ impl ReaderView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.suspended {
+                    return;
+                }
                 this._viewed_seed = None;
                 match read {
                     Ok(seed) => {
@@ -4369,12 +4403,23 @@ impl ReaderView {
             && progress.held_back == 0
             && matches!(&self.body, Body::Ready(ready) if every_file_listed(ready) && ready.evidence != Evidence::Unverified)
             && !self.changed;
+        let back = self
+            .link_back
+            .as_ref()
+            .map(|from| format!("Back to {from}"));
+        let done_tip = match &self.link_back {
+            Some(from) => format!(
+                "Finish reading {}#{} and return to {from}. Keeps viewed marks.",
+                self.target.repo, self.target.number
+            ),
+            None => copy::done_reading_description(self.provider.noun()),
+        };
         let done = div().relative().flex_none().child(
             Button::new("reader-done")
                 .small()
                 .label(copy::DONE_READING)
                 .when(complete, |button| button.primary())
-                .tooltip(copy::done_reading_description(self.provider.noun()))
+                .tooltip(done_tip)
                 .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
         );
         #[cfg(all(test, feature = "shots"))]
@@ -4408,10 +4453,17 @@ impl ReaderView {
                             .icon(gpui_component::IconName::ChevronLeft)
                             // 3:1 against the toolbar in every look.
                             .border_color(crate::design::way_out_border(&cx.theme().colors))
-                            .label(fit.back)
+                            .label(if self.link_back.is_some() {
+                                "Back"
+                            } else {
+                                fit.back
+                            })
+                            .when_some(back.clone(), |button, label| {
+                                button.accessibility_label(label)
+                            })
                             // Esc gets there too, after closing a menu, Find or a
                             // dialog first (Amp, hub 1169 #2).
-                            .tooltip(copy::BACK_TOOLTIP)
+                            .tooltip(back.unwrap_or_else(|| copy::BACK_TOOLTIP.into()))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
                     ),
             )

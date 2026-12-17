@@ -1212,6 +1212,10 @@ values in the code. New features get the next free number in their area.
 - **F-reader-32** Click the PR reference in the reader toolbar to copy its URL, or either branch to copy its
   full name. Right-click the reference or press `Shift+F10` for the URL, number (`#128`), full reference
   (`demo-labs/atlas#128`) and any branch names that don't fit in the toolbar. _unreleased_
+- **F-reader-33** Follow a GitHub PR or Files link in a description or comment, then use **Back** to return
+  to the previous read. **Done reading** finishes only the linked PR and returns to the same place.
+  Comment, commit and check links stay in the browser. On macOS, other apps can open a PR with
+  [`prmarmot://`](docs/pr-links.md). _unreleased_
 
 ## Platform notes
 

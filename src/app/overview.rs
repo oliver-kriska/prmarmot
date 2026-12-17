@@ -464,10 +464,17 @@ impl RootView {
                                 .borrow_mut()
                                 .insert(row.id.clone(), preview.text.clone())
                         });
+                        let linked = description::preview(found.blocks()).and_then(|block| {
+                            crate::reader::markdown::linked_preview(
+                                &format!("detail-{}", row.id),
+                                block,
+                                cx,
+                            )
+                        });
                         div()
                             .id(SharedString::from(format!("detail-description-{}", row.id)))
                             .role(gpui::Role::Paragraph)
-                            .aria_label(preview.text.clone())
+                            .when(linked.is_none(), |p| p.aria_label(preview.text.clone()))
                             .text_size(type_size::BODY)
                             .when(preview.code, |text| {
                                 text.font_family(theme.mono_font_family.clone())
@@ -475,7 +482,7 @@ impl RootView {
                             })
                             .text_ellipsis()
                             .line_clamp(lines)
-                            .child(preview.text)
+                            .child(linked.unwrap_or_else(|| preview.text.into_any_element()))
                             .into_any_element()
                     }
                 }
@@ -1109,6 +1116,7 @@ impl RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(toolbar)
+            .children(self.reading_notices(cx.weak_entity(), cx))
             .children(pictures.notice(cx))
             .child(pictures.anchor())
             .child(

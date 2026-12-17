@@ -2291,6 +2291,8 @@ fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> 
 #[derive(Default)]
 struct PlaceChecks {
     active: Option<String>,
+    /// One return target can use board evidence, never its own requests.
+    suspended: Option<String>,
     closed: bool,
     last_attempt: Option<Instant>,
     last_reader_check: Option<freshness::ReaderCheck>,
@@ -2321,6 +2323,7 @@ impl PlaceChecks {
             .recent(Utc::now())
             .into_iter()
             .filter(|p| self.active.as_deref() != Some(p.pr_id.as_str()))
+            .filter(|p| self.suspended.as_deref() != Some(p.pr_id.as_str()))
             .filter(|p| !shown(&p.pr_id))
             .filter(|p| !tracked.iter().any(|t| t.pr_id == p.pr_id))
             .take(MAX_READING_PLACES)
@@ -2359,6 +2362,8 @@ impl PlaceChecks {
             return false;
         }
         let active = self.active.take();
+        self.suspended = None;
+        self.reader_wait = None;
         let closed = closed_id.or(active.filter(|_| self.closed));
         self.closed = false;
         let now = Utc::now();
@@ -3103,6 +3108,9 @@ mod tests {
             checks.candidates(&places, shown, &tracked, start + Duration::from_secs(secs))
         };
         assert_eq!(ask(&checks, 0), ["PR_5"]);
+        checks.suspended = Some("PR_5".into());
+        assert!(ask(&checks, 0).is_empty());
+        checks.suspended = None;
         checks.last_attempt = Some(start);
         assert!(ask(&checks, 3599).is_empty());
         assert_eq!(ask(&checks, 3600), ["PR_5"]);
