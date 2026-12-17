@@ -590,6 +590,8 @@ values in the code. New features get the next free number in their area.
   the rest: the Review queue across all repositories shows "Requested from you" when the first search lands, about
   half-way, and every view shows its rows before the follow-up about open threads. A board already on screen stays as
   it is until the whole answer replaces it. _since v0.21.0_
+  During a refresh, the header shows how old the saved rows are. You can open them while the update runs.
+  On first load it counts the rows already in, and a search with no matches says when more may arrive. _unreleased_
 - **F-refresh-3** Each refresh is one GraphQL request.
   - My PRs and Involving me return up to 60 PRs and cost about 4 points.
   - The Review queue returns up to 60 requested and 60 candidate PRs and costs about 8 points.

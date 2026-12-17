@@ -534,10 +534,12 @@ fn check(which: Scene, board: &mut Board, width: f32) {
             .expect("the status was drawn");
         let sync = probed("sync-status");
         println!("shots: {width} failed {drawn:?} {sync:?}");
+        let (age, reason) = drawn.split_once(" · ").expect("saved age and failure");
+        assert!(age.starts_with("Saved "), "{drawn}");
         if width < 1440. {
-            assert_eq!(drawn, prmarmot_core::status::REFRESH_FAILED_SHORT);
+            assert_eq!(reason, prmarmot_core::status::REFRESH_FAILED_SHORT);
         } else {
-            assert!(drawn.starts_with("Couldn't reach GitHub"), "{drawn}");
+            assert!(reason.starts_with("Couldn't reach GitHub"), "{drawn}");
         }
         assert!(sync.right() <= px(width), "{sync:?}");
     }
@@ -764,6 +766,129 @@ fn probed(key: &'static str) -> gpui::Bounds<gpui::Pixels> {
     crate::app::SHOTS_BOUNDS
         .with(|map| map.borrow().get(key).copied())
         .unwrap_or_else(|| panic!("no {key} drawn"))
+}
+
+#[test]
+fn switching_back_while_loading() {
+    use prmarmot_core::board::{FetchStep, Mode};
+    for theme in ["light", "dark"] {
+        for width in [900., 1440.] {
+            let mut board = open_with("all", theme, width, false, false);
+            let rows = board.cx.update(|cx| board.state.read(cx).rows.clone());
+            let more = FetchStep::MorePages {
+                loaded: rows.len() as u32,
+                total: Some(119),
+            };
+            for (name, age, step, search, expected) in [
+                ("saved", Some(3), more, false, None),
+                ("stale", Some(12), more, false, None),
+                ("switch", None, more, false, None),
+                ("threads", None, FetchStep::Turns, false, None),
+                ("cold", None, FetchStep::Search, false, Some("Loading")),
+                (
+                    "empty",
+                    Some(3),
+                    FetchStep::Search,
+                    false,
+                    Some("Checking for PRs… Last synced 3m ago."),
+                ),
+                (
+                    "search",
+                    None,
+                    FetchStep::Search,
+                    true,
+                    Some("Checking for matches…"),
+                ),
+                (
+                    "filtered",
+                    Some(3),
+                    more,
+                    true,
+                    Some("No matches in the saved rows. Checking for updates…"),
+                ),
+                (
+                    "partial",
+                    None,
+                    more,
+                    true,
+                    Some("No matches yet. Still loading…"),
+                ),
+            ] {
+                board.cx.update(|cx| {
+                    board.state.update(cx, |s, cx| {
+                        assert_eq!(s.mode, Mode::AllOpen);
+                        if step == FetchStep::Search {
+                            s.rows.clear();
+                            s.total = None;
+                        } else {
+                            s.rows.clone_from(&rows);
+                            s.total = Some(119);
+                        }
+                        s.shots_loading(age, step);
+                        if name == "switch" {
+                            s.set_mode(Mode::Authored, cx);
+                            s.set_mode(Mode::AllOpen, cx);
+                            assert!(s.showing_preview());
+                            assert_eq!(s.rows.len(), rows.len());
+                        }
+                        cx.notify();
+                    })
+                });
+                if name == "search" {
+                    board
+                        .cx
+                        .update_window(board.any, |_, window, cx| {
+                            board.root.update(cx, |app, cx| {
+                                app.shots_search("zz-no-such-title", window, cx)
+                            });
+                        })
+                        .expect("search");
+                }
+                settle(&mut board.cx, Duration::from_secs(5), |_| true);
+                board.draw();
+                shoot(
+                    &mut board.cx,
+                    board.any,
+                    &format!("loading-{name}-{width}-{theme}"),
+                );
+                let body = crate::app::SHOTS_LOADING.with(|slot| slot.borrow().clone());
+                match expected {
+                    Some(text) => assert!(
+                        body.as_ref().is_some_and(|b| b.starts_with(text)),
+                        "{name}: {body:?}"
+                    ),
+                    None => assert_eq!(body, None, "{name}"),
+                }
+                let status = crate::app::chrome::SHOTS_STATUS
+                    .with(|slot| slot.borrow().clone())
+                    .unwrap();
+                assert!(
+                    probed("sync-status").right() <= px(width),
+                    "{name}: {status}"
+                );
+                if let Some(age) = age {
+                    assert!(
+                        status.starts_with(&format!("Saved {age}m ago · ")),
+                        "{name}: {status}"
+                    );
+                }
+                if search || expected.is_some() {
+                    assert!(!status.contains("You can open"), "{name}: {status}");
+                }
+                if name == "switch" || name == "threads" {
+                    assert!(
+                        status.contains(if step == more {
+                            "Loading more…"
+                        } else {
+                            "Checking open threads…"
+                        }),
+                        "{name}: {status}"
+                    );
+                }
+            }
+            board.finish();
+        }
+    }
 }
 
 /// Every scene at 900 and 1440 pt, light and dark.

@@ -1695,6 +1695,23 @@ impl AppState {
         self.preview && self.last_synced.is_none() && !self.rows.is_empty()
     }
 
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_loading(&mut self, minutes: Option<i64>, step: FetchStep) {
+        let key = self.current_key();
+        let epoch = self.start_fetch(&key, self.rows_filter.clone(), false);
+        self.last_synced = minutes.map(|m| Local::now() - chrono::Duration::minutes(m));
+        self.preview = minutes.is_none() && !self.rows.is_empty();
+        self.fetch_progress(&key, epoch, FetchProgress::Step { step, retry: false });
+        self.generation += 1;
+    }
+
+    pub fn fetch_step(&self) -> Option<FetchStep> {
+        self.slots
+            .get(&self.current_key())?
+            .step
+            .map(|(step, _)| step)
+    }
+
     /// The open view's progress line while a refresh runs and has said which
     /// request it waits for; `None` otherwise.
     pub fn fetch_progress_text(&self) -> Option<String> {
@@ -1706,18 +1723,26 @@ impl AppState {
         let elapsed = slot
             .started
             .map_or(0, |started| started.elapsed().as_secs());
-        Some(
-            self.transport.noun().fetch_progress_text_for(
-                self.mode,
-                self.scope.is_all(),
-                step,
-                retry,
-                elapsed,
-                self.last_synced
-                    .map(|synced| (Local::now() - synced).num_seconds()),
-                self.transport.display_name(),
-            ),
-        )
+        if let FetchStep::MorePages { loaded, total } = step {
+            if self.last_synced.is_some() && !retry {
+                let count =
+                    total.map_or_else(|| loaded.to_string(), |n| format!("{loaded} of {n}"));
+                return Some(format!(
+                    "Update: {count} {}s fetched… {elapsed} s",
+                    self.transport.noun().short()
+                ));
+            }
+        }
+        Some(self.transport.noun().fetch_progress_text_for(
+            self.mode,
+            self.scope.is_all(),
+            step,
+            retry,
+            elapsed,
+            // The header already gives the age before the live step.
+            None,
+            self.transport.display_name(),
+        ))
     }
 
     /// A refresh's answer: observed, then shown, or kept in the cache when

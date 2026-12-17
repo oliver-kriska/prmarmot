@@ -632,6 +632,7 @@ pub(crate) fn shots_drawn(key: &'static str) {
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
+    pub(crate) static SHOTS_LOADING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The controls drawn since the set was last cleared.
     pub(crate) static SHOTS_DRAWN: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
@@ -2096,6 +2097,9 @@ impl RootView {
             return noun.no_confirmed_conflict_text().into();
         }
         let s = self.state.read(cx);
+        if s.showing_preview() {
+            return "No matches in the partial results. Refresh to retry.".into();
+        }
         let exact = s.mode == Mode::AllOpen
             && (!s.truncated
                 || local_only_terms(&self.filter_text, &self.filter_chips, &s.rows_filter)
@@ -4135,6 +4139,25 @@ enum BodyState {
     Failed(String),
 }
 
+fn checking_empty(
+    noun: RequestNoun,
+    age: Option<i64>,
+    has_rows: bool,
+    filtered: bool,
+) -> Option<String> {
+    match (age, has_rows, filtered) {
+        (Some(_), true, _) => Some("No matches in the saved rows. Checking for updates…".into()),
+        (Some(age), false, _) => Some(format!(
+            "Checking for {}s… Last synced {}.",
+            noun.short(),
+            relative(age)
+        )),
+        (None, true, _) => Some("No matches yet. Still loading…".into()),
+        (None, false, true) => Some("Checking for matches…".into()),
+        (None, false, false) => None,
+    }
+}
+
 fn check_result(check: &AutomaticCheck) -> Option<&CheckResult> {
     match check {
         AutomaticCheck::NotDue(result) => result.as_ref(),
@@ -4702,10 +4725,29 @@ impl Render for RootView {
         // a premature "empty" over a fetch in flight (critique #6).
         let body = {
             let s = self.state.read(cx);
+            let checking = || {
+                if self.visible_count != 0
+                    || !s.syncing()
+                    || s.error.is_some()
+                    || s.pause_text().is_some()
+                {
+                    return None;
+                }
+                unavailable_filter_text(&self.unavailable_filter_terms(cx)).or_else(|| {
+                    checking_empty(
+                        self.noun(cx),
+                        s.last_synced.map(|t| (Local::now() - t).num_seconds()),
+                        !s.rows.is_empty(),
+                        self.filtering() || self.changed_only || self.needs_you_only,
+                    )
+                })
+            };
             if s.setup != SetupStatus::Ready {
                 BodyState::Setup(s.setup.clone())
             } else if s.awaits_repository() {
                 BodyState::ChooseRepository
+            } else if let Some(text) = checking() {
+                BodyState::Loading(text)
             } else if s.last_synced.is_some() || s.showing_preview() {
                 // Early rows of a first load stay up when its rest fails;
                 // the status line says why.
@@ -4722,6 +4764,13 @@ impl Render for RootView {
                 }))
             }
         };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_LOADING.with(|slot| {
+            *slot.borrow_mut() = match &body {
+                BodyState::Loading(text) => Some(text.clone()),
+                _ => None,
+            }
+        });
         let glacier = crate::skin::glacier(cx);
         if glacier && matches!(body, BodyState::Loaded) {
             self.fit_to_content(window, cx);
@@ -5067,6 +5116,31 @@ mod tests {
         chrome, layer_address, layer_url, mod_enter_reads_changes, overview_opens, reader_target,
         threads_target, PickerWords,
     };
+
+    #[test]
+    fn empty_during_a_fetch_is_not_a_final_answer() {
+        use super::{
+            checking_empty,
+            RequestNoun::{Merge, Pull},
+        };
+        assert_eq!(
+            checking_empty(Merge, Some(180), false, false).unwrap(),
+            "Checking for MRs… Last synced 3m ago."
+        );
+        assert_eq!(
+            checking_empty(Pull, Some(180), true, true).unwrap(),
+            "No matches in the saved rows. Checking for updates…"
+        );
+        assert_eq!(
+            checking_empty(Pull, None, false, true).unwrap(),
+            "Checking for matches…"
+        );
+        assert_eq!(
+            checking_empty(Pull, None, true, true).unwrap(),
+            "No matches yet. Still loading…"
+        );
+        assert_eq!(checking_empty(Pull, None, false, false), None);
+    }
 
     #[test]
     fn a_layer_url_changes_only_the_number() {
