@@ -81,6 +81,14 @@ impl Pictures {
                 }
                 // Closing a player is explicit, even just after a wheel event.
                 let dy = cache.update(cx, |c, _| c.take_anchor(growth.into()));
+                #[cfg(target_os = "macos")]
+                if cache.read(cx).stills.busy() {
+                    cache.update(cx, |c, _| c.stills.start_frame());
+                    let cache = cache.clone();
+                    window.defer(cx, move |window, cx| {
+                        cache.update(cx, |media, cx| media.pump_stills(window, cx));
+                    });
+                }
                 if dy.is_some() || collapse != px(0.) {
                     scroll.set_offset(gpui::point(
                         offset.x,

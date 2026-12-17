@@ -19,6 +19,37 @@ fn clip_page(sheet: bool, body: String, mock: &std::sync::Arc<Mock>) -> Board {
     board
 }
 
+#[test]
+fn the_sheet_fits_the_clip_inside_its_narrow_column() {
+    for theme in ["light", "dark"] {
+        let clip = super::super::Video {
+            dimensions: Some((1920, 1080)),
+            ..CLIP
+        };
+        let mock = Mock::new(vec![(upload(1), Fetched::Video(clip))]);
+        let mut board = open(Setup {
+            theme,
+            width: 470.,
+            height: 770.,
+            fetcher: Some(mock.clone()),
+            ..Setup::default()
+        });
+        board.read_atlas();
+        show(&mut board, format!("[Offline maps]({})", upload(1)));
+        board.settle_pictures();
+        let area = board.probe("video-play").unwrap();
+        board.play_clip(1);
+        let picture = board.probe("video-picture").unwrap();
+        assert_eq!(picture.size.width, area.size.width);
+        assert!(
+            (picture.size.height - picture.size.width * (9. / 16.)).abs() < px(3.),
+            "{picture:?}"
+        );
+        board.shoot(&format!("reader-description-fitted-narrow-{theme}"));
+        board.finish();
+    }
+}
+
 fn scroll_by(board: &mut Board, down: gpui::Pixels) {
     if board.has_sheet() {
         let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());
@@ -164,7 +195,32 @@ fn narrow_sheet_only_offers_play_for_the_supported_cell() {
     assert!(play.left() >= right.left() && play.right() <= right.right());
     assert!(mock.movies.seen.lock().unwrap().is_empty());
     board.shoot("reader-description-play-table-narrow");
+    board.still(2, true);
+    assert_eq!(board.probe("video-play"), Some(play));
+    board.shoot("reader-description-still-table-narrow");
     board.finish();
+}
+
+#[test]
+fn the_sheet_keeps_play_available_with_or_without_a_frame() {
+    for ready in [false, true] {
+        let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+        let mut board = clip_page(true, format!("[Route]({})", upload(1)), &mock);
+        board.settle_pictures();
+        board.still(1, ready);
+        board.stopped("", 0);
+        board.shoot(if ready {
+            "reader-description-still"
+        } else {
+            "reader-description-still-failed"
+        });
+        board.play_clip(1);
+        assert_eq!(board.player().0, "Playing");
+        board.press("escape");
+        board.press("escape");
+        assert_eq!(board.stats().drawn_bytes, 0);
+        board.finish();
+    }
 }
 
 #[test]

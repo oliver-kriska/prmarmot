@@ -461,6 +461,7 @@ const CLIP: Video = Video {
     format: Format::Mp4,
     seconds: Some(65),
     bytes: Some(2_204_284),
+    dimensions: None,
 };
 
 #[test]
@@ -485,11 +486,13 @@ fn video_uploads_in_reading_order() {
             format: Format::WebM,
             bytes: Some(191_825),
             seconds: None,
+            ..CLIP
         };
         let mov = Video {
             format: Format::Mov,
             bytes: Some(37_984_172),
             seconds: Some(8),
+            ..CLIP
         };
         let mock = Mock::new(vec![
             (upload(1), Fetched::Video(CLIP)),

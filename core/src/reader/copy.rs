@@ -1262,6 +1262,7 @@ mod tests {
                 format: Format::Mp4,
                 bytes: Some(bytes),
                 seconds: Some(65),
+                dimensions: None,
             };
             assert_eq!(
                 super::video_details(clip),

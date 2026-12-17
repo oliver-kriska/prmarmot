@@ -775,7 +775,10 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
 - **Videos:** when a GitHub video upload comes into view, the description
   shows its format, duration and size when known, with **Open on GitHub**.
   This works for a link on its own or alone in a table cell, too. On an
-  Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and
+  Apple-silicon Mac, the Play area can show the first frame of an MP4 or MOV.
+  Previews read up to 1 MiB per clip and 4 MiB per description in memory.
+  If the frame doesn't fit, you can still play the clip.
+  **Play** downloads an MP4 or MOV up to 100 MiB and
   starts it muted in the overview or the **Description** sheet over a diff.
   Click anywhere in the Play area above the caption. The video plays in
   place, or below the table if you chose a clip in a cell. Playing a video
