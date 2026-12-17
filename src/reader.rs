@@ -275,6 +275,18 @@ struct MarkUndo {
     tree: Option<tree::ViewedFold>,
 }
 
+/// The cursor moved to a folder without the reader choosing that folder.
+struct TreeTick {
+    file: String,
+    origin: Option<TickOrigin>,
+    undo: MarkUndo,
+}
+
+enum TickOrigin {
+    Header,
+    Line(DiffLinePosition),
+}
+
 /// What each visit starts with, from Settings → Reading changes (hub 1160).
 #[derive(Debug, Clone, Copy)]
 pub struct Defaults {
@@ -350,6 +362,7 @@ pub struct ReaderView {
     /// The last folder mark, for its notice's Undo; dropped by the next
     /// tick or mark and when the marks are settled again.
     mark_undo: Option<MarkUndo>,
+    tree_tick: Option<TreeTick>,
     /// The tree's one cached projection (hub 1245 #4): rebuilt when what it
     /// shows changes, never for a scroll.
     tree_cache: RefCell<tree_rail::TreeCache>,
@@ -1194,9 +1207,13 @@ impl ReaderView {
         });
         let tree_focus_out = cx.on_focus_out(&tree_focus, window, |this, _, _, cx| {
             this.tree_owns_input = false;
+            this.tree_tick = None;
             this.tree_released(cx);
         });
         let keys = cx.observe_keystrokes(|this, event, _, cx| {
+            if event.action.is_some() {
+                this.tree_tick = None;
+            }
             if event
                 .action
                 .as_ref()
@@ -1231,6 +1248,7 @@ impl ReaderView {
             _tree_focus_in: tree_focus_in,
             _tree_focus_out: tree_focus_out,
             mark_undo: None,
+            tree_tick: None,
             tree_cache: RefCell::default(),
             viewed_gen: 0,
             rail_seen: None,
@@ -1705,6 +1723,7 @@ impl ReaderView {
         // The ticks are settled again: an older folder mark's Undo would
         // put back what no longer holds.
         self.mark_undo = None;
+        self.tree_tick = None;
         let Body::Ready(ready) = &self.body else {
             return;
         };
@@ -1800,14 +1819,12 @@ impl ReaderView {
 
     /// The header's Viewed checkbox or `v` on the current file: mark it and
     /// fold it, or unmark it and unfold it. Saved with the place.
-    fn toggle_viewed(&mut self, at: usize, cx: &mut Context<Self>) {
+    fn toggle_viewed(&mut self, at: usize, cx: &mut Context<Self>) -> Option<tree::ViewedFold> {
         let before = self.tree_projection();
         let Body::Ready(ready) = &mut self.body else {
-            return;
+            return None;
         };
-        let Some(entry) = ready.entries.get(at).cloned() else {
-            return;
-        };
+        let entry = ready.entries.get(at)?.clone();
         let path: SharedString = entry.path.clone().into();
         let toggle = places::toggle_mark(
             Rc::make_mut(&mut self.viewed),
@@ -1854,10 +1871,18 @@ impl ReaderView {
         if toggled {
             self.finished = false;
             self.mark_undo = None;
+            self.tree_tick = None;
+            if matches!(
+                self.notice.as_ref().and_then(|n| n.action.as_ref()),
+                Some(NoticeAction::UndoMarks)
+            ) {
+                self.notice = None;
+            }
             self.visit.toggled_viewed(&entry.path);
         }
+        let mut closed = None;
         if toggle == places::Toggle::Marked {
-            let closed = entry
+            closed = entry
                 .path
                 .rsplit_once('/')
                 .and_then(|(dir, _)| self.close_viewed_folder(&before, dir, false));
@@ -1867,6 +1892,7 @@ impl ReaderView {
         }
         self.schedule_checkpoint(cx);
         cx.notify();
+        closed
     }
 
     /// A folder command covers the listed matches. A single tick must
@@ -1910,6 +1936,33 @@ impl ReaderView {
             .close_viewed(folder, searching, ready.current_path(), explicit)
     }
 
+    fn mark_snapshot(&self, ready: &Ready, files: &[usize], cx: &App) -> MarkUndo {
+        let point = marks::undo_point(
+            &self.viewed,
+            &self.viewed_changed,
+            &self.marks,
+            &self.unviewed,
+            &ready.entries,
+            files,
+        );
+        let state = ready.state.read(cx);
+        let folded = files
+            .iter()
+            .map(|&at| {
+                let path = &ready.entries[at].path;
+                (
+                    SharedString::from(path.clone()),
+                    state.is_file_collapsed(path),
+                )
+            })
+            .collect();
+        MarkUndo {
+            point,
+            folded,
+            tree: None,
+        }
+    }
+
     /// Mark (`on`) or unmark every listed file below the real folder
     /// `folder` (only those the Files filter keeps, under one), as a tick
     /// on each would, in list order, with one save of the place. Newly
@@ -1938,27 +1991,7 @@ impl ReaderView {
             kept.as_deref().map(Vec::as_slice),
         );
         let files: Vec<usize> = cover.files.iter().map(|(at, _)| *at).collect();
-        let point = marks::undo_point(
-            &self.viewed,
-            &self.viewed_changed,
-            &self.marks,
-            &self.unviewed,
-            &ready.entries,
-            &files,
-        );
-        let folded: Vec<(SharedString, bool)> = {
-            let state = ready.state.read(cx);
-            files
-                .iter()
-                .map(|&at| {
-                    let path = &ready.entries[at].path;
-                    (
-                        SharedString::from(path.clone()),
-                        state.is_file_collapsed(path),
-                    )
-                })
-                .collect()
-        };
+        let mut undo = self.mark_snapshot(ready, &files, cx);
         let before: HashSet<String> = files
             .iter()
             .map(|&at| ready.entries[at].path.clone())
@@ -2014,7 +2047,7 @@ impl ReaderView {
                 self.visit.toggled_viewed(&entry.path);
             }
         }
-        let tree = if on
+        undo.tree = if on
             && files
                 .iter()
                 .all(|&at| self.viewed.contains(&ready.entries[at].path))
@@ -2023,14 +2056,10 @@ impl ReaderView {
         } else {
             None
         };
-        if tree.is_some() || (on && self.unviewed_only) {
+        if undo.tree.is_some() || (on && self.unviewed_only) {
             self.settle_tree(true);
         }
-        self.mark_undo = Some(MarkUndo {
-            point,
-            folded,
-            tree,
-        });
+        self.mark_undo = Some(undo);
         self.finished = false;
         self.schedule_checkpoint(cx);
         cx.notify();
@@ -2040,9 +2069,13 @@ impl ReaderView {
     /// Undo the last folder mark: its files' ticks, saved marks, notes and
     /// folds as they were; every other file as it is. One save.
     fn undo_marks(&mut self, cx: &mut Context<Self>) {
-        let Some(undo) = self.mark_undo.take() else {
-            return;
-        };
+        if let Some(undo) = self.mark_undo.take() {
+            self.notice = None;
+            self.restore_marks(undo, cx);
+        }
+    }
+
+    fn restore_marks(&mut self, undo: MarkUndo, cx: &mut Context<Self>) {
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -2062,7 +2095,6 @@ impl ReaderView {
         if let (Some(folds), Some(tree)) = (&mut self.tree_folds, undo.tree) {
             folds.undo_viewed(tree, ready.current_path());
         }
-        self.notice = None;
         if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
             self.visit.toggled_viewed(&entry.path);
         }
@@ -2761,6 +2793,7 @@ impl ReaderView {
     /// A key, the wheel or a press from the reader: from here a new top
     /// line is the reader moving.
     fn reader_input(&mut self) {
+        self.tree_tick = None;
         if let Body::Ready(ready) = &mut self.body {
             ready.motion.input();
         }
@@ -3000,6 +3033,7 @@ impl ReaderView {
     /// its row leaves (Unviewed only), it moves to the next row that stays.
     pub(crate) fn tree_cursor_viewed(&mut self, cx: &mut Context<Self>) {
         let rows = self.tree_rows();
+        let tick = self.tree_tick.take();
         let Some(ix) = self
             .tree_cursor
             .as_deref()
@@ -3008,8 +3042,54 @@ impl ReaderView {
             return;
         };
         match &rows[ix] {
-            tree::Row::Leaf(leaf) => self.toggle_viewed(leaf.entry, cx),
+            tree::Row::Leaf(leaf) => {
+                let Body::Ready(ready) = &self.body else {
+                    return;
+                };
+                let mut undo = self.mark_snapshot(ready, &[leaf.entry], cx);
+                // Only folding the code at the top loses its anchor. A file
+                // selected elsewhere in Files must not steal the viewport.
+                let origin = {
+                    let painted = self.painted.borrow();
+                    if painted.top_file() != Some(leaf.entry)
+                        || ready.state.read(cx).is_file_collapsed(&leaf.path)
+                    {
+                        None
+                    } else if painted.at_header() {
+                        Some(TickOrigin::Header)
+                    } else {
+                        ready
+                            .jump_line(painted.top_file(), cx)
+                            .filter(|line| line.path() == &leaf.path)
+                            .map(TickOrigin::Line)
+                    }
+                };
+                if let Some(tree) = self.toggle_viewed(leaf.entry, cx) {
+                    undo.tree = Some(tree);
+                    self.tree_tick = Some(TreeTick {
+                        file: leaf.path.clone(),
+                        origin,
+                        undo,
+                    });
+                }
+            }
             tree::Row::Folder(folder) => {
+                if let Some(tick) = tick.filter(|t| {
+                    t.file
+                        .rsplit_once('/')
+                        .is_some_and(|(dir, _)| dir == folder.path)
+                }) {
+                    self.restore_marks(tick.undo, cx);
+                    if let (Some(origin), Body::Ready(ready)) = (tick.origin, &mut self.body) {
+                        ready.state.update(cx, |state, cx| match origin {
+                            TickOrigin::Header => state.scroll_to_file(&tick.file, cx),
+                            TickOrigin::Line(line) => state.scroll_to_line(line, cx),
+                        });
+                        own_scroll(ready);
+                    }
+                    self.tree_cursor = Some(tick.file);
+                    return;
+                }
                 let Body::Ready(ready) = &self.body else {
                     return;
                 };
@@ -4084,6 +4164,9 @@ impl ReaderView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if keystroke.key != "v" || modifiers.modified() || !self.tree_focus.is_focused(window) {
+            self.tree_tick = None;
+        }
         let in_filter = self.filter.read(cx).focus_handle(cx).is_focused(window);
         let in_find = self
             .find
@@ -4163,7 +4246,9 @@ impl ReaderView {
             // `v` on the cursor: a file's tick, or a folder's remainder
             // (all of it unmarked once all is viewed).
             if keystroke.key == "v" {
-                self.tree_cursor_viewed(cx);
+                if !event.is_held {
+                    self.tree_cursor_viewed(cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -6026,6 +6111,9 @@ impl Render for ReaderView {
             .min_h_0()
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
+            .when(self.tree_tick.is_some(), |reader| {
+                reader.capture_any_mouse_down(cx.listener(|this, _, _, _| this.tree_tick = None))
+            })
             .child(self.render_toolbar(progress, fit, window, cx))
             .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))

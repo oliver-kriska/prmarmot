@@ -864,7 +864,8 @@ here. **Open in browser** takes you to GitHub for any of that.
 - **Viewed:** tick **Viewed** on a file, or press `v`, to fold it. The marks are
   kept on this computer, never sent to GitHub, and a file whose content changes
   loses its mark ("Changed since viewed."). Files you marked Viewed on GitHub
-  are read and ticked when the PR opens.
+  are read and ticked when the PR opens. If pressing `v` on a file in **Files**
+  closes its folder, press `v` again before moving to undo just that file.
 - **Mark a folder:** right-click a folder in **Files** or use its **⋯** menu
   to mark its files viewed or unviewed. Press `v` on the folder to mark the
   rest viewed, or all unviewed if you've viewed them all. Marking a folder

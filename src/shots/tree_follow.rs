@@ -19,6 +19,11 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) enum Follow {
     Do(TreeOp),
+    Held(&'static str),
+    Collapsed(&'static str, bool),
+    FoldFile(&'static str),
+    RememberLine(&'static str),
+    RevealedOrigin,
     /// Where the mark must be now: the current file starts with `current`;
     /// the mark is on `mark`; `shown` says whether the marked row is in the
     /// list's view (`None`: not checked).
@@ -297,8 +302,32 @@ pub(super) fn run(
             .expect("mark")
     };
     let mut snap: Option<crate::shots::TreeMark> = None;
+    let top = |cx: &mut HeadlessAppContext| cx.update(|cx| view.read(cx).shots_top_line(cx));
+    let mut origin = None;
     for step in steps {
         match *step {
+            Follow::FoldFile(path) => {
+                cx.update(|cx| view.update(cx, |r, cx| r.shots_fold_file(path, true, cx)));
+                draw(cx, any);
+            }
+            Follow::RememberLine(path) => {
+                let (file, line) = top(cx).expect("reading code");
+                assert_eq!(file, path);
+                assert!(line > 1);
+                origin = Some(TreeOp::CodeTo(path, line));
+            }
+            Follow::RevealedOrigin => {
+                // As for Jump back, revealing a line puts it below the
+                // pinned bar. Compare with a direct jump to that line.
+                let returned = top(cx).expect("back in the code");
+                cx.update_window(any, |_, window, cx| {
+                    view.update(cx, |r, cx| r.shots_tree(origin.unwrap(), window, cx));
+                })
+                .expect("reveal the origin");
+                cx.run_until_parked();
+                draw(cx, any);
+                assert_eq!(top(cx), Some(returned));
+            }
             Follow::Opened(want) => {
                 let now = mark(cx);
                 assert_eq!(now.opened, want, "folders the reading holds open");
@@ -308,6 +337,10 @@ pub(super) fn run(
                     .update_window(any, |_, _, cx| view.read(cx).shots_folder_open(key))
                     .expect("open");
                 assert_eq!(now, open, "{key} open");
+            }
+            Follow::Collapsed(path, folded) => {
+                let now = cx.update(|cx| view.read(cx).shots_collapsed(path, cx));
+                assert_eq!(now, folded, "{path} folded in the diff");
             }
             Follow::Hidden(hidden) => {
                 let now = mark(cx);
@@ -445,12 +478,12 @@ pub(super) fn run(
                 cx.run_until_parked();
                 draw(cx, any);
             }
-            Follow::Do(TreeOp::Press(keys)) => {
+            Follow::Do(TreeOp::Press(keys)) | Follow::Held(keys) => {
                 draw(cx, any);
                 cx.update_window(any, |_, window, cx| {
                     let event = gpui::KeyDownEvent {
                         keystroke: gpui::Keystroke::parse(keys).expect("a keystroke"),
-                        is_held: false,
+                        is_held: matches!(step, Follow::Held(_)),
                         prefer_character_input: false,
                     };
                     window.dispatch_event(gpui::PlatformInput::KeyDown(event), cx);
@@ -531,10 +564,6 @@ pub(super) fn run(
                 refused,
                 viewed,
             } => {
-                let top = |cx: &mut HeadlessAppContext| {
-                    cx.update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
-                        .expect("top line")
-                };
                 let before = top(cx);
                 draw(cx, any);
                 let layout_before = layout();
@@ -593,10 +622,6 @@ pub(super) fn run(
                 );
             }
             Follow::Undo { viewed, folded } => {
-                let top = |cx: &mut HeadlessAppContext| {
-                    cx.update_window(any, |_, _, cx| view.read(cx).shots_top_line(cx))
-                        .expect("top line")
-                };
                 let before = top(cx);
                 draw(cx, any);
                 let layout_before = layout();
@@ -1473,8 +1498,13 @@ fn folder_row_keys_and_more() {
         Follow::Tally("lib/atlas", 1, 1),
         Follow::Cursor("lib/atlas"),
         Follow::IsOpen("lib", false),
+        Follow::Held("v"),
+        Follow::Tally("lib/atlas", 1, 1),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("lib/atlas", 1, 0),
+        Follow::Cursor("lib/atlas/board.ex"),
+        Follow::IsOpen("lib", true),
+        Follow::Collapsed("lib/atlas/board.ex", false),
         Follow::Do(TreeOp::HoverRow("lib/atlas")),
         Follow::Shoot("hover"),
         Follow::Do(TreeOp::ClickMore("lib/atlas")),
@@ -1490,6 +1520,49 @@ fn folder_row_keys_and_more() {
         Follow::Cursor("web/src"),
     ];
     folder_scene("light", "classic", 1200., STEPS, "keys");
+}
+
+#[test]
+fn folder_second_v_undoes_just_the_file_until_the_reader_moves() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::View("src/board/group.rs")),
+        Follow::Do(TreeOp::CodeTo("src/turns.rs", 17)),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src/turns.rs")),
+        Follow::RememberLine("src/turns.rs"),
+        Follow::Shoot("before"),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::Cursor("src"),
+        Follow::Collapsed("src/turns.rs", true),
+        Follow::Shoot("closed"),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 2),
+        Follow::Cursor("src/turns.rs"),
+        Follow::Collapsed("src/turns.rs", false),
+        Follow::Collapsed("src/lib.rs", true),
+        Follow::IsOpen("src/board", false),
+        Follow::Shoot("restored"),
+        Follow::RevealedOrigin,
+        Follow::FoldFile("src/turns.rs"),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src"),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src/turns.rs"),
+        Follow::Collapsed("src/turns.rs", true),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src"),
+        Follow::Do(TreeOp::Press("down")),
+        Follow::Do(TreeOp::Press("up")),
+        Follow::Cursor("src"),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 0),
+        Follow::IsOpen("src", false),
+        Follow::Collapsed("src/turns.rs", true),
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "second-v");
 }
 
 /// A last match is not the last file. Completing a nested folder from

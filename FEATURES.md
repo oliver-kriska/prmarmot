@@ -1140,7 +1140,9 @@ values in the code. New features get the next free number in their area.
   computer, for up to 1,000 files per PR. _since v0.25.0_
   Marking a folder viewed closes it in the current list without moving the code. **Undo** reopens a folder
   the mark closed unless you changed it by hand. Ticking the last file also closes its immediate folder if
-  every file inside is known to be viewed and you haven't reopened it yourself. _unreleased_
+  every file inside is known to be viewed and you haven't reopened it yourself. If `v` in **Files** closed
+  the folder this way, pressing `v` again before another command undoes only the last tick and returns
+  the cursor to that file. _unreleased_
 - **F-reader-24** Review progress shows "2/6 viewed" with a thin bar when it fits.
   The total includes binary and unavailable files. A file changed since you viewed it no longer counts as viewed.
   Filtering the tree or loading deferred files doesn't change the count. An incomplete list shows "2 viewed among
