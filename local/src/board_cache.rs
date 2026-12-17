@@ -42,6 +42,7 @@ pub struct CachedBoard {
 struct FileRef<'a> {
     schema_version: u32,
     app_version: &'a str,
+    all_open_unfiltered: bool,
     namespace: &'a SnapshotNamespace,
     boards: &'a [CachedBoard],
 }
@@ -49,6 +50,10 @@ struct FileRef<'a> {
 #[derive(Deserialize)]
 struct File {
     namespace: SnapshotNamespace,
+    /// Older files mixed filtered All open searches with whole boards.
+    /// My PRs and Review queue have always been safe to restore.
+    #[serde(default)]
+    all_open_unfiltered: bool,
     boards: Vec<CachedBoard>,
 }
 
@@ -94,6 +99,9 @@ pub fn from_bytes(bytes: &[u8], namespace: &SnapshotNamespace) -> Result<Vec<Cac
         return Err("account/host namespace mismatch".into());
     }
     let mut boards = file.boards;
+    if !file.all_open_unfiltered {
+        boards.retain(|board| board.mode != Mode::AllOpen);
+    }
     boards.truncate(MAX_QUEUES);
     Ok(boards)
 }
@@ -107,6 +115,7 @@ pub fn to_bytes(
     let bytes = serde_json::to_vec(&FileRef {
         schema_version: SCHEMA_VERSION,
         app_version,
+        all_open_unfiltered: true,
         namespace,
         boards,
     })
@@ -173,6 +182,16 @@ mod tests {
         assert_eq!(boards[0].synced_at, 1_760_000_000);
         assert!(boards[0].truncated);
         assert_eq!(boards[0].total, Some(61));
+    }
+
+    #[test]
+    fn a_new_file_restores_the_unfiltered_all_open_board() {
+        let mut all = board(9);
+        all.mode = Mode::AllOpen;
+        let bytes = to_bytes(&namespace(), "test", &[all]).unwrap();
+        let restored = from_bytes(&bytes, &namespace()).unwrap();
+        assert_eq!(restored[0].mode, Mode::AllOpen);
+        assert_eq!(restored[0].rows[0].number, 9);
     }
 
     #[test]

@@ -817,6 +817,7 @@ impl AppState {
         self.total = queue.total;
         self.rows_filter = queue.rows_filter;
         self.generation += 1;
+        self.discard_mismatched_subset();
         if self.mode == Mode::AllOpen
             && self
                 .slots
@@ -854,14 +855,28 @@ impl AppState {
 
     fn clear_preview(&mut self) {
         if self.preview {
-            self.preview = false;
-            self.rows.clear();
-            self.total = None;
-            self.truncated = false;
-            self.access = AccessGaps::default();
-            self.rows_filter = RemoteFilter::default();
-            self.generation += 1;
+            self.clear_rows();
         }
+    }
+
+    /// Local chips can narrow an unfiltered board while the search runs,
+    /// but clearing or changing chips cannot recover rows GitHub left out.
+    fn discard_mismatched_subset(&mut self) {
+        if !self.rows_filter.is_empty() && self.rows_filter != self.remote_filter {
+            self.clear_rows();
+        }
+    }
+
+    fn clear_rows(&mut self) {
+        self.preview = false;
+        self.rows.clear();
+        self.last_synced = None;
+        self.total = None;
+        self.truncated = false;
+        self.access = AccessGaps::default();
+        self.rows_filter = RemoteFilter::default();
+        self.pagination = self.pagination.restarted();
+        self.generation += 1;
     }
 
     /// Drop whatever every running fetch brings back.
@@ -902,6 +917,7 @@ impl AppState {
         }
         self.slots.remove(&self.current_key());
         self.clear_preview();
+        self.discard_mismatched_subset();
         self.filter_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(FILTER_DEBOUNCE).await;
             let _ = this.update(cx, |state, cx| {
@@ -1064,10 +1080,11 @@ impl AppState {
         }));
     }
 
-    /// Every queue that has loaded: the open one first, then the cache.
+    /// Only unfiltered queues survive a relaunch. Even an older reader
+    /// that knows nothing about filters can safely display these rows.
     fn boards_to_save(&self) -> Vec<CachedBoard> {
         let mut boards = Vec::with_capacity(self.cache.len() + 1);
-        if let Some(synced) = self.last_synced {
+        if let Some(synced) = self.last_synced.filter(|_| self.rows_filter.is_empty()) {
             boards.push(CachedBoard {
                 scope: self.scope.clone(),
                 mode: self.mode,
@@ -1078,7 +1095,7 @@ impl AppState {
             });
         }
         for ((scope, mode), queue) in self.cache.iter() {
-            if let Some(synced) = queue.last_synced {
+            if let Some(synced) = queue.last_synced.filter(|_| queue.rows_filter.is_empty()) {
                 boards.push(CachedBoard {
                     scope: scope.clone(),
                     mode: *mode,
@@ -1355,16 +1372,10 @@ impl AppState {
     }
 
     fn reset_and_refetch(&mut self, cx: &mut Context<Self>) {
-        self.rows.clear();
-        self.last_synced = None;
+        self.clear_rows();
         self.error = None;
         self.cancel_retry();
-        self.truncated = false;
-        self.total = None;
-        self.rows_filter = RemoteFilter::default();
-        self.access = AccessGaps::default();
         self.pagination = BoardPagination::default();
-        self.generation += 1; // observers push the (empty) rows to the table
         self.invalidate_all(); // in-flight fetches are for the old scope
         self.refresh(cx);
         cx.notify();
@@ -1892,6 +1903,7 @@ impl AppState {
 
     pub fn can_load_more(&self) -> bool {
         !self.syncing()
+            && (self.mode != Mode::AllOpen || self.rows_filter == self.remote_filter)
             && self.backoff_remaining().is_none()
             && self.pagination.can_load_more(self.mode)
     }
@@ -3433,6 +3445,71 @@ mod tests {
         switch(&mut state, Mode::AllOpen);
         assert!(state.rows.is_empty() && !state.syncing());
         assert!(!state.finish_fetch(&key, old));
+    }
+
+    #[test]
+    fn upgrading_restores_both_personal_queues_but_waits_for_all_open() {
+        use prmarmot_core::attention::SnapshotNamespace;
+        let namespace = SnapshotNamespace::new("github.com", "octocat");
+        for version in ["0.27.1", "0.28.0"] {
+            let mut state = switching_board();
+            let queue = |mode, number| CachedBoard {
+                scope: state.scope.clone(),
+                mode,
+                rows: vec![BoardRow {
+                    number,
+                    ..Default::default()
+                }],
+                synced_at: 1_760_000_000,
+                truncated: false,
+                total: Some(1),
+            };
+            // The previous writer's complete envelope, without a filter marker.
+            let old = serde_json::json!({
+                "schema_version": 1, "app_version": version, "namespace": namespace,
+                "boards": [queue(Mode::Authored, 1), queue(Mode::Review, 2), queue(Mode::AllOpen, 3)]
+            });
+            let boards =
+                board_cache::from_bytes(&serde_json::to_vec(&old).unwrap(), &namespace).unwrap();
+            state.restore_board(boards);
+            assert_eq!(state.rows[0].number, 1);
+            assert!(state.last_synced.is_some());
+            switch(&mut state, Mode::Review);
+            assert_eq!(state.rows[0].number, 2);
+            assert!(state.last_synced.is_some());
+            switch(&mut state, Mode::AllOpen);
+            assert!(state.rows.is_empty() && !state.showing_preview());
+            assert!(state.last_synced.is_none());
+        }
+    }
+
+    #[test]
+    fn all_open_subsets_return_only_for_the_same_chips_and_never_go_to_disk() {
+        use prmarmot_core::search::{FilterChip, Qualifier};
+        let mut state = switching_board();
+        state.last_synced = Some(Local::now());
+        switch(&mut state, Mode::AllOpen);
+        state.remote_filter =
+            RemoteFilter::from_chips(&[FilterChip::new(Qualifier::Author, "ana")]);
+        state.rows_filter = state.remote_filter.clone();
+        state.rows.push(BoardRow::default());
+        state.total = Some(1);
+        state.last_synced = Some(Local::now());
+        state.pagination.mark_small_pages();
+        assert_eq!(state.boards_to_save().len(), 1);
+        switch(&mut state, Mode::Authored);
+        let boards = state.boards_to_save();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].mode, Mode::Authored);
+        switch(&mut state, Mode::AllOpen);
+        assert_eq!(state.rows.len(), 1);
+        assert!(state.last_synced.is_some());
+        switch(&mut state, Mode::Review);
+        state.remote_filter = RemoteFilter::default();
+        switch(&mut state, Mode::AllOpen);
+        assert!(state.rows.is_empty() && state.last_synced.is_none());
+        assert_eq!(state.total, None);
+        assert!(state.pagination.small_pages());
     }
 
     #[test]

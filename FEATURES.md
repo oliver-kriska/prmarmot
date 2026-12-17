@@ -664,6 +664,9 @@ values in the code. New features get the next free number in their area.
   its age and updating, paused or failed status. It warns that PRs may have changed or merged and stays until a
   successful refresh, even for an empty snapshot. **Refresh now** is offered when not updating or rate-limited.
   _since v0.20.0_
+  The app saves only unfiltered **All open** boards. The first time you upgrade from v0.28.0 or earlier,
+  **All open** loads again because older files didn't record whether a filter limited the results.
+  **My PRs** and **Review queue** still restore from those files. _unreleased_
 
 ## Settings, theme, shortcuts
 
