@@ -4,6 +4,7 @@
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::{Cancel, Format, Job, Outcome};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use image::RgbaImage;
@@ -23,12 +24,10 @@ use objc2_core_media::{
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSString, NSValue, NSURL,
 };
-use prmarmot_core::reader::media::fetch::client::preview::{Cancel, Preview};
-use prmarmot_core::reader::media::video::Format;
 
 struct Source {
     queue: DispatchRetained<DispatchQueue>,
-    data: Mutex<Preview>,
+    job: Mutex<Option<Job>>,
     size: u64,
     format: Format,
     cancel: Cancel,
@@ -142,8 +141,8 @@ impl Pending {
             if left == 0 {
                 return Some(true);
             }
-            let mut cache = source.data.lock().ok()?;
-            let bytes = cache.read(offset, &|| source.remaining())?;
+            let mut cache = source.job.lock().ok()?;
+            let bytes = cache.as_mut()?.data.read(offset, &|| source.remaining())?;
             let n = left.min(bytes.len());
             let chunk = NSData::with_bytes(&bytes[..n]);
             drop(cache);
@@ -158,24 +157,30 @@ impl Pending {
     }
 }
 
-pub(super) fn frame(
-    data: Preview,
-    format: Format,
-    cancel: Cancel,
-    deadline: Instant,
-    target: (u32, u32),
-) -> Option<RgbaImage> {
+pub(super) fn frame(job: Job, deadline: Instant, target: (u32, u32)) -> Option<Outcome> {
     let source = Arc::new(Source {
-        size: data.size(),
-        data: Mutex::new(data),
-        format,
-        cancel,
+        size: job.data.size(),
+        format: job.format,
+        cancel: job.cancel.clone(),
+        job: Mutex::new(Some(job)),
         deadline,
         queue: DispatchQueue::new("dev.oliverkriska.prmarmot.frame", None),
     });
-    let image = autoreleasepool(|_| generate(&source, target));
+    let image = if source.remaining().is_zero() {
+        None
+    } else {
+        autoreleasepool(|_| generate(&source, target))
+    };
     source.cancel.stop();
-    image
+    if let Some(image) = image {
+        return Some(Outcome::Ready(image));
+    }
+    // Take the ranges away from late delegate callbacks before giving the
+    // next decoder its own cancellation handle. Only scrolling can resume.
+    let mut job = source.job.lock().ok()?.take()?;
+    job.remaining = deadline.checked_duration_since(Instant::now())?;
+    job.cancel = job.data.resume()?;
+    Some(Outcome::Paused(Box::new(job)))
 }
 
 // Synchronous metadata and the array-based generation API support macOS 12.

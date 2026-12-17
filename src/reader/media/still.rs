@@ -1,10 +1,10 @@
-//! One attempt per visible movie. Keep the reserved slot even if the frame
-//! fails or is evicted: scrolling back must neither move the text nor retry.
+//! Pause offscreen work, keeping its remaining allowance and reserved slot.
+//! Failed or evicted frames keep their slots but never retry.
 
 mod native;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, RenderImage, Task, Window};
 use prmarmot_core::reader::media::fetch::client::preview::{Cancel, PageBudget, Preview, MAX_TIME};
@@ -30,8 +30,13 @@ struct Stage {
 struct Job {
     data: Preview,
     format: Format,
-    deadline: Instant,
+    remaining: Duration,
     cancel: Cancel,
+}
+
+enum Outcome {
+    Ready(image::RgbaImage),
+    Paused(Box<Job>),
 }
 
 struct Running {
@@ -64,7 +69,7 @@ impl Page {
             pending: Some(Job {
                 data,
                 format,
-                deadline: started + MAX_TIME,
+                remaining: MAX_TIME.saturating_sub(started.elapsed()),
                 cancel,
             }),
             picture: None,
@@ -147,7 +152,7 @@ impl MediaCache {
                 .iter()
                 .any(|s| s.url == running.url && s.target.is_some())
             {
-                running.cancel.stop();
+                running.cancel.pause();
             }
             return;
         }
@@ -155,13 +160,16 @@ impl MediaCache {
             return;
         }
         for stage in &mut self.stills.stages {
+            let Some(target) = stage.target else { continue };
             let Some(job) = stage.pending.take() else {
                 continue;
             };
-            let Some(target) = stage.target else { continue };
-            if Instant::now() >= job.deadline {
+            if job.data.expires_at().is_some_and(|at| {
+                super::now().saturating_add(prmarmot_core::reader::media::RENEW_MARGIN) >= at
+            }) {
                 continue;
             }
+            let deadline = Instant::now() + job.remaining;
             let url = stage.url.clone();
             let cancel = job.cancel.clone();
             let (tx, rx) = async_channel::bounded(1);
@@ -171,13 +179,8 @@ impl MediaCache {
                     // A cancelled page may still be unwinding when another opens.
                     static SERIAL: Mutex<()> = Mutex::new(());
                     let Ok(_guard) = SERIAL.lock() else { return };
-                    if job.cancel.stopped() || Instant::now() >= job.deadline {
-                        return;
-                    }
-                    if let Some(pixels) =
-                        native::frame(job.data, job.format, job.cancel, job.deadline, target)
-                    {
-                        let _ = tx.send_blocking(pixels);
+                    if let Some(outcome) = native::frame(job, deadline, target) {
+                        let _ = tx.send_blocking(outcome);
                     }
                 });
             if worker.is_err() {
@@ -192,11 +195,19 @@ impl MediaCache {
             });
             let key = url.clone();
             let task = cx.spawn_in(window, async move |this, cx| {
-                let pixels = rx.recv().await.ok();
+                let outcome = rx.recv().await.ok();
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.stills.running = None;
-                    if let Some(pixels) = pixels {
-                        this.save_frame(&key, pixels, window);
+                    match outcome {
+                        Some(Outcome::Ready(pixels)) => this.save_frame(&key, pixels, window),
+                        Some(Outcome::Paused(job)) => {
+                            if let Some(stage) =
+                                this.stills.stages.iter_mut().find(|s| s.url == key)
+                            {
+                                stage.pending = Some(*job);
+                            }
+                        }
+                        None => {}
                     }
                     cx.notify();
                 });
