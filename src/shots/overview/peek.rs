@@ -87,6 +87,79 @@ fn copy_identity_from_the_reader_toolbar() {
         );
         board.shoot(key);
     }
+    board.finish();
+}
+
+#[test]
+fn a_freshness_answer_never_replaces_the_open_comparison() {
+    use crate::state::freshness::{ReaderRefresh, Snapshot};
+    for width in [1440, 900, 740, 470] {
+        let mut board = open(Setup {
+            width: width as f32,
+            ..Setup::default()
+        });
+        let before_open = std::time::Instant::now();
+        let reader = board.read_atlas();
+        board
+            .cx
+            .update(|cx| reader.update(cx, |r, cx| r.shots_long_identity(cx)));
+        board.shoot(&format!("reader-long-{width}"));
+        let before = board.cx.update(|cx| reader.read(cx).shots_headers());
+        let send = |board: &mut Board, started| {
+            let id = "PR_demoAtlas128";
+            let answer = serde_json::json!({"data":{"node":{
+                "id":id, "state":if width == 740 {"CLOSED"} else {"MERGED"},
+                "headRefOid":"new", "baseRefName":"main", "baseRefOid":"base"
+            }}});
+            board.cx.update(|cx| {
+                board.state.update(cx, |_, cx| {
+                    cx.emit(ReaderRefresh {
+                        id: id.into(),
+                        started,
+                        revision: Snapshot::parse(id, &answer),
+                    })
+                })
+            });
+            board.cx.run_until_parked();
+        };
+        send(&mut board, before_open);
+        assert!(board.probe("reader-latest").is_none());
+        let started = std::time::Instant::now();
+        send(&mut board, started);
+        board.shoot(&format!("reader-changed-{width}"));
+        let latest = board.probe("reader-latest").expect("visible reload action");
+        assert!(latest.left() >= px(0.) && latest.right() <= px(width as f32));
+        assert_eq!(
+            before,
+            board.cx.update(|cx| reader.read(cx).shots_headers())
+        );
+        if width == 900 {
+            board
+                .cx
+                .update(|cx| reader.update(cx, |r, cx| r.mark_folder("src", true, cx)));
+            send(&mut board, std::time::Instant::now());
+            assert!(board.probe("reader-footer-undo").is_some());
+            board.shoot("reader-changed-undo");
+            std::env::set_var("PRMARMOT_DEMO_READER_MISSING", "1");
+            board.click_control("reader-latest");
+            settle(&mut board.cx, Duration::from_secs(20), |cx| {
+                reader
+                    .read(cx)
+                    .shots_notice()
+                    .is_some_and(|(s, undo)| !undo && s != prmarmot_core::reader::copy::LOADING)
+            });
+            std::env::remove_var("PRMARMOT_DEMO_READER_MISSING");
+            assert!(board.probe("reader-latest").is_some());
+            board.shoot("reader-changed-failed");
+            board.click_control("reader-latest");
+            settle(&mut board.cx, Duration::from_secs(20), |cx| {
+                reader.read(cx).shots_pull_state().is_none()
+            });
+            send(&mut board, started);
+            assert!(board.probe("reader-latest").is_none());
+        }
+        board.finish();
+    }
 }
 
 #[test]

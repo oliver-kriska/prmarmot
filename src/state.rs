@@ -2,6 +2,8 @@
 //! All GitHub work happens on the background executor; results hop back to
 //! the UI thread via `this.update`.
 
+pub(crate) mod freshness;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -1677,9 +1679,10 @@ impl AppState {
             )
             .collect();
         self.process_accepted_rows(&observed, mode, cx);
-        self.rate = board.rate;
+        self.rate = board.rate.take();
         let synced = Some(Local::now());
         if key == self.current_key() {
+            self.reader_refresh(&board, cx);
             self.retry_attempts = 0; // loaded: the next failure starts over
             self.preview = false;
             self.rows = board.rows;
@@ -2290,6 +2293,7 @@ struct PlaceChecks {
     active: Option<String>,
     closed: bool,
     last_attempt: Option<Instant>,
+    last_reader_check: Option<Instant>,
     verifying_login: bool,
     /// Only the latest board's bounded tracked statuses, never its rows.
     pending: Option<Vec<TrackedPr>>,

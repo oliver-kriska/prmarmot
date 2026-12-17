@@ -1,6 +1,8 @@
 use gpui::{FontWeight, Window};
 use prmarmot_core::reader::{copy, description::DESCRIPTION};
 
+pub(super) const LATEST: &str = "Load latest changes";
+
 #[derive(Clone, Copy)]
 pub(crate) struct Fit {
     pub back: &'static str,
@@ -10,6 +12,7 @@ pub(crate) struct Fit {
     pub layout_menu: bool,
     pub description: bool,
     pub reload: bool,
+    pub latest_in_footer: bool,
     pub browser: bool,
     pub recent: bool,
 }
@@ -22,6 +25,7 @@ impl Fit {
         state: Option<&str>,
         recent: bool,
         description: bool,
+        changed: bool,
     ) -> Self {
         let text =
             |label, size| super::progress::measure(window, label, size, FontWeight::NORMAL).ceil();
@@ -49,8 +53,12 @@ impl Fit {
             room -= width;
             true
         };
+        let latest = changed && add(button(LATEST) + 14.);
         let show_description = description && add(button(DESCRIPTION) + 24.);
-        let reload = (!description || show_description) && add(button(copy::RELOAD_CHANGES));
+        let reload = latest
+            || (!changed
+                && (!description || show_description)
+                && add(button(copy::RELOAD_CHANGES)));
         let browser = reload && add(button(copy::OPEN_IN_BROWSER));
         let recent = browser && recent && add(button(copy::RECENT_READS) + 20.);
         let back = if room < full + 80. {
@@ -74,6 +82,7 @@ impl Fit {
             layout_menu,
             description: show_description,
             reload,
+            latest_in_footer: changed && !latest,
             browser,
             recent,
         }

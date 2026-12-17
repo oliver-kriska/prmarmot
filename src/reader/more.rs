@@ -55,7 +55,7 @@ pub(crate) fn fill_menu(
         };
         if fit.is_some_and(|fit| match item {
             MoreItem::Description => fit.description,
-            MoreItem::Reload => fit.reload,
+            MoreItem::Reload => fit.reload || fit.latest_in_footer,
             MoreItem::OpenInBrowser => fit.browser,
             _ => false,
         }) {

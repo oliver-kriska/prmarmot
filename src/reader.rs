@@ -362,6 +362,8 @@ pub struct ReaderView {
     /// Find in loaded changes, while its bar is open (R17–R19).
     find: Option<FindBar>,
     notice: Option<Notice>,
+    changed: bool,
+    observed_at: Instant,
     /// Where focus went after Hide thread or Show (hub 1219 A), and the
     /// handles that marker, header action and restored card take on.
     focus_after: Option<threads::FocusAfter>,
@@ -791,6 +793,18 @@ impl ReaderView {
     /// Whether the first read has answered (code, empty, or a failure).
     pub(crate) fn shots_settled(&self) -> bool {
         !matches!(self.body, Body::Loading)
+    }
+
+    pub(crate) fn shots_long_identity(&mut self, cx: &mut Context<Self>) {
+        if let Body::Ready(ready) = &mut self.body {
+            ready.pull.title =
+                "Group the board by whose turn it is and include all the pending discussions"
+                    .into();
+            ready.pull.repo = "demo-labs/atlas-with-a-very-long-repository-name".into();
+            ready.pull.head_ref = "feature/group-the-board-by-whose-turn-it-is".into();
+            ready.pull.base_ref = "release/next-months-board".into();
+            cx.notify();
+        }
     }
 
     /// "Closed" or "Merged" as the header shows it beside the identity.
@@ -1227,6 +1241,8 @@ impl ReaderView {
             painted: Rc::default(),
             change_steps: 0,
             notice: None,
+            changed: false,
+            observed_at: Instant::now(),
             focus_after: None,
             marker_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
@@ -1367,13 +1383,13 @@ impl ReaderView {
             ),
             Ok(opened) => match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
                 Outcome::Empty => {
-                    self.note_state(&opened.pull, cx);
+                    Self::note_state(&opened.pull, cx);
                     Body::Empty(Box::new(opened.pull))
                 }
                 Outcome::NotLoaded => Body::Failed(copy::COULD_NOT_LOAD.into(), false),
                 Outcome::Ready => {
                     head = Some(opened.pull.head_oid.clone());
-                    self.note_state(&opened.pull, cx);
+                    Self::note_state(&opened.pull, cx);
                     // The saved place's route now names another pull
                     // request: open without it, and leave its record alone.
                     if self
@@ -1391,6 +1407,7 @@ impl ReaderView {
                 }
             },
         };
+        self.observed_at = Instant::now();
         self.notice = self.stopped_notice();
         // Threads that arrived first may name another head (N18).
         self.offer_latest_for_threads();
@@ -2180,26 +2197,41 @@ impl ReaderView {
         paging_notice(ready.stopped.as_ref(), ready.evidence, ready.entries.len())
     }
 
-    /// Threads answered for another head: say the code is not the latest
-    /// and offer it, unless a notice already does (N18).
+    /// A check that predates this comparison (or a newer answer) cannot
+    /// change its status, even for the same PR after a reload.
+    pub(crate) fn accepts_refresh(&self, event: &crate::state::freshness::ReaderRefresh) -> bool {
+        event.started >= self.observed_at && self.pull().is_some_and(|p| p.node_id == event.id)
+    }
+
+    pub(crate) fn observe_revision(
+        &mut self,
+        started: Instant,
+        revision: &crate::state::freshness::Snapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let pull = match &mut self.body {
+            Body::Ready(ready) => &mut ready.pull,
+            Body::Empty(pull) => pull.as_mut(),
+            _ => return,
+        };
+        self.observed_at = started;
+        let changed = self.changed || revision.changed(pull);
+        if changed != self.changed || pull.state != revision.state {
+            self.changed = changed;
+            pull.state = revision.state;
+            Self::note_state(pull, cx);
+            cx.notify();
+        }
+    }
+
+    /// A thread answer is independent of the notice slot and its Undo.
     pub(super) fn offer_latest_for_threads(&mut self) {
         let Body::Ready(ready) = &self.body else {
             return;
         };
         let answered = self.review.answered_head.as_deref();
-        if !threads_name_another_head(&self.review.status, answered, &ready.pull.head_oid) {
-            return;
-        }
-        let offered = self
-            .notice
-            .as_ref()
-            .is_some_and(|n| matches!(n.action, Some(NoticeAction::LoadLatest)));
-        if !offered {
-            self.notice = Some(Notice {
-                text: copy::changed_reading(self.noun, &short_rev(&ready.pull)).into(),
-                action: Some(NoticeAction::LoadLatest),
-            });
-        }
+        self.changed |=
+            threads_name_another_head(&self.review.status, answered, &ready.pull.head_oid);
     }
 
     /// Whether focus is where new code may take it from: the code shown
@@ -2259,7 +2291,7 @@ impl ReaderView {
         }));
     }
 
-    fn note_state(&self, pull: &PullIdentity, cx: &mut Context<Self>) {
+    fn note_state(pull: &PullIdentity, cx: &mut Context<Self>) {
         if !pull.node_id.is_empty() {
             cx.emit(ReaderEvent::Reading {
                 pr_id: pull.node_id.clone(),
@@ -3544,7 +3576,7 @@ impl ReaderView {
         }
         if let Body::Ready(ready) = &mut self.body {
             ready.thread_origin = None;
-        } else {
+        } else if !matches!(self.body, Body::Empty(_)) {
             self.body = Body::Loading;
             self.notice = None;
             self.reloading = true;
@@ -3574,7 +3606,11 @@ impl ReaderView {
                     Ok(opened) => {
                         match outcome(opened.batch.entries.len(), opened.pull.changed_files) {
                             Outcome::Ready => {
-                                this.note_state(&opened.pull, cx);
+                                this.observed_at = Instant::now();
+                                if opened.batch.evidence != Evidence::Unverified {
+                                    this.changed = false;
+                                }
+                                Self::note_state(&opened.pull, cx);
                                 let moved = this.review.answered_head.as_deref()
                                     != Some(opened.pull.head_oid.as_str());
                                 // The rebuilt code lands at its top: keep
@@ -3604,7 +3640,9 @@ impl ReaderView {
                             }
                             // GitHub now counts no files: say so, as an open would.
                             Outcome::Empty => {
-                                this.note_state(&opened.pull, cx);
+                                this.observed_at = Instant::now();
+                                this.changed = false;
+                                Self::note_state(&opened.pull, cx);
                                 this.body = Body::Empty(Box::new(opened.pull));
                                 this.notice = None;
                             }
@@ -3673,7 +3711,6 @@ impl ReaderView {
     }
 
     fn append(&mut self, more: Result<(load::Batch, Used), ReaderError>, cx: &mut Context<Self>) {
-        let noun = self.noun;
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -3723,10 +3760,12 @@ impl ReaderView {
                 None
             }
             // A newer head: keep the verified code and offer the new one.
-            Err(ReaderError::Changed) => Some(Notice {
-                text: copy::changed_reading(noun, &short_rev(&ready.pull)).into(),
-                action: Some(NoticeAction::LoadLatest),
-            }),
+            Err(ReaderError::Changed) => {
+                self.changed = true;
+                self.notice = None;
+                cx.notify();
+                return;
+            }
             Err(error) => Some(page_failed_notice(&error)),
         };
         self.notice = notice.or_else(|| self.stopped_notice());
@@ -4217,10 +4256,35 @@ impl ReaderView {
         is_narrow(f32::from(window.viewport_size().width))
     }
 
+    fn toolbar_fit(&self, window: &Window, cx: &App) -> toolbar::Fit {
+        let pull = self.pull();
+        let short = format!("{}{}", self.provider.noun().prefix(), self.target.number);
+        toolbar::Fit::measure(
+            window,
+            &format!("{}{short}", pull.map_or(&self.target.repo, |p| &p.repo)),
+            &short,
+            pull.and_then(|p| p.state.label()),
+            self.recent.as_ref().is_some_and(|recent| (recent.any)(cx)),
+            self.provider.reads_descriptions(),
+            self.changed,
+        )
+    }
+
+    fn latest_button(&self, small: bool, cx: &mut Context<Self>) -> Button {
+        Button::new("reader-latest")
+            .small()
+            .when(small, |b| b.xsmall())
+            .child(div().size(px(6.)).rounded_full().bg(cx.theme().warning))
+            .child(toolbar::LATEST)
+            .accessibility_label(toolbar::LATEST)
+            .children(crate::app::shots_probe("reader-latest"))
+            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+    }
+
     fn render_toolbar(
         &self,
         progress: Progress,
-        window: &Window,
+        fit: toolbar::Fit,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -4229,24 +4293,12 @@ impl ReaderView {
         let state = pull.and_then(|p| p.state.label());
         let mode = self.mode;
         let recent = self.recent.clone().filter(|recent| (recent.any)(cx));
-        let short = format!("{}{}", self.provider.noun().prefix(), self.target.number);
-        let fit = toolbar::Fit::measure(
-            window,
-            &format!("{}{short}", pull.map_or(&self.target.repo, |p| &p.repo)),
-            &short,
-            state,
-            recent.is_some(),
-            self.provider.reads_descriptions(),
-        );
         let (reference, branches) =
             self.render_identity(fit.reference, fit.short, fit.branches, cx);
         let complete = progress.all_viewed()
             && progress.held_back == 0
             && matches!(&self.body, Body::Ready(ready) if every_file_listed(ready) && ready.evidence != Evidence::Unverified)
-            && !self
-                .notice
-                .as_ref()
-                .is_some_and(|n| n.action == Some(NoticeAction::LoadLatest));
+            && !self.changed;
         let done = div().relative().flex_none().child(
             Button::new("reader-done")
                 .small()
@@ -4383,7 +4435,10 @@ impl ReaderView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::ShowDescription))),
                 )
             })
-            .when(fit.reload, |bar| {
+            .when(fit.reload && self.changed, |bar| {
+                bar.child(self.latest_button(false, cx))
+            })
+            .when(fit.reload && !self.changed, |bar| {
                 bar.child(
                     Button::new("reader-reload")
                         .small()
@@ -4452,7 +4507,8 @@ impl ReaderView {
         let action = notice.action.and_then(|action| {
             let label = match action {
                 NoticeAction::TryAgainPage => copy::TRY_AGAIN,
-                NoticeAction::LoadLatest => "Load latest changes",
+                NoticeAction::LoadLatest if self.changed => return None,
+                NoticeAction::LoadLatest => toolbar::LATEST,
                 NoticeAction::OpenInBrowser => copy::OPEN_IN_BROWSER,
                 // Said in the footer's slot, never here.
                 NoticeAction::UndoMarks | NoticeAction::Note => return None,
@@ -4491,11 +4547,36 @@ impl ReaderView {
         &self,
         progress: Progress,
         narrow: bool,
+        latest_in_footer: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<AnyElement> {
+        let changed = self.pull().filter(|_| self.changed).map(|pull| {
+            let text = copy::changed_reading(self.provider.noun().short(), &short_rev(pull));
+            div()
+                .id("reader-changed")
+                .role(gpui::Role::Status)
+                .aria_value(text.clone())
+                .a11y_synthetic_children(|tree| {
+                    tree.parent_node().set_live(gpui::accesskit::Live::Polite)
+                })
+                .min_w_0()
+                .truncate()
+                .text_color(cx.theme().foreground)
+                .child(gpui::Text::new_inaccessible(text.into()))
+        });
+        let latest = latest_in_footer.then(|| self.latest_button(true, cx));
         let Body::Ready(ready) = &self.body else {
-            return None;
+            return changed.map(|label| {
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .text_xs()
+                    .child(label)
+                    .children(latest)
+                    .into_any_element()
+            });
         };
         let theme = cx.theme().clone();
         let footer = more::Footer {
@@ -4647,14 +4728,24 @@ impl ReaderView {
         // The steps for the list beside the code (1169 #6): files and
         // changes with Files, files and threads with Threads; narrow keeps
         // the second pair only. Disabled at a bound.
-        let steps = step_items.iter().map(|&item| {
+        let compact = self.changed && f32::from(window.viewport_size().width) < 660.;
+        let steps = step_items.iter().enumerate().map(|(i, &item)| {
             Button::new(SharedString::from(format!(
                 "reader-footer-{}",
                 item.label()
             )))
             .xsmall()
             .ghost()
-            .label(item.label())
+            .when(!compact, |b| b.label(item.label()))
+            .when(compact, |b| {
+                b.icon(if i == 0 {
+                    gpui_component::IconName::ChevronLeft
+                } else {
+                    gpui_component::IconName::ChevronRight
+                })
+                .tooltip(item.label())
+                .accessibility_label(item.label())
+            })
             .disabled(!more::enabled(item, bounds))
             .on_click(cx.listener(move |this, _, window, cx| this.run_more(item, window, cx)))
         });
@@ -4668,10 +4759,16 @@ impl ReaderView {
                 .text_color(theme.muted_foreground)
                 .border_t_1()
                 .border_color(theme.border)
-                .child(shown)
+                .children(changed)
+                .children(latest)
+                .when(!self.changed || progress.shown != progress.total, |row| {
+                    row.child(shown)
+                })
                 .children(remaining)
                 .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
-                .children(progress::footer(progress, fit, cx))
+                .when(!self.changed, |row| {
+                    row.children(progress::footer(progress, fit, cx))
+                })
                 .children(slot)
                 .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
@@ -4697,7 +4794,8 @@ impl ReaderView {
                         .gap_1()
                         .children(steps)
                         .children(crate::app::shots_probe("reader-footer-steps")),
-                ),
+                )
+                .into_any_element(),
         )
     }
 
@@ -5904,7 +6002,8 @@ impl Render for ReaderView {
                 ))
         });
         let notice = self.render_notice(cx);
-        let status = self.render_status(progress, narrow, window, cx);
+        let fit = self.toolbar_fit(window, cx);
+        let status = self.render_status(progress, narrow, fit.latest_in_footer, window, cx);
         v_flex()
             .id("reader")
             .key_context("Reader")
@@ -5913,7 +6012,7 @@ impl Render for ReaderView {
             .min_h_0()
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(progress, window, cx))
+            .child(self.render_toolbar(progress, fit, cx))
             .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))
             .children(buttons)

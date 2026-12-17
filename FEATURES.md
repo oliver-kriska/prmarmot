@@ -946,6 +946,10 @@ values in the code. New features get the next free number in their area.
   are reading and offers **Load latest changes**. A failed open says why ("The request timed out. Try again in a
   moment.", "This sign-in can't read changes for this repository.", …) with **Try again** or **Check sign-in**, and
   **Open in browser**. _since v0.23.0_
+  A board refresh checks the head commit and target branch without moving your place. If the refreshed board
+  doesn't include the PR, a visible reader asks GitHub for its revision and state at most once per refresh
+  interval. The footer keeps the commit you're reading visible until a verified reload, even after a failed
+  attempt. **Load latest changes** moves from the toolbar to the footer when space is tight. _unreleased_
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
   (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
   Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in

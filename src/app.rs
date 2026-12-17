@@ -4285,6 +4285,30 @@ impl RootView {
     /// once its rows are in place; on a plain refresh, keep the current
     /// selection but clamp it if the row count shrank.
     fn observe_state(state: &Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(
+            state,
+            window,
+            |this, state, event: &crate::state::freshness::ReaderRefresh, window, cx| {
+                let Some((reader, _)) = &this.reader else {
+                    return;
+                };
+                if this.reader_account != state.read(cx).reading_account()
+                    || !reader.read(cx).accepts_refresh(event)
+                {
+                    return;
+                }
+                if let Some(revision) = &event.revision {
+                    reader.update(cx, |reader, cx| {
+                        reader.observe_revision(event.started, revision, cx)
+                    });
+                } else if window.is_visible() {
+                    state.update(cx, |state, cx| {
+                        state.check_off_board(event.id.clone(), this.refresh, cx)
+                    });
+                }
+            },
+        )
+        .detach();
         cx.observe_in(state, window, |this: &mut Self, state, window, cx| {
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.
