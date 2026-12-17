@@ -46,7 +46,8 @@ pub(super) enum Look {
 pub struct Pictures {
     pub cache: Entity<MediaCache>,
     pub provider: SharedString,
-    pub sheet_scroll: Option<gpui::ScrollHandle>,
+    pub scroll: gpui::ScrollHandle,
+    pub in_sheet: bool,
     pub rows: std::rc::Rc<super::anchor::Rows>,
 }
 
@@ -252,7 +253,7 @@ pub fn attachment(
                 },
                 content: LinkContent::Authored(link),
             })
-            .child(probe(&pictures.cache, media, true))
+            .child(probe(&pictures, media, true))
             .into_any_element()
     } else {
         return link;
@@ -445,7 +446,7 @@ fn video(
                     name: spoken.clone(),
                     media: media.clone(),
                     video,
-                    sheet_scroll: pictures.sheet_scroll.clone(),
+                    sheet_scroll: pictures.in_sheet.then(|| pictures.scroll.clone()),
                 },
                 &pictures.cache,
                 dest,
@@ -525,9 +526,7 @@ fn video(
         .w_full()
         .child(row)
         .children(panel.take())
-        .when(allowed, |row| {
-            row.child(probe(&pictures.cache, media, true))
-        })
+        .when(allowed, |row| row.child(probe(pictures, media, true)))
         .into_any_element()
 }
 
@@ -599,7 +598,7 @@ fn slot(
                 None => d.w_full().h(px(height)),
             })
             .child(body)
-            .child(probe(&pictures.cache, media, false))
+            .child(probe(pictures, media, false))
             .into_any_element()
     };
     match look {
@@ -622,7 +621,7 @@ fn slot(
                 disclosure(&slot),
                 cx,
             ))
-            .child(probe(&pictures.cache, media, false))
+            .child(probe(pictures, media, false))
             .into_any_element(),
         Look::Loading => reserved(loading(id, cx)),
         Look::Picture(image) => {
@@ -666,12 +665,15 @@ fn slot(
 
 /// Records where the slot was laid out and asks for its picture once it is
 /// near the reader.
-fn probe(cache: &Entity<MediaCache>, media: &MediaRef, metadata: bool) -> AnyElement {
-    let cache = cache.clone();
+fn probe(pictures: &Pictures, media: &MediaRef, metadata: bool) -> AnyElement {
+    let cache = pictures.cache.clone();
+    let scroll = pictures.scroll.clone();
     let media = media.clone();
     canvas(
         move |bounds, window, cx| {
-            let viewport = window.content_mask().bounds;
+            // GPUI Fast may enlarge the paint mask for scroll overscan. Only
+            // the visible page should determine how far ahead we download.
+            let viewport = scroll.bounds().intersect(&window.content_mask().bounds);
             let scale = window.scale_factor();
             let wanted = cache.update(cx, |c, _| {
                 c.record(&media, metadata, bounds, viewport, scale)
