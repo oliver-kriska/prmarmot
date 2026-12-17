@@ -458,6 +458,7 @@ pub struct ReaderView {
     _word_tasks: VecDeque<(String, Task<()>)>,
     /// Recent reads, drawn by the window that owns the places (R36).
     recent: Option<RecentReads>,
+    pub(crate) link_back: Option<SharedString>,
     #[cfg_attr(not(feature = "perf"), allow(dead_code))]
     opened: Instant,
     #[cfg(feature = "perf")]
@@ -1274,6 +1275,7 @@ impl ReaderView {
             _checkpoint: None,
             _word_tasks: VecDeque::new(),
             recent: None,
+            link_back: None,
             _review: None,
             _replies: None,
             loads: load::Generations::default(),
@@ -4408,10 +4410,21 @@ impl ReaderView {
                             .icon(gpui_component::IconName::ChevronLeft)
                             // 3:1 against the toolbar in every look.
                             .border_color(crate::design::way_out_border(&cx.theme().colors))
-                            .label(fit.back)
+                            .label(if self.link_back.is_some() {
+                                "Back"
+                            } else {
+                                fit.back
+                            })
+                            .when_some(self.link_back.clone(), |button, label| {
+                                button.accessibility_label(label)
+                            })
                             // Esc gets there too, after closing a menu, Find or a
                             // dialog first (Amp, hub 1169 #2).
-                            .tooltip(copy::BACK_TOOLTIP)
+                            .tooltip(
+                                self.link_back
+                                    .clone()
+                                    .unwrap_or_else(|| copy::BACK_TOOLTIP.into()),
+                            )
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
                     ),
             )

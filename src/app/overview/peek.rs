@@ -14,6 +14,15 @@ struct DescriptionSheet {
 
 impl RootView {
     pub(crate) fn show_reader_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.description_at(ScrollHandle::new(), window, cx);
+    }
+
+    pub(in crate::app) fn description_at(
+        &mut self,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if window.has_active_dialog(cx) || !self.reads_descriptions(cx) {
             return;
         }
@@ -44,7 +53,7 @@ impl RootView {
             DescriptionSheet {
                 root,
                 focus: cx.focus_handle().tab_stop(true),
-                scroll: ScrollHandle::new(),
+                scroll: scroll.clone(),
                 reference,
                 url,
             }
@@ -92,7 +101,7 @@ impl RootView {
                     }
                 })
         });
-        self.reader_description = Some(id);
+        self.reader_description = Some((id, scroll));
         self.refresh_description(true, cx);
     }
 
@@ -104,7 +113,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.reader_description.take() {
+        if let Some((id, _)) = self.reader_description.take() {
             window.close_dialog_by_id(id, cx);
             self.media
                 .update(cx, |media, cx| media.close_sheet(window, cx));

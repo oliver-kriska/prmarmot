@@ -13,6 +13,7 @@ use prmarmot_core::reader::description::{self, Failure, Shown};
 
 use super::{demo_config, headless, isolate, settle, shoot};
 
+mod links;
 mod peek;
 mod pictures;
 mod readme;
@@ -55,6 +56,10 @@ impl Default for Setup<'_> {
 }
 
 fn open(setup: Setup) -> Board {
+    open_with_links(setup, None)
+}
+
+fn open_with_links(setup: Setup, inbox: Option<async_channel::Receiver<Option<String>>>) -> Board {
     let mut config = demo_config(setup.theme).replace("scope = \"all\"", "scope = \"repo\"");
     if setup.glacier {
         config = config.replace("skin = \"classic\"", "skin = \"glacier\"");
@@ -94,6 +99,9 @@ fn open(setup: Setup) -> Board {
     let window = cx
         .open_window(size(px(setup.width), px(setup.height)), |window, cx| {
             let (root, board) = boot.open(window, cx);
+            if let Some(inbox) = inbox {
+                crate::app::links::listen(&root, inbox, window, cx);
+            }
             state = Some(board);
             root
         })

@@ -464,6 +464,13 @@ impl RootView {
                                 .borrow_mut()
                                 .insert(row.id.clone(), preview.text.clone())
                         });
+                        let linked = description::preview(found.blocks()).and_then(|block| {
+                            crate::reader::markdown::linked_preview(
+                                &format!("detail-{}", row.id),
+                                block,
+                                cx,
+                            )
+                        });
                         div()
                             .id(SharedString::from(format!("detail-description-{}", row.id)))
                             .role(gpui::Role::Paragraph)
@@ -475,7 +482,7 @@ impl RootView {
                             })
                             .text_ellipsis()
                             .line_clamp(lines)
-                            .child(preview.text)
+                            .child(linked.unwrap_or_else(|| preview.text.into_any_element()))
                             .into_any_element()
                     }
                 }

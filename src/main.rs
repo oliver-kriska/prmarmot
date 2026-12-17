@@ -349,42 +349,48 @@ fn main() {
     let boot = Boot::read(&file, config_warnings, auth, scope_arg, mode_arg);
     let window_pref = file.window;
 
-    gpui_platform::application()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
-            gpui_component::init(cx);
-            // The look (colours and skin) is read before the first window
-            // applies its theme.
-            cx.set_global(boot.look());
-            cx.activate(true);
-            install_app_menu(cx, noun);
+    // macOS can deliver the launch URL before the first window exists.
+    let app = gpui_platform::application().with_assets(assets::Assets);
+    let (receive, links) = app::links::inbox();
+    app.on_open_urls(receive);
+    app.run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        // The look (colours and skin) is read before the first window
+        // applies its theme.
+        cx.set_global(boot.look());
+        cx.activate(true);
+        install_app_menu(cx, noun);
 
-            // Persisted size from the last session, else the default that fits
-            // the authored column set (~1430px — at 1280 the Note column, the
-            // product, was clipped by the viewport edge).
-            let win_size = match &window_pref {
-                Some(w) => size(px(w.width.max(900.)), px(w.height.max(560.))),
-                None => size(px(1440.), px(860.)),
-            };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, win_size, cx)),
-                // Transparent native chrome: the app's own header row IS the
-                // titlebar (traffic lights overlay it), like Zed/modern Mac apps.
-                titlebar: Some(gpui_component::TitleBar::title_bar_options()),
-                window_min_size: Some(size(px(900.), px(560.))),
-                kind: WindowKind::Normal,
-                app_id: Some("dev.oliverkriska.prmarmot".into()),
-                ..Default::default()
-            };
+        // Persisted size from the last session, else the default that fits
+        // the authored column set (~1430px — at 1280 the Note column, the
+        // product, was clipped by the viewport edge).
+        let win_size = match &window_pref {
+            Some(w) => size(px(w.width.max(900.)), px(w.height.max(560.))),
+            None => size(px(1440.), px(860.)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, win_size, cx)),
+            // Transparent native chrome: the app's own header row IS the
+            // titlebar (traffic lights overlay it), like Zed/modern Mac apps.
+            titlebar: Some(gpui_component::TitleBar::title_bar_options()),
+            window_min_size: Some(size(px(900.), px(560.))),
+            kind: WindowKind::Normal,
+            app_id: Some("dev.oliverkriska.prmarmot".into()),
+            ..Default::default()
+        };
 
-            // Opening is asynchronous: the task is kept until the window
-            // exists, and a window that cannot open still ends the app.
-            let opening = cx.open_window(options, move |window, cx| boot.root(window, cx));
-            cx.spawn(async move |_| {
-                opening.await.expect("failed to open window");
-            })
-            .detach();
+        // Opening is asynchronous: the task is kept until the window
+        // exists, and a window that cannot open still ends the app.
+        let opening = cx.open_window(options, move |window, cx| {
+            let root = boot.root(window, cx);
+            app::links::listen(&root, links, window, cx);
+            root
         });
+        cx.spawn(async move |_| {
+            opening.await.expect("failed to open window");
+        })
+        .detach();
+    });
 }
 
 /// What the board window is built from: the config file, read once.

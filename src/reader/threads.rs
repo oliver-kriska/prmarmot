@@ -2000,8 +2000,8 @@ pub(super) fn render_card(
                         MenuEntry::Link { label, url } => {
                             let url = url.clone();
                             menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, _, cx| {
-                                    crate::open::open_web_url(cx, &url);
+                                move |_, window, cx| {
+                                    crate::app::links::follow(&url, window, cx);
                                 },
                             ))
                         }

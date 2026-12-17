@@ -106,6 +106,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
 	<key>CFBundleIdentifier</key>
 	<string>$BUNDLE_ID</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$BUNDLE_ID.pull</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>prmarmot</string></array>
+		</dict>
+	</array>
 	<key>CFBundleName</key>
 	<string>PR Marmot</string>
 	<key>CFBundleDisplayName</key>
