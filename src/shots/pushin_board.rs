@@ -974,6 +974,12 @@ fn pushin_board(theme: &str) {
     // Ruling 2: the sheet teaches only grammar Pushin can serve; drafts keep
     // their half of the mixed row.
     let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
+    assert!(
+        !sheet
+            .iter()
+            .any(|(section, _, _)| *section == Some("Reader")),
+        "Pushin has no reader: {sheet:?}"
+    );
     for gone in ["is:stale", "is:agent", "is:human", "is:conflict"] {
         assert!(
             !sheet.iter().any(|(_, _, keys)| keys.contains(gone)),

@@ -2332,6 +2332,8 @@ impl RootView {
                 crate::reader::more::shortcut_lines(cfg!(target_os = "macos"), noun);
             if reads_descriptions {
                 reader_lines.insert(0, ("Toggle description", "i"));
+            } else {
+                reader_lines.retain(|(what, _)| *what != crate::reader::FIND_OVERVIEW);
             }
             // Open PR… only where the provider's links open.
             let open_pr = prmarmot_core::reader::copy::open_request(noun);
