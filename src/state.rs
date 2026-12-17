@@ -1516,12 +1516,11 @@ impl AppState {
         let scope = self.scope.clone();
         let config = self.config.clone();
         let sent_filter = filter.clone();
-        const MAX_TRACKED_PER_REFRESH: usize = 50;
         let (tracked_ids, tracked_total) = if current {
             self.attention
                 .as_ref()
                 .map(|attention| {
-                    attention.tracked_ids(MAX_TRACKED_PER_REFRESH, self.tracked_cursor)
+                    attention.tracked_ids(transport.max_tracked_per_refresh(), self.tracked_cursor)
                 })
                 .unwrap_or_default()
         } else {
