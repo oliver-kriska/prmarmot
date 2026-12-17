@@ -67,6 +67,12 @@ impl Board {
         }
     }
 
+    fn overview_top(&mut self) -> f32 {
+        self.cx
+            .update(|cx| self.root.read(cx).shots_overview_viewport_top())
+            .unwrap()
+    }
+
     fn result(&mut self, query: &str, status: Option<&str>, spoken: &str) -> Option<f32> {
         self.drawn_overview();
         self.cx.run_until_parked();
@@ -83,10 +89,7 @@ impl Board {
             .unwrap();
         assert_eq!(words, spoken);
         if let Some(y) = y {
-            let top = self
-                .cx
-                .update(|cx| self.root.read(cx).shots_overview_viewport_top())
-                .unwrap();
+            let top = self.overview_top();
             let bottom = self
                 .cx
                 .update_window(self.any, |_, w, _| f32::from(w.viewport_size().height))
@@ -104,8 +107,18 @@ fn narrow_toolbar_and_capped_count() {
     board.press("cmd-f");
     assert_eq!(board.result("", None, ""), None);
     assert_eq!(board.overview_scroll(), 0.);
+    let top = board.overview_top();
     board.shoot("overview-find-empty");
-    board.type_query("trail");
+    board.type_query("t");
+    board
+        .result(
+            "t",
+            Some("Match 1 of 1000 · First 1000 matches shown"),
+            "Match 1 of 1000, description",
+        )
+        .unwrap();
+    assert_eq!(board.overview_top(), top, "first letter");
+    board.type_query("rail");
     board.press("shift-enter");
     board
         .result(
@@ -114,6 +127,7 @@ fn narrow_toolbar_and_capped_count() {
             "Match 1000 of 1000, description",
         )
         .unwrap();
+    assert_eq!(board.overview_top(), top, "longest count");
     board.shoot("overview-find-overflow");
     board.press("cmd-f");
     assert_eq!(
@@ -124,8 +138,13 @@ fn narrow_toolbar_and_capped_count() {
             .2,
         0..5
     );
+    board.type_query("z");
+    let none = "No matches in loaded text.";
+    assert_eq!(board.result("z", Some(none), none), None);
+    assert_eq!(board.overview_top(), top, "no match");
     board.press("backspace");
     assert_eq!(board.result("", None, ""), None);
+    assert_eq!(board.overview_top(), top, "cleared");
     assert_eq!(board.overview_scroll(), 0.);
     board.finish();
 }

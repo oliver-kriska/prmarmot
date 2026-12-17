@@ -4121,6 +4121,10 @@ pub(crate) fn find_row<V: 'static>(
             v_flex()
                 .flex_shrink_0()
                 .text_color(theme.muted_foreground)
+                // Keep the scope on line two without exposing an empty status to VoiceOver.
+                .when(overview.is_some() && status.is_none(), |col| {
+                    col.child(div().text_sm().invisible().child(" "))
+                })
                 .children(status.map(|text| {
                     div()
                         .id("find-status")
