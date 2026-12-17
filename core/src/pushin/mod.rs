@@ -509,6 +509,8 @@ impl PushinProvider {
             // A missing PR (404) is still "unavailable".
             match self.tracked_one(&mut state, id, me, cfg, full) {
                 Ok(tracked) => board.tracked.push(tracked),
+                // Keep this board rather than waiting another deadline per PR.
+                Err(GhError::Timeout(_)) => break,
                 Err(e) if ends_refresh(&e) => return Err(e),
                 Err(_) => {}
             }
@@ -566,13 +568,10 @@ impl PushinProvider {
     }
 }
 
-/// Stop on a refused token or a rate limit, and don't spend another
-/// client deadline on each remaining PR when the host stops answering.
 fn ends_refresh(error: &GhError) -> bool {
     matches!(
         error,
-        GhError::Timeout(_)
-            | GhError::PushinTokenRejected
+        GhError::PushinTokenRejected
             | GhError::ProviderRateLimited { .. }
             | GhError::RateLimited { .. }
     )
