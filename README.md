@@ -856,6 +856,9 @@ here. **Open in browser** takes you to GitHub for any of that.
   After following one or more threads, **Jump back** (`⌘[` on macOS, `Alt+←` on
   Linux) returns to the line you were reading before the first jump.
   More → **Keyboard shortcuts** lists them all.
+- **Copy:** click the PR reference for the URL, or a branch for its name.
+  Right-click the reference (`Shift+F10`) for the number, full reference
+  and any branch names that don't fit in the toolbar.
 - **Viewed:** tick **Viewed** on a file, or press `v`, to fold it. The marks are
   kept on this computer, never sent to GitHub, and a file whose content changes
   loses its mark ("Changed since viewed."). Files you marked Viewed on GitHub

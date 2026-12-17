@@ -64,6 +64,32 @@ const SUMMARY: &str = "A pull request used to appear in two groups when a review
     The grouping rule lives in `src/turns.rs`.";
 
 #[test]
+fn copy_identity_from_the_reader_toolbar() {
+    let mut board = open(Setup::default());
+    let reader = board.read_atlas();
+    board.shoot("reader-copy-toolbar");
+    for (key, expected) in [
+        (
+            "reader-copy-reference",
+            "https://github.com/demo-labs/atlas/pull/128",
+        ),
+        ("reader-copy-head", "board/turns"),
+        ("reader-copy-base", "main"),
+    ] {
+        board.click_control(key);
+        let copied = board
+            .cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(expected));
+        assert_eq!(
+            board.cx.update(|cx| board.root.read(cx).shots_reader()),
+            Some(reader.clone())
+        );
+        board.shoot(key);
+    }
+}
+
+#[test]
 fn the_description_keeps_the_live_diff_and_its_place() {
     let mut board = open(Setup::default());
     let reader = board.read_atlas();

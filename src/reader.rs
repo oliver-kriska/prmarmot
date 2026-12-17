@@ -11,6 +11,7 @@
 //! view, and the cancel flag stops the work itself at its next request or
 //! parse (spec §7).
 
+mod identity;
 mod layer_bar;
 mod line_fills;
 mod load;
@@ -316,6 +317,7 @@ pub struct ReaderView {
     focus: FocusHandle,
     /// The More button: Reading settings returns focus here on close.
     more_focus: FocusHandle,
+    identity_copy: identity::CopyState,
     noun: &'static str,
     filter: Entity<InputState>,
     filter_text: String,
@@ -1201,6 +1203,7 @@ impl ReaderView {
             mode,
             focus,
             more_focus: cx.focus_handle(),
+            identity_copy: identity::CopyState::new(cx),
             noun,
             filter,
             filter_text: String::new(),
@@ -4126,37 +4129,22 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let (reference, title, branches) = match &self.body {
-            Body::Ready(ready) => identity(&ready.pull, self.provider.noun()),
-            Body::Empty(pull) => identity(pull, self.provider.noun()),
-            _ => (
-                format!(
-                    "{}{}{}",
-                    self.target.repo,
-                    self.provider.noun().prefix(),
-                    self.target.number
-                ),
-                self.target.title.clone(),
-                None,
-            ),
-        };
-        // Closed or Merged beside the identity (Amp's Open PR table).
-        let state = match &self.body {
-            Body::Ready(ready) => ready.pull.state.label(),
-            Body::Empty(pull) => pull.state.label(),
-            _ => None,
-        };
+        let pull = self.pull();
+        let title = pull.map_or(&self.target.title, |p| &p.title).clone();
+        let state = pull.and_then(|p| p.state.label());
         let mode = self.mode;
         let recent = self.recent.clone().filter(|recent| (recent.any)(cx));
         let short = format!("{}{}", self.provider.noun().prefix(), self.target.number);
         let fit = toolbar::Fit::measure(
             window,
-            &reference,
+            &format!("{}{short}", pull.map_or(&self.target.repo, |p| &p.repo)),
             &short,
             state,
             recent.is_some(),
             self.provider.reads_descriptions(),
         );
+        let (reference, branches) =
+            self.render_identity(fit.reference, fit.short, fit.branches, cx);
         let complete = progress.all_viewed()
             && progress.held_back == 0
             && matches!(&self.body, Body::Ready(ready) if every_file_listed(ready) && ready.evidence != Evidence::Unverified)
@@ -4211,14 +4199,7 @@ impl ReaderView {
                     ),
             )
             .child(done)
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(fit.reference))
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-                    .child(if fit.short { short } else { reference }),
-            )
+            .child(reference)
             .children(state.map(|label| {
                 div()
                     .id("reader-pull-state")
@@ -4235,15 +4216,7 @@ impl ReaderView {
             // the title shrinks first, the branches keep a readable width,
             // and the spacer, not the title, takes what is left over.
             .child(div().min_w_0().truncate().child(title))
-            .children(branches.filter(|_| fit.branches > 0.).map(|text| {
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(fit.branches))
-                    .text_color(theme.muted_foreground)
-                    .font_family(theme.mono_font_family.clone())
-                    .truncate()
-                    .child(text)
-            }))
+            .children(branches)
             .child(div().flex_1())
             .when(fit.layout_menu, |bar| {
                 let view = cx.entity().downgrade();
@@ -5405,18 +5378,6 @@ fn rail_follows(
 ) -> Option<usize> {
     let at = *index.get(top?)?;
     (current != Some(at)).then_some(at)
-}
-
-/// `owner/name#12`, the title, and `head → target`.
-fn identity(
-    pull: &PullIdentity,
-    noun: prmarmot_core::provider::RequestNoun,
-) -> (String, String, Option<String>) {
-    (
-        pull.reference_for(noun),
-        pull.title.clone(),
-        Some(format!("{} → {}", pull.head_ref, pull.base_ref)),
-    )
 }
 
 /// The head commit's first seven characters, for "You're reading {rev}".

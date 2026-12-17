@@ -38,8 +38,8 @@ impl Fit {
             - button(copy::LAYOUT_UNIFIED)
             - button(copy::LAYOUT_SPLIT)
             - state.map_or(0., |s| text(s, 0.875) + 22.);
-        let full = (text(reference, 1.) + 26.).min(240.);
-        let compact = text(short, 1.) + 26.;
+        let full = (text(reference, 1.) + super::identity::BUTTON_EXTRA).min(240.);
+        let compact = text(short, 1.) + super::identity::BUTTON_EXTRA;
         // Reserve a readable pair of branch names before adding optional
         // controls. Never skip over a higher priority action that lost out.
         let mut add = |width| {
@@ -70,7 +70,7 @@ impl Fit {
             back,
             short,
             reference,
-            branches: if branches >= 120. { branches } else { 0. },
+            branches,
             layout_menu,
             description: show_description,
             reload,
