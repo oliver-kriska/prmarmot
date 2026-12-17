@@ -2293,7 +2293,8 @@ struct PlaceChecks {
     active: Option<String>,
     closed: bool,
     last_attempt: Option<Instant>,
-    last_reader_check: Option<Instant>,
+    last_reader_check: Option<freshness::ReaderCheck>,
+    reader_wait: Option<gpui::Task<()>>,
     verifying_login: bool,
     /// Only the latest board's bounded tracked statuses, never its rows.
     pending: Option<Vec<TrackedPr>>,

@@ -4,6 +4,7 @@
 use super::{
     AppState, BoardFetch, Context, Duration, GhError, Instant, RateLimitInfo, SetupStatus,
 };
+use prmarmot_core::github::rate_limit::MIN_REFRESH_SECS;
 use prmarmot_core::reader::comparison::{PullIdentity, PullState};
 
 const QUERY: &str = "query($id: ID!) {
@@ -55,12 +56,25 @@ impl Snapshot {
     }
 }
 
-fn due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= interval.max(Duration::from_secs(30)))
+pub(super) struct ReaderCheck {
+    board_started: Instant,
+    sent: Instant,
+}
+
+impl ReaderCheck {
+    /// Board starts determine the cadence, regardless of how long their
+    /// responses took. Only the hard floor applies to the requests themselves.
+    fn wait(&self, board_started: Instant, now: Instant, interval: Duration) -> Option<Duration> {
+        if board_started.duration_since(self.board_started) < interval {
+            return None;
+        }
+        Some(Duration::from_secs(MIN_REFRESH_SECS).saturating_sub(now.duration_since(self.sent)))
+    }
 }
 
 impl AppState {
-    pub(super) fn reader_refresh(&self, board: &BoardFetch, cx: &mut Context<Self>) {
+    pub(super) fn reader_refresh(&mut self, board: &BoardFetch, cx: &mut Context<Self>) {
+        self.place_checks.reader_wait = None;
         let Some(id) = &self.place_checks.active else {
             return;
         };
@@ -90,18 +104,46 @@ impl AppState {
 
     pub(crate) fn check_off_board(
         &mut self,
-        id: String,
+        event: &ReaderRefresh,
         interval: Duration,
         cx: &mut Context<Self>,
     ) {
-        let started = Instant::now();
         if self.transport.display_name() != prmarmot_core::provider::GITHUB_NAME
-            || !due(self.place_checks.last_reader_check, started, interval)
-            || !self.budget_allows(cx)
+            || self.setup != SetupStatus::Ready
+            || self.place_checks.verifying_login
         {
             return;
         }
-        self.place_checks.last_reader_check = Some(started);
+        let board_started = event.started;
+        let started = Instant::now();
+        let id = event.id.clone();
+        if let Some(last) = &self.place_checks.last_reader_check {
+            let Some(wait) = last.wait(board_started, started, interval) else {
+                return;
+            };
+            if !wait.is_zero() {
+                // A faster board at the floor: recheck visibility and the
+                // reader's identity when it's safe to send, not a round later.
+                self.place_checks.reader_wait = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(ReaderRefresh {
+                            id,
+                            started: board_started,
+                            revision: None,
+                        });
+                    });
+                }));
+                return;
+            }
+        }
+        if !self.budget_allows(cx) {
+            return;
+        }
+        self.place_checks.last_reader_check = Some(ReaderCheck {
+            board_started,
+            sent: started,
+        });
         let connection = self.connection;
         let provider = self.transport.clone();
         cx.spawn(async move |this, cx| {
@@ -185,14 +227,23 @@ mod tests {
     }
 
     #[test]
-    fn off_board_checks_honor_both_the_interval_and_the_floor() {
-        let now = Instant::now();
+    fn off_board_checks_follow_board_starts_but_never_break_the_request_floor() {
+        let start = Instant::now();
         let secs = Duration::from_secs;
-        assert!(due(None, now, secs(300)));
-        for interval in [10, 30, 300] {
-            let boundary = now + secs(interval.max(30));
-            assert!(!due(Some(now), boundary - secs(1), secs(interval)));
-            assert!(due(Some(now), boundary, secs(interval)));
-        }
+        let last = ReaderCheck {
+            board_started: start,
+            sent: start + secs(8),
+        };
+        let wait = |board, now, interval| {
+            last.wait(start + secs(board), start + secs(now), secs(interval))
+        };
+        // The second board took six seconds rather than eight.
+        assert_eq!(wait(300, 306, 300), Some(Duration::ZERO));
+        assert_eq!(wait(30, 36, 30), Some(secs(2)));
+        assert_eq!(wait(30, 38, 30), Some(Duration::ZERO));
+        // A duplicate answer or an early manual refresh earns no check.
+        assert_eq!(wait(0, 40, 30), None);
+        assert_eq!(wait(20, 24, 30), None);
+        assert_eq!(wait(299, 310, 300), None);
     }
 }

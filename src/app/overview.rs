@@ -707,7 +707,8 @@ impl RootView {
         let pictures = crate::reader::media::Pictures {
             cache: self.media.clone(),
             provider: provider.into(),
-            sheet_scroll: None,
+            scroll: page.scroll.clone(),
+            in_sheet: false,
             rows: Default::default(),
         };
 
@@ -1107,7 +1108,7 @@ impl RootView {
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(toolbar)
             .children(pictures.notice(cx))
-            .child(pictures.anchor(&page.scroll))
+            .child(pictures.anchor())
             .child(
                 v_flex()
                     .id(SharedString::from(format!("overview-scroll-{}", row.id)))

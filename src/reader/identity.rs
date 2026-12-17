@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{
     anchored, deferred, div, prelude::FluentBuilder, px, svg, AnyElement, App, ClipboardItem,
     Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task,
+    StatefulInteractiveElement, Styled, Task, Window,
 };
 use gpui_base::Button;
 use gpui_component::{
@@ -24,9 +24,8 @@ const HEAD: &str = "reader-copy-head";
 const BASE: &str = "reader-copy-base";
 const ICON: f32 = 13.;
 const PAD: f32 = 4.;
-const GAP: f32 = 3.;
-/// Add to each text measurement: two borders, padding, gap and glyph.
-pub(super) const BUTTON_EXTRA: f32 = 2. + 2. * PAD + GAP + ICON;
+/// The copy glyph overlays the label without changing the button's width.
+pub(super) const BUTTON_EXTRA: f32 = 2. + 2. * PAD;
 pub(super) const ARROW_WIDTH: f32 = 18.;
 const MIN_BRANCH: f32 = BUTTON_EXTRA + 24.;
 pub(super) const MIN_BRANCH_PAIR: f32 = 2. * MIN_BRANCH + ARROW_WIDTH;
@@ -36,6 +35,8 @@ const COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 
 
 pub(super) struct CopyState {
     reference: FocusHandle,
+    head: FocusHandle,
+    base: FocusHandle,
     feedback: Option<(&'static str, &'static str)>,
     turn: bool,
     clear: Option<Task<()>>,
@@ -45,6 +46,8 @@ impl CopyState {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             reference: cx.focus_handle(),
+            head: cx.focus_handle(),
+            base: cx.focus_handle(),
             feedback: None,
             turn: false,
             clear: None,
@@ -191,13 +194,11 @@ impl ReaderView {
         }
     }
 
-    /// The two toolbar slots, separated by the request state and title. Both
-    /// widths are in points, inclusive of chrome; zero folds the branch pair.
+    /// The two toolbar slots, separated by the request state and title.
     pub(super) fn render_identity(
         &self,
-        reference_width: f32,
-        compact: bool,
-        branches_width: f32,
+        fit: super::toolbar::Fit,
+        window: &Window,
         cx: &Context<Self>,
     ) -> (AnyElement, Option<AnyElement>) {
         let pull = self.pull();
@@ -208,19 +209,22 @@ impl ReaderView {
             &self.target.url,
             pull,
         );
-        let branches = copies.branches(branches_width).map(|(head, base)| {
-            let branch = |id, item: &Item| {
+        let branches = copies.branches(fit.branches).map(|(head, base)| {
+            let branch = |id, focus: &FocusHandle, item: &Item| {
                 div()
                     .relative()
                     .min_w(px(MIN_BRANCH))
                     .flex_shrink(1.)
                     .child(
                         self.copy_button(
-                            id,
+                            (id, focus),
                             item,
                             item.value.clone(),
-                            &copies.reference.value,
-                            format!("Copy branch name\n{}", item.value),
+                            (
+                                &copies.reference.value,
+                                format!("Copy branch name\n{}", item.value),
+                            ),
+                            window,
                             cx,
                         )
                         .font_family(cx.theme().mono_font_family.clone()),
@@ -228,10 +232,12 @@ impl ReaderView {
                     .children(self.identity_copy.feedback_at(id, cx))
                     .children(crate::app::shots_probe(id))
             };
+            // Let layout use any room the buttons didn't need, without
+            // pushing the title below its reserved width.
             h_flex()
-                .flex_none()
-                .w(px(branches_width))
-                .child(branch(HEAD, head))
+                .min_w(px(MIN_BRANCH_PAIR))
+                .max_w(px(280.))
+                .child(branch(HEAD, &self.identity_copy.head, head))
                 .child(
                     div()
                         .flex_none()
@@ -240,7 +246,7 @@ impl ReaderView {
                         .text_color(cx.theme().muted_foreground)
                         .child("→"),
                 )
-                .child(branch(BASE, base))
+                .child(branch(BASE, &self.identity_copy.base, base))
                 .into_any_element()
         });
         let folded = branches.is_none() && (copies.head.is_some() || copies.base.is_some());
@@ -253,14 +259,13 @@ impl ReaderView {
         let view = cx.weak_entity();
         let reference = self
             .copy_button(
-                REFERENCE,
+                (REFERENCE, &focus),
                 &copies.url,
-                copies.label(compact),
-                &copies.reference.value,
-                copies.tooltip(folded),
+                copies.label(fit.short),
+                (&copies.reference.value, copies.tooltip(folded)),
+                window,
                 cx,
             )
-            .track_focus(&focus)
             .aria_description(hint)
             .on_a11y_action(
                 gpui::AccessibleAction::ShowContextMenu,
@@ -296,7 +301,7 @@ impl ReaderView {
         let slot = div()
             .relative()
             .flex_none()
-            .w(px(reference_width))
+            .w(px(fit.reference))
             .child(reference)
             .children(self.identity_copy.feedback_at(REFERENCE, cx))
             .children(crate::app::shots_probe(REFERENCE));
@@ -305,28 +310,36 @@ impl ReaderView {
 
     fn copy_button(
         &self,
-        id: &'static str,
+        (id, focus): (&'static str, &FocusHandle),
         item: &Item,
         label: SharedString,
-        reference: &str,
-        tip: String,
+        description: (&str, String),
+        window: &Window,
         cx: &Context<Self>,
     ) -> Button {
+        let (reference, tip) = description;
         let theme = cx.theme();
         let item = item.clone();
         let showing = self.identity_copy.feedback.is_some_and(|(at, _)| at == id);
+        let focused = focus.is_focused(window) && window.last_input_was_keyboard();
+        let hover = crate::design::opaque(crate::design::over_surface(
+            theme.list_hover,
+            theme.background,
+        ));
         Button::new(id)
+            .track_focus(focus)
+            .relative()
             .group(id)
             .h(px(24.))
+            .line_height(px(22.))
             .min_w_0()
             .px(px(PAD))
-            .gap(px(GAP))
             .rounded(px(4.))
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|s| s.border_color(theme.ring))
+            .focus_visible(|s| s.border_color(theme.ring).bg(hover))
             .text_color(theme.muted_foreground)
-            .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
+            .hover(|s| s.bg(hover).text_color(theme.foreground))
             .cursor_pointer()
             .accessibility_label(item.spoken(reference))
             .when(!showing, |button| {
@@ -334,13 +347,17 @@ impl ReaderView {
             })
             .child(div().min_w_0().truncate().child(label))
             .child(
-                svg()
-                    .data(COPY)
-                    .size(px(ICON))
-                    .text_color(theme.foreground)
-                    .flex_none()
-                    .invisible()
-                    .group_hover(id, |style| style.visible()),
+                h_flex()
+                    .absolute()
+                    .right(px(PAD))
+                    .top_0()
+                    .bottom_0()
+                    .pl(px(3.))
+                    .bg(hover)
+                    .when(!focused, |icon| {
+                        icon.invisible().group_hover(id, |s| s.visible())
+                    })
+                    .child(svg().data(COPY).size(px(ICON)).text_color(theme.foreground)),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.copy_at(id, &item, cx)))
     }

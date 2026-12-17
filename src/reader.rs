@@ -4255,20 +4255,6 @@ impl ReaderView {
         is_narrow(f32::from(window.viewport_size().width))
     }
 
-    fn toolbar_fit(&self, window: &Window, cx: &App) -> toolbar::Fit {
-        let pull = self.pull();
-        let short = format!("{}{}", self.provider.noun().prefix(), self.target.number);
-        toolbar::Fit::measure(
-            window,
-            &format!("{}{short}", pull.map_or(&self.target.repo, |p| &p.repo)),
-            &short,
-            pull.and_then(|p| p.state.label()),
-            self.recent.as_ref().is_some_and(|recent| (recent.any)(cx)),
-            self.provider.reads_descriptions(),
-            self.changed,
-        )
-    }
-
     fn latest_button(&self, small: bool, cx: &mut Context<Self>) -> Button {
         Button::new("reader-latest")
             .small()
@@ -4284,6 +4270,7 @@ impl ReaderView {
         &self,
         progress: Progress,
         fit: toolbar::Fit,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -4292,8 +4279,7 @@ impl ReaderView {
         let state = pull.and_then(|p| p.state.label());
         let mode = self.mode;
         let recent = self.recent.clone().filter(|recent| (recent.any)(cx));
-        let (reference, branches) =
-            self.render_identity(fit.reference, fit.short, fit.branches, cx);
+        let (reference, branches) = self.render_identity(fit, window, cx);
         let complete = progress.all_viewed()
             && progress.held_back == 0
             && matches!(&self.body, Body::Ready(ready) if every_file_listed(ready) && ready.evidence != Evidence::Unverified)
@@ -4358,10 +4344,14 @@ impl ReaderView {
                     .text_color(theme.muted_foreground)
                     .child(label)
             }))
-            // Title and branches sit together and give way in that order:
-            // the title shrinks first, the branches keep a readable width,
-            // and the spacer, not the title, takes what is left over.
-            .child(div().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .relative()
+                    .min_w(px(if branches.is_some() { fit.title } else { 0. }))
+                    .truncate()
+                    .child(title)
+                    .children(crate::app::shots_probe("reader-title")),
+            )
             .children(branches)
             .child(div().flex_1())
             .when(fit.layout_menu, |bar| {
@@ -6026,7 +6016,7 @@ impl Render for ReaderView {
                 ))
         });
         let notice = self.render_notice(cx);
-        let fit = self.toolbar_fit(window, cx);
+        let fit = toolbar::Fit::measure(self, window, cx);
         let status = self.render_status(progress, narrow, fit.latest_in_footer, window, cx);
         v_flex()
             .id("reader")
@@ -6036,7 +6026,7 @@ impl Render for ReaderView {
             .min_h_0()
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(progress, fit, cx))
+            .child(self.render_toolbar(progress, fit, window, cx))
             .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))
             .children(buttons)
