@@ -1,7 +1,7 @@
-//! Single-use, in-memory ranges for a movie the metadata probe identified.
+//! In-memory ranges for a movie the metadata probe identified.
 //! Never give the decoder the ticket or a URL it could load itself.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,19 +58,44 @@ pub(super) fn validator(response: &Response<Body>) -> Option<String> {
 /// touching the shared agent serving pictures, probes or playback.
 #[derive(Clone)]
 pub struct Cancel {
-    stopped: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     agent: ureq::Agent,
 }
 
+const ACTIVE: u8 = 0;
+const OFFSCREEN: u8 = 1;
+const ENDED: u8 = 2;
+
 impl Cancel {
-    pub fn stop(&self) {
-        if !self.stopped.swap(true, Ordering::Relaxed) {
+    fn new() -> Self {
+        Self {
+            state: Arc::default(),
+            agent: agent(config(MAX_TIME, MAX_TIME, true), PublicResolver::default()),
+        }
+    }
+
+    /// Only the first stop decides whether the decoder can resume. In
+    /// particular, scrolling away after a failed read cannot revive it.
+    fn interrupt(&self, reason: u8) {
+        if self
+            .state
+            .compare_exchange(ACTIVE, reason, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
             self.agent.clone().shutdown();
         }
     }
 
+    pub fn pause(&self) {
+        self.interrupt(OFFSCREEN);
+    }
+
+    pub fn stop(&self) {
+        self.interrupt(ENDED);
+    }
+
     pub fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) != ACTIVE
     }
 }
 
@@ -80,6 +105,8 @@ pub struct Preview {
     tag: String,
     size: u64,
     ranges: Vec<(u64, Vec<u8>)>,
+    charged_bytes: u64,
+    charged_ranges: usize,
     page: Option<PageBudget>,
     cancel: Cancel,
 }
@@ -104,23 +131,22 @@ impl Preview {
         if let Some(bytes) = suffix {
             ranges.push((size.checked_sub(bytes.len() as u64)?, bytes));
         }
+        let cancel = Cancel::new();
         let client = UreqFetch {
-            agent: agent(config(MAX_TIME, MAX_TIME, true), PublicResolver::default()),
+            agent: cancel.agent.clone(),
             github_agent: parent.github_agent.clone(),
             gate: parent.gate.clone(),
             wait: MAX_TIME,
             #[cfg(test)]
             plain_http: false,
         };
-        let cancel = Cancel {
-            stopped: Arc::default(),
-            agent: client.agent.clone(),
-        };
         Some(Self {
             client,
             ticket: ticket.clone(),
             tag,
             size,
+            charged_bytes: ranges.iter().map(|(_, data)| data.len() as u64).sum(),
+            charged_ranges: ranges.len(),
             ranges,
             page: None,
             cancel,
@@ -131,16 +157,27 @@ impl Preview {
         self.size
     }
 
-    fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|(_, data)| data.len() as u64).sum()
+    pub fn expires_at(&self) -> Option<u64> {
+        self.ticket.expires_at()
     }
 
     /// Count the prefix and any suffix already transferred for duration.
     pub fn begin(&mut self, page: &PageBudget) -> Option<Cancel> {
-        if self.page.is_some() || !page.charge(self.bytes()) {
+        if self.page.is_some() || !page.charge(self.charged_bytes) {
             return None;
         }
         self.page = Some(page.clone());
+        Some(self.cancel.clone())
+    }
+
+    /// A shutdown agent cannot serve new reads. Keep the original ticket,
+    /// validator, completed ranges and all charges, including interrupted reads.
+    pub fn resume(&mut self) -> Option<Cancel> {
+        if self.cancel.state.load(Ordering::Relaxed) != OFFSCREEN {
+            return None;
+        }
+        self.cancel = Cancel::new();
+        self.client.agent = self.cancel.agent.clone();
         Some(self.cancel.clone())
     }
 
@@ -166,9 +203,9 @@ impl Preview {
         Some(&self.ranges.last()?.1)
     }
 
-    fn fetch(&self, offset: u64, remaining: &dyn Fn() -> Duration) -> Option<Vec<u8>> {
+    fn fetch(&mut self, offset: u64, remaining: &dyn Fn() -> Duration) -> Option<Vec<u8>> {
         let page = self.page.as_ref()?;
-        if self.ranges.len() >= MAX_RANGES {
+        if self.charged_ranges >= MAX_RANGES {
             return None;
         }
         let next = self
@@ -180,11 +217,13 @@ impl Preview {
             .unwrap_or(self.size);
         let length = (next - offset)
             .min(READ_AHEAD)
-            .min(MAX_BYTES - self.bytes())
+            .min(MAX_BYTES - self.charged_bytes)
             .min(page.remaining());
         if length == 0 || !page.charge(length) {
             return None;
         }
+        self.charged_bytes += length;
+        self.charged_ranges += 1;
         let _turn = self.client.gate.enter(remaining().min(MAX_TIME))?;
         let range = format!("{offset}-{}", offset + length - 1);
         let response = self
@@ -295,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_interrupts_a_stalled_preview_body() {
+    fn scrolling_away_interrupts_a_stalled_preview_and_keeps_its_charges_on_return() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let (sent, reading) = mpsc::channel();
         thread::scope(|s| {
@@ -304,14 +343,43 @@ mod tests {
                 reply(&server, "a", Some(sent));
             });
             let mut data = preview(&server);
-            let cancel = data.begin(&PageBudget::default()).unwrap();
-            let worker = s.spawn(move || data.read(65536, &|| MAX_TIME).is_none());
+            let page = PageBudget::default();
+            let cancel = data.begin(&page).unwrap();
+            let worker = s.spawn(move || {
+                assert!(data.read(65536, &|| MAX_TIME).is_none());
+                data
+            });
             reading.recv_timeout(MAX_TIME).unwrap();
             thread::sleep(Duration::from_millis(30));
             assert!(!worker.is_finished());
-            cancel.stop();
-            assert!(worker.join().unwrap());
+            cancel.pause();
+            let mut data = worker.join().unwrap();
             peer.join().unwrap();
+            cancel.stop(); // the old decoder exits
+            let resumed = data.resume().unwrap();
+            assert!(cancel.stopped());
+            assert!(!resumed.stopped());
+            assert!(data.resume().is_none());
+            assert_eq!(&data.read(4, &|| MAX_TIME).unwrap()[..4], b"ftyp");
+            assert_eq!(data.charged_ranges, 2);
+            assert_eq!(data.charged_bytes, 65536 + 224 * 1024);
+            assert_eq!(page.remaining(), 4 * MAX_BYTES - data.charged_bytes);
+
+            // Aim the new pool at the fixture too. Four reads remain, the
+            // last one cut short by the bytes spent on the interrupted read.
+            data.client = local(&server);
+            data.cancel.agent = data.client.agent.clone();
+            s.spawn(|| {
+                for _ in 0..4 {
+                    reply(&server, "a", None);
+                }
+            });
+            for offset in [65536, 294912, 524288] {
+                assert_eq!(data.read(offset, &|| MAX_TIME).unwrap().len(), 224 * 1024);
+            }
+            assert_eq!(data.read(753664, &|| MAX_TIME).unwrap().len(), 65536);
+            assert!(data.read(819200, &|| MAX_TIME).is_none());
+            assert_eq!(page.remaining(), 3 * MAX_BYTES);
         });
     }
 
@@ -332,7 +400,10 @@ mod tests {
                 for offset in [65536, 294912, 524288, 753664, 983040] {
                     assert!(data.read(offset, &|| MAX_TIME).is_some());
                 }
-                assert_eq!(data.bytes(), 1048576);
+                assert_eq!(
+                    data.ranges.iter().map(|(_, b)| b.len()).sum::<usize>(),
+                    1048576
+                );
                 assert!(data.read(1048576, &|| MAX_TIME).is_none());
                 assert!(cancel.stopped());
                 assert!(data.read(0, &|| MAX_TIME).is_none());
@@ -355,6 +426,8 @@ mod tests {
             let cancel = data.begin(&PageBudget::default()).unwrap();
             assert!(data.read(65536, &|| MAX_TIME).is_none());
             assert!(cancel.stopped());
+            cancel.pause();
+            assert!(data.resume().is_none(), "a failed read stays final");
         });
     }
 }
