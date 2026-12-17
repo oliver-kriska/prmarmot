@@ -126,6 +126,17 @@ pub struct Folds {
     generation: u64,
 }
 
+/// Just the row closed by a Viewed command, not a snapshot of the tree.
+#[derive(Debug)]
+pub struct ViewedFold {
+    key: String,
+    searching: bool,
+    generation: u64,
+    reopened: bool,
+    followed: Vec<String>,
+    held: Option<String>,
+}
+
 /// `path` lies inside the real folder `folder`.
 fn within(path: &str, folder: &str) -> bool {
     path.len() > folder.len() && path.starts_with(folder) && path.as_bytes()[folder.len()] == b'/'
@@ -178,16 +189,20 @@ impl Folds {
         self.browse.get(key).unwrap_or(self.shape == Shape::Open)
     }
 
+    fn store(&mut self, searching: bool) -> &mut Bounded {
+        if searching {
+            &mut self.search
+        } else {
+            &mut self.browse
+        }
+    }
+
     /// Open or close the folder kept by `key`. Opening one the reader
     /// held closed ends that hold.
     pub fn set(&mut self, key: &str, open: bool, searching: bool) {
-        if searching {
-            self.search.set(key, open);
-        } else {
-            self.browse.set(key, open);
-            if open && self.held.as_deref() == Some(key) {
-                self.held = None;
-            }
+        self.store(searching).set(key, open);
+        if !searching && open && self.held.as_deref() == Some(key) {
+            self.held = None;
         }
         self.generation += 1;
     }
@@ -198,6 +213,13 @@ impl Folds {
     /// closed while the reading moves within it ([`Folds::hold_closed`]).
     pub fn by_hand(&mut self, folder: &Folder, open: bool, searching: bool, current: Option<&str>) {
         self.open_row(folder, open, searching);
+        if let Some(row) = self.store(searching).rows.get_mut(&folder.key) {
+            row.intent = if open {
+                Intent::Reopened
+            } else {
+                Intent::Default
+            };
+        }
         if searching {
             return;
         }
@@ -217,6 +239,84 @@ impl Folds {
         } else {
             self.followed.retain(|k| !(k == key || within(k, key)));
             self.hold_closed(key, current);
+        }
+    }
+
+    /// Close one displayed row. An explicit folder command can override
+    /// a hand-opened row; the last individual tick cannot. Use the same
+    /// hold as a disclosure click, even around the file being read.
+    pub fn close_viewed(
+        &mut self,
+        folder: &Folder,
+        searching: bool,
+        current: Option<&str>,
+        explicit: bool,
+    ) -> Option<ViewedFold> {
+        let key = &folder.key;
+        if !self.is_open(key, searching) {
+            if explicit && !searching {
+                self.hold_closed(key, current);
+            }
+            return None;
+        }
+        let reopened = self
+            .store(searching)
+            .rows
+            .get(key)
+            .is_some_and(|row| row.intent == Intent::Reopened);
+        if reopened && !explicit {
+            return None;
+        }
+        let followed = self
+            .followed
+            .iter()
+            .filter(|k| !searching && (*k == key || within(k, key)))
+            .cloned()
+            .collect();
+        let held = self.held.clone().filter(|k| !searching && within(k, key));
+        self.by_hand(folder, false, searching, current);
+        let generation = self.generation;
+        self.store(searching).rows.get_mut(key)?.intent = Intent::Viewed(generation);
+        Some(ViewedFold {
+            key: key.clone(),
+            searching,
+            generation,
+            reopened,
+            followed,
+            held,
+        })
+    }
+
+    /// Undo only the mark's disclosure. A later click (even open then
+    /// close), eviction or clearing the search supersedes that choice.
+    pub fn undo_viewed(&mut self, undo: ViewedFold, current: Option<&str>) {
+        let Some(row) = self.store(undo.searching).rows.get_mut(&undo.key) else {
+            return;
+        };
+        if row.intent != Intent::Viewed(undo.generation) {
+            return;
+        }
+        row.intent = if undo.reopened {
+            Intent::Reopened
+        } else {
+            Intent::Default
+        };
+        // Leaving the folder or closing a different row ends this hold.
+        // Do not reinstate that old reading path over a newer one.
+        let still_held = !undo.searching && self.held.as_ref() == Some(&undo.key);
+        self.set(&undo.key, true, undo.searching);
+        if still_held {
+            if let Some(held) = undo.held {
+                self.hold_closed(&held, current);
+            }
+            for key in undo.followed {
+                if current.is_some_and(|path| within(path, &key))
+                    && !self.followed.contains(&key)
+                    && self.followed.len() < MAX_FOLDS
+                {
+                    self.followed.push_back(key);
+                }
+            }
         }
     }
 
@@ -272,9 +372,9 @@ impl Folds {
         self.is_open(key, false)
             && !self
                 .browse
-                .open
+                .rows
                 .iter()
-                .any(|(k, &open)| open && within(k, key) && !self.followed.iter().any(|f| f == k))
+                .any(|(k, row)| row.open && within(k, key) && !self.followed.iter().any(|f| f == k))
     }
 
     /// One place for the second rule: a folder closed by hand around the
@@ -305,11 +405,7 @@ impl Folds {
             .strip_prefix(folder.key.as_str())
             .and_then(|rest| rest.strip_prefix('/'));
         if let Some(inner) = inner {
-            let store = if searching {
-                &mut self.search
-            } else {
-                &mut self.browse
-            };
+            let store = self.store(searching);
             for (at, _) in inner.match_indices('/') {
                 store.set(&folder.path[..folder.key.len() + 1 + at], true);
             }
@@ -324,24 +420,48 @@ impl Folds {
     }
 }
 
-/// A bounded path → open map, oldest entry evicted first.
+/// Scrolling or jumping to a file may show a row without changing the
+/// reader's last choice about automatic folding and Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Default,
+    Reopened,
+    Viewed(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Disclosure {
+    open: bool,
+    intent: Intent,
+}
+
+/// A bounded path → disclosure map, oldest entry evicted first.
 #[derive(Debug, Clone, Default)]
 struct Bounded {
-    open: HashMap<String, bool>,
+    rows: HashMap<String, Disclosure>,
     order: VecDeque<String>,
 }
 
 impl Bounded {
     fn get(&self, key: &str) -> Option<bool> {
-        self.open.get(key).copied()
+        self.rows.get(key).map(|row| row.open)
     }
 
     fn set(&mut self, key: &str, open: bool) {
-        if self.open.insert(key.to_owned(), open).is_none() {
+        if let Some(row) = self.rows.get_mut(key) {
+            row.open = open;
+        } else {
+            self.rows.insert(
+                key.to_owned(),
+                Disclosure {
+                    open,
+                    intent: Intent::Default,
+                },
+            );
             self.order.push_back(key.to_owned());
             while self.order.len() > MAX_FOLDS {
                 if let Some(old) = self.order.pop_front() {
-                    self.open.remove(&old);
+                    self.rows.remove(&old);
                 }
             }
         }
@@ -568,6 +688,24 @@ pub fn keep_top(before: &[Row], top: usize, after: &[Row]) -> Option<usize> {
     locate(after, before.get(top)?.path())
 }
 
+/// The first real row still present starting at `at`, or the last one
+/// before it. Unlike `locate`, a surviving parent is not a substitute for
+/// a removed row. Both indices let the list keep the same screen offset.
+pub fn survivor(before: &[Row], at: usize, after: &[Row]) -> Option<(usize, usize)> {
+    let path = before.get(at)?.path();
+    if after.get(at).is_some_and(|row| row.path() == path) {
+        return Some((at, at));
+    }
+    let kept: HashMap<&str, usize> = after
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| (row.path(), ix))
+        .collect();
+    (at..before.len())
+        .chain((0..at).rev())
+        .find_map(|was| kept.get(before[was].path()).map(|&now| (was, now)))
+}
+
 /// The keyboard cursor once the rows change: it stays on its own path while
 /// that path, or a displayed ancestor, is shown; otherwise it moves to the
 /// next row of `before` that survives, else the previous one, else the
@@ -579,16 +717,12 @@ pub fn follow_cursor(before: &[Row], after: &[Row], cursor: &str) -> Option<Stri
     if locate(after, cursor).is_some() {
         return Some(cursor.to_owned());
     }
-    let kept: HashSet<&str> = after.iter().map(Row::path).collect();
-    let survivor = |row: &&Row| kept.contains(row.path());
-    let next = match before.iter().position(|row| row.path() == cursor) {
-        Some(at) => before[at + 1..]
-            .iter()
-            .find(survivor)
-            .or_else(|| before[..at].iter().rev().find(survivor)),
-        None => None,
-    };
-    Some(next.unwrap_or(&after[0]).path().to_owned())
+    let next = before
+        .iter()
+        .position(|row| row.path() == cursor)
+        .and_then(|at| survivor(before, at, after))
+        .map_or(0, |(_, now)| now);
+    Some(after[next].path().to_owned())
 }
 
 /// A key in the tree.
@@ -1147,6 +1281,65 @@ mod tests {
     }
 
     #[test]
+    fn viewed_holds_the_reading_and_undo_restores_only_that_branch() {
+        let mut folds = Folds::new(Shape::Compact, None);
+        folds.follow("src/api/a.rs");
+        let before = rows(&all(&FOLLOW), &folds, false, Some(2));
+        let Row::Folder(src) = &before[locate(&before, "src").unwrap()] else {
+            panic!()
+        };
+        let undo = folds
+            .close_viewed(src, false, Some("src/api/a.rs"), true)
+            .unwrap();
+        assert!(!folds.follow("src/api/b.rs"));
+        assert!(!folds.is_open("src", false));
+        folds.set("lib", true, false);
+        folds.undo_viewed(undo, Some("src/api/b.rs"));
+        assert_eq!(opened(&folds), ["src", "src/api"]);
+        assert!(folds.is_open("lib", false));
+        folds.follow("lib/x.ex");
+        assert!(!folds.is_open("src", false));
+    }
+
+    #[test]
+    fn manual_disclosure_beats_the_last_tick_and_a_later_undo() {
+        let mut folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&["lib/atlas/x.ex"]), &folds, false, Some(0));
+        let Row::Folder(chain) = &before[0] else {
+            panic!()
+        };
+        let current = Some("lib/atlas/x.ex");
+        folds.close_viewed(chain, false, current, false).unwrap();
+        assert!(!folds.is_open("lib", false));
+        folds.by_hand(chain, true, false, current);
+        assert!(folds.close_viewed(chain, false, current, false).is_none());
+        assert!(folds.is_open("lib", false));
+        let undo = folds.close_viewed(chain, false, current, true).unwrap();
+        folds.by_hand(chain, true, false, current);
+        folds.by_hand(chain, false, false, current);
+        folds.undo_viewed(undo, current);
+        assert!(!folds.is_open("lib", false));
+        folds.follow("other/file");
+        assert!(folds.follow("lib/atlas/x.ex"));
+    }
+
+    #[test]
+    fn undo_does_not_reopen_a_folder_in_a_new_search() {
+        let mut folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&["src/x.rs"]), &folds, true, None);
+        let Row::Folder(src) = &before[0] else {
+            panic!()
+        };
+        let undo = folds.close_viewed(src, true, None, true).unwrap();
+        assert!(folds.is_open("src", false));
+        assert!(!folds.is_open("src", true));
+        folds.end_search();
+        folds.by_hand(src, false, true, None);
+        folds.undo_viewed(undo, None);
+        assert!(!folds.is_open("src", true));
+    }
+
+    #[test]
     fn the_fixture_reads_as_a_compact_tree_folders_first() {
         let folds = Folds::new(Shape::Open, None);
         let rows = rows(&all(&PR_164952), &folds, false, None);
@@ -1675,6 +1868,18 @@ mod tests {
         );
         let none = rows(&shown(&paths, |_| false), &folds, true, None);
         assert_eq!(follow_cursor(&before, &none, "a/x.rs"), None);
+    }
+
+    #[test]
+    fn a_mark_keeps_a_surviving_row_not_its_open_ancestor() {
+        let paths = ["a/x.rs", "a/y.rs", "a/z.rs"];
+        let folds = Folds::new(Shape::Open, None);
+        let before = rows(&all(&paths), &folds, false, None);
+        let after = rows(&shown(&paths, |p| p != "a/y.rs"), &folds, false, None);
+        assert_eq!(survivor(&before, 2, &after), Some((3, 2)));
+        let after = rows(&shown(&paths, |p| p == "a/x.rs"), &folds, false, None);
+        assert_eq!(survivor(&before, 3, &after), Some((1, 1)));
+        assert_eq!(survivor(&before, 3, &[]), None);
     }
 
     /// Unviewed only, marking the cursor's own file viewed: with a sibling

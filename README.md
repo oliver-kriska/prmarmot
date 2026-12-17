@@ -865,8 +865,10 @@ here. **Open in browser** takes you to GitHub for any of that.
   are read and ticked when the PR opens.
 - **Mark a folder:** right-click a folder in **Files** or use its **⋯** menu
   to mark its files viewed or unviewed. Press `v` on the folder to mark the
-  rest viewed, or all unviewed if you've viewed them all. With a filter on,
-  only matching files change. **Undo** in the footer reverses the whole change.
+  rest viewed, or all unviewed if you've viewed them all. Marking a folder
+  viewed closes it without moving you to another file. With a filter on,
+  only matching files change. **Undo** restores the marks and reopens the
+  folder unless you've since opened or closed it yourself.
 - **Review progress:** the footer shows how many files you've viewed ("2 of 6
   viewed"), with a bar when there's room. The total includes binary files and
   files the reader can't open. Filtering the list doesn't change it. While the

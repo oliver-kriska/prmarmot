@@ -273,6 +273,7 @@ impl Notice {
 struct MarkUndo {
     point: marks::Undo,
     folded: Vec<(SharedString, bool)>,
+    tree: Option<tree::ViewedFold>,
 }
 
 /// What each visit starts with, from Settings → Reading changes (hub 1160).
@@ -1509,7 +1510,7 @@ impl ReaderView {
     /// on the same real path at the same pixel offset, unless a deliberate
     /// scroll is on its way, and a cursor whose row went moves to the next
     /// one that stayed (hub 1245 #1, #2). Reads the list's offset only then.
-    fn settle_tree(&mut self) {
+    fn settle_tree(&mut self, marking: bool) {
         let rows = self.tree_rows();
         let Some(before) = self.rail_seen.replace(rows.clone()) else {
             return;
@@ -1518,7 +1519,17 @@ impl ReaderView {
             return;
         }
         if let Some(cursor) = self.tree_cursor.take() {
-            self.tree_cursor = tree::follow_cursor(&before, &rows, &cursor);
+            self.tree_cursor = if marking && self.unviewed_only {
+                // The marked branch left, even if an open parent remains.
+                tree::locate(&before, &cursor)
+                    .and_then(|at| tree::survivor(&before, at, &rows))
+                    .map(|(_, now)| rows[now].path().to_owned())
+            } else if marking {
+                // Keep the cursor on the closed row even when reopened.
+                tree::locate(&rows, &cursor).map(|ix| rows[ix].path().to_owned())
+            } else {
+                tree::follow_cursor(&before, &rows, &cursor)
+            };
         }
         let handle = {
             let state = self.rail_scroll.0.borrow();
@@ -1535,6 +1546,20 @@ impl ReaderView {
         }
         let top = (scrolled / height).floor() as usize;
         let within = scrolled - height * top as f32;
+        // A mark only removes rows below the folder, so keeping the top
+        // also pins a visible folder. If the top was itself removed, pin
+        // the first surviving visible row, not an ancestor off screen.
+        if marking {
+            if let Some((was, now)) = tree::survivor(&before, top, &rows) {
+                let y = height * was as f32 - scrolled;
+                if was >= top && y < handle.bounds().size.height {
+                    if was != now {
+                        handle.set_offset(point(offset.x, (y - height * now as f32).min(px(0.))));
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(now) = tree::keep_top(&before, top, &rows) {
             // On the top row's own path, the same pixel offset; on an
             // ancestor that closed around it, that row whole (Amp 1244 #1).
@@ -1578,18 +1603,13 @@ impl ReaderView {
         let searching = self.searching();
         let before = self.tree_rows();
         let folder = before.iter().find_map(|row| match row {
-            tree::Row::Folder(folder) if folder.key == key => Some(folder.clone()),
+            tree::Row::Folder(folder) if folder.key == key => Some(folder),
             _ => None,
         });
-        let current = match &self.body {
-            Body::Ready(ready) => ready
-                .current
-                .and_then(|at| ready.entries.get(at))
-                .map(|e| e.path.clone()),
-            _ => None,
-        };
-        if let (Some(folds), Some(folder)) = (&mut self.tree_folds, &folder) {
-            folds.by_hand(folder, open, searching, current.as_deref());
+        if let (Some(folds), Some(folder), Body::Ready(ready)) =
+            (&mut self.tree_folds, folder, &self.body)
+        {
+            folds.by_hand(folder, open, searching, ready.current_path());
         }
         // A deliberate fold: the folded row, if it straddles the list's
         // edge, comes fully into view, as little as needed (Amp 1244 #1). A
@@ -1769,6 +1789,7 @@ impl ReaderView {
     /// The header's Viewed checkbox or `v` on the current file: mark it and
     /// fold it, or unmark it and unfold it. Saved with the place.
     fn toggle_viewed(&mut self, at: usize, cx: &mut Context<Self>) {
+        let before = self.tree_projection();
         let Body::Ready(ready) = &mut self.body else {
             return;
         };
@@ -1823,8 +1844,58 @@ impl ReaderView {
             self.mark_undo = None;
             self.visit.toggled_viewed(&entry.path);
         }
+        if toggle == places::Toggle::Marked {
+            let closed = entry
+                .path
+                .rsplit_once('/')
+                .and_then(|(dir, _)| self.close_viewed_folder(&before, dir, false));
+            if closed.is_some() || self.unviewed_only {
+                self.settle_tree(true);
+            }
+        }
         self.schedule_checkpoint(cx);
         cx.notify();
+    }
+
+    /// A folder command covers the listed matches. A single tick must
+    /// instead finish the entire known subtree of its direct parent. Do
+    /// not walk up to a different row when that parent is out of sight.
+    fn close_viewed_folder(
+        &mut self,
+        before: &tree_rail::Projection,
+        path: &str,
+        explicit: bool,
+    ) -> Option<tree::ViewedFold> {
+        // The completed row disappears under Unviewed only. Do not leave
+        // a fold behind in the unfiltered tree.
+        if self.unviewed_only {
+            return None;
+        }
+        let Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let (ix, folder) = before
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(ix, row)| match row {
+                tree::Row::Folder(folder) if folder.path == path || folder.key == path => {
+                    Some((ix, folder))
+                }
+                _ => None,
+            })?;
+        if !explicit {
+            // The projection counts every listed descendant even under
+            // Find. Exactly one of them just gained its tick.
+            let tally = before.tallies[ix]?;
+            if !every_file_listed(ready) || tally.viewed + 1 != tally.files {
+                return None;
+            }
+        }
+        let searching = self.searching();
+        self.tree_folds
+            .as_mut()?
+            .close_viewed(folder, searching, ready.current_path(), explicit)
     }
 
     /// Mark (`on`) or unmark every listed file below the real folder
@@ -1840,7 +1911,7 @@ impl ReaderView {
         on: bool,
         cx: &mut Context<Self>,
     ) -> Option<(marks::Batch, marks::Cover)> {
-        self.mark_undo = None;
+        let projection = self.tree_projection();
         let Body::Ready(ready) = &self.body else {
             return None;
         };
@@ -1895,6 +1966,7 @@ impl ReaderView {
         );
         if batch.changed == 0 {
             if batch.refused > 0 {
+                self.mark_undo = None;
                 self.notice = Some(Notice {
                     text: copy::folder_marked(0, on, batch.refused, 0).into(),
                     action: None,
@@ -1920,7 +1992,6 @@ impl ReaderView {
             }
         }
         refold(ready, &fold, true, &self.painted.borrow(), cx);
-        self.mark_undo = Some(MarkUndo { point, folded });
         self.notice = Some(Notice {
             text: copy::folder_marked(batch.changed, on, batch.refused, batch.not_kept).into(),
             action: Some(NoticeAction::UndoMarks),
@@ -1931,6 +2002,23 @@ impl ReaderView {
                 self.visit.toggled_viewed(&entry.path);
             }
         }
+        let tree = if on
+            && files
+                .iter()
+                .all(|&at| self.viewed.contains(&ready.entries[at].path))
+        {
+            self.close_viewed_folder(&projection, folder, true)
+        } else {
+            None
+        };
+        if tree.is_some() || (on && self.unviewed_only) {
+            self.settle_tree(true);
+        }
+        self.mark_undo = Some(MarkUndo {
+            point,
+            folded,
+            tree,
+        });
         self.finished = false;
         self.schedule_checkpoint(cx);
         cx.notify();
@@ -1959,6 +2047,9 @@ impl ReaderView {
         let open: Vec<SharedString> = open.into_iter().map(|(p, _)| p).collect();
         refold(ready, &close, true, &self.painted.borrow(), cx);
         refold(ready, &open, false, &self.painted.borrow(), cx);
+        if let (Some(folds), Some(tree)) = (&mut self.tree_folds, undo.tree) {
+            folds.undo_viewed(tree, ready.current_path());
+        }
         self.notice = None;
         if let Some(entry) = ready.current.and_then(|at| ready.entries.get(at)) {
             self.visit.toggled_viewed(&entry.path);
@@ -5722,7 +5813,7 @@ fn header(
 
 impl Render for ReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.settle_tree();
+        self.settle_tree(false);
         let theme = cx.theme().clone();
         let narrow = self.narrow(window);
         let many = matches!(&self.body, Body::Ready(ready) if ready.entries.len() > 1);
@@ -6003,6 +6094,12 @@ fn jump_back_key(key: &gpui::Keystroke, mac: bool) -> bool {
 }
 
 impl Ready {
+    fn current_path(&self) -> Option<&str> {
+        self.current
+            .and_then(|at| self.entries.get(at))
+            .map(|e| e.path.as_str())
+    }
+
     fn top_line(&self, cx: &App) -> Option<DiffLinePosition> {
         let state = self.state.read(cx);
         state

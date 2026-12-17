@@ -1201,6 +1201,11 @@ fn tree_follow_folded_and_held_back_probe() {
 #[test]
 fn folder_marked_viewed_in_one_step() {
     const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Fold("lib", true)),
+        Follow::Do(TreeOp::Fold("lib/atlas/board", true)),
+        Follow::Do(TreeOp::Fold("lib/atlas/turns", true)),
+        Follow::Do(TreeOp::ScrollRail(52.)),
+        Follow::Snapshot,
         Follow::MarkFolder {
             folder: "lib/atlas/board",
             on: true,
@@ -1208,10 +1213,16 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        Follow::IsOpen("lib/atlas/board", false),
+        Follow::Since {
+            folds: 1,
+            list_moved: false,
+        },
         Follow::Notice {
             text: "40 files marked viewed",
             folded: 41,
         },
+        Follow::Do(TreeOp::Fold("lib/atlas/board", true)),
         Follow::MarkFolder {
             folder: "lib/atlas/board",
             on: true,
@@ -1219,9 +1230,11 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        Follow::IsOpen("lib/atlas/board", true),
         // Reading below the folder: 100 files fold above the line at the
         // top, which holds.
         Follow::Do(TreeOp::CodeTo("web/src/w010.ts", 3)),
+        Follow::Do(TreeOp::Fold("src", true)),
         Follow::MarkFolder {
             folder: "src",
             on: true,
@@ -1233,10 +1246,12 @@ fn folder_marked_viewed_in_one_step() {
             text: "100 files marked viewed",
             folded: 141,
         },
+        Follow::IsOpen("src", false),
         Follow::Undo {
             viewed: 40,
             folded: 41,
         },
+        Follow::IsOpen("src", true),
         Follow::MarkFolder {
             folder: "lib",
             on: false,
@@ -1262,17 +1277,21 @@ fn folder_marked_viewed_in_one_step() {
 #[test]
 fn folder_mark_under_a_filter_covers_the_matching_files() {
     const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Fold("web", true)),
         Follow::Do(TreeOp::View("web/src/w001.ts")),
         Follow::Do(TreeOp::View("web/src/w002.ts")),
         Follow::Do(TreeOp::Filter("w01")),
         Follow::MarkFolder {
-            folder: "web",
+            folder: "web/src",
             on: true,
             changed: 10,
             refused: 0,
             viewed: 12,
         },
+        Follow::IsOpen("web", false),
+        Follow::Tally("web/src", 55, 12),
         Follow::Do(TreeOp::Filter("")),
+        Follow::IsOpen("web", true),
         Follow::Do(TreeOp::UnviewedOnly),
         Follow::MarkFolder {
             folder: "web",
@@ -1288,6 +1307,7 @@ fn folder_mark_under_a_filter_covers_the_matching_files() {
             refused: 0,
             viewed: 55,
         },
+        Follow::IsOpen("web", true),
     ];
     follow_scene("light", STEPS, "mark-filtered");
 }
@@ -1437,12 +1457,22 @@ fn folder_row_keys_and_more() {
         Follow::TreeFocused(true),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src", false),
+        Follow::Expect {
+            label: "closed-around-reading",
+            current: "src/turns.rs",
+            mark: Want::Folder("src"),
+            shown: Some(true),
+        },
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("src", 3, 0),
+        Follow::IsOpen("src", false),
         // On a file, `v` is that file's tick.
         Follow::Do(TreeOp::CursorTo("lib/atlas/board.ex")),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("lib/atlas", 1, 1),
+        Follow::Cursor("lib/atlas"),
+        Follow::IsOpen("lib", false),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("lib/atlas", 1, 0),
         Follow::Do(TreeOp::HoverRow("lib/atlas")),
@@ -1460,6 +1490,62 @@ fn folder_row_keys_and_more() {
         Follow::Cursor("web/src"),
     ];
     folder_scene("light", "classic", 1200., STEPS, "keys");
+}
+
+/// A last match is not the last file. Completing a nested folder from
+/// the code closes just that row, even when its parent is now done too.
+#[test]
+fn folder_last_tick_keeps_code_focus_and_respects_a_reopen() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Filter("turns.rs")),
+        Follow::Do(TreeOp::View("src/turns.rs")),
+        Follow::IsOpen("src", true),
+        Follow::Do(TreeOp::Filter("")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::Jump("src/board/group.rs")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src", true),
+        Follow::IsOpen("src/board", false),
+        Follow::Cursor("src/board"),
+        Follow::TreeFocused(false),
+        Follow::Expect {
+            label: "last-file",
+            current: "src/board/group.rs",
+            mark: Want::Folder("src/board"),
+            shown: Some(true),
+        },
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 2),
+        Follow::IsOpen("src/board", false),
+        Follow::Do(TreeOp::Fold("src/board", true)),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src/board", true),
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "last-tick");
+}
+
+#[test]
+fn folder_cursor_skips_a_removed_branch_under_unviewed_only() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::UnviewedOnly),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src/board")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src/lib.rs"),
+        Follow::Do(TreeOp::CursorTo("web/src/board.ts")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src/turns.rs"),
+        Follow::Expect {
+            label: "unchanged",
+            current: "src/turns.rs",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "cursor");
 }
 
 /// A folder's menu opened from the keyboard: the ring leaves the folder's
