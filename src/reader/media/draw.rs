@@ -425,31 +425,30 @@ fn video(
         }
         _ => media.url.clone(),
     };
-    let mut panel: Option<AnyElement> = None;
     let label = copy::open_on(&pictures.provider);
     let spoken = match &table {
-        Some((column, _)) if !column.is_empty() => format!("{column} · {name}"),
+        Some((column, _)) if !column.is_empty() => format!("{column}, {name}"),
         _ => name.clone(),
     };
     let action = match state {
         Some(State::Probed(Some(video))) if allowed => offer(*video, cfg!(target_os = "macos")),
         _ => Offer::LinkOnly,
     };
-    let (controls, note) = match action {
+    let (stage, note) = match action {
         Offer::Note(text) => (None, Some(text)),
         #[cfg(target_os = "macos")]
         Offer::Play(video) => {
-            let dest = table.map_or(&mut panel, |(_, dest)| dest);
             let button = super::player::play(
                 super::player::Clip {
                     id: id.to_owned(),
                     name: spoken.clone(),
                     media: media.clone(),
                     video,
-                    sheet_scroll: pictures.in_sheet.then(|| pictures.scroll.clone()),
+                    scroll: pictures.scroll.clone(),
+                    in_sheet: pictures.in_sheet,
                 },
                 &pictures.cache,
-                dest,
+                table.map(|(_, dest)| dest),
                 cx,
             );
             pictures.rows.playable.set(true);
@@ -485,6 +484,7 @@ fn video(
             .text_color(theme.muted_foreground)
             .child(text)
     }));
+    let playable = stage.is_some();
     let row = v_flex()
         .id(SharedString::from(format!("mdv-{id}")))
         .role(gpui::Role::Group)
@@ -492,12 +492,16 @@ fn video(
         .min_h(px(WORDS_HEIGHT))
         .justify_center()
         .gap(px(2.))
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(6.))
-        .bg(theme.muted)
-        .border_1()
-        .border_color(theme.border)
+        .when(!playable, |row| {
+            row.px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
+        })
+        .when(playable, |row| row.max_w(px(MAX_WIDTH)).gap(px(6.)))
+        .children(stage)
         .child(
             h_flex()
                 .w_full()
@@ -505,13 +509,7 @@ fn video(
                 .justify_between()
                 .gap(px(6.))
                 .child(info)
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(open)
-                        .children(controls),
-                ),
+                .child(open),
         )
         .children(note.map(|text| {
             div()
@@ -525,7 +523,6 @@ fn video(
         .relative()
         .w_full()
         .child(row)
-        .children(panel.take())
         .when(allowed, |row| row.child(probe(pictures, media, true)))
         .into_any_element()
 }

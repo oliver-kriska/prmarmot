@@ -33,12 +33,14 @@ pub(super) struct Clip {
     pub name: String,
     pub media: MediaRef,
     pub video: Video,
-    pub sheet_scroll: Option<gpui::ScrollHandle>,
+    pub scroll: gpui::ScrollHandle,
+    pub in_sheet: bool,
 }
 
 pub(super) struct Active {
     clip: Clip,
     source: FocusHandle,
+    origin: gpui::Point<gpui::Pixels>,
     view: Entity<Player>,
     drawn: Cell<bool>,
     deadline: Instant,
@@ -95,12 +97,19 @@ impl MediaCache {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A retry replaces the player, but Close still returns to the first Play.
+        let origin = self
+            .active
+            .as_ref()
+            .filter(|a| a.source == source)
+            .map_or_else(|| clip.scroll.offset(), |a| a.origin);
         self.stop_video(cx);
         let owner = cx.weak_entity();
         let view = cx.new(|cx| Player::new(owner, &clip, window, cx));
         self.active = Some(Active {
             clip,
             source,
+            origin,
             view,
             drawn: Cell::new(false),
             deadline: Instant::now() + Duration::from_secs(120),
@@ -213,6 +222,7 @@ impl MediaCache {
         let Some(active) = &self.active else {
             return false;
         };
+        active.clip.scroll.set_offset(active.origin);
         active.source.focus(window, cx);
         self.stop_video(cx);
         true
@@ -250,7 +260,8 @@ struct Snapshot {
 struct Player {
     owner: WeakEntity<MediaCache>,
     name: String,
-    sheet_scroll: Option<gpui::ScrollHandle>,
+    scroll: gpui::ScrollHandle,
+    in_sheet: bool,
     reveal: bool,
     _subscriptions: [gpui::Subscription; 4],
     primary: FocusHandle,
@@ -301,7 +312,8 @@ impl Player {
         Self {
             owner,
             name: clip.name.clone(),
-            sheet_scroll: clip.sheet_scroll.clone(),
+            scroll: clip.scroll.clone(),
+            in_sheet: clip.in_sheet,
             reveal: true,
             _subscriptions: [blur, activation, visibility, closed],
             primary,
@@ -382,7 +394,6 @@ impl Player {
                     return self.fail(Phase::Unsupported, cx);
                 };
                 self.native = Some(native);
-                self.reveal = true;
             }
             Phase::Paused | Phase::Ended => {
                 if let Some(native) = &mut self.native {

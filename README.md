@@ -777,8 +777,10 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
   This works for a link on its own or alone in a table cell, too. On an
   Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and
   starts it muted in the overview or the **Description** sheet over a diff.
-  Playing a video saves a temporary copy, even for private uploads. Choose
-  **Close player**, press `Esc` or close the sheet to remove the copy.
+  Click anywhere in the Play area above the caption. The video plays in
+  place, or below the table if you chose a clip in a cell. Playing a video
+  saves a temporary copy, even for private uploads. Choose **Close**, press
+  `Esc` or close the sheet to remove the copy.
 - **The conversation:** comments and review summaries, oldest to newest, as
   cards with the time, the author, a review's decision with its coloured dot,
   and "edited" when the text was changed. A bot's post shows one line with its

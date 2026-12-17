@@ -5,6 +5,53 @@ use super::*;
 use gpui::{point, px, size, AppContext};
 
 #[test]
+fn narrow_sheet_only_offers_play_for_the_supported_cell() {
+    use super::super::{Format, Video};
+    let mock = Mock::new(vec![
+        (
+            upload(1),
+            Fetched::Video(Video {
+                format: Format::WebM,
+                ..CLIP
+            }),
+        ),
+        (
+            upload(2),
+            Fetched::Video(Video {
+                seconds: None,
+                ..CLIP
+            }),
+        ),
+    ]);
+    let mut board = open(Setup {
+        theme: "dark",
+        width: 470.,
+        height: 900.,
+        fetcher: Some(mock.clone()),
+        ..Setup::default()
+    });
+    board.read_atlas();
+    show(
+        &mut board,
+        format!(
+            "| Before | After |\n| --- | --- |\n| {} | [No connection]({}) |",
+            upload(1),
+            upload(2)
+        ),
+    );
+    board.settle_pictures();
+    let left = board.slot(&upload(1));
+    let right = board.slot(&upload(2));
+    assert!(left.right() < right.left() && right.right() <= px(470.));
+    assert!(left.size.height < right.size.height);
+    let play = board.probe("video-play").unwrap();
+    assert!(play.left() >= right.left() && play.right() <= right.right());
+    assert!(mock.movies.seen.lock().unwrap().is_empty());
+    board.shoot("reader-description-play-table-narrow");
+    board.finish();
+}
+
+#[test]
 fn player_keys_and_visibility_belong_to_the_sheet() {
     let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
     let mut board = open(Setup {
@@ -27,6 +74,8 @@ fn player_keys_and_visibility_belong_to_the_sheet() {
     board.settle_pictures();
     assert!(mock.movies.seen.lock().unwrap().is_empty());
     let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());
+    let origin = scroll.offset();
+    board.shoot("reader-description-play-short");
     mock.movies.replies.lock().unwrap().push(Ok(b"tall"));
     board.play_clip(1);
     assert_eq!(board.player().0, "Playing");
@@ -77,9 +126,9 @@ fn player_keys_and_visibility_belong_to_the_sheet() {
     }
     board.press("escape");
     assert!(board.has_sheet() && board.picture_focused(&upload(1)));
-    let after = scroll.offset();
+    assert_eq!(scroll.offset(), origin);
     board.press("pagedown");
-    assert_eq!(scroll.offset(), after);
+    assert_eq!(scroll.offset(), origin);
     board.press("escape");
     assert!(!board.has_sheet());
     board
@@ -117,7 +166,15 @@ fn closing_the_sheet_stops_playback_and_cancels_partial_copies() {
             assert_eq!(board.copies(), 1);
             let mut fixture = None;
             match exit {
-                "player" => board.play_clip(1), // the row now says Close player
+                "player" => {
+                    let key = if pending {
+                        "video-action"
+                    } else {
+                        "video-close"
+                    };
+                    let button = board.probe(key).unwrap();
+                    board.click(button);
+                }
                 "escape" | "i" => board.press(exit),
                 "done" => {
                     let done = board.probe("description-done").unwrap();
@@ -194,6 +251,7 @@ fn private_clip_uses_the_diff_pr_and_never_restarts_the_overview() {
     assert!(bodies.asked.lock().unwrap()[0]
         .0
         .contains("pullRequest(number:128)"));
+    board.shoot("reader-description-play-dark");
     board.play_clip(2);
     assert_eq!(board.player().0, "Playing");
     assert_eq!(board.copies(), 1);

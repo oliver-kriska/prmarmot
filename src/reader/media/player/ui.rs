@@ -14,12 +14,16 @@ use super::super::{
 };
 use super::{Clip, MediaCache, Phase, Player};
 
+const TRIANGLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3Q6 1 8 2L22 11Q24 12 22 13L8 22Q6 23 6 21Z"/></svg>"#;
+const CONTROLS_HEIGHT: f32 = 60.;
+
 pub(in crate::reader::media) fn play(
     clip: Clip,
     cache: &Entity<MediaCache>,
-    panel: &mut Option<AnyElement>,
+    table_panel: Option<&mut Option<AnyElement>>,
     cx: &App,
 ) -> AnyElement {
+    let in_table = table_panel.is_some();
     let selected = cache
         .read(cx)
         .active
@@ -27,12 +31,24 @@ pub(in crate::reader::media) fn play(
         .filter(|a| a.clip.id == clip.id && a.clip.media.url == clip.media.url);
     if let Some(active) = selected {
         active.drawn.set(true);
-        *panel = Some(active.view.clone().into_any_element());
+        if let Some(panel) = table_panel {
+            *panel = Some(
+                v_flex()
+                    .w_full()
+                    .pt(px(6.))
+                    .gap(px(4.))
+                    .text_size(px(13.))
+                    .child(clip.name.clone())
+                    .child(active.view.clone())
+                    .into_any_element(),
+            );
+        }
     }
     Play {
         clip,
         cache: cache.clone(),
-        selected: selected.is_some(),
+        in_table,
+        selected: selected.map(|a| a.view.clone()),
     }
     .into_any_element()
 }
@@ -41,7 +57,8 @@ pub(in crate::reader::media) fn play(
 struct Play {
     clip: Clip,
     cache: Entity<MediaCache>,
-    selected: bool,
+    in_table: bool,
+    selected: Option<Entity<Player>>,
 }
 
 // The scrubber gets first refusal. Don't page the sheet out from under
@@ -67,29 +84,62 @@ impl RenderOnce for Play {
             map.borrow_mut()
                 .insert(self.clip.media.url.clone(), focus.clone())
         });
-        let label = if self.selected {
-            "Close player"
+        // Keep the source's keyed focus alive while the player occupies its slot.
+        let close = self.selected.is_some();
+        if let Some(view) = self.selected.filter(|_| !self.in_table) {
+            return view.into_any_element();
+        }
+        let theme = cx.theme();
+        let (height, disc) = if self.in_table {
+            (96., 44.)
         } else {
-            "Play"
+            (112., 52.)
         };
-        Button::new(id)
-            .small()
-            .label(label)
+        let label = if close { "Close player" } else { "Play" };
+        gpui_base::Button::new(id)
             .track_focus(&focus)
             .accessibility_label(format!("{label}: {}", self.clip.name))
-            .when(!self.selected, |button| button.tooltip(DISCLOSURE))
-            .when(self.clip.sheet_scroll.is_some(), |button| {
-                button.on_key_down(keep_sheet_position)
+            .relative()
+            .w_full()
+            .h(px(height))
+            .flex_none()
+            .rounded(px(6.))
+            .bg(theme.muted)
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.list_hover))
+            .focus_visible(|s| s.border_color(theme.ring))
+            .when(self.clip.in_sheet, |b| b.on_key_down(keep_sheet_position))
+            .when(close, |b| b.text_size(px(13.)).child(label))
+            .when(!close, |b| {
+                b.aria_description(DISCLOSURE)
+                    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new(DISCLOSURE).build(w, cx))
+                    .child(
+                        h_flex()
+                            .size(px(disc))
+                            .justify_center()
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .child(
+                                gpui::svg()
+                                    .data(TRIANGLE)
+                                    .size(px(disc * 0.5))
+                                    .text_color(theme.primary_foreground),
+                            ),
+                    )
+                    .children(crate::app::shots_probe("video-play"))
             })
             .on_click(move |_, w, cx| {
                 self.cache.update(cx, |cache, cx| {
-                    if self.selected {
+                    if close {
                         cache.close_video(w, cx);
                     } else {
                         cache.start_video(self.clip.clone(), focus.clone(), w, cx);
                     }
                 })
             })
+            .into_any_element()
     }
 }
 
@@ -186,34 +236,29 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let in_sheet = self.sheet_scroll.is_some();
-        // The sheet reserves 180 pt for window and dialog chrome. Leave
-        // another 200 for the upload row, notice, title and controls.
-        let height = if in_sheet {
-            (window.viewport_size().height - px(380.)).min(px(MAX_HEIGHT))
+        // Leave room for the sheet chrome, notice, caption and controls.
+        let height = if self.in_sheet {
+            (window.viewport_size().height - px(380.)).clamp(px(112.), px(MAX_HEIGHT))
         } else {
             px(MAX_HEIGHT)
         };
         let view = cx.weak_entity();
         let visibility = canvas(
             move |bounds, w, cx| {
-                let visible = bounds.intersects(&w.content_mask().bounds);
                 let _ = view.update(cx, |p, cx| {
-                    // Reveal Cancel and then the expanded controls once. A
-                    // later scroll away must pause, never pull the user back.
-                    if std::mem::take(&mut p.reveal) {
-                        if let Some(scroll) = &p.sheet_scroll {
-                            let bottom = bounds.bottom() + px(60.); // scrubber and buttons
-                            let dy = bottom - scroll.bounds().bottom();
-                            if dy > px(0.) {
-                                let offset = scroll.offset();
-                                scroll.set_offset(gpui::point(offset.x, offset.y - dy));
-                                w.defer(cx, |w, _| w.refresh());
-                                return;
-                            }
+                    let viewport = p.scroll.bounds();
+                    // Reveal once, on explicit Play. Finishing a download must
+                    // never pull a reader back after they scrolled away.
+                    if std::mem::take(&mut p.reveal) && p.primary.is_focused(w) {
+                        let dy = bounds.bottom() + px(CONTROLS_HEIGHT) - viewport.bottom();
+                        if dy > px(0.) {
+                            let offset = p.scroll.offset();
+                            p.scroll.set_offset(gpui::point(offset.x, offset.y - dy));
+                            w.defer(cx, |w, _| w.refresh());
+                            return;
                         }
                     }
-                    if visible {
+                    if bounds.intersects(&viewport.intersect(&w.content_mask().bounds)) {
                         p.visible = true;
                         // A small download may finish before the first layout.
                         if p.phase == Phase::Ready && p.armed {
@@ -298,49 +343,56 @@ impl Render for Player {
         let frame = self.native.as_ref().and_then(|n| n.frame());
         let has_frame = frame.is_some();
         v_flex()
-            .when(in_sheet, |panel| panel.on_key_down(keep_sheet_position))
+            .when(self.in_sheet, |panel| {
+                panel.on_key_down(keep_sheet_position)
+            })
             .w_full()
             .max_w(px(MAX_WIDTH))
             .gap(px(4.))
-            .pt(px(6.))
             .text_size(px(13.))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .justify_between()
-                    .child(self.name.clone())
-                    .child(div().text_color(theme.muted_foreground).child(title)),
-            )
             .child(
                 div()
                     .id("video-picture")
                     .relative()
                     .w_full()
+                    .h(height)
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .overflow_hidden()
+                    .children(crate::app::shots_probe("video-picture"))
                     .when(picture, |d| {
                         d.role(Role::Button)
                             .tab_index(0)
                             .aria_label(format!("{action}: {}", self.name))
                             .cursor_pointer()
                             .bg(gpui::black())
-                            .h(height)
-                            .border_1()
-                            .border_color(theme.border)
                             .focus_visible(|s| s.border_color(theme.ring))
                             .on_click(cx.listener(|p, _, w, cx| p.toggle(w, cx)))
                             .children(frame)
                     })
-                    .when(!picture, |d| d.h(px(1.)))
+                    .when(!has_frame, |d| {
+                        d.flex()
+                            .items_center()
+                            .justify_center()
+                            .when(picture, |d| d.text_color(gpui::white()))
+                            .child(title)
+                    })
                     .child(visibility),
             )
-            .when(picture, |d| {
-                d.when_some(self.duration, |d, duration| {
-                    d.child(self.scrubber(duration, cx))
-                })
-            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(22.))
+                    .when_some(self.duration.filter(|_| picture), |d, duration| {
+                        d.child(self.scrubber(duration, cx))
+                    }),
+            )
             .child(
                 h_flex()
                     .flex_wrap()
+                    .min_h(px(CONTROLS_HEIGHT - 30.))
                     .gap(px(8.))
                     .items_center()
                     .child(main)
@@ -365,6 +417,7 @@ impl Render for Player {
                             Button::new("video-close")
                                 .small()
                                 .label("Close")
+                                .children(crate::app::shots_probe("video-close"))
                                 .accessibility_label(format!("Close: {}", self.name))
                                 .on_click(move |_, w, cx| {
                                     let _ = owner.update(cx, |cache, cx| cache.close_video(w, cx));
