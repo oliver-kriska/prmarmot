@@ -19,7 +19,10 @@ use super::{Body, Comments, ReaderEvent, ReaderView};
 /// toolbar and the menu's margins.
 pub(crate) fn fill_menu(
     mut menu: PopupMenu,
-    (narrow, noun): (bool, prmarmot_core::provider::RequestNoun),
+    (fit, noun): (
+        Option<super::toolbar::Fit>,
+        prmarmot_core::provider::RequestNoun,
+    ),
     state: impl Fn(MoreItem) -> (bool, bool),
     choose: impl Fn(MoreItem, &mut Window, &mut App) + Clone + 'static,
     recent: Option<Rc<super::MenuBuilder>>,
@@ -27,7 +30,7 @@ pub(crate) fn fill_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let mut skip_separator = false;
-    for entry in more_entries(narrow) {
+    for entry in more_entries(fit.is_some()) {
         let item = match entry {
             MoreEntry::Item(item) => item,
             MoreEntry::Separator => {
@@ -50,6 +53,14 @@ pub(crate) fn fill_menu(
                 continue;
             }
         };
+        if fit.is_some_and(|fit| match item {
+            MoreItem::Description => fit.description,
+            MoreItem::Reload => fit.reload,
+            MoreItem::OpenInBrowser => fit.browser,
+            _ => false,
+        }) {
+            continue;
+        }
         let (enabled, checked) = state(item);
         if item == MoreItem::Description && !enabled {
             continue;
@@ -254,8 +265,6 @@ pub struct FooterWidths {
     /// "2 of 6 viewed" and "2/6 viewed", with their gap.
     pub count: f32,
     pub count_short: f32,
-    /// Done reading with its gap.
-    pub done: f32,
     /// The footer's notice and its Undo, while one is up.
     pub notice: Option<f32>,
 }
@@ -272,8 +281,6 @@ pub struct FooterFit {
     pub count: bool,
     /// "2/6 viewed" for "2 of 6 viewed".
     pub short: bool,
-    /// Done reading beside the count (it stays in More either way).
-    pub done: bool,
 }
 
 impl FooterFit {
@@ -284,14 +291,12 @@ impl FooterFit {
         bar: true,
         count: true,
         short: false,
-        done: true,
     };
 }
 
 /// The order things give way in (design), measured, never at a fixed
 /// width: Jump back, the line count, the track, the count's long form, then
-/// (only while the footer's notice is up) the count, and Done reading
-/// last. The steps never give way; the notice's words cut at their end
+/// (only while the footer's notice is up) the count. The steps never give way; the notice's words cut at their end
 /// only when nothing else is left to give.
 pub fn footer_fit(widths: FooterWidths) -> FooterFit {
     let used = |fit: &FooterFit| {
@@ -307,7 +312,6 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
             + if fit.lines { widths.lines } else { 0. }
             + if fit.bar && fit.count { widths.bar } else { 0. }
             + count
-            + if fit.done { widths.done } else { 0. }
             + widths.notice.unwrap_or(0.)
     };
     let mut fit = FooterFit {
@@ -316,7 +320,7 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
         ..FooterFit::WHOLE
     };
     let noticed = widths.notice.is_some();
-    let steps: [fn(&mut FooterFit, bool); 6] = [
+    let steps: [fn(&mut FooterFit, bool); 5] = [
         |fit, _| fit.jump_back = false,
         |fit, _| fit.lines = false,
         |fit, _| fit.bar = false,
@@ -327,7 +331,6 @@ pub fn footer_fit(widths: FooterWidths) -> FooterFit {
                 fit.bar = false;
             }
         },
-        |fit, _| fit.done = false,
     ];
     for step in steps {
         if used(&fit) <= widths.available {
@@ -835,7 +838,7 @@ mod tests {
 
     /// The track and completion check share one slot. Jump back goes
     /// first, then the line count, then the track, then the count shortens,
-    /// then Done reading leaves; the steps never. The footer's notice may
+    /// the steps never. The footer's notice may
     /// take the count's place, never the steps'.
     #[test]
     fn the_footer_progress_gives_way_in_order() {
@@ -848,7 +851,6 @@ mod tests {
             bar: 92.,
             count: 90.,
             count_short: 70.,
-            done: 90.,
             notice: None,
         };
         let at = |available| {
@@ -857,23 +859,20 @@ mod tests {
                 ..widths
             })
         };
-        let fit = |lines, bar, short, done| FooterFit {
+        let fit = |lines, bar, short| FooterFit {
             jump_back: false,
             lines,
             bar,
             count: true,
             short,
-            done,
         };
-        assert_eq!(at(832.), FooterFit::WHOLE);
-        assert_eq!(at(831.), fit(true, true, false, true));
-        assert_eq!(at(751.), fit(false, true, false, true));
-        assert_eq!(at(671.), fit(false, false, false, true));
-        assert_eq!(at(570.), fit(false, false, true, true));
-        assert_eq!(at(559.), fit(false, false, true, false));
+        assert_eq!(at(742.), FooterFit::WHOLE);
+        assert_eq!(at(741.), fit(true, true, false));
+        assert_eq!(at(661.), fit(false, true, false));
+        assert_eq!(at(581.), fit(false, false, false));
+        assert_eq!(at(480.), fit(false, false, true));
         // Too narrow even then: the steps stay; nothing else is left.
-        assert_eq!(at(300.), fit(false, false, true, false));
-        // The notice up: the count goes before Done reading.
+        assert_eq!(at(300.), fit(false, false, true));
         let noticed = |available| {
             footer_fit(FooterWidths {
                 available,
@@ -881,29 +880,21 @@ mod tests {
                 ..widths
             })
         };
-        assert_eq!(noticed(900.), fit(false, true, false, true));
+        assert_eq!(noticed(810.), fit(false, true, false));
         let without_count = FooterFit {
             jump_back: false,
             lines: false,
             bar: false,
             count: false,
             short: true,
-            done: true,
         };
-        assert_eq!(noticed(650.), without_count);
-        assert_eq!(
-            noticed(600.),
-            FooterFit {
-                done: false,
-                ..without_count
-            }
-        );
+        assert_eq!(noticed(560.), without_count);
         assert_eq!(
             footer_progress(&six(2, 6), FooterFit::WHOLE).as_deref(),
             Some("2 of 6 viewed")
         );
         assert_eq!(
-            footer_progress(&six(2, 6), at(570.)),
+            footer_progress(&six(2, 6), at(480.)),
             Some("2/6 viewed".to_owned())
         );
         assert_eq!(
@@ -921,7 +912,7 @@ mod tests {
             Some("2 viewed among 4 loaded".to_owned())
         );
         assert_eq!(
-            footer_progress(&six(2, 4), at(570.)),
+            footer_progress(&six(2, 4), at(480.)),
             Some("2 viewed among 4 loaded".to_owned())
         );
     }

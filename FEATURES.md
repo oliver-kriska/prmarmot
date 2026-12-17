@@ -1140,7 +1140,7 @@ values in the code. New features get the next free number in their area.
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
   key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
   file being read, Files says "Current file hidden by filter" with **Clear filters**. _since v0.25.0_
-- **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
+- **F-reader-26** **Done reading**, beside **Back** in the toolbar, in **More** at any width, and on
   the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where

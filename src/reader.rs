@@ -21,6 +21,7 @@ pub mod places;
 mod progress;
 mod syntax;
 mod threads;
+mod toolbar;
 mod top_file;
 mod tree_rail;
 mod word_marks;
@@ -149,8 +150,8 @@ pub enum ReaderEvent {
 /// minimum is 900 pt, so the switch has to sit above it (proposal: 1100).
 const NARROW: f32 = 1100.;
 
-/// Below [`NARROW`] points wide, the toolbar folds the request actions
-/// into More (Amp, hub 1169 #7a: 1099 is narrow, 1100 is not).
+/// The file rail and the footer steps switch together. The toolbar fits
+/// its own labels independently.
 fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
@@ -161,9 +162,6 @@ const FOOTER_PAD_X: f32 = 12.;
 const FOOTER_GAP: f32 = 4.;
 const FOOTER_BUTTON_PAD: f32 = 10.;
 const FOOTER_PROGRESS_LEAD: f32 = 8.;
-/// The extra room before Done reading, so it does not read as part of
-/// the count (design: about 8 pt).
-const FOOTER_DONE_GAP: f32 = 8.;
 /// Rounding between measured text and laid-out text.
 const FOOTER_SAFETY: f32 = 8.;
 
@@ -292,7 +290,7 @@ pub(crate) type ShotHeader = (String, f32, f32, f32, f32);
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
-    /// Where the footer's Done reading was drawn last, if it was.
+    /// Where the toolbar's Done reading was drawn last.
     static SHOTS_DONE_AT: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>> =
         const { std::cell::Cell::new(None) };
     /// The focused field's query and the status passed to the painted Find row.
@@ -905,7 +903,7 @@ impl ReaderView {
         })
     }
 
-    /// Where the footer's Done reading was drawn in the last frame.
+    /// Where the toolbar's Done reading was drawn in the last frame.
     pub(crate) fn shots_done_at() -> Option<gpui::Bounds<gpui::Pixels>> {
         SHOTS_DONE_AT.with(|at| at.get())
     }
@@ -4121,7 +4119,12 @@ impl ReaderView {
         is_narrow(f32::from(window.viewport_size().width))
     }
 
-    fn render_toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        progress: Progress,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let (reference, title, branches) = match &self.body {
             Body::Ready(ready) => identity(&ready.pull, self.provider.noun()),
@@ -4144,9 +4147,45 @@ impl ReaderView {
             _ => None,
         };
         let mode = self.mode;
+        let recent = self.recent.clone().filter(|recent| (recent.any)(cx));
+        let short = format!("{}{}", self.provider.noun().prefix(), self.target.number);
+        let fit = toolbar::Fit::measure(
+            window,
+            &reference,
+            &short,
+            state,
+            recent.is_some(),
+            self.provider.reads_descriptions(),
+        );
+        let complete = progress.all_viewed()
+            && progress.held_back == 0
+            && matches!(&self.body, Body::Ready(ready) if every_file_listed(ready) && ready.evidence != Evidence::Unverified)
+            && !self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.action == Some(NoticeAction::LoadLatest));
+        let done = div().relative().flex_none().child(
+            Button::new("reader-done")
+                .small()
+                .label(copy::DONE_READING)
+                .when(complete, |button| button.primary())
+                .tooltip(copy::done_reading_description(self.provider.noun()))
+                .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
+        );
+        #[cfg(all(test, feature = "shots"))]
+        let done = done.child(
+            canvas(
+                |bounds, _, _| SHOTS_DONE_AT.with(|at| at.set(Some(bounds))),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
         h_flex()
             .w_full()
-            .gap_2()
+            .gap(px(8.))
             .px_3()
             .py_1p5()
             .border_b_1()
@@ -4164,14 +4203,22 @@ impl ReaderView {
                             .icon(gpui_component::IconName::ChevronLeft)
                             // 3:1 against the toolbar in every look.
                             .border_color(crate::design::way_out_border(&cx.theme().colors))
-                            .label("Back to board")
+                            .label(fit.back)
                             // Esc gets there too, after closing a menu, Find or a
                             // dialog first (Amp, hub 1169 #2).
                             .tooltip(copy::BACK_TOOLTIP)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Back))),
                     ),
             )
-            .child(div().text_color(theme.muted_foreground).child(reference))
+            .child(done)
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(fit.reference))
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(if fit.short { short } else { reference }),
+            )
             .children(state.map(|label| {
                 div()
                     .id("reader-pull-state")
@@ -4188,40 +4235,73 @@ impl ReaderView {
             // the title shrinks first, the branches keep a readable width,
             // and the spacer, not the title, takes what is left over.
             .child(div().min_w_0().truncate().child(title))
-            .children(branches.map(|text| {
+            .children(branches.filter(|_| fit.branches > 0.).map(|text| {
                 div()
                     .flex_shrink_0()
-                    .max_w(px(280.))
+                    .max_w(px(fit.branches))
                     .text_color(theme.muted_foreground)
                     .font_family(theme.mono_font_family.clone())
                     .truncate()
                     .child(text)
             }))
             .child(div().flex_1())
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("reader-unified")
-                            .small()
-                            .label(copy::LAYOUT_UNIFIED)
-                            .when(mode == DiffMode::Unified, |b| b.primary())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_mode(DiffMode::Unified, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("reader-split")
-                            .small()
-                            .label(copy::LAYOUT_SPLIT)
-                            .when(mode == DiffMode::Split, |b| b.primary())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_mode(DiffMode::Split, window, cx)
-                            })),
-                    ),
-            )
-            // Narrow: the request actions move into More.
-            .when(!narrow && self.provider.reads_descriptions(), |bar| {
+            .when(fit.layout_menu, |bar| {
+                let view = cx.entity().downgrade();
+                bar.child(
+                    Button::new("reader-layout")
+                        .small()
+                        .label(if mode == DiffMode::Unified {
+                            copy::LAYOUT_UNIFIED
+                        } else {
+                            copy::LAYOUT_SPLIT
+                        })
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (label, value) in [
+                                (copy::LAYOUT_UNIFIED, DiffMode::Unified),
+                                (copy::LAYOUT_SPLIT, DiffMode::Split),
+                            ] {
+                                let view = view.clone();
+                                menu = menu.item(
+                                    gpui_component::menu::PopupMenuItem::new(label)
+                                        .checked(mode == value)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = view.update(cx, |reader, cx| {
+                                                reader.choose_mode(value, window, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+            })
+            .when(!fit.layout_menu, |bar| {
+                bar.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            Button::new("reader-unified")
+                                .small()
+                                .label(copy::LAYOUT_UNIFIED)
+                                .when(mode == DiffMode::Unified, |b| b.primary())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_mode(DiffMode::Unified, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("reader-split")
+                                .small()
+                                .label(copy::LAYOUT_SPLIT)
+                                .when(mode == DiffMode::Split, |b| b.primary())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_mode(DiffMode::Split, window, cx)
+                                })),
+                        ),
+                )
+            })
+            .when(fit.description, |bar| {
                 let label = prmarmot_core::reader::description::DESCRIPTION;
                 bar.child(
                     Button::new("reader-description")
@@ -4235,7 +4315,7 @@ impl ReaderView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::ShowDescription))),
                 )
             })
-            .when(!narrow, |bar| {
+            .when(fit.reload, |bar| {
                 bar.child(
                     Button::new("reader-reload")
                         .small()
@@ -4243,7 +4323,9 @@ impl ReaderView {
                         .label(copy::RELOAD_CHANGES)
                         .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                 )
-                .child(
+            })
+            .when(fit.browser, |bar| {
+                bar.child(
                     Button::new("reader-browser")
                         .small()
                         .ghost()
@@ -4253,26 +4335,18 @@ impl ReaderView {
                         })),
                 )
             })
-            .children(
-                self.recent
-                    .clone()
-                    .filter(|recent| !narrow && (recent.any)(cx))
-                    .map(|recent| {
-                        Button::new("reader-recent")
-                            .small()
-                            .ghost()
-                            .label(copy::RECENT_READS)
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu, window, cx| (recent.menu)(menu, window, cx))
-                    }),
-            )
+            .children(recent.clone().filter(|_| fit.recent).map(|recent| {
+                Button::new("reader-recent")
+                    .small()
+                    .ghost()
+                    .label(copy::RECENT_READS)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, window, cx| (recent.menu)(menu, window, cx))
+            }))
             .child({
                 let view = cx.entity().downgrade();
                 let noun = self.provider.noun();
-                let recent = self
-                    .recent
-                    .clone()
-                    .filter(|recent| narrow && (recent.any)(cx));
+                let recent = recent.filter(|_| !fit.recent);
                 Button::new("reader-more")
                     .track_focus(&self.more_focus)
                     .small()
@@ -4286,7 +4360,7 @@ impl ReaderView {
                         let view = view.clone();
                         more::fill_menu(
                             menu,
-                            (narrow, noun),
+                            (Some(fit), noun),
                             |item| {
                                 (
                                     bounds.is_some_and(|b| more::enabled(item, b)),
@@ -4424,7 +4498,6 @@ impl ReaderView {
                 bar: progress::footer_mark_width(progress),
                 count: count(&progress.viewed_text()),
                 count_short: count(&progress.short_text()),
-                done: button(copy::DONE_READING) + FOOTER_DONE_GAP,
                 notice: notice.as_ref().map(|notice| {
                     measure(&notice.text)
                         + FOOTER_PROGRESS_LEAD
@@ -4441,33 +4514,6 @@ impl ReaderView {
             rest.splice(0..0, lines);
         }
         let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
-        #[cfg(all(test, feature = "shots"))]
-        SHOTS_DONE_AT.with(|at| at.set(None));
-        let done = fit.done.then(|| {
-            let done = div().flex_none().relative().ml_2().child(
-                Button::new("reader-footer-done")
-                    .xsmall()
-                    .ghost()
-                    .label(copy::DONE_READING)
-                    // What it does and keeps (design), as the tooltip and
-                    // the accessible description both: Button speaks its
-                    // tooltip as the description.
-                    .tooltip(copy::done_reading_description(self.provider.noun()))
-                    .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx))),
-            );
-            #[cfg(all(test, feature = "shots"))]
-            let done = done.child(
-                gpui::canvas(
-                    |bounds, _, _| SHOTS_DONE_AT.with(|at| at.set(Some(bounds))),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
-            done
-        });
         // The notice's words and its Undo together, "100 files marked
         // viewed · Undo"; it holds no focus and takes none.
         // Announce the notice here once GPUI Fast has an announcement (live region) API; 0.1.22 has none.
@@ -4558,7 +4604,6 @@ impl ReaderView {
                 .children(remaining)
                 .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
                 .children(progress::footer(progress, fit, cx))
-                .children(done)
                 .children(slot)
                 .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
@@ -5812,7 +5857,7 @@ impl Render for ReaderView {
             .min_h_0()
             .bg(theme.background)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_toolbar(narrow, cx))
+            .child(self.render_toolbar(progress, window, cx))
             .children(self.render_layers(narrow, cx))
             .children(self.render_find(cx))
             .children(buttons)

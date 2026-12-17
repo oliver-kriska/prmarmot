@@ -58,11 +58,11 @@ pub(crate) enum Follow {
     Ring(Option<&'static str>),
     /// The reader finishes the pull request.
     Finish,
-    /// Press the footer's Done reading where it was drawn; it must be.
+    /// Press the toolbar's Done reading where it was drawn; it must be.
     ClickDone,
-    /// Whether the footer draws Done reading now.
+    /// Whether the toolbar draws Done reading now.
     DoneShown(bool),
-    /// Rest the pointer on the footer's Done reading until its tooltip
+    /// Rest the pointer on the toolbar's Done reading until its tooltip
     /// is up (0.5 s and its 0.15 s entrance).
     HoverDone,
     /// Choose Done reading in More.
@@ -689,7 +689,7 @@ pub(super) fn run(
             Follow::DoneShown(want) => {
                 draw(cx, any);
                 let drawn = crate::reader::ReaderView::shots_done_at().is_some();
-                assert_eq!(drawn, want, "Done reading in the footer");
+                assert_eq!(drawn, want, "Done reading in the toolbar");
             }
             Follow::MoreDone => {
                 cx.update_window(any, |_, window, cx| {
@@ -1553,7 +1553,7 @@ fn folder_mark_notice_in_the_footer() {
             viewed: 2,
         },
         Follow::FooterSlot { count: false },
-        Follow::DoneShown(false),
+        Follow::DoneShown(true),
         Follow::Shoot("noticed"),
     ];
     folder_scene("light", "classic", 1200., MARK, "notice");
@@ -1561,13 +1561,10 @@ fn folder_mark_notice_in_the_footer() {
     folder_scene("light", "classic", 470., NARROW, "notice-470");
 }
 
-/// Done reading beside the count finishes the visit at partial progress,
-/// with no confirmation; it stays beside the count while it fits (740 and
-/// 470 pt here) and leaves only when it would crowd the steps (460 pt,
-/// the widest where it does on this pull request); More offers it at
-/// every width.
+/// The toolbar offers Done reading even at partial progress and at the
+/// smallest width. More still explains what the command keeps.
 #[test]
-fn done_reading_from_the_footer_and_from_more() {
+fn done_reading_from_the_toolbar_and_from_more() {
     const FOOTER_DONE: &[Follow] = &[
         Follow::Do(TreeOp::View("src/lib.rs")),
         Follow::DoneShown(true),
@@ -1579,7 +1576,7 @@ fn done_reading_from_the_footer_and_from_more() {
     folder_scene("light", "classic", 740., FOOTER_DONE, "done-footer-740");
     folder_scene("light", "classic", 470., FOOTER_DONE, "done-footer-470");
     const MORE_DONE: &[Follow] = &[
-        Follow::DoneShown(false),
+        Follow::DoneShown(true),
         Follow::Finished(false),
         Follow::MoreDone,
         Follow::Finished(true),

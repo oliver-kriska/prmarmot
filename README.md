@@ -874,7 +874,7 @@ here. **Open in browser** takes you to GitHub for any of that.
   and otherwise says where it took you instead. The View menu's **Recent reads**
   lists your places and can clear them. Places hold paths, line numbers and
   commit ids, never code or comment text.
-- **Done reading** (in **More**, or in the footer when it fits) returns to the
+- **Done reading** (beside **Back**, or in **More**) returns to the
   board even if you haven't viewed every file. **Read changes** replaces
   **Continue reading**. The next time you open the PR you start at the first
   file, with your Viewed marks kept. If you had a saved place, the board says
