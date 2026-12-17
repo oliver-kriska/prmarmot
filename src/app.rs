@@ -44,6 +44,8 @@ use crate::table::{
 use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
+const BOARD_SIZE: gpui_component::Size = gpui_component::Size::Small;
+
 pub(crate) mod chrome;
 pub(crate) mod conversation;
 mod details;
@@ -468,6 +470,9 @@ pub struct RootView {
     /// The header count slot's width with the picker at full width, as the
     /// last layout found it (`chrome::fit_header`).
     header_room: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// The last page drawn and the actual top of its table, including any
+    /// extra status line or stale-data notice above it.
+    table_top: Rc<Cell<Option<(u64, Pixels)>>>,
     /// Whether the filter row was compact when last drawn (it comes back
     /// wide only with room to spare).
     tools_compact: Cell<bool>,
@@ -632,6 +637,7 @@ pub(crate) fn shots_drawn(key: &'static str) {
 
 #[cfg(all(test, feature = "shots"))]
 thread_local! {
+    pub(crate) static SHOTS_LOADING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The controls drawn since the set was last cleared.
     pub(crate) static SHOTS_DRAWN: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
@@ -1302,6 +1308,7 @@ impl RootView {
             width_class: initial_class,
             viewport_width: initial_width,
             header_room: Default::default(),
+            table_top: Default::default(),
             tools_compact: Cell::new(false),
             saved_labels: Default::default(),
             save_labelled: Cell::new(true),
@@ -1726,8 +1733,10 @@ impl RootView {
             self.onboarding.read(cx).provider() == prmarmot_local::config::ProviderKind::Gitlab,
         );
         let switching = self.pending_restore.take();
+        let incoming = switching.is_none() && state.page_generation > self.seen_generation;
         let target_url = match &switching {
             Some(key) => self.selections.get(key).cloned(),
+            None if incoming => None,
             None => self.selected_row_url(cx),
         };
         // A selected folded header stays selected while it stays folded.
@@ -1743,6 +1752,14 @@ impl RootView {
         let reads_changes = self.state.read(cx).transport.reads_changes();
         let reads_descriptions = self.state.read(cx).transport.reads_descriptions();
         self.table.update(cx, |table, cx| {
+            let anchors = incoming.then(|| {
+                crate::table::PageAnchors::capture(
+                    table.delegate(),
+                    table.selected_row(),
+                    self.selection_anchor,
+                    table.visible_range().rows().clone(),
+                )
+            });
             table.delegate_mut().provider = provider;
             table.delegate_mut().noun = noun;
             table.delegate_mut().reads_changes = reads_changes;
@@ -1755,7 +1772,21 @@ impl RootView {
             table.delegate_mut().empty = empty;
             table.delegate_mut().set_rows_and_attention(rows, attention);
             table.refresh(cx);
-            if let Some(ix) = target_url.and_then(|u| table.delegate().display_index_of_url(&u)) {
+            let target = if let Some(anchors) = anchors {
+                let position = anchors.resolve(table.delegate());
+                self.selection_anchor = position.range_start;
+                // Keep the fraction of the top row already scrolled away.
+                if position.scroll_rows != 0 {
+                    let scroll = table.vertical_scroll_handle.0.borrow();
+                    let mut offset = scroll.base_handle.offset();
+                    offset.y -= BOARD_SIZE.table_row_height() * position.scroll_rows as f32;
+                    scroll.base_handle.set_offset(offset);
+                }
+                position.caret
+            } else {
+                target_url.and_then(|u| table.delegate().display_index_of_url(&u))
+            };
+            if let Some(ix) = target {
                 self.suppress_ack_for = table.delegate().row(ix).map(|row| row.id.clone());
                 table.delegate().set_click_intent(ix, ClickIntent::Keep);
                 table.set_selected_row(ix, cx);
@@ -2096,6 +2127,9 @@ impl RootView {
             return noun.no_confirmed_conflict_text().into();
         }
         let s = self.state.read(cx);
+        if s.showing_preview() {
+            return "No matches in the partial results. Refresh to retry.".into();
+        }
         let exact = s.mode == Mode::AllOpen
             && (!s.truncated
                 || local_only_terms(&self.filter_text, &self.filter_chips, &s.rows_filter)
@@ -4135,6 +4169,25 @@ enum BodyState {
     Failed(String),
 }
 
+fn checking_empty(
+    noun: RequestNoun,
+    age: Option<i64>,
+    has_rows: bool,
+    filtered: bool,
+) -> Option<String> {
+    match (age, has_rows, filtered) {
+        (Some(_), true, _) => Some("No matches in the saved rows. Checking for updates…".into()),
+        (Some(age), false, _) => Some(format!(
+            "Checking for {}s… Last synced {}.",
+            noun.short(),
+            relative(age)
+        )),
+        (None, true, _) => Some("No matches yet. Still loading…".into()),
+        (None, false, true) => Some("Checking for matches…".into()),
+        (None, false, false) => None,
+    }
+}
+
 fn check_result(check: &AutomaticCheck) -> Option<&CheckResult> {
     match check {
         AutomaticCheck::NotDue(result) => result.as_ref(),
@@ -4424,8 +4477,8 @@ impl RootView {
             }
             let generation = state.read(cx).generation;
             if generation != this.seen_generation {
-                this.seen_generation = generation;
                 this.sync_table(cx);
+                this.seen_generation = generation;
                 // Load more's rows join their sections, not the bottom.
                 if let Some((_, added)) = state
                     .read(cx)
@@ -4446,6 +4499,9 @@ impl RootView {
     /// has not, as the setup screen, a line, or an error with Retry.
     fn render_body(&self, body: BodyState, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
+        if self.visible_count == 0 || !matches!(body, BodyState::Loaded) {
+            self.table_top.set(None);
+        }
         div()
             .flex_1()
             .min_w_0()
@@ -4465,12 +4521,36 @@ impl RootView {
                         .text_color(theme.muted_foreground)
                         .child(self.no_match_text(cx)),
                 ),
-                BodyState::Loaded => this.child(
-                    DataTable::new(&self.table)
-                        .small()
-                        .stripe(false)
-                        .bordered(false),
-                ),
+                BodyState::Loaded => {
+                    // Finish the row adjustment from sync_table before the
+                    // list paints, once the new header height is known.
+                    let top = self.table_top.clone();
+                    let page = self.state.read(cx).page_generation;
+                    let scroll = self.table.read(cx).vertical_scroll_handle.clone();
+                    let probe = gpui::canvas(
+                        move |bounds, _, _| {
+                            if let Some((old_page, y)) = top.replace(Some((page, bounds.top()))) {
+                                if page != old_page && bounds.top() != y {
+                                    let handle = &scroll.0.borrow().base_handle;
+                                    let mut offset = handle.offset();
+                                    offset.y += y - bounds.top();
+                                    handle.set_offset(offset);
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    );
+                    this.relative()
+                        .when(self.visible_count > 0, |this| {
+                            this.child(probe.absolute().top_0().left_0().size_full())
+                        })
+                        .child(
+                            DataTable::new(&self.table)
+                                .with_size(BOARD_SIZE)
+                                .stripe(false)
+                                .bordered(false),
+                        )
+                }
                 BodyState::Setup(setup) => this.child(self.render_setup(setup, cx)),
                 BodyState::ChooseRepository => this.child(self.render_choose_repository(cx)),
                 BodyState::Loading(text) | BodyState::Paused(text) => this.child(
@@ -4702,10 +4782,29 @@ impl Render for RootView {
         // a premature "empty" over a fetch in flight (critique #6).
         let body = {
             let s = self.state.read(cx);
+            let checking = || {
+                if self.visible_count != 0
+                    || !s.syncing()
+                    || s.error.is_some()
+                    || s.pause_text().is_some()
+                {
+                    return None;
+                }
+                unavailable_filter_text(&self.unavailable_filter_terms(cx)).or_else(|| {
+                    checking_empty(
+                        self.noun(cx),
+                        s.last_synced.map(|t| (Local::now() - t).num_seconds()),
+                        !s.rows.is_empty(),
+                        self.filtering() || self.changed_only || self.needs_you_only,
+                    )
+                })
+            };
             if s.setup != SetupStatus::Ready {
                 BodyState::Setup(s.setup.clone())
             } else if s.awaits_repository() {
                 BodyState::ChooseRepository
+            } else if let Some(text) = checking() {
+                BodyState::Loading(text)
             } else if s.last_synced.is_some() || s.showing_preview() {
                 // Early rows of a first load stay up when its rest fails;
                 // the status line says why.
@@ -4722,6 +4821,13 @@ impl Render for RootView {
                 }))
             }
         };
+        #[cfg(all(test, feature = "shots"))]
+        SHOTS_LOADING.with(|slot| {
+            *slot.borrow_mut() = match &body {
+                BodyState::Loading(text) => Some(text.clone()),
+                _ => None,
+            }
+        });
         let glacier = crate::skin::glacier(cx);
         if glacier && matches!(body, BodyState::Loaded) {
             self.fit_to_content(window, cx);
@@ -5067,6 +5173,31 @@ mod tests {
         chrome, layer_address, layer_url, mod_enter_reads_changes, overview_opens, reader_target,
         threads_target, PickerWords,
     };
+
+    #[test]
+    fn empty_during_a_fetch_is_not_a_final_answer() {
+        use super::{
+            checking_empty,
+            RequestNoun::{Merge, Pull},
+        };
+        assert_eq!(
+            checking_empty(Merge, Some(180), false, false).unwrap(),
+            "Checking for MRs… Last synced 3m ago."
+        );
+        assert_eq!(
+            checking_empty(Pull, Some(180), true, true).unwrap(),
+            "No matches in the saved rows. Checking for updates…"
+        );
+        assert_eq!(
+            checking_empty(Pull, None, false, true).unwrap(),
+            "Checking for matches…"
+        );
+        assert_eq!(
+            checking_empty(Pull, None, true, true).unwrap(),
+            "No matches yet. Still loading…"
+        );
+        assert_eq!(checking_empty(Pull, None, false, false), None);
+    }
 
     #[test]
     fn a_layer_url_changes_only_the_number() {

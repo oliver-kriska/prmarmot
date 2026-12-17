@@ -225,6 +225,39 @@ pub fn fetch_view_with_progress(
     )
 }
 
+/// The short opening request is deliberate, not a timeout fallback. A
+/// refusal is terminal, as for any other 15-row request. Success resumes
+/// the view's normal size from the returned cursor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_cold_all_open(
+    transport: &dyn GithubTransport,
+    scope: &BoardScope,
+    me: &str,
+    cfg: &BoardConfig,
+    filter: &RemoteFilter,
+    tracked: Tracked<'_>,
+    pages: PageSize,
+    progress: &mut dyn FnMut(FetchProgress),
+) -> Result<BoardFetch, GhError> {
+    let mode = Mode::AllOpen;
+    let mut fetched = fetch_scoped(
+        transport,
+        mode,
+        scope,
+        me,
+        cfg,
+        tracked,
+        filter,
+        PageSize::Tiny,
+        progress,
+    )?;
+    fetched.pagination.cold_all_open_rows = Some(fetched.rows.len());
+    fetched.pagination.pages = pages;
+    fetch_rest(transport, mode, scope, me, cfg, &mut fetched, progress);
+    settle_turns(transport, mode, false, me, cfg, &mut fetched, progress);
+    Ok(fetched)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_pages(
     transport: &dyn GithubTransport,
@@ -307,9 +340,16 @@ fn next_page(
     step: FetchStep,
     progress: &mut dyn FnMut(FetchProgress),
 ) -> Result<BoardFetch, GhError> {
-    step_down(current.pagination.pages(), |pages, retry| {
+    let remaining = current
+        .pagination
+        .cold_all_open_rows
+        .map_or(usize::from(PAGE_SIZE), |rows| {
+            ALL_OPEN_LIMIT.saturating_sub(rows)
+        });
+    let limit = remaining.min(usize::from(PAGE_SIZE)) as u8;
+    step_down(current.pagination.pages(), limit, |first, retry| {
         progress(FetchProgress::Step { step, retry });
-        fetch_more_sized(transport, mode, scope, me, cfg, current, pages.rows())
+        fetch_more_sized(transport, mode, scope, me, cfg, current, first)
     })
 }
 
@@ -319,23 +359,29 @@ fn next_page(
 /// the error. The fetch it returns remembers the size that answered.
 fn step_down(
     pages: PageSize,
-    mut send: impl FnMut(PageSize, bool) -> Result<BoardFetch, GhError>,
+    limit: u8,
+    mut send: impl FnMut(u8, bool) -> Result<BoardFetch, GhError>,
 ) -> Result<BoardFetch, GhError> {
     let mut pages = pages;
     let mut retry = false;
     loop {
-        match send(pages, retry) {
+        let first = pages.rows().min(limit);
+        match send(first, retry) {
             Ok(mut fetched) => {
                 fetched.pagination.mark_pages(pages);
                 return Ok(fetched);
             }
-            Err(error) if error.is_query_timeout() => match pages.smaller() {
-                Some(smaller) => {
+            Err(error) if error.is_query_timeout() => {
+                // A final page cut to fit must never retry at a larger size
+                // or repeat the 30-row retry already sent by send_with_ids.
+                while pages.rows() >= first {
+                    let Some(smaller) = pages.smaller() else {
+                        return Err(error);
+                    };
                     pages = smaller;
-                    retry = true;
                 }
-                None => return Err(error),
-            },
+                retry = true;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -528,19 +574,10 @@ fn fetch_scoped(
         rows: &tracked.rows[..full],
         status: &status,
     };
-    step_down(pages, |pages, retry| {
-        let tracked = if pages.is_reduced() { reduced } else { tracked };
+    step_down(pages, PAGE_SIZE, |first, retry| {
+        let tracked = if first < PAGE_SIZE { reduced } else { tracked };
         fetch_scoped_sized(
-            transport,
-            mode,
-            scope,
-            me,
-            cfg,
-            tracked,
-            filter,
-            pages.rows(),
-            retry,
-            progress,
+            transport, mode, scope, me, cfg, tracked, filter, first, retry, progress,
         )
     })
 }
@@ -981,6 +1018,9 @@ fn fetch_more_sized(
             next.total = issue_count(&body, "search").or(next.total);
             let requested = std::mem::take(&mut next.pagination.requested_ids);
             merge_all_open(&mut next.rows, &prs, repo, me, cfg, &requested);
+            if let Some(held) = &mut next.pagination.cold_all_open_rows {
+                *held = next.rows.len();
+            }
             next.pagination.requested_ids = requested;
             next.rate = rate;
         }
@@ -1206,7 +1246,7 @@ fn merge_all_open(
             }
         },
         most_recently_updated_first,
-        MAX_BOARD_ROWS * MAX_PAGES_PER_ALIAS as usize,
+        ALL_OPEN_LIMIT,
     );
 }
 

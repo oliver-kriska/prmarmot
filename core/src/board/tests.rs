@@ -4615,7 +4615,7 @@ fn no_human_has_looked_yet_alone_is_routine() {
     assert_eq!(note_presentation(&row).tone, Tone::Success);
 }
 
-/// Answers My PRs' search with as many rows as it asks for, numbered on from
+/// Answers a single search with as many rows as it asks for, numbered on from
 /// the last page, until `total` rows; refuses the requests whose positions
 /// `refuse` names, the way GitHub gives up (504). Records each search's
 /// page size; anything else (the turns follow-up) is refused unrecorded.
@@ -4648,14 +4648,23 @@ impl GithubTransport for Ladder {
     fn graphql(
         &self,
         query: &str,
-        _variables: &[(&str, &str)],
+        variables: &[(&str, &str)],
     ) -> Result<serde_json::Value, GhError> {
-        let Some(size) = [PAGE_SIZE, SMALL_PAGE_SIZE, TINY_PAGE_SIZE]
+        let Some(size) = [PAGE_SIZE, SMALL_PAGE_SIZE, TINY_PAGE_SIZE, 45]
             .into_iter()
             .find(|size| query.contains(&format!("type:ISSUE, first:{size}")))
         else {
             return Err(GhError::Parse("not a search".into()));
         };
+        let mut next = self.next.lock().unwrap();
+        if query.contains("$after") {
+            let after = variables
+                .iter()
+                .find(|(name, _)| *name == "after")
+                .unwrap()
+                .1;
+            assert_eq!(after, format!("c{next}").as_str());
+        }
         self.asked.lock().unwrap().push(size);
         let mut sent = self.sent.lock().unwrap();
         let position = *sent;
@@ -4666,16 +4675,129 @@ impl GithubTransport for Ladder {
                 message: "gh: HTTP 504".into(),
             });
         }
-        let mut next = self.next.lock().unwrap();
         let first = *next;
         let end = (first + u64::from(size)).min(self.total + 1);
         *next = end;
-        Ok(search_page(
-            first..end,
-            &format!("c{end}"),
-            end <= self.total,
-        ))
+        let mut page = search_page(first..end, &format!("c{end}"), end <= self.total);
+        page["data"]["search"]["issueCount"] = json!(self.total);
+        Ok(page)
     }
+}
+
+fn cold_board(transport: &Ladder, pages: PageSize) -> Result<BoardFetch, GhError> {
+    let mut first_preview = None;
+    let board = fetch_cold_all_open(
+        transport,
+        &BoardScope::Repository("acme/widgets".into()),
+        "me",
+        &cfg(),
+        &RemoteFilter::default(),
+        Tracked::default(),
+        pages,
+        &mut |event| {
+            if let FetchProgress::Rows(board) = event {
+                first_preview.get_or_insert(board.rows.len());
+            }
+        },
+    )?;
+    assert_eq!(first_preview, Some(15));
+    Ok(board)
+}
+
+#[test]
+fn cold_all_open_loads_fifteen_then_full_pages_without_losing_rows_at_the_seam() {
+    let transport = Ladder::new(301, &[]);
+    let board = cold_board(&transport, PageSize::Full).unwrap();
+    assert_eq!(transport.asked(), [15, 60, 60, 60, 60, 45]);
+    let mut numbers: Vec<_> = board.rows.iter().map(|r| r.number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=300).collect::<Vec<_>>());
+    assert_eq!(board.pagination.pages(), PageSize::Full);
+    assert!(board.truncated && board.pagination.page_limit_reached(Mode::AllOpen));
+    assert!(!board.pagination.can_load_more(Mode::AllOpen));
+
+    let transport = Ladder::new(300, &[]);
+    let board = cold_board(&transport, PageSize::Small).unwrap();
+    assert_eq!(
+        transport.asked(),
+        [15, 30, 30, 30, 30, 30, 30, 30, 30, 30, 15]
+    );
+    assert_eq!(board.pagination.pages(), PageSize::Small);
+    assert_eq!(board.rows.len(), 300);
+    assert!(!board.truncated);
+}
+
+#[test]
+fn cold_all_open_retries_a_short_last_page_only_at_smaller_sizes() {
+    let transport = Ladder::new(301, &[5, 6, 7]);
+    let board = cold_board(&transport, PageSize::Full).unwrap();
+    assert_eq!(
+        transport.asked(),
+        [15, 60, 60, 60, 60, 45, 30, 30, 15, 15, 15]
+    );
+    assert_eq!(board.rows.len(), 300);
+    assert_eq!(board.pagination.pages(), PageSize::Tiny);
+    assert!(board.pagination.page_limit_reached(Mode::AllOpen));
+}
+
+#[test]
+fn cold_all_open_refuses_once_at_fifteen_and_preserves_a_successful_first_page() {
+    let transport = Ladder::new(80, &[0]);
+    assert!(cold_board(&transport, PageSize::Full)
+        .unwrap_err()
+        .is_query_timeout());
+    assert_eq!(transport.asked(), [15]);
+
+    let transport = Ladder::new(80, &[1, 2, 3, 4]);
+    let board = cold_board(&transport, PageSize::Full).unwrap();
+    assert_eq!(transport.asked(), [15, 60, 30, 30, 15]);
+    assert_eq!(board.rows.len(), 15);
+    assert!(board.truncated && board.pagination.can_load_more(Mode::AllOpen));
+    let more = fetch_more_board(
+        &transport,
+        Mode::AllOpen,
+        "acme/widgets",
+        "me",
+        &cfg(),
+        &board,
+    )
+    .unwrap();
+    assert_eq!(more.rows.len(), 30);
+    assert_eq!(transport.asked(), [15]);
+}
+
+#[test]
+fn cli_and_warm_all_open_still_start_with_a_full_page() {
+    let scope = BoardScope::Repository("acme/widgets".into());
+    let transport = Ladder::new(85, &[]);
+    let board = fetch_view(
+        &transport,
+        Mode::AllOpen,
+        &scope,
+        "me",
+        &cfg(),
+        &RemoteFilter::default(),
+        Tracked::default(),
+        PageSize::Full,
+    )
+    .unwrap();
+    assert_eq!(board.rows.len(), 60);
+    assert_eq!(transport.asked(), [60]);
+    let transport = Ladder::new(85, &[]);
+    let board = fetch_view_with_progress(
+        &transport,
+        Mode::AllOpen,
+        &scope,
+        "me",
+        &cfg(),
+        &RemoteFilter::default(),
+        Tracked::default(),
+        PageSize::Full,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(board.rows.len(), 85);
+    assert_eq!(transport.asked(), [60, 60]);
 }
 
 fn ladder_board(transport: &Ladder, pages: PageSize, window: bool) -> Result<BoardFetch, GhError> {

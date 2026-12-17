@@ -757,6 +757,8 @@ pub struct FailedCheck {
 pub const MAX_EXPANDED_BOARD_ROWS: usize = 120;
 pub const MAX_PAGES_PER_ALIAS: u8 = 5;
 
+const ALL_OPEN_LIMIT: usize = MAX_BOARD_ROWS * MAX_PAGES_PER_ALIAS as usize;
+
 /// Rows a search asks for once GitHub gave up on [`SMALL_PAGE_SIZE`] twice
 /// in a row (Oliver, 2026-12-10): rust-lang/rust's All open took 7.9-10.9 s
 /// at 30 rows, about 0.2-0.3 s a PR, so half the rows is the last step that
@@ -863,6 +865,9 @@ pub struct BoardPagination {
     /// All open's search as page one ran it, filters included. Load more
     /// repeats it exactly: a cursor only pages the search that produced it.
     search: Option<String>,
+    /// A short first page makes the page count an unreliable row count.
+    /// Only the desktop's cold All open path mixes sizes deliberately.
+    cold_all_open_rows: Option<usize>,
     /// All open: the PRs page one found requesting your review, so a Load
     /// more page reads them the same way. At most
     /// [`crate::github::query::MAX_ALL_OPEN_REQUESTED`].
@@ -915,7 +920,12 @@ impl BoardPagination {
     }
 
     fn page_cap(&self) -> u8 {
-        self.pages.page_cap()
+        match self.cold_all_open_rows {
+            None => self.pages.page_cap(),
+            Some(rows) if rows >= ALL_OPEN_LIMIT => 0,
+            // Bound even a search that repeats rows with advancing cursors.
+            Some(_) => PageSize::Tiny.page_cap(),
+        }
     }
 
     pub fn can_load_more(&self, mode: Mode) -> bool {
@@ -925,6 +935,11 @@ impl BoardPagination {
     /// Whether a window refresh goes on to another page by itself
     /// ([`PageSize::refresh_cap`]); past it, Load more still can.
     pub(crate) fn can_refresh_more(&self, mode: Mode) -> bool {
+        if self.cold_all_open_rows.is_some() {
+            return self.can_load_more(mode)
+                && (self.pages != PageSize::Tiny
+                    || self.authored.pages < self.pages.refresh_cap());
+        }
         self.can_load_within(mode, self.pages.refresh_cap())
     }
 

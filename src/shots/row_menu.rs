@@ -107,8 +107,7 @@ impl Board {
         self.cx.update(|cx| root.read(cx).shots_selected_id(cx))
     }
 
-    /// Right-click display row `ix` where it is drawn.
-    fn right_click(&mut self, ix: usize) {
+    fn row_point(&mut self, ix: usize) -> gpui::Point<gpui::Pixels> {
         self.draw();
         let key: &'static str = [
             "board-row-0",
@@ -128,7 +127,12 @@ impl Board {
             .with(|map| map.borrow().get(key).copied())
             .unwrap_or_else(|| panic!("row {ix} was not drawn"));
         // Over the title, clear of the inline action at the row's end.
-        let at = gpui::point(bounds.left() + px(160.), bounds.center().y);
+        gpui::point(bounds.left() + px(160.), bounds.center().y)
+    }
+
+    /// Right-click display row `ix` where it is drawn.
+    fn right_click(&mut self, ix: usize) {
+        let at = self.row_point(ix);
         self.cx
             .update_window(self.any, |_, window, cx| {
                 window.dispatch_event(
@@ -219,6 +223,123 @@ impl Board {
         std::env::remove_var("PRMARMOT_DEMO_NOW");
         let _ = std::fs::remove_dir_all(self.home);
     }
+}
+
+#[test]
+fn a_refresh_keeps_the_selected_pr_at_its_screen_position() {
+    let mut board = open("light");
+    let state = board.state.clone();
+    board.cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            let template = s.rows[0].clone();
+            s.rows = (1..=60)
+                .map(|number| {
+                    let mut row = template.clone();
+                    row.number = number;
+                    row.id = format!("node-{number}");
+                    row.url = format!("https://github.com/demo-labs/atlas/pull/{number}");
+                    row.stack = None;
+                    row
+                })
+                .collect();
+            s.last_synced = Some(chrono::Local::now() - chrono::Duration::minutes(12));
+            s.generation += 1;
+            cx.notify();
+        });
+    });
+    board.draw();
+    let rows = board.pr_rows(9);
+    let (ix, selected) = &rows[8];
+    board.select(*ix);
+    board.cx.update(|cx| {
+        board.table.update(cx, |table, cx| {
+            table
+                .vertical_scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(px(0.), px(-143.)));
+            cx.notify();
+        });
+    });
+    let before = board.row_point(*ix);
+    // A row above vanishes and the old-data notice goes away too.
+    board.cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.rows.retain(|row| row.id != rows[0].1);
+            s.last_synced = Some(chrono::Local::now());
+            s.generation += 1;
+            s.page_generation = s.generation;
+            cx.notify();
+        });
+    });
+    board.draw();
+    assert_eq!(board.selected_id().as_ref(), Some(selected));
+    assert_eq!(board.pr_rows(8)[7].1, *selected);
+    crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    assert_eq!(board.row_point(*ix - 1).y, before.y);
+    board.finish();
+}
+
+#[test]
+fn a_press_cannot_open_the_pr_that_replaces_its_row() {
+    use crate::open::SHOTS_OPENED;
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let mut board = open("light");
+    let rows = board.pr_rows(2);
+    let (ix, pressed) = rows[0].clone();
+    board.select(rows[1].0);
+    let position = board.row_point(ix);
+    let click = |board: &mut Board, down| {
+        let event = if down {
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 2,
+                first_mouse: false,
+            })
+        } else {
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 2,
+            })
+        };
+        board
+            .cx
+            .update_window(board.any, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .expect("dispatch click");
+        board.cx.run_until_parked();
+    };
+    SHOTS_OPENED.with_borrow_mut(Vec::clear);
+    click(&mut board, true);
+    let state = board.state.clone();
+    let replacement = "https://github.com/demo-labs/replacement/pull/88888";
+    board.cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            let row = s.rows.iter_mut().find(|row| row.id == pressed).unwrap();
+            row.id = replacement.into();
+            row.url = replacement.into();
+            s.generation += 1;
+            s.page_generation = s.generation;
+            cx.notify();
+        })
+    });
+    board.draw();
+    assert_eq!(board.pr_rows(1)[0].1, replacement);
+    assert_eq!(board.row_point(ix), position);
+    click(&mut board, false);
+    assert_eq!(board.selected_id().as_ref(), Some(&rows[1].1));
+    SHOTS_OPENED.with_borrow(|urls| assert!(urls.is_empty(), "{urls:?}"));
+    // Control: a fresh double click at the same point opens that PR.
+    click(&mut board, true);
+    click(&mut board, false);
+    SHOTS_OPENED.with_borrow(|urls| assert_eq!(urls.as_slice(), [replacement]));
+    board.finish();
 }
 
 #[test]

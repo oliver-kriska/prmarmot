@@ -161,6 +161,28 @@ impl Provider for GithubProvider {
         )
     }
 
+    fn fetch_cold_all_open(
+        &self,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        pages: crate::board::PageSize,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<BoardFetch, GhError> {
+        board::fetch_cold_all_open(
+            self.transport.as_ref(),
+            scope,
+            me,
+            cfg,
+            filter,
+            tracked,
+            pages,
+            progress,
+        )
+    }
+
     fn fetch_more(
         &self,
         mode: Mode,

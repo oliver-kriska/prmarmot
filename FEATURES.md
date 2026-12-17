@@ -128,6 +128,12 @@ values in the code. New features get the next free number in their area.
   repository switch keeps the selection the same way, so a pin brings back the PR you were on, and a refresh
   still running when you switch, to another view or another repository, lands in that queue's cache when it
   answers instead of being thrown away. _since v0.19.0_
+  Switch back during a first load and you can open the PRs already fetched, including pages that arrived
+  while you were away. The app waits for the completed board before saving it or sending notifications.
+  When rows arrive, the board keeps your selected PR in place where scrolling allows. If it disappears,
+  selection moves to another selected PR, then the next surviving PR or the previous one. Releasing a click
+  over a replacement never opens that PR.
+  _unreleased_
 - **F-board-12** The header counts:
   - PRs this view has loaded.
   - How many of them need you, counted over the view on screen; snoozed PRs never count. _since v0.8.1_ It is the
@@ -156,6 +162,8 @@ values in the code. New features get the next free number in their area.
   🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.
   - It needs one repository: with All repositories selected its tab is disabled and says why.
+  - When there is no saved board, the desktop asks for 15 PRs first, then continues with the usual page size.
+    Refreshing a board already on screen starts at its usual size. _unreleased_
   - Its sections are Involving me's, anyone's PRs in each (F-board-5), plus **Requested from you**, which holds the
     same PRs as the Review queue's section of that name, team requests included.
   - Your own PRs keep their My PRs Note, a PR asking for your review gets its Review queue Note, and anyone else's
@@ -587,6 +595,8 @@ values in the code. New features get the next free number in their area.
   the rest: the Review queue across all repositories shows "Requested from you" when the first search lands, about
   half-way, and every view shows its rows before the follow-up about open threads. A board already on screen stays as
   it is until the whole answer replaces it. _since v0.21.0_
+  During a refresh, the header shows how old the saved rows are. You can open them while the update runs.
+  On first load it counts the rows already in, and a search with no matches says when more may arrive. _unreleased_
 - **F-refresh-3** Each refresh is one GraphQL request.
   - My PRs and Involving me return up to 60 PRs and cost about 4 points.
   - The Review queue returns up to 60 requested and 60 candidate PRs and costs about 8 points.
@@ -661,6 +671,9 @@ values in the code. New features get the next free number in their area.
   its age and updating, paused or failed status. It warns that PRs may have changed or merged and stays until a
   successful refresh, even for an empty snapshot. **Refresh now** is offered when not updating or rate-limited.
   _since v0.20.0_
+  The app saves only unfiltered **All open** boards. The first time you upgrade from v0.28.0 or earlier,
+  **All open** loads again because older files didn't record whether a filter limited the results.
+  **My PRs** and **Review queue** still restore from those files. _unreleased_
 
 ## Settings, theme, shortcuts
 

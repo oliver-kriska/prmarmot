@@ -2,6 +2,48 @@
 //! counts, the footer, the search box and the shortcuts sheet.
 
 use super::*;
+use prmarmot_core::board::FetchStep;
+
+/// The visible count belongs to the current board, even when the incoming
+/// search is further ahead. Its progress is a separate detail.
+fn loading_labels(
+    noun: RequestNoun,
+    age: Option<i64>,
+    visible: bool,
+    loaded: usize,
+    total: Option<u64>,
+    step: Option<FetchStep>,
+) -> Option<(String, String)> {
+    let request = noun.short();
+    if let Some(age) = age {
+        let saved = format!("Saved {}", relative(age));
+        let short = format!("{saved} · Updating…");
+        let full = if visible {
+            format!("{saved} · You can open {request}s while we update.")
+        } else {
+            short.clone()
+        };
+        return Some((full, short));
+    }
+    if loaded == 0 {
+        return None;
+    }
+    let action = match step? {
+        FetchStep::MorePages { .. } => "Loading more…",
+        FetchStep::Turns => "Checking open threads…",
+        FetchStep::ReviewAvailable => "Checking available reviews (2 of 2)…",
+        FetchStep::ReviewRequested | FetchStep::Search => return None,
+    };
+    let count = match total {
+        Some(n) if n > loaded as u64 => format!("{loaded} of {n} {request}s"),
+        _ if loaded == 1 => format!("1 {request}"),
+        _ => format!("{loaded} {request}s"),
+    };
+    Some((
+        format!("{count} loaded · {action}"),
+        format!("{loaded} loaded · {action}"),
+    ))
+}
 
 impl RootView {
     pub(super) fn render_tools(&self, window: &mut Window, cx: &Context<Self>) -> impl IntoElement {
@@ -479,10 +521,9 @@ impl RootView {
         if state.setup != SetupStatus::Ready {
             return None;
         }
-        let title = prmarmot_core::status::stale_board_notice(
-            state.last_synced.map(|t| (Local::now() - t).num_seconds()),
-            self.refresh.as_secs(),
-        )?;
+        let age = (Local::now() - state.last_synced?).num_seconds();
+        let mut title =
+            prmarmot_core::status::stale_board_notice(Some(age), self.refresh.as_secs())?;
         let paused = state.pause_text();
         let syncing = state.syncing();
         let can_refresh = !syncing && paused.is_none();
@@ -497,9 +538,15 @@ impl RootView {
         } else {
             RefreshProgress::Idle
         };
-        let message = self
-            .noun(cx)
-            .stale_board_detail(state.transport.display_name(), progress);
+        let noun = self.noun(cx);
+        let provider = state.transport.display_name();
+        let message = if syncing && self.visible_count > 0 {
+            let request = noun.short();
+            title = format!("Showing saved {request}s · synced {}", relative(age));
+            format!("You can open these {request}s while {provider} updates. Some may have changed or merged.")
+        } else {
+            noun.stale_board_detail(provider, progress)
+        };
         let theme = cx.theme();
         Some(
             h_flex()
@@ -593,6 +640,11 @@ impl RootView {
         // A failure or a pause also has a whole short state for when its
         // sentence has no room (Amp, hub 1562 1c).
         let mut short_state: Option<String> = None;
+        let age = state.last_synced.map(|t| (Local::now() - t).num_seconds());
+        let stale =
+            prmarmot_core::status::stale_board_notice(age, self.refresh.as_secs()).is_some();
+        let mut detail = None;
+        let mut invite = false;
         let (status_text, status_color) = if state.setup == SetupStatus::Checking {
             (
                 if github {
@@ -624,19 +676,57 @@ impl RootView {
                 .backoff_remaining()
                 .map(prmarmot_core::status::paused_short_text);
             (paused, theme.warning)
-        } else if let Some(progress) = state.fetch_progress_text() {
-            (progress, theme.muted_foreground)
+        } else if state.syncing() {
+            let progress = state.fetch_progress_text();
+            let labels = loading_labels(
+                noun,
+                age,
+                self.visible_count > 0 && !stale,
+                state.rows.len(),
+                state.total,
+                state.fetch_step(),
+            );
+            let text = if let Some((wide, compact)) = labels {
+                sync_age = true;
+                invite = age.is_some() && self.visible_count > 0 && !stale;
+                short_state = Some(compact);
+                detail = progress;
+                wide
+            } else {
+                progress.unwrap_or_else(|| {
+                    noun.queue_loading_text(state.mode, state.scope.is_all())
+                        .to_owned()
+                })
+            };
+            (text, theme.muted_foreground)
         } else {
             sync_age = true;
             (
-                noun.queue_sync_text(
-                    state.mode,
-                    state.scope.is_all(),
-                    state.syncing(),
-                    state.last_synced.map(|t| (Local::now() - t).num_seconds()),
+                age.map_or_else(
+                    || {
+                        noun.queue_loading_text(state.mode, state.scope.is_all())
+                            .to_owned()
+                    },
+                    |secs| format!("Synced {}", relative(secs)),
                 ),
                 theme.muted_foreground,
             )
+        };
+        let prefix = if short_state.is_some() && !sync_age {
+            if state.showing_preview() {
+                Some("Partial results".to_owned())
+            } else {
+                age.map(|secs| format!("Saved {}", relative(secs)))
+            }
+        } else {
+            None
+        };
+        let status_text = if let Some(prefix) = prefix {
+            sync_age = true;
+            short_state = short_state.map(|text| format!("{prefix} · {text}"));
+            format!("{prefix} · {status_text}")
+        } else {
+            status_text
         };
         // Under a tenth of the budget left, the readout turns the
         // warning colour well before fetching pauses at the reserve.
@@ -705,18 +795,29 @@ impl RootView {
             })
             .collect();
         let sep_w = measure(" · ", type_size::BODY, style.font_weight);
-        // The status box is at most 28 % of the window, the budget beside it.
-        let status_full = status_text.clone();
+        // Shorten the wording before moving the whole age/state and budget
+        // to the quiet line. Only unstructured messages can be clipped.
+        let status_full = match (&detail, age) {
+            (Some(step), Some(age)) if !invite => format!("Saved {} · {step}", relative(age)),
+            (Some(step), _) => format!("{status_text} · {step}"),
+            (None, _) => status_text.clone(),
+        };
+        let mut show_invitation = false;
         let status_text = {
             let budget_w = state.rate.as_ref().map_or(0., |r| {
                 measure(&r.label(), type_size::SMALL, style.font_weight) + HEADER_GAP
             });
-            header_status_text(
-                status_text,
-                short_state,
-                measure(&status_full, type_size::SMALL, style.font_weight),
-                self.viewport_width * 0.28 - budget_w,
-            )
+            let room = self.viewport_width * if sync_age { 0.4 } else { 0.28 } - budget_w;
+            let width = |text: &str| measure(text, type_size::SMALL, style.font_weight);
+            // A preview already names the page or thread check. Keep the
+            // expanded step and timer on hover rather than saying it twice.
+            if !state.showing_preview() && width(&status_full) <= room {
+                status_full.clone()
+            } else {
+                let wide = width(&status_text);
+                show_invitation = invite && wide > room;
+                header_status_text(status_text, short_state, wide, room)
+            }
         };
         #[cfg(all(test, feature = "shots"))]
         SHOTS_STATUS.with(|slot| *slot.borrow_mut() = Some(status_text.clone()));
@@ -882,6 +983,8 @@ impl RootView {
                 )
                 .when_some(budget, |this, b| this.child(b)),
         );
+        let show_counts =
+            !awaits && (!state.syncing() || !state.rows.is_empty() || self.needs_you_only);
         // One-line toolbar living INSIDE the transparent titlebar: repository
         // identity, primary queue scope, flexible counts, then sync status.
         // An error replaces the sync text — it IS the sync status then.
@@ -942,10 +1045,9 @@ impl RootView {
                     .text_color(theme.muted_foreground)
                     .font_features(crate::design::tabular_numbers())
                     .children(crate::app::shots_probe("header-counts"))
-                    // Nothing is loaded or needs you before a repository is
-                    // chosen, so nothing is counted (design ruling,
-                    // 2026-12-11).
-                    .when(!awaits, |counts| {
+                    // Don't promise “nothing needs you” before a page arrives.
+                    // Keep an active filter available to turn off.
+                    .when(show_counts, |counts| {
                         counts
                             .child(counts_line(
                                 &drawn,
@@ -975,7 +1077,7 @@ impl RootView {
             .when(!fit.status_below, |row| {
                 row.child(status_group.take().expect("the status"))
             });
-        let below = status_group.map(|group| {
+        let below = (status_group.is_some() || show_invitation).then(|| {
             // A quiet line directly below the header, at the header's right
             // edge (Amp, hub 1580).
             h_flex()
@@ -986,7 +1088,13 @@ impl RootView {
                 .px(px(crate::design::HEADER_PAD_X))
                 .pb(px(4.))
                 .children(crate::app::shots_probe("status-line"))
-                .child(group)
+                .gap_3()
+                .text_size(type_size::SMALL)
+                .text_color(theme.muted_foreground)
+                .when(show_invitation, |line| {
+                    line.child(format!("You can open {}s.", noun.short()))
+                })
+                .children(status_group)
                 .into_any_element()
         });
         (row, below)
@@ -3888,6 +3996,33 @@ mod forget_row_tests {
 mod project_word_tests {
     use super::{search_tooltip, shortcut_notes};
     use prmarmot_core::provider::RequestNoun;
+
+    #[test]
+    fn saved_and_incoming_counts_are_distinct() {
+        use super::{loading_labels, FetchStep};
+        let page = Some(FetchStep::MorePages {
+            loaded: 60,
+            total: Some(119),
+        });
+        let saved = loading_labels(RequestNoun::Pull, Some(180), true, 20, None, page).unwrap();
+        assert_eq!(saved.0, "Saved 3m ago · You can open PRs while we update.");
+        assert_eq!(saved.1, "Saved 3m ago · Updating…");
+        let empty = loading_labels(RequestNoun::Merge, Some(180), false, 20, None, page).unwrap();
+        assert_eq!(empty.0, saved.1);
+        let first = loading_labels(RequestNoun::Pull, None, true, 60, Some(119), page).unwrap();
+        assert_eq!(first.0, "60 of 119 PRs loaded · Loading more…");
+        assert_eq!(first.1, "60 loaded · Loading more…");
+        let turns = loading_labels(
+            RequestNoun::Merge,
+            None,
+            true,
+            1,
+            None,
+            Some(FetchStep::Turns),
+        )
+        .unwrap();
+        assert_eq!(turns.0, "1 MR loaded · Checking open threads…");
+    }
 
     /// GitHub's (and Pushin's) words are what they were; GitLab's name a
     /// project. The `repo:` syntax is the same on both.
