@@ -662,10 +662,8 @@ fn left(board: &BoardFetch) -> Vec<(String, TrackedPrStatus, bool)> {
         .collect()
 }
 
-/// A watched PR whose read, or one of its detail reads, fails (not with a
-/// 404) no longer fails the refresh: that PR is left out of the results
-/// and the next one is read. Before, the refresh failed after its board
-/// pages had been read.
+/// A refusal for one watched PR or one of its details leaves that PR out
+/// of the results and the next one is read.
 #[test]
 fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     let refused = |status| GhError::Http {
@@ -676,8 +674,7 @@ fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     fake.edit(|d| {
         d.refused.insert(format!("{PULLS}/2/reviews"), refused(403));
         d.refused.insert(format!("{PULLS}/3"), refused(500));
-        d.refused
-            .insert(format!("{PULLS}/4"), GhError::Timeout("fixture".into()));
+        d.refused.insert(format!("{PULLS}/4"), refused(503));
     });
     let board = watching(&fake).unwrap();
     assert_eq!(board.rows.len(), 1);
@@ -696,10 +693,30 @@ fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     );
 }
 
-/// A refused token or a rate limit on a watched PR's read, or on one of its
-/// detail reads, still ends the refresh.
 #[test]
-fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
+fn a_watched_timeout_keeps_the_board_and_stops_at_the_first_stall() {
+    for path in ["2", "2/reviews", "2/comments", "3"] {
+        let fake = Fake::new();
+        let stalled = format!("{PULLS}/{path}");
+        fake.edit(|d| {
+            d.refused
+                .insert(stalled.clone(), GhError::Timeout("fixture".into()));
+        });
+        let board = watching(&fake).unwrap();
+        assert_eq!(board.rows.len(), 1);
+        assert!(!board.truncated);
+        let mut expected = vec![("1".into(), TrackedPrStatus::Open, true)];
+        if path == "3" {
+            expected.push(("2".into(), TrackedPrStatus::Open, true));
+        }
+        assert_eq!(left(&board), expected);
+        assert_eq!(fake.count(&stalled), 1);
+        fake.edit(|d| assert_eq!(d.calls.last().unwrap().0, stalled));
+    }
+}
+
+#[test]
+fn a_watched_read_stops_on_sign_in_errors_or_rate_limits() {
     let limited = GhError::ProviderRateLimited {
         provider: "Pushin",
         reset_epoch: None,
@@ -715,7 +732,9 @@ fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
         fake.edit(|d| {
             d.refused.insert(path.clone(), error.clone());
         });
-        assert_eq!(watching(&fake).unwrap_err(), error, "{path}");
+        let refreshed = watching(&fake);
+        assert_eq!(fake.count(&format!("{PULLS}/4")), 0, "{path}");
+        assert_eq!(refreshed.unwrap_err(), error, "{path}");
     }
 }
 
@@ -724,7 +743,10 @@ fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
 #[test]
 fn a_watched_pr_read_alone_still_returns_its_error() {
     let fake = Fake::new();
+    let timeout = GhError::Timeout("fixture".into());
     fake.edit(|d| {
+        d.refused.insert(format!("{PULLS}/2"), timeout.clone());
+        d.refused.insert(PULLS.into(), timeout.clone());
         d.refused.insert(
             format!("{PULLS}/1"),
             GhError::Http {
@@ -733,7 +755,16 @@ fn a_watched_pr_read_alone_still_returns_its_error() {
             },
         );
     });
+    assert_eq!(watching(&fake).unwrap_err(), timeout);
     let provider = PushinProvider::new(fake);
+    let ids = [format!("pushin:{REPO}#2")];
+    assert_eq!(
+        provider
+            .fetch_tracked(&ids, "morgan", &BoardConfig::default())
+            .unwrap_err(),
+        timeout
+    );
+    assert_eq!(provider.fetch_tracked_status(&ids).unwrap_err(), timeout);
     let ids = [format!("pushin:{REPO}#1")];
     assert!(matches!(
         provider.fetch_tracked(&ids, "morgan", &BoardConfig::default()),

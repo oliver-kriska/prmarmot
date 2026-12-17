@@ -8,6 +8,7 @@ use crate::github::response::form_encode;
 use crate::github::{GhError, RestResponse, RestTransport, TokenSource};
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const CLIENT_TIMEOUT: &str = "Pushin did not answer within 60s";
 
 pub struct HttpTransport {
     agent: ureq::Agent,
@@ -73,9 +74,7 @@ impl RestTransport for HttpTransport {
             .header("Authorization", format!("Bearer {}", self.token.token()?))
             .call()
             .map_err(|error| match error {
-                ureq::Error::Timeout(_) => {
-                    GhError::Timeout("Pushin did not answer within 60s".into())
-                }
+                ureq::Error::Timeout(_) => GhError::Timeout(CLIENT_TIMEOUT.into()),
                 _ => GhError::Network("Pushin request failed".into()),
             })?;
         let status = response.status().as_u16();
@@ -125,7 +124,10 @@ impl RestTransport for HttpTransport {
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
             .read_to_string()
-            .map_err(|_| GhError::Network("Could not read the Pushin response".into()))?;
+            .map_err(|e| match e {
+                ureq::Error::Timeout(_) => GhError::Timeout(CLIENT_TIMEOUT.into()),
+                _ => GhError::Network("Could not read the Pushin response".into()),
+            })?;
         let body = serde_json::from_str(&text)
             .map_err(|_| GhError::Network("Pushin returned invalid JSON".into()))?;
         Ok(RestResponse { body, headers })

@@ -847,6 +847,91 @@ fn a_watched_batch_gitlab_fails_is_left_out_of_the_refresh() {
     );
 }
 
+/// A field error on one watched MR can recur in exactly the same batch
+/// every refresh. Don't lose the other MR's updates or trust the failed one.
+#[test]
+fn a_watched_error_with_a_path_keeps_its_batch_partners_without_retrying() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let p = provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else if q.contains("GitlabTracked") {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut body = tracked_aliases(vars, project_mr);
+            if q.contains("...Facts") {
+                body["data"]["mr0"] = Value::Null;
+                body["errors"] = json!([{"message":"refused", "path":["mr0"]}]);
+            } else {
+                body["data"]["mr0"]["state"] = json!("merged");
+                body["data"]["mr1"]["state"] = json!("closed");
+                body["errors"] = json!([
+                    {"message":"failed", "path":["mr1","state"]},
+                    {"message":"failed", "path":["mr2"]}
+                ]);
+            }
+            body
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let rows = watched_ids(&[11, 12]);
+    let states = watched_ids(&[21, 22, 23, 24]);
+    for _ in 0..2 {
+        let board = watching(&p, &rows, &states).unwrap();
+        use TrackedPrStatus::{Merged, Open};
+        assert_eq!(
+            left(&board),
+            [
+                ("12".into(), Open, true),
+                ("21".into(), Merged, false),
+                ("24".into(), Open, false)
+            ]
+        );
+        assert!(!board.truncated);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        p.fetch_tracked(&rows, "robin", &Default::default()),
+        Err(GhError::GraphqlErrors(_))
+    ));
+    assert!(matches!(
+        p.fetch_tracked_status(&states),
+        Err(GhError::GraphqlErrors(_))
+    ));
+}
+
+#[test]
+fn a_watched_error_outside_the_asked_aliases_still_rejects_the_batch() {
+    for path in [
+        Value::Null,
+        json!([]),
+        json!(["mr2"]),
+        json!(["mr01"]),
+        json!(["scope"]),
+    ] {
+        let p = provider(move |q, vars| {
+            Ok(if q.contains("GitlabVersion") {
+                version()
+            } else if q.contains("GitlabAuthored") {
+                page(vec![project_mr(1)], None)
+            } else if q.contains("GitlabTracked") {
+                let mut body = tracked_aliases(vars, project_mr);
+                body["errors"] =
+                    json!([{"message":"field", "path":["mr1"]}, {"message":"other", "path":path}]);
+                body
+            } else {
+                json!({"data":{"project":null}})
+            })
+        });
+        let board = watching(&p, &watched_ids(&[11, 12]), &watched_ids(&[21, 22])).unwrap();
+        assert!(board.tracked.is_empty());
+        assert_eq!(board.rows.len(), 1);
+    }
+}
+
 /// An alias the code rejects (a state it does not know, another merge
 /// request's id, or no alias at all) is left out of the refresh, and the
 /// other alias of its batch is kept. Never read as closed or merged.
@@ -874,10 +959,111 @@ fn a_watched_alias_the_code_rejects_is_left_out_of_the_refresh() {
     );
 }
 
-/// A refused sign-in or a rate limit is not one row's doing: it still ends
-/// the refresh, from a row batch or a state batch.
+/// Two rows or twenty states fit a batch. Stall the second batch with a
+/// third still to go, or a follow-up that would normally precede states.
 #[test]
-fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
+fn a_watched_timeout_keeps_the_board_and_stops_at_the_first_stall() {
+    for stalled in ["rows", "size", "turns", "stack", "states"] {
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let count = timeouts.clone();
+        let p = provider(move |q, vars| {
+            if q.contains("GitlabVersion") {
+                return Ok(version());
+            }
+            if q.contains("GitlabAuthored") {
+                return Ok(if vars.contains(&("after", "next")) {
+                    page(vec![project_mr(2)], None)
+                } else {
+                    page(vec![project_mr(1)], Some("next"))
+                });
+            }
+            // The page still asks for its own details after a watched timeout.
+            let watched = vars.iter().any(|(k, v)| {
+                (k.starts_with("iid") && !matches!(*v, "1" | "2"))
+                    || (k.starts_with("id") && !matches!(*v, ID | "gid://gitlab/MergeRequest/102"))
+            });
+            if watched {
+                assert_eq!(
+                    count.load(Ordering::Relaxed),
+                    0,
+                    "after {stalled}: {vars:?}"
+                );
+                let stall = match stalled {
+                    "rows" => {
+                        q.contains("GitlabTracked")
+                            && vars.contains(&("id0", "gid://gitlab/MergeRequest/133"))
+                    }
+                    "states" => {
+                        q.contains("GitlabTracked")
+                            && vars.contains(&("id0", "gid://gitlab/MergeRequest/161"))
+                    }
+                    "size" => q.contains("GitlabSize"),
+                    "turns" => q.contains("GitlabTurns"),
+                    "stack" => q.contains("GitlabStack"),
+                    _ => unreachable!(),
+                };
+                if stall {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    return Err(GhError::Timeout("fixture".into()));
+                }
+            }
+            Ok(if q.contains("GitlabTracked") {
+                tracked_aliases(vars, project_mr)
+            } else {
+                json!({"data":{"project":null}})
+            })
+        });
+        let rows = watched_ids(&[31, 32, 33, 34, 35]);
+        let states = watched_ids(&(41..=81).collect::<Vec<_>>());
+        let first = watching(&p, &rows, &states).unwrap();
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows[0].number, 1);
+        let board = p
+            .fetch_more(
+                Mode::Authored,
+                &project(),
+                "robin",
+                &Default::default(),
+                &first,
+            )
+            .unwrap();
+        assert_eq!(timeouts.load(Ordering::Relaxed), 1, "{stalled}");
+        assert_eq!(board.rows.len(), 2);
+        assert!(!board.truncated);
+        let last = if stalled == "rows" { 32 } else { 35 };
+        let mut expected: Vec<_> = (31..=last)
+            .map(|i| (i.to_string(), TrackedPrStatus::Open, true))
+            .collect();
+        if stalled == "states" {
+            expected.extend((41..=60).map(|i| (i.to_string(), TrackedPrStatus::Open, false)));
+        }
+        assert_eq!(left(&board), expected, "{stalled}");
+    }
+}
+
+#[test]
+fn a_board_page_timeout_is_still_an_error_after_a_watched_timeout() {
+    let p = provider(|q, _| {
+        if q.contains("GitlabVersion") {
+            return Ok(version());
+        }
+        if q.contains("GitlabTracked") {
+            return Err(GhError::Timeout("watched".into()));
+        }
+        assert!(q.contains("GitlabAuthored"));
+        Err(GhError::Timeout("page".into()))
+    });
+    assert_eq!(
+        watching(&p, &watched_ids(&[31]), &[]).unwrap_err(),
+        GhError::Timeout("page".into())
+    );
+}
+
+#[test]
+fn a_watched_read_stops_on_sign_in_errors_or_rate_limits() {
+    // Two batches each (two rows or twenty states per request).
+    let rows = watched_ids(&[31, 32, 33]);
+    let states = watched_ids(&(41..=61).collect::<Vec<_>>());
     let limited = || GhError::ProviderRateLimited {
         provider: "GitLab",
         reset_epoch: None,
@@ -896,9 +1082,15 @@ fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
         let expected = error.clone();
         let p = watched_provider(
             |iid, _| Some(project_mr(iid)),
-            move |_, asked_full| (asked_full == full).then(|| error.clone()),
+            move |first, asked_full| {
+                if asked_full != full {
+                    return None;
+                }
+                assert_eq!(first, if full { 31 } else { 41 }, "unexpected later batch");
+                Some(error.clone())
+            },
         );
-        let refreshed = watching(&p, &watched_ids(&[31]), &watched_ids(&[32]));
+        let refreshed = watching(&p, &rows, &states);
         assert_eq!(refreshed.unwrap_err(), expected, "full {full}");
     }
 }
@@ -915,7 +1107,21 @@ fn a_watched_merge_request_read_alone_still_returns_its_error() {
             }
             Some(mr)
         },
-        |first, _| (first == 43).then(timed_out),
+        |first, _| match first {
+            43 => Some(timed_out()),
+            44 => Some(GhError::Timeout("fixture".into())),
+            _ => None,
+        },
+    );
+    let timeout = GhError::Timeout("fixture".into());
+    assert_eq!(
+        p.fetch_tracked(&watched_ids(&[44]), "robin", &Default::default())
+            .unwrap_err(),
+        timeout
+    );
+    assert_eq!(
+        p.fetch_tracked_status(&watched_ids(&[44])).unwrap_err(),
+        timeout
     );
     assert!(p
         .fetch_tracked(&watched_ids(&[41]), "robin", &Default::default())
