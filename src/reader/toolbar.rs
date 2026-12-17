@@ -42,7 +42,7 @@ impl Fit {
             - button(copy::LAYOUT_UNIFIED)
             - button(copy::LAYOUT_SPLIT)
             - state.map_or(0., |s| text(s, 0.875) + 22.);
-        let full = (text(reference, 1.) + super::identity::BUTTON_EXTRA).min(240.);
+        let full = text(reference, 1.) + super::identity::BUTTON_EXTRA;
         let compact = text(short, 1.) + super::identity::BUTTON_EXTRA;
         // Reserve a readable pair of branch names before adding optional
         // controls. Never skip over a higher priority action that lost out.

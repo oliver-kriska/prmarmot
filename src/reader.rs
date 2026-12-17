@@ -157,12 +157,11 @@ fn is_narrow(width: f32) -> bool {
     width < NARROW
 }
 const RAIL_WIDTH: f32 = 280.;
-/// The footer's side padding, its gap between parts, an xsmall ghost
-/// button's own padding and border, and the progress group's lead.
+/// The footer's side padding, its gap between parts and an xsmall ghost
+/// button's own padding and border.
 const FOOTER_PAD_X: f32 = 12.;
 const FOOTER_GAP: f32 = 4.;
 const FOOTER_BUTTON_PAD: f32 = 10.;
-const FOOTER_PROGRESS_LEAD: f32 = 8.;
 /// Rounding between measured text and laid-out text.
 const FOOTER_SAFETY: f32 = 8.;
 
@@ -258,7 +257,7 @@ enum NoticeAction {
 }
 
 impl Notice {
-    /// Said in the footer's slot beside the progress, not in the band
+    /// Said in the footer's slot beside the steps, not in the band
     /// above the code: a folder mark and its Undo, an untick's note.
     fn in_footer(&self) -> bool {
         matches!(
@@ -399,7 +398,7 @@ pub struct ReaderView {
     /// returns to the saved line (R41).
     held_return: Option<String>,
     /// Files marked viewed in this visit, by path: folded, ticked in the
-    /// rail, counted in the footer (local marks, never sent anywhere).
+    /// rail, counted beside the tabs (local marks, never sent anywhere).
     /// Shared with the headers a render draws, copied only when a mark
     /// changes while a drawn frame still holds it (hub 1260).
     viewed: Rc<HashSet<String>>,
@@ -4551,8 +4550,11 @@ impl ReaderView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let changed = self.pull().filter(|_| self.changed).map(|pull| {
-            let text = copy::changed_reading(self.provider.noun().short(), &short_rev(pull));
+        let changed_text = self
+            .pull()
+            .filter(|_| self.changed)
+            .map(|pull| copy::changed_reading(self.provider.noun().short(), &short_rev(pull)));
+        let changed = changed_text.as_ref().map(|text| {
             div()
                 .id("reader-changed")
                 .role(gpui::Role::Status)
@@ -4563,7 +4565,7 @@ impl ReaderView {
                 .min_w_0()
                 .truncate()
                 .text_color(cx.theme().foreground)
-                .child(gpui::Text::new_inaccessible(text.into()))
+                .child(gpui::Text::new_inaccessible(text.clone().into()))
         });
         let latest = latest_in_footer.then(|| self.latest_button(true, cx));
         let Body::Ready(ready) = &self.body else {
@@ -4579,13 +4581,13 @@ impl ReaderView {
             });
         };
         let theme = cx.theme().clone();
-        let footer = more::Footer {
-            shown: progress.shown,
-            of: progress.total,
-            lines: ready.used.lines,
+        let shown_text = more::footer_shown(progress, every_file_listed(ready));
+        let lines = more::footer_lines(ready.used.lines);
+        let prefix = if shown_text.is_some() || self.changed {
+            "\u{b7} "
+        } else {
+            ""
         };
-        let shown_text = more::footer_shown(footer);
-        let lines = more::footer_rest(footer, narrow);
         let mut notes = Vec::new();
         // What the last Load remaining files did, where it was asked for.
         if let Some(note) = &ready.bulk_note {
@@ -4596,8 +4598,8 @@ impl ReaderView {
             notes.push(copy::viewed_seed_refused(self.provider.display_name()));
         }
         // The footer's own notice: a folder mark with its Undo, or what an
-        // untick at the Viewed bound means. One fixed-height slot beside
-        // the progress, so nothing above it moves.
+        // untick at the Viewed bound means. One fixed-height slot, so
+        // nothing above it moves.
         let notice = self.notice.clone().filter(|notice| notice.in_footer());
         let remaining = self.remaining_button("reader-footer-load-remaining", cx);
         let remaining_label = self.remaining_label().filter(|_| !narrow);
@@ -4610,17 +4612,26 @@ impl ReaderView {
         let fit = {
             let measure =
                 |text: &str| progress::measure(window, text, 0.75, gpui::FontWeight::NORMAL);
-            let count = |text: &str| {
-                progress::measure(
-                    window,
-                    text,
-                    0.75,
-                    progress::Position::Footer.weight(progress),
-                ) + FOOTER_PROGRESS_LEAD
-                    + FOOTER_GAP
-            };
             let button = |label: &str| measure(label) + FOOTER_BUTTON_PAD + FOOTER_GAP;
-            let mut fixed = button(&shown_text) + FOOTER_SAFETY;
+            let text_gap = FOOTER_GAP
+                + if prefix.is_empty() {
+                    0.
+                } else {
+                    measure(prefix)
+                };
+            let mut fixed = FOOTER_SAFETY;
+            if let Some(text) = &changed_text {
+                fixed += measure(text) + FOOTER_GAP;
+                if latest_in_footer {
+                    fixed += button(toolbar::LATEST) + 14.;
+                }
+            }
+            if let Some(label) = &shown_text {
+                fixed += measure(label) + FOOTER_GAP;
+                if narrow && remaining.is_some() {
+                    fixed += FOOTER_BUTTON_PAD;
+                }
+            }
             if let Some((label, _)) = &remaining_label {
                 fixed += button(label);
             }
@@ -4632,40 +4643,34 @@ impl ReaderView {
                 .map(|item| button(item.label()))
                 .sum::<f32>();
             if !notes.is_empty() {
-                fixed += FOOTER_GAP;
+                fixed += text_gap + measure(&notes.join(" \u{b7} "));
             }
-            let dotted = |text: &str| measure(&format!("\u{b7} {text}")) + FOOTER_GAP;
-            more::footer_fit(more::FooterWidths {
-                available: f32::from(window.viewport_size().width) - FOOTER_PAD_X * 2.,
-                fixed,
-                jump_back: if bounds.jump_back {
-                    button(more::MoreItem::JumpBack.label())
+            if let Some(notice) = &notice {
+                fixed += measure(&notice.text) + measure("· ") + FOOTER_GAP;
+                if notice.action == Some(NoticeAction::UndoMarks) {
+                    fixed += measure("\u{b7}") + FOOTER_GAP + button(copy::UNDO);
+                }
+            }
+            let room = f32::from(window.viewport_size().width) - FOOTER_PAD_X * 2. - fixed;
+            let line_width = measure(&lines)
+                + if notes.is_empty() {
+                    text_gap
                 } else {
-                    0.
-                },
-                lines: lines.first().map_or(0., |text| dotted(text)),
-                bar: progress::footer_mark_width(progress),
-                count: count(&progress.viewed_text()),
-                count_short: count(&progress.short_text()),
-                notice: notice.as_ref().map(|notice| {
-                    measure(&notice.text)
-                        + FOOTER_PROGRESS_LEAD
-                        + FOOTER_GAP
-                        + notice
-                            .action
-                            .filter(|action| *action == NoticeAction::UndoMarks)
-                            .map_or(0., |_| measure(" \u{b7} ") + button(copy::UNDO))
-                }),
-            })
+                    measure(" \u{b7} ")
+                };
+            let jump_width = if bounds.jump_back {
+                button(more::MoreItem::JumpBack.label())
+            } else {
+                0.
+            };
+            more::footer_fit(room, line_width, jump_width)
         };
-        let mut rest: Vec<String> = notes;
         if fit.lines {
-            rest.splice(0..0, lines);
+            notes.insert(0, lines);
         }
-        let text = (!rest.is_empty()).then(|| format!("\u{b7} {}", rest.join(" \u{b7} ")));
+        let text = (!notes.is_empty()).then(|| format!("{prefix}{}", notes.join(" \u{b7} ")));
         // The notice's words and its Undo together, "100 files marked
         // viewed · Undo"; it holds no focus and takes none.
-        // Announce the notice here once GPUI Fast has an announcement (live region) API; 0.1.22 has none.
         let slot = notice.map(|notice| {
             let undo = notice.action == Some(NoticeAction::UndoMarks);
             h_flex()
@@ -4675,9 +4680,11 @@ impl ReaderView {
                 .relative()
                 .flex_shrink(1.)
                 .min_w_0()
-                .ml_2()
                 .gap_1()
                 .text_color(theme.foreground)
+                .when(text.is_some() || !prefix.is_empty(), |slot| {
+                    slot.child(gpui::Text::new_inaccessible("·".into()))
+                })
                 .child(div().min_w_0().truncate().child(notice.text.clone()))
                 .when(undo, |slot| {
                     slot.child(div().flex_none().child("\u{b7}")).child(
@@ -4698,21 +4705,28 @@ impl ReaderView {
         });
         // Beside the shown count when wide; narrow, the count opens the
         // Files picker, which offers it at its top (Amp's review).
-        let shown: AnyElement = if narrow && remaining.is_some() {
-            Button::new("reader-footer-shown")
-                .xsmall()
-                .ghost()
-                .label(shown_text)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.picker_open = true;
-                    this.nav = threads::Nav::Files;
-                    this.filter.update(cx, |input, cx| input.focus(window, cx));
-                    cx.notify();
-                }))
-                .into_any_element()
-        } else {
-            div().flex_none().child(shown_text).into_any_element()
-        };
+        let shown = shown_text.map(|label| {
+            let group = div()
+                .flex_none()
+                .relative()
+                .children(crate::app::shots_probe("reader-footer-shown"));
+            if narrow && remaining.is_some() {
+                group.child(
+                    Button::new("reader-footer-shown")
+                        .xsmall()
+                        .ghost()
+                        .label(label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.picker_open = true;
+                            this.nav = threads::Nav::Files;
+                            this.filter.update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        })),
+                )
+            } else {
+                group.child(label)
+            }
+        });
         let remaining = remaining.filter(|_| !narrow);
         let jump_back = ready.jump_target().filter(|_| fit.jump_back).map(|origin| {
             let name =
@@ -4761,14 +4775,9 @@ impl ReaderView {
                 .border_color(theme.border)
                 .children(changed)
                 .children(latest)
-                .when(!self.changed || progress.shown != progress.total, |row| {
-                    row.child(shown)
-                })
+                .children(shown)
                 .children(remaining)
                 .children(text.map(|text| div().flex_shrink(1.).min_w_0().truncate().child(text)))
-                .when(!self.changed, |row| {
-                    row.children(progress::footer(progress, fit, cx))
-                })
                 .children(slot)
                 .child(div().flex_1())
                 // Hide all leaves one control, not a gutter full of marks
@@ -4861,10 +4870,11 @@ impl ReaderView {
         let cursor = self.tree_ring(&rows, window, cx);
         let inks = self.kind_inks(cx);
         let stroke = crate::code_colors::current_stroke(&cx.theme().colors);
-        // While pages remain the counts are of what is loaded (review
-        // 0c5ed7a M3), as the batches notice says.
-        let partial = entries.len() < ready.pull.changed_files;
-        let count_text = tree::header_count(projection.matching, entries.len(), partial);
+        // A complete unfiltered list would only repeat the progress total.
+        // Keep the scope of a partial list and the result of every filter.
+        let partial = !every_file_listed(ready);
+        let count_text = (filtered || partial)
+            .then(|| tree::header_count(projection.matching, entries.len(), partial));
         // The file being read is one the filters leave out: say so, with
         // the way out, and keep the results still (the empty list says it
         // already when nothing is left).
@@ -5054,8 +5064,15 @@ impl ReaderView {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1())
-            .child(count_text);
+            .children(count_text.map(|text| {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
+                    .child(text)
+                    .children(crate::app::shots_probe("reader-filter-count"))
+            }));
         let threads_nav = self.nav == threads::Nav::Threads;
         let tab =
             |id: &'static str, label: &'static str, nav: threads::Nav, cx: &mut Context<Self>| {
@@ -5145,7 +5162,14 @@ impl ReaderView {
         let remaining = picker
             .then(|| self.remaining_button("reader-picker-load-remaining", cx))
             .flatten()
-            .map(|button| h_flex().px_2().pt_1().child(button));
+            .map(|button| {
+                h_flex()
+                    .relative()
+                    .px_2()
+                    .pt_1()
+                    .child(button)
+                    .children(crate::app::shots_probe("reader-picker-load-remaining"))
+            });
         Some(
             v_flex()
                 .id(if picker {

@@ -1,20 +1,18 @@
-//! The same file coverage beside the navigation tabs and in the footer.
-//! Only the footer owns an accessibility value, even when a notice takes
-//! the space normally occupied by its count.
+//! One review progress indicator beside Files and Threads, whether in the
+//! rail, the picker, or the row that opens it.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rems, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    div, px, rems, App, Div, FontWeight, Hsla, InteractiveElement, ParentElement,
     StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::{h_flex, ActiveTheme, Icon, Sizable};
 use prmarmot_core::reader::{copy, progress::Progress};
 
-use super::{more::FooterFit, tree_rail::VIEWED_ICON, RAIL_WIDTH};
+use super::{tree_rail::VIEWED_ICON, RAIL_WIDTH};
 use crate::design::{hex, over_surface, passing_ink};
 
-const TOP_TRACK: f32 = 44.;
-const FOOTER_TRACK: f32 = 84.;
+const TRACK: f32 = 44.;
 const CHECK: f32 = 16.;
 const GAP: f32 = 6.;
 
@@ -29,40 +27,12 @@ pub(super) fn measure(window: &Window, text: &str, size: f32, weight: FontWeight
         .into()
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Position {
-    Top,
-    Footer,
-}
-
-impl Position {
-    pub(super) fn weight(self, progress: Progress) -> FontWeight {
-        if progress.all_viewed() {
-            FontWeight::SEMIBOLD
-        } else if matches!(self, Self::Top) && progress.complete() {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        }
-    }
-}
-
-pub(super) fn footer_mark_width(progress: Progress) -> f32 {
-    if progress.all_viewed() {
-        CHECK + GAP
-    } else if progress.fraction().is_some() {
-        FOOTER_TRACK + 8.
-    } else {
-        0.
-    }
-}
-
 /// The track may be empty or nearly full, but only a check means done.
-fn fill_width(width: f32, fraction: f32) -> f32 {
+fn fill_width(fraction: f32) -> f32 {
     if fraction == 0. {
         0.
     } else {
-        (width * fraction).clamp(2., width - 2.)
+        (TRACK * fraction).clamp(2., TRACK - 2.)
     }
 }
 
@@ -76,73 +46,13 @@ fn ink(color: Hsla, foreground: Hsla, surface: u32, minimum: f64) -> Hsla {
     }
 }
 
-fn signal(progress: Progress, text: String, position: Position, mark: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    let done = progress.all_viewed();
-    let top = matches!(position, Position::Top);
-    let track = if top { TOP_TRACK } else { FOOTER_TRACK };
-    let fg = theme.foreground;
-    let bg = hex(theme.background);
-    let label = if done || !progress.complete() {
-        theme.muted_foreground
-    } else {
-        fg
-    };
-    let mut row = h_flex()
-        .flex_none()
-        .text_xs()
-        .font_weight(position.weight(progress))
-        .whitespace_nowrap()
-        .text_color(ink(label, fg, bg, 4.5))
-        .gap(px(if top || done { GAP } else { 8. }));
-    if mark && done {
-        crate::app::shots_drawn(if top {
-            "progress-top-check"
-        } else {
-            "progress-footer-check"
-        });
-        row = row.child(
-            Icon::empty()
-                .path(VIEWED_ICON)
-                .with_size(px(CHECK))
-                .text_color(ink(theme.success, fg, bg, 3.)),
-        );
-    } else if let Some(fraction) = progress.fraction().filter(|_| mark) {
-        crate::app::shots_drawn(if top {
-            "progress-top-track"
-        } else {
-            "progress-footer-track"
-        });
-        let surface = over_surface(theme.border, theme.background);
-        row = row.child(
-            div()
-                .flex_none()
-                .w(px(track))
-                .h(px(5.))
-                .rounded(px(2.5))
-                .bg(theme.border)
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(fill_width(track, fraction)))
-                        .rounded(px(2.5))
-                        .bg(ink(theme.primary, fg, surface, 3.)),
-                ),
-        );
-    }
-    row.child(gpui::Text::new_inaccessible(text.into()))
-}
-
 pub(super) enum Row {
     Rail,
     Picker,
     Launcher { files: bool },
 }
 
-pub(super) fn top(progress: Progress, row: Row, window: &Window, cx: &App) -> Option<Div> {
-    if progress.total == 0 {
-        return None;
-    }
+fn room(row: Row, window: &Window) -> f32 {
     // The rail has a one-point right border. The launcher uses small
     // buttons instead of xsmall, and omits Files on a one-file comparison.
     let width = match row {
@@ -159,63 +69,86 @@ pub(super) fn top(progress: Progress, row: Row, window: &Window, cx: &App) -> Op
     } else {
         button(copy::FILES) + 4.
     };
-    let room = width - left - files - button(copy::THREADS) - 8. - 8.;
-    let done = progress.all_viewed();
-    let weight = Position::Top.weight(progress);
-    let measure = |text: &str| measure(window, text, 0.75, weight);
-    let mut text = progress.short_text();
-    if done {
-        let full = progress.viewed_text();
-        if measure(&full) + CHECK + GAP <= room {
-            text = full;
-        }
-    }
-    let spare = room - measure(&text);
-    if spare < if done { CHECK + GAP } else { 0. } {
-        return None;
-    }
-    Some(
-        div().flex_1().flex().justify_end().child(
-            signal(
-                progress,
-                text,
-                Position::Top,
-                done || spare >= TOP_TRACK + GAP,
-                cx,
-            )
-            .relative()
-            .children(crate::app::shots_probe("reader-top-count")),
-        ),
-    )
+    width - left - files - button(copy::THREADS) - 8. - 8.
 }
 
-pub(super) fn footer(progress: Progress, fit: FooterFit, cx: &App) -> Option<impl IntoElement> {
+pub(super) fn top(progress: Progress, row: Row, window: &Window, cx: &App) -> Option<Div> {
     if progress.total == 0 {
         return None;
     }
-    let full = progress.viewed_text();
-    let mut group = div()
+    let theme = cx.theme();
+    let done = progress.all_viewed();
+    // A long partial count can wrap. Never drop its loaded qualifier or
+    // the completion sentence just because the rail is short of room.
+    let (text, weight) = if done {
+        (progress.viewed_text(), FontWeight::SEMIBOLD)
+    } else if progress.complete() {
+        (progress.short_text(), FontWeight::MEDIUM)
+    } else {
+        (progress.viewed_text(), FontWeight::NORMAL)
+    };
+    let track = progress.fraction().filter(|_| {
+        !done && measure(window, &text, 0.75, weight) + TRACK + GAP <= room(row, window)
+    });
+    let fg = theme.foreground;
+    let bg = hex(theme.background);
+    let label = if done || !progress.complete() {
+        theme.muted_foreground
+    } else {
+        fg
+    };
+    let mut row = h_flex()
         .id("reader-progress-bar")
         .role(gpui::Role::ProgressIndicator)
         .aria_label(copy::REVIEW_PROGRESS)
-        .aria_value(full)
+        .aria_value(progress.viewed_text())
         .when(progress.complete(), |group| {
             group
                 .aria_min_numeric_value(0.)
                 .aria_max_numeric_value(progress.total as f64)
                 .aria_numeric_value(progress.viewed.min(progress.total) as f64)
-        });
-    if let Some(text) = super::more::footer_progress(&progress, fit) {
-        group = group
-            .relative()
-            .flex_none()
-            .ml_2()
-            .child(signal(progress, text, Position::Footer, fit.bar, cx))
-            .children(crate::app::shots_probe("reader-footer-count"));
-    } else {
-        group = group.absolute().size(px(1.));
+        })
+        .relative()
+        .min_w_0()
+        .text_xs()
+        .font_weight(weight)
+        .whitespace_normal()
+        .text_right()
+        .text_color(ink(label, fg, bg, 4.5))
+        .gap(px(GAP));
+    if done {
+        crate::app::shots_drawn("progress-top-check");
+        row = row.child(
+            Icon::empty()
+                .path(VIEWED_ICON)
+                .with_size(px(CHECK))
+                .text_color(ink(theme.success, fg, bg, 3.)),
+        );
+    } else if let Some(fraction) = track {
+        crate::app::shots_drawn("progress-top-track");
+        let surface = over_surface(theme.border, theme.background);
+        row = row.child(
+            div()
+                .flex_none()
+                .w(px(TRACK))
+                .h(px(5.))
+                .rounded(px(2.5))
+                .bg(theme.border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(fill_width(fraction)))
+                        .rounded(px(2.5))
+                        .bg(ink(theme.primary, fg, surface, 3.)),
+                ),
+        );
     }
-    Some(group)
+    Some(
+        div().flex_1().min_w_0().flex().justify_end().child(
+            row.child(gpui::Text::new_inaccessible(text.into()))
+                .children(crate::app::shots_probe("reader-top-count")),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -223,24 +156,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_last_file_replaces_the_track_even_when_a_fraction_would_round_up() {
-        let mut p = Progress {
-            total: 1000,
-            listed: 1000,
-            ..Default::default()
-        };
-        for width in [TOP_TRACK, FOOTER_TRACK] {
-            assert_eq!(fill_width(width, 0.), 0.);
-            assert_eq!(fill_width(width, 1. / 1000.), 2.);
-            assert_eq!(fill_width(width, 999. / 1000.), width - 2.);
-        }
-        assert_eq!(fill_width(FOOTER_TRACK, 2. / 6.), 28.);
-        assert_eq!(footer_mark_width(p), 92.);
-        p.viewed = 1000;
-        assert_eq!(footer_mark_width(p), 22.);
-        p.total += 1;
-        assert_eq!(footer_mark_width(p), 0.);
-        assert_eq!(footer_mark_width(Progress::default()), 0.);
+    fn the_track_never_rounds_up_to_full_or_down_to_empty() {
+        assert_eq!(fill_width(0.), 0.);
+        assert_eq!(fill_width(1. / 1000.), 2.);
+        assert_eq!(fill_width(0.5), TRACK / 2.);
+        assert_eq!(fill_width(999. / 1000.), TRACK - 2.);
     }
 
     #[test]

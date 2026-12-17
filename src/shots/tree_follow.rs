@@ -49,11 +49,8 @@ pub(crate) enum Follow {
         viewed: usize,
         folded: usize,
     },
-    /// The footer's notice is up beside the steps, all of it inside the
-    /// window, and the count is drawn (or gave way to it).
-    FooterSlot {
-        count: bool,
-    },
+    /// The notice, Undo and steps fit below the code; progress stays above.
+    FooterSlot,
     /// The row drawn with the keyboard ring, by its real path.
     Ring(Option<&'static str>),
     /// The reader finishes the pull request.
@@ -626,24 +623,27 @@ pub(super) fn run(
                 assert_eq!(layout(), layout_before, "nothing moves as it goes");
                 assert_eq!(probe("reader-footer-notice"), None, "the slot is empty");
             }
-            Follow::FooterSlot { count } => {
+            Follow::FooterSlot => {
                 draw(cx, any);
                 let slot = probe("reader-footer-notice").expect("the notice in the footer");
                 let steps = probe("reader-footer-steps").expect("the steps stay");
                 let width = cx
                     .update_window(any, |_, window, _| window.viewport_size().width)
                     .expect("width");
-                let drawn = probe("reader-footer-count");
-                println!("follow {name} footer slot {slot:?}, steps {steps:?}, count {drawn:?}");
+                let progress = probe("reader-top-count").expect("progress beside the navigation");
+                let undo = probe("reader-footer-undo").expect("Undo stays with the notice");
+                assert!(progress.bottom() <= slot.top());
+                assert!(undo.left() > slot.left() && undo.right() <= slot.right() + gpui::px(0.5));
                 assert!(
                     slot.right() <= steps.left(),
                     "the notice never crowds the steps"
                 );
                 assert!(steps.right() <= width, "the steps inside the window");
-                assert_eq!(drawn.is_some(), count, "the count beside the notice");
-                if let Some(drawn) = drawn {
-                    assert!(drawn.right() <= slot.left(), "the count before the notice");
-                }
+                assert!(
+                    probe("reader-footer-shown").is_none(),
+                    "all six files are shown"
+                );
+                assert!(probe("reader-footer-count").is_none());
             }
             Follow::Ring(want) => {
                 draw(cx, any);
@@ -1583,13 +1583,9 @@ fn folder_menu_takes_the_focus_ring() {
     }
 }
 
-/// The footer's review progress on the demo's six files: one quiet 84 × 4
-/// bar beside the count, "2 of 6 viewed" and Done reading; every file
-/// viewed, "All 6 files viewed" and a full bar. Both appearances, both
-/// skins; at the narrow width the line count goes first; then, as the room
-/// measured runs out, the track, then the count is said "2/6 viewed" with
-/// Done reading still beside it (470 pt here).
-const FOOTER: &[Follow] = &[
+/// Two files viewed, then all six: the check replaces the track beside
+/// Files and Threads. Keep the existing shot names for comparison.
+const PROGRESS: &[Follow] = &[
     Follow::Do(TreeOp::Jump("src/turns.rs")),
     Follow::Do(TreeOp::View("src/lib.rs")),
     Follow::Viewed(2),
@@ -1604,19 +1600,18 @@ const FOOTER: &[Follow] = &[
 ];
 
 #[test]
-fn footer_review_progress() {
+fn review_progress_beside_navigation() {
     for skin in ["classic", "glacier"] {
         for theme in ["light", "dark"] {
-            folder_scene(theme, skin, 1200., FOOTER, "footer");
+            folder_scene(theme, skin, 1200., PROGRESS, "footer");
         }
     }
-    folder_scene("light", "classic", 900., FOOTER, "footer-900");
-    folder_scene("light", "classic", 740., FOOTER, "footer-740");
-    folder_scene("light", "classic", 470., FOOTER, "footer-470");
+    folder_scene("light", "classic", 900., PROGRESS, "footer-900");
+    folder_scene("light", "classic", 740., PROGRESS, "footer-740");
+    folder_scene("light", "classic", 470., PROGRESS, "footer-470");
 }
 
-/// A folder mark's notice shares the footer with the progress: wide, both;
-/// narrow, the count gives way to it, then Done reading; the steps never.
+/// The notice and Undo never displace progress, even at 470 pt.
 #[test]
 fn folder_mark_notice_in_the_footer() {
     const MARK: &[Follow] = &[
@@ -1627,24 +1622,13 @@ fn folder_mark_notice_in_the_footer() {
             refused: 0,
             viewed: 2,
         },
-        Follow::FooterSlot { count: true },
-        Follow::Shoot("noticed"),
-    ];
-    const NARROW: &[Follow] = &[
-        Follow::MarkFolder {
-            folder: "web",
-            on: true,
-            changed: 1,
-            refused: 0,
-            viewed: 2,
-        },
-        Follow::FooterSlot { count: false },
+        Follow::FooterSlot,
         Follow::DoneShown(true),
         Follow::Shoot("noticed"),
     ];
     folder_scene("light", "classic", 1200., MARK, "notice");
     folder_scene("light", "classic", 740., MARK, "notice-740");
-    folder_scene("light", "classic", 470., NARROW, "notice-470");
+    folder_scene("light", "classic", 470., MARK, "notice-470");
 }
 
 /// The toolbar offers Done reading even at partial progress and at the

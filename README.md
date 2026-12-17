@@ -869,10 +869,11 @@ here. **Open in browser** takes you to GitHub for any of that.
   viewed closes it without moving you to another file. With a filter on,
   only matching files change. **Undo** restores the marks and reopens the
   folder unless you've since opened or closed it yourself.
-- **Review progress:** the footer shows how many files you've viewed ("2 of 6
-  viewed"), with a bar when there's room. The total includes binary files and
-  files the reader can't open. Filtering the list doesn't change it. While the
-  list is still loading, you see "2 viewed among 40 loaded" instead of a bar.
+- **Review progress:** beside **Files** and **Threads**, "2/6 viewed" counts
+  every changed file, including binaries and files the reader can't open.
+  Filtering the list doesn't change the total. While the list is incomplete,
+  you see "2 viewed among 40 loaded" instead of a bar. Viewing the last file
+  replaces the bar with a check and "All 6 files viewed".
 - **Your place is kept:** after you move, pick a thread or tick Viewed, the
   reader remembers where you were, for up to 32 PRs per account and 30 days.
   **Resume** returns to the same line when the commits prove it is the same,
@@ -889,9 +890,11 @@ here. **Open in browser** takes you to GitHub for any of that.
   notice restores your place without opening the PR.
 - **Big PRs stay readable:** lockfiles, minified and generated files, and any
   file over 2,000 lines or 256 KB stay closed until you click **Load file**,
-  or **Load remaining files** beside the footer's count for every one that
-  still fits. Binary files, and files too large for the reader, offer **Open
-  file in browser**. A PR with more than 3,000 files shows the first 3,000.
+  or **Load remaining files** for every one that still fits. When the reader
+  can't show everything, the footer reports "26 of 28 files shown". If more
+  files fit in a narrow window, click that count to reach **Load remaining
+  files** in the picker. Binary files and files too large for the reader offer
+  **Open file in browser**. A PR with more than 3,000 files shows the first 3,000.
 - **Diff colours:** Settings → **Reading changes** → **Diff colours** chooses
   **Use app colours** (the default), **Review**, **Blue/orange** (added in blue,
   removed in orange, for red–green colour vision), or a scheme of your own:
