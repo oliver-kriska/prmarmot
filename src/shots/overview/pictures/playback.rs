@@ -1,6 +1,7 @@
 //! Only the headless test platform and a hand-drawn frame source.
 
 use super::{overview_at, upload, Board, Fetched, LoadTicket, Mock, CLIP};
+use gpui::{point, px};
 use prmarmot_core::reader::media::fetch::client::DownloadError;
 use std::io::Write;
 use std::sync::Mutex;
@@ -83,6 +84,58 @@ impl Board {
 }
 
 #[test]
+fn standalone_play_replaces_the_target_once_and_keeps_the_caption_in_place() {
+    for (theme, width) in [("light", 470.), ("dark", 960.)] {
+        let url = upload(1);
+        let mock = Mock::new(vec![(url.clone(), Fetched::Video(CLIP))]);
+        let body = format!("[Resuming the route after losing the connection]({url})");
+        let mut board = overview_at(&body, theme, &mock, width, 1120.);
+        board
+            .cx
+            .update_window(board.any, |_, w, _| w.activate_window())
+            .unwrap();
+        board.settle_pictures();
+        let stage = board.probe("video-play").unwrap();
+        assert!((px(110.)..=px(112.)).contains(&stage.size.height));
+        assert!(stage.size.width <= px(660.));
+        assert!(mock.movies.seen.lock().unwrap().is_empty());
+        board.stopped("", 0);
+        board.shoot(&format!("overview-play-block-{theme}"));
+
+        // The edge of the stage, well outside the circle, is Play too.
+        mock.hold(true);
+        let edge = point(stage.left() + px(12.), stage.center().y);
+        board.mouse_at(true, edge);
+        board.mouse_at(false, edge);
+        board.rest(Duration::from_millis(100));
+        board.stopped("Downloading", 1);
+        assert!(board.probe("video-play").is_none());
+        let picture = board.probe("video-picture").unwrap();
+        assert_eq!(picture.top(), stage.top());
+        let pending = board.slot(&url);
+        board.shoot(&format!("overview-inline-downloading-{theme}"));
+        mock.hold(false);
+        board.rest(Duration::from_millis(100));
+        assert_eq!(board.player().0, "Playing");
+        assert_eq!(board.probe("video-picture"), Some(picture));
+        assert_eq!(board.slot(&url), pending);
+        board.shoot(&format!("overview-inline-playing-{theme}"));
+        board.press("escape");
+        assert_eq!(board.probe("video-play"), Some(stage));
+        assert!(board.picture_focused(&url));
+        board.press("tab");
+        assert!(board.picture_focused(&format!("open:{url}")));
+        board.press("shift-tab");
+        board.press("space");
+        board.rest(Duration::from_millis(100));
+        assert_eq!(board.player().0, "Playing");
+        board.press("escape");
+        board.stopped("", 0);
+        board.finish();
+    }
+}
+
+#[test]
 fn the_selected_cell_plays_below_the_table_and_stops_on_escape() {
     let body = format!(
         "| Before | After |\n| --- | --- |\n| {} | [No connection]({}) |\n\n{}",
@@ -98,12 +151,22 @@ fn the_selected_cell_plays_below_the_table_and_stops_on_escape() {
         let mut board = overview_at(&body, theme, &mock, width, 1120.);
         board.settle_pictures();
         assert!(mock.movies.seen.lock().unwrap().is_empty());
+        let cell = board.probe("video-play").unwrap();
+        assert!((px(94.)..=px(96.)).contains(&cell.size.height));
+        board.shoot(&format!("overview-play-table-{theme}"));
         board.stopped("", 0);
         mock.hold(true);
         board.play_clip(2);
         board.stopped("Downloading", 1);
+        let picture = board.probe("video-picture").unwrap();
+        assert!(picture.top() > board.slot(&upload(2)).bottom());
+        assert!(picture.size.width > cell.size.width);
         board.shoot(&format!("overview-player-downloading-{theme}"));
-        board.press("space");
+        if theme == "light" {
+            board.play_clip(2); // the selected cell is now Close player
+        } else {
+            board.press("space"); // Cancel
+        }
         mock.hold(false);
         board.rest(Duration::from_millis(100));
         board.stopped("", 0);
@@ -176,9 +239,11 @@ fn retry_mute_close_and_quit_release_the_player() {
         .push(Err(DownloadError::Failed));
     board.play_clip(1);
     board.stopped("Failed", 0);
+    let failed = board.slot(&upload(1));
     board.press("enter"); // Try again
     board.rest(Duration::from_millis(100));
     assert_eq!(board.player().0, "Playing");
+    assert_eq!(board.slot(&upload(1)), failed);
     let media = board.media();
     assert!(board.cx.update(|cx| media.read(cx).shots_muted(cx)));
     board.press("tab");

@@ -474,7 +474,8 @@ fn table(
                 None => row,
             }
         }));
-    v_flex()
+    let playing = player.is_some();
+    let table = v_flex()
         .gap_0p5()
         .child(grid)
         .children(player)
@@ -486,7 +487,12 @@ fn table(
                     .child(more),
             )
         })
-        .into_any_element()
+        .into_any_element();
+    if table_stage.is_some() {
+        super::media::player_row(id, playing, table)
+    } else {
+        table
+    }
 }
 
 /// The most details blocks kept open at once; opening one more closes the

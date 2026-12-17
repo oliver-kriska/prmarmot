@@ -33,7 +33,9 @@ pub(super) struct Clip {
     pub name: String,
     pub media: MediaRef,
     pub video: Video,
-    pub sheet_scroll: Option<gpui::ScrollHandle>,
+    pub scroll: gpui::ScrollHandle,
+    pub page_focus: FocusHandle,
+    pub in_sheet: bool,
 }
 
 pub(super) struct Active {
@@ -95,9 +97,15 @@ impl MediaCache {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Retry replaces the player without revealing it a second time.
+        let reveal = self
+            .active
+            .as_ref()
+            .filter(|a| a.source == source)
+            .map_or(Reveal::Pending, |a| a.view.read(cx).reveal);
         self.stop_video(cx);
         let owner = cx.weak_entity();
-        let view = cx.new(|cx| Player::new(owner, &clip, window, cx));
+        let view = cx.new(|cx| Player::new(owner, &clip, reveal, window, cx));
         self.active = Some(Active {
             clip,
             source,
@@ -213,7 +221,22 @@ impl MediaCache {
         let Some(active) = &self.active else {
             return false;
         };
-        active.source.focus(window, cx);
+        let scroll = &active.clip.scroll;
+        let shift = match active.view.read(cx).reveal {
+            Reveal::Shifted { dy, .. } => {
+                scroll.set_offset(scroll.offset() + gpui::point(gpui::px(0.), dy));
+                dy
+            }
+            _ => gpui::px(0.),
+        };
+        if self.slots.get(&active.clip.media.url).is_some_and(|slot| {
+            slot.bounds.top() + shift < slot.viewport.bottom()
+                && slot.bounds.bottom() + shift > slot.viewport.top()
+        }) {
+            active.source.focus(window, cx);
+        } else {
+            active.clip.page_focus.focus(window, cx);
+        }
         self.stop_video(cx);
         true
     }
@@ -247,11 +270,19 @@ struct Snapshot {
     duration: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+enum Reveal {
+    Pending,
+    Shifted { top: gpui::Pixels, dy: gpui::Pixels },
+    Done,
+}
+
 struct Player {
     owner: WeakEntity<MediaCache>,
     name: String,
-    sheet_scroll: Option<gpui::ScrollHandle>,
-    reveal: bool,
+    scroll: gpui::ScrollHandle,
+    in_sheet: bool,
+    reveal: Reveal,
     _subscriptions: [gpui::Subscription; 4],
     primary: FocusHandle,
     seek_focus: FocusHandle,
@@ -273,6 +304,7 @@ impl Player {
     fn new(
         owner: WeakEntity<MediaCache>,
         clip: &Clip,
+        reveal: Reveal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -301,8 +333,9 @@ impl Player {
         Self {
             owner,
             name: clip.name.clone(),
-            sheet_scroll: clip.sheet_scroll.clone(),
-            reveal: true,
+            scroll: clip.scroll.clone(),
+            in_sheet: clip.in_sheet,
+            reveal,
             _subscriptions: [blur, activation, visibility, closed],
             primary,
             seek_focus: cx.focus_handle().tab_stop(true),
@@ -382,7 +415,6 @@ impl Player {
                     return self.fail(Phase::Unsupported, cx);
                 };
                 self.native = Some(native);
-                self.reveal = true;
             }
             Phase::Paused | Phase::Ended => {
                 if let Some(native) = &mut self.native {

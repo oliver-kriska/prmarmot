@@ -1140,7 +1140,9 @@ values in the code. New features get the next free number in their area.
   computer, for up to 1,000 files per PR. _since v0.25.0_
   Marking a folder viewed closes it in the current list without moving the code. **Undo** reopens a folder
   the mark closed unless you changed it by hand. Ticking the last file also closes its immediate folder if
-  every file inside is known to be viewed and you haven't reopened it yourself. _unreleased_
+  every file inside is known to be viewed and you haven't reopened it yourself. If `v` in **Files** closed
+  the folder this way, pressing `v` again before another command undoes only the last tick and returns
+  the cursor to that file. _unreleased_
 - **F-reader-24** Review progress shows "2/6 viewed" with a thin bar when it fits.
   The total includes binary and unavailable files. A file changed since you viewed it no longer counts as viewed.
   Filtering the tree or loading deferred files doesn't change the count. An incomplete list shows "2 viewed among
@@ -1200,9 +1202,10 @@ values in the code. New features get the next free number in their area.
   alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
   place unless you're scrolling or dragging. GitHub only. _unreleased_
 - **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
-  the overview or Description sheet. A video in a table plays below it. A notice below the overview toolbar or
+  the overview or Description sheet. The whole area above the caption is one Play button. The player replaces
+  it in place. A video in a table plays below it and the cell offers **Close player**. A notice below the overview toolbar or
   above the sheet footer explains that playing a video saves a temporary copy, even for private uploads.
-  **Close player**, `Esc` or leaving the description removes the copy. Scrolling the video out of view or
+  **Close**, `Esc` or leaving the description removes the copy. Scrolling the video out of view or
   switching windows pauses it until you resume. Only one video plays per window.
   WebM and larger files keep **Open on GitHub** instead of **Play**.
   GitHub only. _unreleased_

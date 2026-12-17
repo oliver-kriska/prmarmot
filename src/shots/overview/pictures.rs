@@ -66,6 +66,7 @@ struct Mock {
     #[cfg(target_os = "macos")]
     movies: playback::Movies,
     hold: Mutex<bool>,
+    hold_only: Option<String>,
     wake: Condvar,
 }
 
@@ -119,7 +120,13 @@ impl MediaFetch for Mock {
         let held = self.hold.lock().unwrap();
         let _held = self
             .wake
-            .wait_timeout_while(held, Duration::from_secs(20), |hold| *hold)
+            .wait_timeout_while(held, Duration::from_secs(20), |hold| {
+                *hold
+                    && self
+                        .hold_only
+                        .as_deref()
+                        .is_none_or(|url| url == ticket.url())
+            })
             .unwrap();
         self.answers
             .lock()
@@ -370,8 +377,16 @@ fn pictures_in_the_description() {
         let (tile, legend) = (board.slot(&upload(8)), board.slot(&upload(9)));
         assert!(legend.top() > tile.bottom(), "stacked");
         // Words slots: 60 pt, as the place keeping counts them.
-        for url in [upload(5), upload(6), upload(7), SVG.to_owned(), upload(11)] {
+        for url in [upload(5), upload(6), upload(7), SVG.to_owned()] {
             assert_eq!(f32::from(board.slot(&url).size.height), 60., "{url}");
+        }
+        // The image identified as a movie gets a Play target and a two-line
+        // caption on macOS. Without a player it stays a words slot.
+        let movie = board.slot(&upload(11));
+        if cfg!(target_os = "macos") {
+            assert_eq!(movie.size.height, px(112. + 6. + 2. * 18.));
+        } else {
+            assert_eq!(movie.size.height, px(60.));
         }
         let media = board.media();
         let ended = |board: &mut Board, url: &str, alt: &str| {
