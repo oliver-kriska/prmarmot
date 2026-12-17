@@ -50,6 +50,7 @@ pub(crate) fn listen(
 #[derive(Default)]
 pub(super) struct Links {
     launch: Option<(u64, String)>,
+    pending: Option<(u64, open::PullRef)>,
     scheduled: Option<gpui::Task<()>>,
     last: Option<Instant>,
     pub(super) opening: Option<(u64, DialogId)>,
@@ -60,7 +61,7 @@ pub(super) struct Links {
 /// Only the window holds a return target. A second hop releases the first
 /// diff, including its subscription, even if that PR had its own Back label.
 pub(super) struct Origin {
-    reader: Option<Reader>,
+    pub(super) reader: Option<Reader>,
     row: Option<String>,
     sheet: Option<gpui::ScrollHandle>,
     focus: Option<FocusHandle>,
@@ -123,6 +124,15 @@ impl RootView {
         if let Some((_, id)) = self.links.opening.take() {
             window.close_dialog_by_id(id, cx);
         }
+        // Check now as well as after the throttle: a chooser closed during
+        // the wait must never have its selection replaced by an OS delivery.
+        if window.has_active_dialog(cx) {
+            self.offer_link(connection, &url, cx);
+            return;
+        }
+        if self.links.pending.take().is_some() {
+            cx.notify();
+        }
         // Wait for a quiet quarter second and start at most once every five
         // seconds. A newer delivery replaces the pending wait or sheet.
         let delay = self
@@ -135,9 +145,11 @@ impl RootView {
         self.links.scheduled = Some(cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(delay).await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if !this.can_follow(connection, cx)
-                    || (window.has_active_dialog(cx) && this.reader_description.is_none())
-                {
+                if !this.can_follow(connection, cx) {
+                    return;
+                }
+                if window.has_active_dialog(cx) {
+                    this.offer_link(connection, &url, cx);
                     return;
                 }
                 this.links.last = Some(Instant::now());
@@ -155,7 +167,39 @@ impl RootView {
         }));
     }
 
+    fn offer_link(&mut self, connection: u64, url: &str, cx: &mut Context<Self>) {
+        if let Ok(target) = open::parse(url, &web_host(self.state.read(cx)), None) {
+            self.links.pending = Some((connection, target));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn pending_link(&self) -> Option<String> {
+        let (_, target) = self.links.pending.as_ref()?;
+        Some(format!("Open {}?", target.label()))
+    }
+
+    pub(super) fn answer_link(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((connection, target)) = self.links.pending.take() else {
+            return;
+        };
+        cx.notify();
+        if open && self.can_follow(connection, cx) {
+            let url = target.url(&web_host(self.state.read(cx)));
+            self.present_open_pr(Some(url), true, window, cx);
+        }
+    }
+
     pub(super) fn link_connection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .links
+            .pending
+            .as_ref()
+            .is_some_and(|(connection, _)| !self.can_follow(*connection, cx))
+        {
+            self.links.pending = None;
+            cx.notify();
+        }
         if self
             .links
             .back
@@ -163,6 +207,8 @@ impl RootView {
             .is_some_and(|origin| !self.can_follow(origin.connection, cx))
         {
             self.links.back = None;
+            self.state
+                .update(cx, |state, _| state.set_return_target(None));
             if let Some((reader, _)) = &self.reader {
                 reader.update(cx, |reader, cx| {
                     reader.link_back = None;
@@ -204,11 +250,17 @@ impl RootView {
                 return;
             }
         }
-        let from = self.reader.as_ref().map(|(reader, _)| {
-            let target = reader.read(cx).target();
-            format!("Back to {}#{}", target.repo, target.number)
-        });
         self.leave_reading(false, cx);
+        let from = self.reader.as_ref().map(|(reader, _)| {
+            reader.update(cx, |reader, cx| {
+                reader.suspend();
+                let id = reader.pull().map(|pull| pull.node_id.clone());
+                self.state
+                    .update(cx, |state, _| state.set_return_target(id));
+                let target = reader.target();
+                format!("{}#{}", target.repo, target.number)
+            })
+        });
         let origin = Origin {
             reader: self.reader.take(),
             row: self.reader_row.clone(),
@@ -242,6 +294,7 @@ impl RootView {
         if let Some((reader, _)) = &self.reader {
             reader.update(cx, |reader, cx| {
                 reader.link_back = None;
+                reader.resume_after_link(window, cx);
                 if let Some(pull) = reader.pull() {
                     self.state.update(cx, |state, _| {
                         state.reading_started(&pull.node_id, reader.closed_id().is_some())
@@ -360,13 +413,12 @@ impl RenderOnce for LinkedText {
             origin.1.focus(window, cx);
             root.update(cx, |root, _| root.links.paragraph = Some(origin.clone()));
         };
-        let name = if choices.len() == 1 {
-            format!(
-                "Open in PR Marmot: {} · {}",
-                choices[0].label, choices[0].url
-            )
+        // InteractiveText supplies the whole paragraph as a Label child.
+        // Let the control take its name from it, without a second copy.
+        let action = if choices.len() == 1 {
+            format!("Open in PR Marmot: {}", choices[0].url)
         } else {
-            format!("Choose link: {}", self.text)
+            "Choose link".to_owned()
         };
         let pointer = choices.clone();
         let start = down.clone();
@@ -382,18 +434,29 @@ impl RenderOnce for LinkedText {
         });
         let menu = choices.clone();
         let keyboard = remember.clone();
+        let activate = move |window: &mut Window, cx: &mut App| {
+            remember(window, cx);
+            if choices.len() == 1 {
+                follow(&choices[0].url, window, cx);
+            } else {
+                choose(choices.clone(), window, cx);
+            }
+        };
+        let accessible = activate.clone();
         div()
             .id(SharedString::from(format!("links-{id}")))
             .relative()
             .children(shots_probe("pr-link"))
             .track_focus(&focus)
-            .role(if choices.len() == 1 {
+            .role(if menu.len() == 1 {
                 gpui::Role::Link
             } else {
                 gpui::Role::Button
             })
-            .aria_label(name)
-            .aria_description("Shift+F10 for links and browser actions")
+            .aria_description(format!("{action}. Shift+F10 for links and browser actions"))
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                accessible(window, cx)
+            })
             .when(
                 focus.is_focused(window) && window.last_input_was_keyboard(),
                 |p| p.bg(cx.theme().accent),
@@ -412,12 +475,7 @@ impl RenderOnce for LinkedText {
             })
             .on_click(move |ev, window, cx| {
                 if ev.is_keyboard() {
-                    remember(window, cx);
-                    if choices.len() == 1 {
-                        follow(&choices[0].url, window, cx);
-                    } else {
-                        choose(choices.clone(), window, cx);
-                    }
+                    activate(window, cx);
                 }
             })
             .child(text)

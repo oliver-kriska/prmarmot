@@ -474,7 +474,7 @@ impl RootView {
                         div()
                             .id(SharedString::from(format!("detail-description-{}", row.id)))
                             .role(gpui::Role::Paragraph)
-                            .aria_label(preview.text.clone())
+                            .when(linked.is_none(), |p| p.aria_label(preview.text.clone()))
                             .text_size(type_size::BODY)
                             .when(preview.code, |text| {
                                 text.font_family(theme.mono_font_family.clone())
@@ -1116,6 +1116,7 @@ impl RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(toolbar)
+            .children(self.reading_notices(cx.weak_entity(), cx))
             .children(pictures.notice(cx))
             .child(pictures.anchor())
             .child(

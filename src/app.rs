@@ -3498,10 +3498,10 @@ impl RootView {
                 state
                     .kept_place(pr_id)
                     .map(|place| (place.repo.clone(), place.number)),
-                state.scope.is_all(),
+                state.scope.is_all() || self.links.back.is_some(),
             )
         };
-        // A board across repositories says which one (design).
+        // The linked request can belong to a different repository.
         self.done_notice = match (finished, place) {
             (true, Some((repo, number))) => Some(DoneNotice {
                 pr_id: pr_id.to_owned(),
@@ -3630,9 +3630,6 @@ impl RootView {
                         let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
                         let account = this.reader_account.clone();
                         this.finish_reading(account.as_ref(), &pr_id, place, cx);
-                        // Done reading returns to the board; the place is
-                        // finished, so Back's save finds nothing to keep.
-                        this.links.back = None;
                         this.close_reader(window, cx);
                     }
                     crate::reader::ReaderEvent::OpenLayer(number) => {
@@ -4345,16 +4342,23 @@ impl RootView {
                 let Some((reader, _)) = &this.reader else {
                     return;
                 };
-                if this.reader_account != state.read(cx).reading_account()
-                    || !reader.read(cx).accepts_refresh(event)
-                {
+                if this.reader_account != state.read(cx).reading_account() {
                     return;
                 }
                 if let Some(revision) = &event.revision {
-                    reader.update(cx, |reader, cx| {
-                        reader.observe_revision(event.started, revision, cx)
-                    });
-                } else if window.is_visible() {
+                    let previous = this
+                        .links
+                        .back
+                        .as_ref()
+                        .and_then(|from| from.reader.as_ref());
+                    for view in std::iter::once(reader).chain(previous.map(|(view, _)| view)) {
+                        if view.read(cx).accepts_refresh(event) {
+                            view.update(cx, |reader, cx| {
+                                reader.observe_revision(event.started, revision, cx)
+                            });
+                        }
+                    }
+                } else if reader.read(cx).accepts_refresh(event) && window.is_visible() {
                     state.update(cx, |state, cx| {
                         state.check_off_board(event, this.refresh, cx)
                     });
@@ -4680,6 +4684,9 @@ impl RootView {
                 }
             })
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
+            .when(self.reader_description.is_none(), |view| {
+                view.children(self.reading_notices(cx.weak_entity(), cx))
+            })
             .child(div().flex_1().min_h_0().child(reader))
     }
 }
@@ -4876,7 +4883,7 @@ impl Render for RootView {
             .child(self.render_update_banners(cx))
             .child(self.render_tools(window, cx))
             .children(self.render_freshness_notice(cx))
-            .children(self.render_done_notice(cx))
+            .children(self.reading_notices(cx.weak_entity(), cx))
             // Full-bleed table (spec §5): the window IS the table; 13 px
             // cells at Size::Small density. A right-hand Details panel sits
             // beside it and takes its width from the table's. Glacier sets

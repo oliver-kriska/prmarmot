@@ -155,6 +155,7 @@ impl Render for DescriptionSheet {
         let scroll = self.scroll.clone();
         #[cfg(all(test, feature = "shots"))]
         chrome::SHOTS_SHEET_SCROLL.with_borrow_mut(|slot| *slot = Some(scroll.clone()));
+        let notices = root.reading_notices(self.root.downgrade(), cx);
         let media = root.media.clone();
         #[cfg(target_os = "macos")]
         media.update(cx, |media, cx| media.check_video_drawn(cx));
@@ -196,6 +197,7 @@ impl Render for DescriptionSheet {
             .child(
                 v_flex()
                     .max_h((window.viewport_size().height - px(180.)).min(px(640.)))
+                    .children(notices)
                     .child(
                         v_flex()
                             .relative()
