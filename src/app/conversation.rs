@@ -31,7 +31,7 @@ pub(super) struct Conversations {
     /// The wait for a rate limit to pass before a request held by it.
     wait: Option<gpui::Task<()>>,
     /// Entries unfolded by hand, by id.
-    unfolded: VecDeque<String>,
+    pub(super) unfolded: VecDeque<String>,
     /// The first shown entry of the earlier page that came in last: where
     /// the keyboard goes when the control that asked for it is gone.
     arrived: Option<String>,
@@ -70,7 +70,7 @@ enum Landing {
 
 impl RootView {
     /// The conversation the overview shows, when its provider serves one.
-    fn conversation_target(&self, cx: &App) -> Option<Key> {
+    pub(super) fn conversation_target(&self, cx: &App) -> Option<Key> {
         let page = self.overview.as_ref()?;
         let state = self.state.read(cx);
         state
@@ -266,6 +266,7 @@ impl RootView {
         let pause = self.descriptions.loads.pause;
         let step = self.conversations.loads.resume(&pause, now);
         self.run_conversation_step(step, cx);
+        self.recount_overview(cx);
         cx.notify();
     }
 
@@ -326,6 +327,7 @@ impl RootView {
             while self.conversations.unfolded.len() > MAX_UNFOLDED {
                 self.conversations.unfolded.pop_front();
             }
+            self.recount_overview(cx);
         }
         cx.notify();
     }

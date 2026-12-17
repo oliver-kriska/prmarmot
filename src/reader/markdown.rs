@@ -18,6 +18,8 @@ use prmarmot_core::reader::comment_view;
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::media::MediaKind;
 
+pub(crate) mod matches;
+
 /// How one stretch of a paragraph is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -603,14 +605,19 @@ fn code_box(id: &str, text: &str, cx: &App) -> AnyElement {
         .bg(theme.muted)
         .text_xs()
         .font_family(theme.mono_font_family.clone())
-        .children(text.split('\n').map(|line| {
+        .children(text.split('\n').enumerate().map(|(n, line)| {
             // Tabs as four spaces; an empty line keeps its height.
             let line = line.replace('\t', "    ");
-            div().child(if line.is_empty() {
+            let line = if line.is_empty() {
                 " ".to_owned()
             } else {
                 line
-            })
+            };
+            if !matches::drawing() {
+                return div().child(line);
+            }
+            let (text, border) = matches::styled(&format!("{id}-c{n}"), line, vec![], cx);
+            div().relative().child(text).children(border)
         }))
         .into_any_element()
 }
@@ -664,19 +671,21 @@ fn flat_paragraph(id: &str, flat: Flat, prose: bool, cx: &App) -> AnyElement {
         .role(gpui::Role::Paragraph)
         .when(!prose, |p| p.text_sm())
         .whitespace_normal()
+        .relative()
         .children(crate::app::shots_text_size(id));
     if flat.links.is_empty() {
-        return paragraph
-            .child(StyledText::new(flat.text).with_highlights(highlights))
-            .into_any_element();
+        let (styled, border) = matches::styled(id, flat.text, highlights, cx);
+        return paragraph.child(styled).children(border).into_any_element();
     }
+    let (styled, border) = matches::styled(id, flat.text.clone(), highlights, cx);
     paragraph
         .child(crate::app::links::LinkedText {
             id: format!("md-{id}").into(),
-            styled: StyledText::new(flat.text.clone()).with_highlights(highlights),
+            styled,
             text: flat.text,
             links: flat.links,
         })
+        .children(border)
         .into_any_element()
 }
 

@@ -1,0 +1,184 @@
+//! A search lives for one open overview. Only a new body or a disclosure
+//! changes the index. Typing never asks for more of the conversation.
+
+use super::*;
+use crate::reader::{find_row, markdown::matches::Marks, FindAction, FIND_OVERVIEW};
+use prmarmot_core::reader::{conversation, copy, find as search, overview_find::Index};
+
+pub(super) struct Search {
+    input: Entity<InputState>,
+    _events: gpui::Subscription,
+    index: Index,
+    pub(super) marks: Rc<Marks>,
+    status: Option<String>,
+    spoken: String,
+    overflow: bool,
+}
+
+impl Search {
+    pub(super) fn row(&self, cx: &Context<RootView>) -> Div {
+        find_row(
+            &self.input,
+            self.status.clone(),
+            Some(&self.spoken),
+            self.marks.hits.is_empty(),
+            cx,
+            |root, action, window, cx| match action {
+                FindAction::Close => {
+                    root.close_overview_find(window, cx);
+                }
+                FindAction::Step(forward) => {
+                    if let Some(bar) = root.overview.as_ref().and_then(|page| page.find.as_ref()) {
+                        bar.input.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    root.step_overview(forward, cx);
+                }
+            },
+        )
+    }
+
+    fn run(&mut self, keep: bool, cx: &App) {
+        let result = self.index.search(&self.input.read(cx).value());
+        let refused = result.as_ref().err().copied();
+        let (hits, overflow) = result.unwrap_or_default();
+        let same = self.marks.active().filter(|_| keep).and_then(|old| {
+            hits.iter()
+                .position(|hit| hit.id == old.id && hit.span == old.span)
+        });
+        self.overflow = overflow;
+        self.marks = Rc::new(Marks::new(hits));
+        if self.marks.hits.is_empty() {
+            self.say(match refused {
+                Some(search::Refused::Empty) => None,
+                Some(search::Refused::TooLong) => Some(copy::QUERY_TOO_LONG.into()),
+                None => Some("No matches in loaded text.".into()),
+            });
+        } else {
+            self.select(same.unwrap_or(0));
+        }
+    }
+
+    fn select(&mut self, at: usize) {
+        self.marks.current.set(at);
+        let mut text = copy::match_of(at + 1, self.marks.hits.len());
+        if self.overflow {
+            text.push_str(" · First 1000 matches shown");
+        }
+        self.say(Some(text));
+    }
+
+    fn say(&mut self, status: Option<String>) {
+        let mut spoken = status.clone().unwrap_or_default();
+        if let Some(hit) = self.marks.active() {
+            spoken = format!(
+                "{}, {}",
+                copy::match_of(self.marks.current.get() + 1, self.marks.hits.len()),
+                hit.source
+            );
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        if !spoken.is_empty() && spoken != self.spoken {
+            crate::platform::announce(&spoken);
+        }
+        self.status = status;
+        self.spoken = spoken;
+    }
+}
+
+impl RootView {
+    pub(super) fn find_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || self.reader.is_some() {
+            return;
+        }
+        let Some(page) = self.overview.as_mut() else {
+            return;
+        };
+        let bar = page.find.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(FIND_OVERVIEW));
+            let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
+                InputEvent::Change => {
+                    if let Some(bar) = this.overview.as_mut().and_then(|page| page.find.as_mut()) {
+                        bar.run(false, cx);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => this.step_overview(!shift, cx),
+                _ => {}
+            });
+            Search {
+                input,
+                _events: events,
+                index: Index::default(),
+                marks: Rc::default(),
+                status: None,
+                spoken: String::new(),
+                overflow: false,
+            }
+        });
+        bar.input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.recount_overview(cx);
+        cx.notify();
+    }
+
+    pub(in crate::app) fn recount_overview(&mut self, cx: &App) {
+        let Some(page) = self.overview.as_ref().filter(|page| page.find.is_some()) else {
+            return;
+        };
+        let description = match self.description_shown(&page.row, cx) {
+            Shown::Ready(body)
+            | Shown::Updating { found: body, .. }
+            | Shown::Outdated { found: body, .. } => Some(body),
+            _ => None,
+        };
+        let conversation = self.conversation_target(cx).and_then(|key| {
+            match self.conversations.loads.shown_for_at(
+                &key,
+                &self.descriptions.loads.pause,
+                self.descriptions.peek(cx),
+            ) {
+                conversation::Shown::Ready { conversation, .. } => Some(conversation),
+                _ => None,
+            }
+        });
+        let index = Index::new(
+            &page.row_id,
+            description.as_ref().map_or(&[], |d| d.blocks()),
+            conversation.iter().flat_map(|c| &c.entries),
+            |id| self.conversations.unfolded.iter().any(|open| open == id),
+        );
+        if let Some(bar) = self.overview.as_mut().and_then(|page| page.find.as_mut()) {
+            bar.index = index;
+            bar.run(true, cx);
+        }
+    }
+
+    fn step_overview(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(bar) = self.overview.as_mut().and_then(|page| page.find.as_mut()) else {
+            return;
+        };
+        if let Some(at) = search::step(bar.marks.hits.len(), Some(bar.marks.current.get()), forward)
+        {
+            bar.select(at);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_overview_find(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(page) = self.overview.as_mut() else {
+            return false;
+        };
+        let Some(_bar) = page.find.take() else {
+            return false;
+        };
+        page.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+}
