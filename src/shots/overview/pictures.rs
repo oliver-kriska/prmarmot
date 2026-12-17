@@ -66,6 +66,7 @@ struct Mock {
     #[cfg(target_os = "macos")]
     movies: playback::Movies,
     hold: Mutex<bool>,
+    hold_only: Option<String>,
     wake: Condvar,
 }
 
@@ -119,7 +120,13 @@ impl MediaFetch for Mock {
         let held = self.hold.lock().unwrap();
         let _held = self
             .wake
-            .wait_timeout_while(held, Duration::from_secs(20), |hold| *hold)
+            .wait_timeout_while(held, Duration::from_secs(20), |hold| {
+                *hold
+                    && self
+                        .hold_only
+                        .as_deref()
+                        .is_none_or(|url| url == ticket.url())
+            })
             .unwrap();
         self.answers
             .lock()

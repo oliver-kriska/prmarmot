@@ -128,6 +128,8 @@ impl Render for DescriptionSheet {
             cache: root.media.clone(),
             provider: provider.into(),
             scroll: self.scroll.clone(),
+            #[cfg(target_os = "macos")]
+            page_focus: self.focus.clone(),
             in_sheet: true,
             rows: Default::default(),
         };

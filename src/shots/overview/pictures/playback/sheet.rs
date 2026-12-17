@@ -4,6 +4,122 @@ use super::super::{open, overview, rendered_answer, sheet::show, signed, Bodies,
 use super::*;
 use gpui::{point, px, size, AppContext};
 
+fn clip_page(sheet: bool, body: String, mock: &std::sync::Arc<Mock>) -> Board {
+    if !sheet {
+        return overview_at(&body, "light", mock, 900., 820.);
+    }
+    let mut board = open(Setup {
+        width: 900.,
+        height: 820.,
+        fetcher: Some(mock.clone()),
+        ..Setup::default()
+    });
+    board.read_atlas();
+    show(&mut board, body);
+    board
+}
+
+fn scroll_by(board: &mut Board, down: gpui::Pixels) {
+    if board.has_sheet() {
+        let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());
+        scroll.set_offset(scroll.offset() - point(px(0.), down));
+        board
+            .cx
+            .update_window(board.any, |_, w, _| w.refresh())
+            .unwrap();
+        board.rest(Duration::from_millis(100));
+    } else {
+        let offset = board.overview_scroll();
+        board.scroll_page(offset + f32::from(down));
+    }
+}
+
+#[test]
+fn closing_an_offscreen_player_keeps_the_line_being_read() {
+    for (sheet, table) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+        let marker = upload(2);
+        let clip = format!("[Clip]({})", upload(1));
+        let clip = if table {
+            format!("| Preview |\n| --- |\n| {clip} |")
+        } else {
+            clip
+        };
+        let body = format!(
+            "{clip}\n\n{}[Trace]({marker})\n\n{}",
+            "A route.\n\n".repeat(12),
+            "More notes.\n\n".repeat(60),
+        );
+        let mut board = clip_page(sheet, body, &mock);
+        board.settle_pictures();
+        board.play_clip(1);
+        assert_eq!(board.player().0, "Playing");
+        let down = board.slot(&marker).top() - px(270.);
+        scroll_by(&mut board, down);
+        board.settle_pictures();
+        board.stopped("Paused", 1);
+        let before = board.slot(&marker).top();
+        assert!((before - px(270.)).abs() < px(1.));
+        board.press("escape");
+        board.stopped("", 0);
+        assert_eq!(board.slot(&marker).top(), before, "sheet: {sheet}");
+        assert!(!board.picture_focused(&upload(1)));
+        board.finish();
+    }
+}
+
+#[test]
+fn close_reverses_only_the_reveal_even_after_retry_and_picture_growth() {
+    for sheet in [false, true] {
+        let first = upload(2);
+        let clip = upload(1);
+        let mut mock = Mock::new(vec![
+            (clip.clone(), Fetched::Video(CLIP)),
+            (
+                first.clone(),
+                super::super::picture(600, 320, [72, 120, 200]),
+            ),
+        ]);
+        std::sync::Arc::get_mut(&mut mock).unwrap().hold_only = Some(first.clone());
+        mock.hold(true);
+        let body = format!(
+            "![Map]({first})\n\n{}[Clip]({clip})\n\n{}",
+            "A route.\n\n".repeat(24),
+            "More notes.\n\n".repeat(60),
+        );
+        let mut board = clip_page(sheet, body, &mock);
+        let down = board.slot(&clip).top() - px(520.);
+        scroll_by(&mut board, down);
+        let origin = board.slot(&clip).top();
+        assert!(board.slot(&first).bottom() < px(0.));
+        let old = board.slot(&first).size.height;
+        mock.movies
+            .replies
+            .lock()
+            .unwrap()
+            .push(Err(DownloadError::Failed));
+        board.play_clip(1);
+        board.stopped("Failed", 0);
+        let revealed = board.slot(&clip).top();
+        assert!(revealed < origin);
+        board.press("enter");
+        mock.hold(false);
+        board.settle_pictures();
+        assert!(board.slot(&first).size.height > old);
+        assert_eq!(board.player().0, "Playing");
+        assert_eq!(board.slot(&clip).top(), revealed);
+        board.press("escape");
+        assert_eq!(board.slot(&clip).top(), origin);
+        assert!(board.picture_focused(&clip));
+        board.play_clip(1);
+        assert_eq!(board.slot(&clip).top(), revealed);
+        let close = board.probe("video-close").unwrap();
+        board.click(close);
+        assert_eq!(board.slot(&clip).top(), origin);
+        board.finish();
+    }
+}
+
 #[test]
 fn narrow_sheet_only_offers_play_for_the_supported_cell() {
     use super::super::{Format, Video};
@@ -74,7 +190,6 @@ fn player_keys_and_visibility_belong_to_the_sheet() {
     board.settle_pictures();
     assert!(mock.movies.seen.lock().unwrap().is_empty());
     let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());
-    let origin = scroll.offset();
     board.shoot("reader-description-play-short");
     mock.movies.replies.lock().unwrap().push(Ok(b"tall"));
     board.play_clip(1);
@@ -126,9 +241,10 @@ fn player_keys_and_visibility_belong_to_the_sheet() {
     }
     board.press("escape");
     assert!(board.has_sheet() && board.picture_focused(&upload(1)));
-    assert_eq!(scroll.offset(), origin);
+    // Scrolling away and back was deliberate. Keep that position.
+    assert_eq!(scroll.offset(), before);
     board.press("pagedown");
-    assert_eq!(scroll.offset(), origin);
+    assert_eq!(scroll.offset(), before);
     board.press("escape");
     assert!(!board.has_sheet());
     board

@@ -97,7 +97,9 @@ pub use demo::DemoFetch;
 use draw::Look;
 #[cfg(all(test, feature = "shots"))]
 pub use draw::SHOTS_FOCUS;
-pub use draw::{attachment, picture_run, runs, upload_row, video_stage, with_pictures, Pictures};
+pub use draw::{
+    attachment, picture_run, player_row, runs, upload_row, video_stage, with_pictures, Pictures,
+};
 
 /// Fetches in flight per window, fetched pictures waiting for a decode
 /// included.

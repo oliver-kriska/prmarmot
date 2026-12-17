@@ -12,7 +12,7 @@ use super::super::{
     draw::{DISCLOSURE, LARGE},
     MAX_HEIGHT, MAX_WIDTH,
 };
-use super::{Clip, MediaCache, Phase, Player};
+use super::{Clip, MediaCache, Phase, Player, Reveal};
 
 const TRIANGLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3Q6 1 8 2L22 11Q24 12 22 13L8 22Q6 23 6 21Z"/></svg>"#;
 const CONTROLS_HEIGHT: f32 = 60.;
@@ -44,13 +44,18 @@ pub(in crate::reader::media) fn play(
             );
         }
     }
-    Play {
+    let button = Play {
         clip,
         cache: cache.clone(),
         in_table,
         selected: selected.map(|a| a.view.clone()),
+    };
+    if in_table {
+        button.into_any_element()
+    } else {
+        let id = button.clip.id.clone();
+        super::super::player_row(&id, selected.is_some(), button.into_any_element())
     }
-    .into_any_element()
 }
 
 #[derive(IntoElement)]
@@ -249,14 +254,27 @@ impl Render for Player {
                     let viewport = p.scroll.bounds();
                     // Reveal once, on explicit Play. Finishing a download must
                     // never pull a reader back after they scrolled away.
-                    if std::mem::take(&mut p.reveal) && p.primary.is_focused(w) {
-                        let dy = bounds.bottom() + px(CONTROLS_HEIGHT) - viewport.bottom();
-                        if dy > px(0.) {
-                            let offset = p.scroll.offset();
-                            p.scroll.set_offset(gpui::point(offset.x, offset.y - dy));
-                            w.defer(cx, |w, _| w.refresh());
-                            return;
+                    match p.reveal {
+                        Reveal::Pending => {
+                            p.reveal = Reveal::Done;
+                            let dy = bounds.bottom() + px(CONTROLS_HEIGHT) - viewport.bottom();
+                            if dy > px(0.) && p.primary.is_focused(w) {
+                                p.reveal = Reveal::Shifted {
+                                    top: bounds.top() - dy,
+                                    dy,
+                                };
+                                let offset = p.scroll.offset();
+                                p.scroll.set_offset(gpui::point(offset.x, offset.y - dy));
+                                w.defer(cx, |w, _| w.refresh());
+                                return;
+                            }
                         }
+                        // Anchored picture growth changes the scroll offset but
+                        // keeps the player here. A reader's scroll moves it.
+                        Reveal::Shifted { top, .. } if (bounds.top() - top).abs() >= px(1.) => {
+                            p.reveal = Reveal::Done;
+                        }
+                        _ => {}
                     }
                     if bounds.intersects(&viewport.intersect(&w.content_mask().bounds)) {
                         p.visible = true;

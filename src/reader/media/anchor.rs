@@ -17,13 +17,19 @@ use super::Pictures;
 
 #[derive(Default)]
 pub struct Rows {
-    layouts: RefCell<Vec<(GlobalElementId, LayoutId, usize)>>,
+    layouts: RefCell<Vec<(GlobalElementId, LayoutId, Stage)>>,
     pub(super) playable: Cell<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Stage {
+    Upload(usize),
+    Player(bool),
 }
 
 struct Previous {
     bounds: Bounds<Pixels>,
-    stage: usize,
+    stage: Stage,
 }
 
 impl Pictures {
@@ -58,19 +64,28 @@ impl Pictures {
                 } else {
                     px(0.)
                 };
+                let mut collapse = px(0.);
                 for (id, layout, stage) in rows.layouts.take() {
                     let bounds = window.layout_bounds(layout);
                     window.with_element_state(&id, |old: Option<Previous>, _| {
-                        if let Some(old) = old {
-                            if old.stage < stage && old.bounds.bottom() <= top {
-                                growth += bounds.size.height - old.bounds.size.height;
+                        if let Some(old) = old.filter(|old| old.bounds.bottom() <= top) {
+                            let delta = bounds.size.height - old.bounds.size.height;
+                            match (old.stage, stage) {
+                                (Stage::Upload(a), Stage::Upload(b)) if a < b => growth += delta,
+                                (Stage::Player(true), Stage::Player(false)) => collapse += delta,
+                                _ => {}
                             }
                         }
                         ((), Previous { bounds, stage })
                     });
                 }
-                if let Some(dy) = cache.update(cx, |c, _| c.take_anchor(growth.into())) {
-                    scroll.set_offset(gpui::point(offset.x, offset.y - px(dy)));
+                // Closing a player is explicit, even just after a wheel event.
+                let dy = cache.update(cx, |c, _| c.take_anchor(growth.into()));
+                if dy.is_some() || collapse != px(0.) {
+                    scroll.set_offset(gpui::point(
+                        offset.x,
+                        offset.y - px(dy.unwrap_or_default()) - collapse,
+                    ));
                 }
             },
             |_, _, _, _| {},
@@ -85,7 +100,7 @@ pub(super) struct Row {
     pub id: SharedString,
     pub child: AnyElement,
     pub rows: Rc<Rows>,
-    pub stage: usize,
+    pub stage: Stage,
 }
 
 impl Element for Row {

@@ -47,6 +47,8 @@ pub struct Pictures {
     pub cache: Entity<MediaCache>,
     pub provider: SharedString,
     pub scroll: gpui::ScrollHandle,
+    #[cfg(target_os = "macos")]
+    pub page_focus: gpui::FocusHandle,
     pub in_sheet: bool,
     pub rows: std::rc::Rc<super::anchor::Rows>,
 }
@@ -266,11 +268,27 @@ pub fn attachment(
 }
 
 pub fn upload_row(id: &str, stage: usize, child: AnyElement) -> AnyElement {
+    measured(
+        format!("upload-{id}"),
+        super::anchor::Stage::Upload(stage),
+        child,
+    )
+}
+
+pub fn player_row(id: &str, playing: bool, child: AnyElement) -> AnyElement {
+    measured(
+        format!("player-{id}"),
+        super::anchor::Stage::Player(playing),
+        child,
+    )
+}
+
+fn measured(id: String, stage: super::anchor::Stage, child: AnyElement) -> AnyElement {
     let Some(rows) = PICTURES.with_borrow(|p| p.as_ref().map(|d| d.pictures.rows.clone())) else {
         return child;
     };
     super::anchor::Row {
-        id: format!("upload-{id}").into(),
+        id: id.into(),
         child,
         rows,
         stage,
@@ -445,6 +463,7 @@ fn video(
                     media: media.clone(),
                     video,
                     scroll: pictures.scroll.clone(),
+                    page_focus: pictures.page_focus.clone(),
                     in_sheet: pictures.in_sheet,
                 },
                 &pictures.cache,

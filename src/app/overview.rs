@@ -708,6 +708,8 @@ impl RootView {
             cache: self.media.clone(),
             provider: provider.into(),
             scroll: page.scroll.clone(),
+            #[cfg(target_os = "macos")]
+            page_focus: page.focus.clone(),
             in_sheet: false,
             rows: Default::default(),
         };
