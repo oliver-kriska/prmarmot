@@ -195,7 +195,32 @@ fn narrow_sheet_only_offers_play_for_the_supported_cell() {
     assert!(play.left() >= right.left() && play.right() <= right.right());
     assert!(mock.movies.seen.lock().unwrap().is_empty());
     board.shoot("reader-description-play-table-narrow");
+    board.still(2, true);
+    assert_eq!(board.probe("video-play"), Some(play));
+    board.shoot("reader-description-still-table-narrow");
     board.finish();
+}
+
+#[test]
+fn the_sheet_keeps_play_available_with_or_without_a_frame() {
+    for ready in [false, true] {
+        let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+        let mut board = clip_page(true, format!("[Route]({})", upload(1)), &mock);
+        board.settle_pictures();
+        board.still(1, ready);
+        board.stopped("", 0);
+        board.shoot(if ready {
+            "reader-description-still"
+        } else {
+            "reader-description-still-failed"
+        });
+        board.play_clip(1);
+        assert_eq!(board.player().0, "Playing");
+        board.press("escape");
+        board.press("escape");
+        assert_eq!(board.stats().drawn_bytes, 0);
+        board.finish();
+    }
 }
 
 #[test]

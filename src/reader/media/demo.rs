@@ -76,7 +76,7 @@ fn window(width: u32, height: u32, page: [u8; 3]) -> RgbaImage {
 }
 
 /// A trail map: land, a lake, roads and the trail, with the map's panel.
-fn map() -> RgbaImage {
+pub(super) fn map() -> RgbaImage {
     let (width, height) = (1600, 1000);
     let mut picture = window(width, height, [222, 236, 214]);
     // A lake.

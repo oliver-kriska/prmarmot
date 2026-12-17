@@ -1202,7 +1202,10 @@ values in the code. New features get the next free number in their area.
   alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
   place unless you're scrolling or dragging. GitHub only. _unreleased_
 - **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
-  the overview or Description sheet. The whole area above the caption is one Play button. The player replaces
+  the overview or Description sheet. The player fits the recording, including portrait videos, without cropping it.
+  When available, the first frame appears behind **Play**. PR Marmot allows up to five seconds and 1 MiB
+  per preview, with 4 MiB for the whole description. A missing frame leaves Play available.
+  The whole area above the caption is one Play button. The player replaces
   it in place. A video in a table plays below it and the cell offers **Close player**. A notice below the overview toolbar or
   above the sheet footer explains that playing a video saves a temporary copy, even for private uploads.
   **Close**, `Esc` or leaving the description removes the copy. Scrolling the video out of view or

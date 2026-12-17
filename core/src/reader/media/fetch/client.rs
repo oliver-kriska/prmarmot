@@ -21,7 +21,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use ureq::config::Config;
@@ -38,6 +38,9 @@ use super::{
     Fetched, LoadTicket, Refused, TooLarge, Unsupported, MAX_CONCURRENT_FETCHES,
     MAX_IMAGE_WIRE_BYTES, MAX_REDIRECTS,
 };
+
+pub mod preview;
+use preview::Preview;
 
 /// To resolve a host and to connect to it.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,9 +65,9 @@ const OTHER_AGENT: &str = "PR Marmot";
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
-enum Transfer {
+enum Transfer<'a> {
     Image,
-    Probe(&'static str),
+    Probe(&'a str),
     Download,
 }
 
@@ -79,6 +82,15 @@ pub trait MediaFetch: Send + Sync {
     /// Check an upload for a video without downloading a picture or file.
     fn probe(&self, _: &LoadTicket, _: &dyn Fn() -> Duration) -> Fetched {
         Fetched::Unsupported(Unsupported::Other)
+    }
+
+    /// Keep the checked probe ranges for a single first-frame attempt.
+    fn probe_preview(
+        &self,
+        ticket: &LoadTicket,
+        remaining: &dyn Fn() -> Duration,
+    ) -> (Fetched, Option<Preview>) {
+        (self.probe(ticket, remaining), None)
     }
 
     /// Stream a previously identified GitHub movie. The caller owns the
@@ -98,7 +110,7 @@ pub trait MediaFetch: Send + Sync {
 pub struct UreqFetch {
     agent: ureq::Agent,
     github_agent: String,
-    gate: Gate,
+    gate: Arc<Gate>,
     /// The longest picture or probe request, and longest wait for a turn.
     wait: Duration,
     #[cfg(test)]
@@ -112,7 +124,7 @@ impl UreqFetch {
         UreqFetch {
             agent: agent(config, PublicResolver::default()),
             github_agent: format!("PR Marmot/{app_version}"),
-            gate: Gate::default(),
+            gate: Arc::default(),
             wait: REQUEST_TIMEOUT,
             #[cfg(test)]
             plain_http: false,
@@ -124,7 +136,7 @@ impl UreqFetch {
         url: &str,
         github: bool,
         limit: Duration,
-        transfer: Transfer,
+        transfer: Transfer<'_>,
     ) -> Result<Response<Body>, ureq::Error> {
         #[cfg(test)]
         let wire = if self.plain_http {
@@ -152,7 +164,7 @@ impl UreqFetch {
         &self,
         ticket: &LoadTicket,
         remaining: &dyn Fn() -> Duration,
-        transfer: Transfer,
+        transfer: Transfer<'_>,
     ) -> Result<Response<Body>, Fetched> {
         let mut hop = first_hop(ticket);
         for redirects in 0..=MAX_REDIRECTS {
@@ -197,7 +209,13 @@ impl UreqFetch {
         Err(Fetched::Refused(Refused::TooManyRedirects))
     }
 
-    fn load(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration, probe: bool) -> Fetched {
+    fn load(
+        &self,
+        ticket: &LoadTicket,
+        remaining: &dyn Fn() -> Duration,
+        probe: bool,
+        preview: Option<&mut Option<Preview>>,
+    ) -> Fetched {
         let left = remaining();
         if left.is_zero() {
             return FAILED;
@@ -223,13 +241,16 @@ impl UreqFetch {
         } else {
             response.body().content_length()
         };
+        let mut validator = preview.as_ref().and_then(|_| preview::validator(&response));
         let inspect_video = |head: &[u8]| {
             let mut expired = false;
+            let mut suffix = None;
             let video = inspect(head, total, || {
                 let total = total?;
                 if probe && !partial {
                     return None; // The server ignored Range.
                 }
+                let expected = validator.take();
                 let tail = Transfer::Probe("bytes=-131072");
                 let response = match self.request(ticket, remaining, tail) {
                     Ok(response) => response,
@@ -241,8 +262,17 @@ impl UreqFetch {
                 if response.status() != 206 || range_size(&response, true)? != total {
                     return None;
                 }
-                prefix(response, total.min(TAIL), true).ok()
+                let tag = preview::validator(&response);
+                let bytes = prefix(response, total.min(TAIL), true).ok()?;
+                if expected.is_some() && expected == tag {
+                    validator = tag;
+                    suffix = Some(bytes.clone());
+                }
+                Some(bytes)
             });
+            if let (Some(slot), Some(tag), Some(video)) = (preview, validator, video) {
+                *slot = Preview::new(self, ticket, video, tag, head, suffix);
+            }
             if expired {
                 Fetched::Expired
             } else {
@@ -277,11 +307,21 @@ const FAILED: Fetched = Fetched::Failed {
 
 impl MediaFetch for UreqFetch {
     fn fetch(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
-        self.load(ticket, remaining, false)
+        self.load(ticket, remaining, false, None)
     }
 
     fn probe(&self, ticket: &LoadTicket, remaining: &dyn Fn() -> Duration) -> Fetched {
-        self.load(ticket, remaining, true)
+        self.load(ticket, remaining, true, None)
+    }
+
+    fn probe_preview(
+        &self,
+        ticket: &LoadTicket,
+        remaining: &dyn Fn() -> Duration,
+    ) -> (Fetched, Option<Preview>) {
+        let mut preview = None;
+        let result = self.load(ticket, remaining, true, Some(&mut preview));
+        (result, preview)
     }
 
     fn download(
@@ -839,7 +879,7 @@ mod tests {
             UreqFetch {
                 agent: agent(config, resolver),
                 github_agent: format!("PR Marmot/{VERSION}"),
-                gate: Gate::default(),
+                gate: Arc::default(),
                 wait: Duration::from_millis(1500),
                 plain_http: true,
             }

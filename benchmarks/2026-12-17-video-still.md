@@ -1,9 +1,22 @@
 # Video thumbnails: a screen recording can exceed 1 MiB in one frame
 
-Keep the Play button without an automatic thumbnail. Three of four generated layouts
-produced a still. The 4K screen recording needed **1,585,036 bytes for the first
+Both 1080p MP4 layouts and the rotated MOV produced a still. The 4K screen
+recording kept the plain Play button. It needed **1,585,036 bytes for the first
 keyframe alone**. Moving the index or making the output image smaller cannot fit
 that compressed sample into a 1,048,576-byte read budget.
+
+In contrast, the first video packet in 55 public uploads from 33 repositories
+measured 35 KiB at the median, 138 KiB at p95 and 405 KiB at most. The sample
+came from the first 50 merged public PRs with a body found by searching for
+`"user-attachments/assets" "screen recording" is:pr is:public is:merged created:>2026-06-01`.
+It included 32 MP4, 22 MOV and one WebM. This is a convenience sample and
+packet sizes exclude the index and decoder read-ahead.
+
+The Rust loader tried five eligible videos among the first 32 distinct upload
+links in a follow-up sample. Both MOVs produced a frame with 196,608 bytes each.
+Three MP4s used 65,536 bytes each. Two produced frames and one did not. These
+counts include complete ranges retained from the metadata check, not headers
+or partial reads. Each attempt took 0.73 to 1.63 seconds including that check.
 
 ## What fit
 
@@ -58,8 +71,7 @@ bound AVFoundation's internal allocations.
   outstanding request with an error and refusing subsequent requests brought all
   20 cancellation trials below 75 ms from start. No trial read beyond 64 KiB.
 - A separate stalled read hit the five-second watchdog and returned in 5.001 s.
-  No real HTTP cancellation was tested. The keyframe size already rules out the
-  proposed automatic preview under this budget.
+  This standalone probe simulated transport cancellation.
 
 ## Reproduce the limiting packet
 
