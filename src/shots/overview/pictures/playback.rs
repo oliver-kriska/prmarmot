@@ -84,6 +84,47 @@ impl Board {
 }
 
 #[test]
+fn playback_fits_the_track_before_the_download_finishes() {
+    for theme in ["light", "dark"] {
+        for (dimensions, width, name) in [
+            (Some((1420, 1000)), 511., "landscape"),
+            (Some((1920, 1080)), 640., "wide"),
+            (Some((1200, 1200)), 360., "square"),
+            (Some((900, 1600)), 320., "portrait"),
+            (None, 660., "unknown"),
+        ] {
+            let url = upload(1);
+            let clip = super::Video { dimensions, ..CLIP };
+            let mock = Mock::new(vec![(url.clone(), Fetched::Video(clip))]);
+            let mut board =
+                overview_at(&format!("[Offline maps]({url})"), theme, &mock, 960., 1120.);
+            board.settle_pictures();
+            let area = board.probe("video-play").unwrap();
+            if name == "portrait" {
+                mock.movies.replies.lock().unwrap().push(Ok(b"tall"));
+            }
+            mock.hold(true);
+            board.play_clip(1);
+            let picture = board.probe("video-picture").unwrap();
+            assert_eq!(picture.origin, area.origin);
+            assert!(
+                (picture.size.width - px(width)).abs() <= px(3.),
+                "{picture:?}"
+            );
+            assert!((picture.size.height - px(360.)).abs() <= px(3.));
+            mock.hold(false);
+            board.rest(Duration::from_millis(100));
+            assert_eq!(board.player().0, "Playing");
+            assert_eq!(board.probe("video-picture"), Some(picture));
+            board.shoot(&format!("overview-fitted-{name}-{theme}"));
+            board.press("escape");
+            assert_eq!(board.probe("video-play"), Some(area));
+            board.finish();
+        }
+    }
+}
+
+#[test]
 fn standalone_play_replaces_the_target_once_and_keeps_the_caption_in_place() {
     for (theme, width) in [("light", 470.), ("dark", 960.)] {
         let url = upload(1);

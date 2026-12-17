@@ -1065,6 +1065,7 @@ mod tests {
         format: Format::Mp4,
         bytes: None,
         seconds: None,
+        dimensions: None,
     };
 
     #[test]
@@ -1091,7 +1092,7 @@ mod tests {
             let video = Video {
                 format,
                 bytes: Some(body.len() as u64),
-                seconds: None,
+                ..MP4
             };
             let mut output = Vec::new();
             let source = ticket(&format!("https://github.com/{path}"));
@@ -1149,7 +1150,7 @@ mod tests {
             let video = Video {
                 format,
                 bytes,
-                seconds: None,
+                ..MP4
             };
             let source = ticket(&format!("https://github.com/{path}"));
             let mut output = Vec::new();
@@ -1273,6 +1274,7 @@ mod tests {
                 format: Format::Mp4,
                 bytes: Some(n as u64),
                 seconds,
+                ..MP4
             })
         };
         assert_eq!(probe("early"), mp4(clip.len(), Some(65)));
@@ -1286,7 +1288,7 @@ mod tests {
             Fetched::Video(Video {
                 format: Format::WebM,
                 bytes: Some(12),
-                seconds: None
+                ..MP4
             })
         );
         assert_eq!(probe("image"), Fetched::Unsupported(Unsupported::Other));

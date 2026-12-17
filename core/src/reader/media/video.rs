@@ -16,6 +16,8 @@ pub struct Video {
     pub format: Format,
     pub bytes: Option<u64>,
     pub seconds: Option<u64>,
+    /// Presentation dimensions after the track's rotation, when known.
+    pub dimensions: Option<(u32, u32)>,
 }
 
 #[cfg(feature = "http")]
@@ -75,9 +77,57 @@ mod boxes {
         ticks.checked_div(u64::from(scale))
     }
 
-    /// Walk only the top level and the immediate children of `moov`.
+    // Visit only children whose headers are in the probe. The last child's
+    // payload can extend beyond it, as a large sample table often does.
+    fn children(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+        std::iter::from_fn(move || {
+            let (length, header) = match u32_at(data, 0)? {
+                0 => (data.len(), 8),
+                1 => (usize::try_from(u64_at(data, 8)?).ok()?, 16),
+                n => (n as usize, 8),
+            };
+            let kind = data.get(4..8)?;
+            let (child, rest) = data.split_at(length.min(data.len()));
+            data = rest;
+            Some((kind, child.get(header..)?))
+        })
+        .take(1024)
+    }
+
+    fn dimensions(movie: &[u8]) -> Option<(u32, u32)> {
+        children(movie)
+            .filter(|(kind, _)| *kind == b"trak")
+            .find_map(|(_, track)| {
+                let (_, header) = children(track).find(|(kind, _)| *kind == b"tkhd")?;
+                let matrix = match header.first()? {
+                    0 => 40,
+                    1 => 52,
+                    _ => return None,
+                };
+                // Track width and height are 16.16 fixed point. Audio tracks
+                // normally have zero extent. Only fit axis-aligned transforms.
+                let w = u32_at(header, matrix + 36)? >> 16;
+                let h = u32_at(header, matrix + 40)? >> 16;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                let unit = |offset| Some((u32_at(header, matrix + offset)? as i32).unsigned_abs());
+                match (unit(0)?, unit(4)?, unit(12)?, unit(16)?) {
+                    (65536, 0, 0, 65536) => Some((w, h)),
+                    (0, 65536, 65536, 0) => Some((h, w)),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Walk only the top level and the immediate children of `moov` for duration.
     /// `at` and `end` are file offsets, not indices in either buffer.
-    fn duration(head: &[u8], total: u64, tail: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<u64> {
+    fn duration(
+        head: &[u8],
+        total: u64,
+        tail: &mut dyn FnMut() -> Option<Vec<u8>>,
+        video: &mut Video,
+    ) -> Option<u64> {
         let mut at = 0u64;
         let mut end = total;
         let mut in_movie = false;
@@ -121,6 +171,8 @@ mod boxes {
             }
             match (in_movie, part.get(4..8)?) {
                 (false, b"moov") => {
+                    let limit = size.min(part.len() as u64) as usize;
+                    video.dimensions = dimensions(part.get(header as usize..limit)?);
                     in_movie = true;
                     end = next;
                     at += header;
@@ -141,15 +193,55 @@ mod boxes {
         mut tail: impl FnMut() -> Option<Vec<u8>>,
     ) -> Option<Video> {
         let format = format(head)?;
-        let seconds = match format {
-            Format::WebM => None,
-            _ => duration(head, bytes.unwrap_or(head.len() as u64), &mut tail),
-        };
-        Some(Video {
+        let mut video = Video {
             format,
             bytes,
-            seconds,
-        })
+            seconds: None,
+            dimensions: None,
+        };
+        if format != Format::WebM {
+            video.seconds = duration(
+                head,
+                bytes.unwrap_or(head.len() as u64),
+                &mut tail,
+                &mut video,
+            );
+        }
+        Some(video)
+    }
+
+    #[test]
+    fn a_rotated_track_after_audio_fits_without_reading_the_sample_table() {
+        fn track(version: u8, width: u32, height: u32, rotated: bool) -> Vec<u8> {
+            let mut bytes = b"\0\0\0\x64trak\0\0\0\x5ctkhd".to_vec();
+            let extra = 12 * version as usize;
+            bytes[3] += extra as u8;
+            bytes[11] += extra as u8;
+            bytes.push(version);
+            bytes.resize(56 + extra, 0);
+            let matrix = if rotated {
+                [0i32, -1, 0, 1, 0]
+            } else {
+                [1, 0, 0, 0, 1]
+            };
+            for n in matrix {
+                bytes.extend((n << 16).to_be_bytes());
+            }
+            bytes.resize(92 + extra, 0);
+            bytes.extend((width << 16).to_be_bytes());
+            bytes.extend((height << 16).to_be_bytes());
+            bytes
+        }
+        let mut movie = track(0, 0, 0, false);
+        movie.extend(track(1, 1920, 1080, true));
+        let mut head = b"\0\0\0\x10ftypisom\0\0\0\0".to_vec();
+        head.extend((movie.len() as u32 + 8).to_be_bytes());
+        head.extend(b"moov");
+        head.extend(&movie);
+        let clip = inspect(&head, Some(4_000_000), || panic!("no extra request")).unwrap();
+        assert_eq!(clip.dimensions, Some((1080, 1920)));
+        assert_eq!(dimensions(&movie[..movie.len() - 1]), None);
+        assert_eq!(dimensions(&track(0, 1420, 1000, false)), Some((1420, 1000)));
     }
 }
 

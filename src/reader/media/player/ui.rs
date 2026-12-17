@@ -17,6 +17,43 @@ use super::{Clip, MediaCache, Phase, Player, Reveal};
 const TRIANGLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3Q6 1 8 2L22 11Q24 12 22 13L8 22Q6 23 6 21Z"/></svg>"#;
 const CONTROLS_HEIGHT: f32 = 60.;
 
+struct Stage {
+    width: Pixels,
+    height: Pixels,
+    ratio: Option<f32>,
+}
+
+impl Stage {
+    fn new(dimensions: Option<(u32, u32)>, in_sheet: bool, window: &Window) -> Self {
+        // Leave room for the sheet chrome, notice, caption and controls.
+        let height = if in_sheet {
+            (window.viewport_size().height - px(380.)).clamp(px(112.), px(MAX_HEIGHT))
+        } else {
+            px(MAX_HEIGHT)
+        };
+        let ratio = dimensions.map(|(w, h)| w as f32 / h as f32);
+        let width = ratio.map_or(px(MAX_WIDTH), |r| {
+            (height * r).clamp(px(320.), px(MAX_WIDTH))
+        });
+        Self {
+            width,
+            height,
+            ratio,
+        }
+    }
+
+    fn fit<S: Styled>(&self, element: S, cx: &App) -> S {
+        let element = element.w_full().max_w(self.width).bg(cx.theme().muted);
+        match self.ratio {
+            Some(ratio) => element
+                .aspect_ratio(ratio)
+                .min_h(px(112.))
+                .max_h(self.height),
+            None => element.h(self.height),
+        }
+    }
+}
+
 pub(in crate::reader::media) fn play(
     clip: Clip,
     cache: &Entity<MediaCache>,
@@ -241,12 +278,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Leave room for the sheet chrome, notice, caption and controls.
-        let height = if self.in_sheet {
-            (window.viewport_size().height - px(380.)).clamp(px(112.), px(MAX_HEIGHT))
-        } else {
-            px(MAX_HEIGHT)
-        };
+        let stage = Stage::new(self.dimensions, self.in_sheet, window);
         let view = cx.weak_entity();
         let visibility = canvas(
             move |bounds, w, cx| {
@@ -365,19 +397,17 @@ impl Render for Player {
                 panel.on_key_down(keep_sheet_position)
             })
             .w_full()
-            .max_w(px(MAX_WIDTH))
+            .max_w(stage.width)
             .gap(px(4.))
             .text_size(px(13.))
             .child(
-                div()
+                stage
+                    .fit(div(), cx)
                     .id("video-picture")
                     .relative()
-                    .w_full()
-                    .h(height)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.muted)
                     .overflow_hidden()
                     .children(crate::app::shots_probe("video-picture"))
                     .when(picture, |d| {
@@ -385,17 +415,12 @@ impl Render for Player {
                             .tab_index(0)
                             .aria_label(format!("{action}: {}", self.name))
                             .cursor_pointer()
-                            .bg(gpui::black())
                             .focus_visible(|s| s.border_color(theme.ring))
                             .on_click(cx.listener(|p, _, w, cx| p.toggle(w, cx)))
                             .children(frame)
                     })
                     .when(!has_frame, |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .when(picture, |d| d.text_color(gpui::white()))
-                            .child(title)
+                        d.flex().items_center().justify_center().child(title)
                     })
                     .child(visibility),
             )

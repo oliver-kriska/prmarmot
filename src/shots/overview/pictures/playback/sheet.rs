@@ -19,6 +19,37 @@ fn clip_page(sheet: bool, body: String, mock: &std::sync::Arc<Mock>) -> Board {
     board
 }
 
+#[test]
+fn the_sheet_fits_the_clip_inside_its_narrow_column() {
+    for theme in ["light", "dark"] {
+        let clip = super::super::Video {
+            dimensions: Some((1920, 1080)),
+            ..CLIP
+        };
+        let mock = Mock::new(vec![(upload(1), Fetched::Video(clip))]);
+        let mut board = open(Setup {
+            theme,
+            width: 470.,
+            height: 770.,
+            fetcher: Some(mock.clone()),
+            ..Setup::default()
+        });
+        board.read_atlas();
+        show(&mut board, format!("[Offline maps]({})", upload(1)));
+        board.settle_pictures();
+        let area = board.probe("video-play").unwrap();
+        board.play_clip(1);
+        let picture = board.probe("video-picture").unwrap();
+        assert_eq!(picture.size.width, area.size.width);
+        assert!(
+            (picture.size.height - picture.size.width * (9. / 16.)).abs() < px(3.),
+            "{picture:?}"
+        );
+        board.shoot(&format!("reader-description-fitted-narrow-{theme}"));
+        board.finish();
+    }
+}
+
 fn scroll_by(board: &mut Board, down: gpui::Pixels) {
     if board.has_sheet() {
         let scroll = crate::app::chrome::SHOTS_SHEET_SCROLL.with_borrow(|s| s.clone().unwrap());

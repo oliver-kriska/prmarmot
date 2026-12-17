@@ -893,6 +893,7 @@ mod tests {
             format: Format::Mp4,
             bytes: Some(100 * 1024 * 1024),
             seconds: None,
+            dimensions: None,
         };
         assert_eq!(offer(clip, false), Offer::LinkOnly);
         assert_eq!(offer(clip, true), Offer::Play(clip));
