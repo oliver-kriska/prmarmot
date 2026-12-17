@@ -66,6 +66,8 @@ BINARY="${PRMARMOT_DEMO_BINARY:-$ROOT/target/debug/prmarmot}"
 unset PRMARMOT_REPO PRMARMOT_REFRESH_SECS PRMARMOT_THEME
 unset PRMARMOT_ISSUE_PATTERN PRMARMOT_ISSUE_URL_TEMPLATE
 unset PRMARMOT_DEFAULT_REVIEWERS
+unset PRMARMOT_TOKEN PRMARMOT_GITLAB_TOKEN PRMARMOT_PUSHIN_TOKEN PRMARMOT_HOST GH_HOST
+export PRMARMOT_AUTH=gh  # Always use the demo gh, even with a stored token.
 
 if [[ ! -x "$BINARY" ]]; then
   printf 'demo: binary is not executable: %s\n' "$BINARY" >&2
