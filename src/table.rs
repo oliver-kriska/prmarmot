@@ -989,6 +989,85 @@ impl BoardTableDelegate {
     }
 }
 
+/// Display indices include section headers. Save just the PR identities in
+/// the old reading order for the duration of one page replacement.
+pub struct PageAnchors {
+    rows: Vec<(usize, String, bool)>,
+    caret: Option<usize>,
+    range_start: Option<usize>,
+    visible: std::ops::Range<usize>,
+}
+
+pub struct RestoredPosition {
+    pub caret: Option<usize>,
+    pub range_start: Option<usize>,
+    pub scroll_rows: isize,
+}
+
+impl PageAnchors {
+    pub fn capture(
+        board: &BoardTableDelegate,
+        caret: Option<usize>,
+        range_start: Option<usize>,
+        visible: std::ops::Range<usize>,
+    ) -> Self {
+        let rows = (0..board.display_len())
+            .filter_map(|ix| {
+                let row = board.row(ix)?;
+                Some((ix, row.id.clone(), board.multi.contains(&row.id)))
+            })
+            .collect();
+        Self {
+            rows,
+            caret: caret.filter(|&ix| board.row(ix).is_some()),
+            range_start,
+            visible,
+        }
+    }
+
+    pub fn resolve(&self, board: &BoardTableDelegate) -> RestoredPosition {
+        let positions: HashMap<_, _> = (0..board.display_len())
+            .filter_map(|ix| Some((board.row(ix)?.id.as_str(), ix)))
+            .collect();
+        let survivors = self.rows.iter().filter_map(|(old, id, selected)| {
+            Some((*old, *positions.get(id.as_str())?, *selected))
+        });
+        // If the caret disappeared, prefer another selected PR, then the
+        // next survivor in the old order, then the previous one.
+        let caret = self.caret.and_then(|at| {
+            survivors
+                .clone()
+                .min_by_key(|&(old, _, selected)| {
+                    (old != at, !selected, old < at, old.abs_diff(at))
+                })
+                .map(|(_, new, _)| new)
+        });
+        let range_start = self.range_start.and_then(|start| {
+            survivors
+                .clone()
+                .find(|&(old, _, _)| old == start)
+                .map(|(_, new, _)| new)
+                .or(caret)
+        });
+        let pin = self
+            .caret
+            .filter(|at| self.visible.contains(at))
+            .zip(caret)
+            .or_else(|| {
+                survivors
+                    .min_by_key(|&(old, _, _)| {
+                        (old < self.visible.start, old.abs_diff(self.visible.start))
+                    })
+                    .map(|(old, new, _)| (old, new))
+            });
+        RestoredPosition {
+            caret,
+            range_start,
+            scroll_rows: pin.map_or(0, |(old, new)| new as isize - old as isize),
+        }
+    }
+}
+
 pub struct BoardTableDelegate {
     pub provider: &'static str,
     pub noun: RequestNoun,
@@ -3191,7 +3270,12 @@ impl TableDelegate for BoardTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let tr = div().id(("board-row", row_ix));
+        // GPUI stores a pending mouse-down on the element. A new PR at
+        // this index must not inherit the press, even on a nested action.
+        let tr = match self.row(row_ix) {
+            Some(row) => div().id(row.id.clone()),
+            None => div().id(("board-row", row_ix)),
+        };
         let theme = cx.theme();
         let glacier = crate::skin::glacier(cx);
         let window_active = window.is_window_active();
@@ -4982,11 +5066,51 @@ mod tests {
         let moved = d.display_index_of_url(url2).unwrap();
         assert_eq!(d.row(moved).unwrap().number, 2);
 
-        // A vanished PR does not resolve — the caller clears selection instead
-        // of pointing at an arbitrary row or a header.
+        // A vanished PR does not resolve by URL.
         assert!(d
             .display_index_of_url("https://github.com/acme/widgets/pull/999")
             .is_none());
+    }
+
+    #[test]
+    fn incoming_rows_pin_the_visible_caret_or_the_first_visible_survivor() {
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        let a = row(1, Category::Action);
+        let b = row(2, Category::Await);
+        let c = row(3, Category::Draft);
+        d.set_rows(vec![a.clone(), b.clone(), c.clone()]);
+        let start = d.display_index_of_id(&a.id).unwrap();
+        let caret = d.display_index_of_id(&c.id).unwrap();
+        let visible = PageAnchors::capture(&d, Some(caret), Some(start), 0..caret + 1);
+        let offscreen = PageAnchors::capture(&d, Some(caret), Some(start), 0..caret);
+        d.set_rows(vec![a.clone(), b, row(4, Category::Await), c.clone()]);
+        let moved = visible.resolve(&d);
+        assert_eq!(moved.caret, Some(caret + 1));
+        assert_eq!(moved.range_start, Some(start));
+        assert_eq!(moved.scroll_rows, 1);
+        assert_eq!(offscreen.resolve(&d).scroll_rows, 0);
+    }
+
+    #[test]
+    fn a_removed_caret_prefers_the_next_survivor_then_the_previous_one() {
+        let mut d = BoardTableDelegate::new(Mode::Authored, false);
+        let a = row(1, Category::Action);
+        let b = row(2, Category::Await);
+        let c = row(3, Category::Draft);
+        d.set_rows(vec![a.clone(), b.clone(), c.clone()]);
+        let caret = d.display_index_of_id(&b.id);
+        let original = PageAnchors::capture(&d, caret, caret, 0..d.display_len());
+        d.set_multi([a.id.clone(), b.id.clone()]);
+        let multi = PageAnchors::capture(&d, caret, caret, 0..d.display_len());
+        d.set_rows_and_attention(vec![a.clone(), c.clone()], RowAttention::default());
+        let next = original.resolve(&d);
+        assert_eq!(next.caret, d.display_index_of_id(&c.id));
+        assert_eq!(next.range_start, next.caret);
+        assert_eq!(multi.resolve(&d).caret, d.display_index_of_id(&a.id));
+        d.set_rows(vec![a.clone()]);
+        assert_eq!(original.resolve(&d).caret, d.display_index_of_id(&a.id));
+        d.set_rows(vec![row(4, Category::Action)]);
+        assert_eq!(original.resolve(&d).caret, None);
     }
 
     #[test]

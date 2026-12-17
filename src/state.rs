@@ -381,6 +381,9 @@ pub struct AppState {
     /// without diffing (and to gate their reactions — the PRFlow observer-loop
     /// lesson).
     pub generation: u64,
+    /// Only incoming pages move the viewport with the rows. A local edit
+    /// (folding, changing the search, acknowledging a PR) must not.
+    pub page_generation: u64,
     /// `rows` are part of a first load still running ([`FetchProgress::Rows`]):
     /// shown so a view with nothing yet is not blank for the 10 s GitHub can
     /// take, but not the board — nothing is observed, counted or saved from
@@ -665,6 +668,7 @@ impl AppState {
             access: AccessGaps::default(),
             pagination: BoardPagination::default(),
             generation: 0,
+            page_generation: 0,
             preview: false,
             prefetched: false,
             loaded_more: None,
@@ -1680,6 +1684,7 @@ impl AppState {
                 if current {
                     self.show_preview(key);
                     self.generation += 1;
+                    self.page_generation = self.generation;
                 }
             }
         }
@@ -1816,6 +1821,7 @@ impl AppState {
             self.pagination = board.pagination;
             self.last_synced = synced;
             self.generation += 1;
+            self.page_generation = self.generation;
         } else {
             self.cache.insert(
                 key,
@@ -2020,6 +2026,7 @@ impl AppState {
             self.access = board.access;
             self.pagination = board.pagination;
             self.generation += 1;
+            self.page_generation = self.generation;
             self.loaded_more = Some((self.generation, added));
         } else if let Some(queue) = self.cache.get_mut(&key) {
             // The person switched queues while it loaded: the page joins
