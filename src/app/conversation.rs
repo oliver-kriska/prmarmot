@@ -30,8 +30,8 @@ pub(super) struct Conversations {
     fetch: Option<gpui::Task<()>>,
     /// The wait for a rate limit to pass before a request held by it.
     wait: Option<gpui::Task<()>>,
-    /// Entries unfolded by hand, by id.
-    unfolded: VecDeque<String>,
+    /// Opening a bot's post does not open a later GitHub-hidden version.
+    unfolded: VecDeque<(String, bool)>,
     /// The first shown entry of the earlier page that came in last: where
     /// the keyboard goes when the control that asked for it is gone.
     arrived: Option<String>,
@@ -68,9 +68,17 @@ enum Landing {
     Retry,
 }
 
+impl Conversations {
+    pub(super) fn opened(&self, id: &str, hidden: bool) -> bool {
+        self.unfolded
+            .iter()
+            .any(|(kept, was_hidden)| kept == id && *was_hidden == hidden)
+    }
+}
+
 impl RootView {
     /// The conversation the overview shows, when its provider serves one.
-    fn conversation_target(&self, cx: &App) -> Option<Key> {
+    pub(super) fn conversation_target(&self, cx: &App) -> Option<Key> {
         let page = self.overview.as_ref()?;
         let state = self.state.read(cx);
         state
@@ -266,6 +274,7 @@ impl RootView {
         let pause = self.descriptions.loads.pause;
         let step = self.conversations.loads.resume(&pause, now);
         self.run_conversation_step(step, cx);
+        self.recount_overview(cx);
         cx.notify();
     }
 
@@ -320,20 +329,23 @@ impl RootView {
         self.close_reader(window, cx);
     }
 
-    fn unfold(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.conversations.unfolded.iter().any(|kept| kept == id) {
-            self.conversations.unfolded.push_back(id.to_owned());
+    fn unfold(&mut self, id: &str, hidden: bool, cx: &mut Context<Self>) {
+        if !self.conversations.opened(id, hidden) {
+            self.conversations
+                .unfolded
+                .push_back((id.to_owned(), hidden));
             while self.conversations.unfolded.len() > MAX_UNFOLDED {
                 self.conversations.unfolded.pop_front();
             }
+            self.recount_overview(cx);
         }
         cx.notify();
     }
 
     /// Scenes: unfold an entry, as a click on its line does.
     #[cfg(all(test, feature = "shots"))]
-    pub(crate) fn shots_unfold(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.unfold(id, cx);
+    pub(crate) fn shots_unfold(&mut self, id: &str, hidden: bool, cx: &mut Context<Self>) {
+        self.unfold(id, hidden, cx);
     }
 
     /// Scenes: where the overview's scrolled area starts on screen.
@@ -374,6 +386,17 @@ impl RootView {
             .flatten()
             .expect("a request is held");
         self.run_conversation_step(Step::Fetch { key, before }, cx);
+    }
+
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_answer_conversation(&mut self, page: Page, cx: &mut Context<Self>) {
+        let (key, before) = self
+            .conversations
+            .held
+            .take()
+            .flatten()
+            .expect("held request");
+        self.conversation_arrived(&key, before, Ok(page), cx);
     }
 
     /// The conversation's scroll children, in order: its heading (with Load
@@ -551,21 +574,33 @@ impl RootView {
             let mut cards = 0;
             for (entry, agent) in conversation.shown().zip(agents) {
                 cards += 1;
-                let folded = entry
-                    .fold(agent)
-                    .filter(|_| !self.conversations.unfolded.iter().any(|id| *id == entry.id));
+                let folded = entry.fold(agent).filter(|fold| {
+                    let hidden = matches!(fold, conversation::Fold::Hidden(_));
+                    let revealed = !hidden
+                        && self
+                            .overview
+                            .as_ref()
+                            .is_some_and(|page| page.reveals(&entry.id));
+                    !revealed && !self.conversations.opened(&entry.id, hidden)
+                });
                 let arrived = (self.conversations.arrived.as_deref() == Some(entry.id.as_str()))
                     .then_some(&self.overview_keys.arrived_entry);
                 let section = match folded {
                     Some(fold) => {
                         let line = entry.folded_line(&fold);
                         drawn.push(format!("folded: {line}"));
-                        folded_line(entry, line, &theme, cx)
-                            .when_some(arrived, |line, handle| {
-                                line.track_focus(handle)
-                                    .children(crate::app::shots_probe("conversation-arrived"))
-                            })
-                            .into_any_element()
+                        folded_line(
+                            entry,
+                            line,
+                            matches!(fold, conversation::Fold::Hidden(_)),
+                            &theme,
+                            cx,
+                        )
+                        .when_some(arrived, |line, handle| {
+                            line.track_focus(handle)
+                                .children(crate::app::shots_probe("conversation-arrived"))
+                        })
+                        .into_any_element()
                     }
                     None => {
                         drawn.push(format!("card: {}", card_text(entry, reads)));
@@ -762,6 +797,7 @@ fn card(
 fn folded_line(
     entry: &Entry,
     line: String,
+    hidden: bool,
     theme: &gpui_component::Theme,
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<Div> {
@@ -797,10 +833,10 @@ fn folded_line(
                 .flex_shrink_0(),
         )
         .child(div().min_w_0().truncate().child(line))
-        .on_click(cx.listener(move |this, _, _, cx| this.unfold(&id, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.unfold(&id, hidden, cx)))
         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                this.unfold(&key_id, cx);
+                this.unfold(&key_id, hidden, cx);
                 cx.stop_propagation();
             }
         }))

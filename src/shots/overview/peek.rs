@@ -222,11 +222,17 @@ fn the_description_keeps_the_live_diff_and_its_place() {
         .expect("shortcuts");
     board.cx.run_until_parked();
     board.shoot("reader-description-help");
-    assert!(
-        crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().iter().any(|(section, label, key)| {
-            *section == Some("Reader") && label == "Toggle description" && key == "i"
-        }))
-    );
+    crate::app::SHOTS_SHEET.with(|sheet| {
+        let rows = sheet.borrow();
+        for (label, key) in [("Toggle description", "i"), ("Find in overview", "⌘F")] {
+            assert!(
+                rows.iter().any(|(section, what, keys)| {
+                    *section == Some("Reader") && what == label && keys == key
+                }),
+                "{label}: {rows:?}"
+            );
+        }
+    });
     board
         .cx
         .update_window(board.any, |_, window, cx| {

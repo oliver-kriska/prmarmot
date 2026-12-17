@@ -845,6 +845,12 @@ def conversation(query, fields):
         if mode == "bot-hidden":
             nodes = [dict(node, isMinimized=True, minimizedReason="SPAM")
                      if node["id"] == "IC_284_3" else node for node in nodes]
+        if mode == "nested":
+            nodes[1] = dict(nodes[1], body=(
+                "Offline checks passed.\n\n<details><summary>Devices</summary>\n"
+                "<details><summary>Android 15</summary>\n"
+                "The saved trail survived a cold restart.\n</details>\n"
+                "<details><summary>iOS 18</summary>\nPassed.\n</details>\n</details>"))
         if mode == "newer":
             nodes = nodes[1:] + [comment(
                 "IC_284_6", "mira-vale", "2026-12-10T10:02:00Z",

@@ -4050,70 +4050,131 @@ impl ReaderView {
 
     fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let bar = self.find.as_ref()?;
-        let theme = cx.theme();
-        let status = Self::find_status(bar);
-        let none = bar.hits.is_empty();
-        let field = div().w(px(320.)).child(Input::new(&bar.input).small());
-        #[cfg(all(test, feature = "shots"))]
-        let field = {
-            let input = bar.input.clone();
-            let shown = status.clone();
-            field.child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, cx| {
-                        let input = input.read(cx);
-                        if input.focus_handle(cx).is_focused(window) {
-                            SHOTS_FIND.set(Some((input.value().to_string(), shown)));
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
+        Some(find_row(
+            &bar.input,
+            Self::find_status(bar),
+            None,
+            bar.hits.is_empty(),
+            cx,
+            |this, action, window, cx| match action {
+                FindAction::Step(forward) => this.step_match(forward, cx),
+                FindAction::Close => this.close_find(window, cx),
+            },
+        ))
+    }
+}
+
+pub(crate) enum FindAction {
+    Step(bool),
+    Close,
+}
+
+pub(crate) const FIND_OVERVIEW: &str = "Find in overview";
+
+/// Both pages share the field and actions. The overview adds the search
+/// scope and the source of the active match to its accessible status.
+pub(crate) fn find_row<V: 'static>(
+    input: &Entity<InputState>,
+    status: Option<String>,
+    overview: Option<&str>,
+    none: bool,
+    cx: &Context<V>,
+    act: impl Fn(&mut V, FindAction, &mut Window, &mut Context<V>) + Copy + 'static,
+) -> gpui::Div {
+    let theme = cx.theme();
+    let field = div()
+        .w(px(320.))
+        .min_w(px(132.))
+        .child(Input::new(input).small().when(overview.is_some(), |field| {
+            field
+                .role(gpui::Role::SearchInput)
+                .aria_label(FIND_OVERVIEW)
+        }));
+    #[cfg(all(test, feature = "shots"))]
+    let field = {
+        let input = input.clone();
+        let shown = status.clone();
+        field.child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let input = input.read(cx);
+                    if input.focus_handle(cx).is_focused(window) {
+                        SHOTS_FIND.set(Some((input.value().to_string(), shown)));
+                    }
+                },
             )
-        };
-        Some(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border)
-                .child(field)
+            .absolute()
+            .size_full(),
+        )
+    };
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(field)
+        .child(
+            v_flex()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                // Keep the scope on line two without exposing an empty status to VoiceOver.
+                .when(overview.is_some() && status.is_none(), |col| {
+                    col.child(div().text_sm().invisible().child(" "))
+                })
                 .children(status.map(|text| {
                     div()
+                        .id("find-status")
+                        .role(gpui::Role::Label)
+                        .when_some(overview, |label, spoken| {
+                            label.aria_label(spoken.to_owned())
+                        })
                         .text_sm()
-                        .text_color(theme.muted_foreground)
                         .child(text)
                 }))
-                .child(div().flex_1())
-                .child(
-                    Button::new("reader-find-prev")
-                        .small()
-                        .ghost()
-                        .label(copy::PREVIOUS_MATCH)
-                        .disabled(none)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_match(false, cx))),
-                )
-                .child(
-                    Button::new("reader-find-next")
-                        .small()
-                        .ghost()
-                        .label(copy::NEXT_MATCH)
-                        .disabled(none)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_match(true, cx))),
-                )
-                .child(
-                    Button::new("reader-find-close")
-                        .small()
-                        .ghost()
-                        .label("Close")
-                        .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+                .when(overview.is_some(), |col| {
+                    col.child(div().text_xs().child("Description and loaded conversation"))
+                }),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("reader-find-prev")
+                .small()
+                .ghost()
+                .label(copy::PREVIOUS_MATCH)
+                .disabled(none)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    act(this, FindAction::Step(false), window, cx)
+                })),
+        )
+        .child(
+            Button::new("reader-find-next")
+                .small()
+                .ghost()
+                .label(copy::NEXT_MATCH)
+                .disabled(none)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    act(this, FindAction::Step(true), window, cx)
+                })),
+        )
+        .child(
+            Button::new("reader-find-close")
+                .small()
+                .ghost()
+                .label("Close")
+                .accessibility_label("Close Find")
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        act(this, FindAction::Close, window, cx)
+                    }),
                 ),
         )
-    }
+}
 
+impl ReaderView {
     /// Collapse or expand every loaded file at once (R21). Files that show
     /// only their header stay folded; nothing is fetched.
     /// Collapse or Expand all loaded files: a fold, not a move. Where
@@ -5527,6 +5588,7 @@ impl ReaderView {
             _ => None,
         };
         let marker_view = view.clone();
+        let unviewed_only = self.unviewed_only;
         let diff = Diff::new(&ready.state)
             .span_highlights(layered(
                 ready
@@ -5552,6 +5614,7 @@ impl ReaderView {
                     narrow,
                     &counts,
                     &viewed,
+                    unviewed_only,
                     &shows,
                     &view,
                     &url,
@@ -5887,6 +5950,7 @@ fn header(
     narrow: bool,
     counts: &HashMap<String, (usize, bool)>,
     viewed: &ViewedSets,
+    unviewed_only: bool,
     shows: &HeaderShows,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
@@ -5936,10 +6000,19 @@ fn header(
             .label(copy::VIEWED)
             .checked(is_viewed)
             .small()
+            .when(!unviewed_only, |check| {
+                check.tooltip(
+                    "Press . for the next file. Turn on Unviewed only to skip viewed files.",
+                )
+            })
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| this.toggle_viewed(at, cx));
             })
     };
+    #[cfg(all(test, feature = "shots"))]
+    let viewed_box = div().relative().child(viewed_box).when(at == 0, |wrapper| {
+        wrapper.children(crate::app::shots_probe("first-viewed"))
+    });
     let painted = painted.clone();
     v_flex()
         .w_full()

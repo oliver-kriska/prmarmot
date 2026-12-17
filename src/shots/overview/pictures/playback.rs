@@ -311,6 +311,39 @@ fn the_selected_cell_plays_below_the_table_and_stops_on_escape() {
 }
 
 #[test]
+fn escape_closes_the_player_before_overview_find() {
+    let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
+    let mut board = overview_at(
+        &format!("Compare the recording.\n\n{}", upload(1)),
+        "light",
+        &mock,
+        900.,
+        1100.,
+    );
+    board.settle_pictures();
+    let requests = mock.seen();
+    board.edit_find();
+    board.type_query("recording");
+    assert_eq!(mock.seen(), requests);
+    assert!(mock.movies.seen.lock().unwrap().is_empty());
+    board.play_clip(1);
+    assert!(board.probe("video-picture").is_some());
+    board.press("escape");
+    board.stopped("", 0);
+    assert!(board
+        .cx
+        .update(|cx| board.root.read(cx).shots_overview_find(cx))
+        .is_some());
+    board.press("escape");
+    assert!(board
+        .cx
+        .update(|cx| board.root.read(cx).shots_overview_find(cx))
+        .is_none());
+    assert!(board.drawn_overview().is_some());
+    board.finish();
+}
+
+#[test]
 fn retry_mute_close_and_quit_release_the_player() {
     let mock = Mock::new(vec![(upload(1), Fetched::Video(CLIP))]);
     let mut board = overview_at(&upload(1), "light", &mock, 900., 1100.);

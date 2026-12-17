@@ -372,6 +372,7 @@ pub fn shortcut_lines(
         ("Toggle Viewed (code focused)", "v"),
         (copy::FIND_FILE, "/"),
         (copy::FIND_IN_CHANGES, if mac { "⌘F" } else { "Ctrl+F" }),
+        (super::FIND_OVERVIEW, if mac { "⌘F" } else { "Ctrl+F" }),
         ("Next / previous match (in Find)", "Enter / Shift+Enter"),
         (copy::RELOAD_CHANGES, if mac { "⌘R" } else { "Ctrl+R" }),
         (copy::open_request(noun), if mac { "⌘O" } else { "Ctrl+O" }),

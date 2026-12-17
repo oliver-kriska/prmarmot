@@ -8,6 +8,7 @@ use super::*;
 use gpui::{KeyDownEvent, ScrollHandle};
 use prmarmot_core::reader::description::{self, Description, Key, Loads, Shown, Step};
 
+mod find;
 mod peek;
 
 /// The open overview: which row, whether its facts are shown, and where it
@@ -20,6 +21,8 @@ pub(super) struct OverviewPage {
     pub(super) facts_open: bool,
     pub(super) scroll: ScrollHandle,
     pub(super) focus: FocusHandle,
+    find: Option<find::Search>,
+    pub(super) landed_bot: Option<String>,
 }
 
 /// The description loads of one connection.
@@ -78,6 +81,7 @@ pub(crate) const EXTERNAL_LINK_ICON: &str = "icons/external-link.svg";
 /// hub 1800 #3); scenes read where the keyboard is from them.
 pub(crate) struct Keys {
     pub(crate) read_overview: gpui::FocusHandle,
+    pub(crate) find: gpui::FocusHandle,
     pub(crate) facts: gpui::FocusHandle,
     pub(crate) conversation: gpui::FocusHandle,
     pub(crate) retry: gpui::FocusHandle,
@@ -97,6 +101,7 @@ impl Keys {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
             read_overview: cx.focus_handle(),
+            find: cx.focus_handle(),
             facts: cx.focus_handle(),
             conversation: cx.focus_handle(),
             retry: cx.focus_handle(),
@@ -238,6 +243,10 @@ impl RootView {
     pub(super) fn refresh_description(&mut self, explicit: bool, cx: &mut Context<Self>) {
         let connection = self.state.read(cx).connection;
         if self.descriptions.connection != connection {
+            if let Some(page) = &mut self.overview {
+                page.find = None;
+                page.landed_bot = None;
+            }
             self.descriptions = Descriptions {
                 connection,
                 ..Descriptions::default()
@@ -329,6 +338,7 @@ impl RootView {
         }
         self.tick_while_paused(cx);
         self.run_description_step(step, cx);
+        self.recount_overview(cx);
         // GPUI Fast keeps the last frame of a view until something it read
         // changes: the loads are read in render, so the view that draws
         // them is told.
@@ -634,6 +644,8 @@ impl RootView {
             facts_open: false,
             scroll: ScrollHandle::new(),
             focus,
+            find: None,
+            landed_bot: None,
         });
         self.media
             .update(cx, |media, cx| media.open_body(asker, cx));
@@ -700,6 +712,13 @@ impl RootView {
         glacier: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let find = self.overview.as_ref().and_then(|page| page.find.as_ref());
+        crate::reader::markdown::matches::during(find.map(|bar| bar.marks.clone()), || {
+            self.overview_content(glacier, cx)
+        })
+    }
+
+    fn overview_content(&self, glacier: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let theme = cx.theme().clone();
         let page = self.overview.as_ref().expect("an open overview");
         let row = page.row.clone();
@@ -765,28 +784,48 @@ impl RootView {
             )
             .child({
                 let url = url.clone();
-                div()
-                    .relative()
-                    .children(crate::app::shots_probe("overview-open"))
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
                     .child(
-                        crate::skin::quiet(Button::new("overview-open"), cx)
+                        crate::skin::quiet(Button::new("overview-find"), cx)
                             .small()
-                            .label(format!("Open on {provider}"))
-                            // The mark trails the words (design review,
-                            // hub 1800 #5); Details' button has none.
+                            .track_focus(&self.overview_keys.find)
+                            .label("Find")
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Find in overview (⌘F)"
+                            } else {
+                                "Find in overview (Ctrl+F)"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.overview_keys.find.focus(window, cx);
+                                this.find_overview(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .children(crate::app::shots_probe("overview-open"))
                             .child(
-                                div()
-                                    .relative()
-                                    .children(crate::app::shots_probe("overview-open-mark"))
+                                crate::skin::quiet(Button::new("overview-open"), cx)
+                                    .small()
+                                    .label(format!("Open on {provider}"))
+                                    // The mark trails the words (design review,
+                                    // hub 1800 #5); Details' button has none.
                                     .child(
-                                        gpui_component::Icon::empty()
-                                            .path(EXTERNAL_LINK_ICON)
-                                            .size(px(11.)),
-                                    ),
-                            )
-                            .on_click(move |_, _, cx| {
-                                crate::open::open_web_url(cx, &url);
-                            }),
+                                        div()
+                                            .relative()
+                                            .children(crate::app::shots_probe("overview-open-mark"))
+                                            .child(
+                                                gpui_component::Icon::empty()
+                                                    .path(EXTERNAL_LINK_ICON)
+                                                    .size(px(11.)),
+                                            ),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        crate::open::open_web_url(cx, &url);
+                                    }),
+                            ),
                     )
             });
 
@@ -1089,6 +1128,9 @@ impl RootView {
             .text_color(theme.foreground)
             .key_context("PrmarmotOverview")
             .track_focus(&page.focus)
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.find_overview(window, cx)),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     cx.stop_propagation();
@@ -1099,7 +1141,9 @@ impl RootView {
                     {
                         return;
                     }
-                    this.close_overview(window, cx);
+                    if !this.close_overview_find(window, cx) {
+                        this.close_overview(window, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
@@ -1116,6 +1160,7 @@ impl RootView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
             .child(toolbar)
+            .children(page.find.as_ref().map(|bar| bar.row(cx)))
             .children(self.reading_notices(cx.weak_entity(), cx))
             .children(pictures.notice(cx))
             .child(pictures.anchor())

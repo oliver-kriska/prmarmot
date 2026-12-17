@@ -157,6 +157,17 @@ impl Board {
 /// keychain, and the connection ends signed out.
 const NO_SIGN_IN: &str = "mode = \"token\"";
 
+fn assert_gitlab_shortcuts() {
+    crate::app::SHOTS_SHEET.with(|sheet| {
+        let rows = sheet.borrow();
+        let lists = |label| rows.iter().any(|(_, what, _)| what == label);
+        assert!(lists("Read the selected MR's changes"), "{rows:?}");
+        assert!(lists("Find in loaded changes"), "{rows:?}");
+        assert!(!lists("Find in overview"), "{rows:?}");
+        assert!(!rows.iter().any(|(_, _, keys)| keys == "i"), "{rows:?}");
+    });
+}
+
 #[test]
 fn gitlab_open_mr_waits_for_the_connection() {
     for theme in ["light", "dark"] {
@@ -189,17 +200,8 @@ fn gitlab_open_mr_waits_for_the_connection() {
             "the sheet"
         );
         board.draw();
-        // The placeholder reads descriptions; the configured provider does
-        // not, so the sheet teaches no `i`.
-        let sheet = crate::app::SHOTS_SHEET.with(|sheet| sheet.borrow().clone());
-        assert!(!sheet.iter().any(|(_, _, keys)| keys == "i"), "{sheet:?}");
-        // This provider has a reader: its changes line is taught.
-        assert!(
-            sheet
-                .iter()
-                .any(|(_, what, _)| what == "Read the selected MR's changes"),
-            "{sheet:?}"
-        );
+        // Use the configured provider's reader, not the GitHub placeholder's.
+        assert_gitlab_shortcuts();
         shoot(
             &mut board.cx,
             board.any,
@@ -303,6 +305,7 @@ fn gitlab_open_mr_once_connected() {
             "the sheet"
         );
         board.draw();
+        assert_gitlab_shortcuts();
         shoot(
             &mut board.cx,
             board.any,

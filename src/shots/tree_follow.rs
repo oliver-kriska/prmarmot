@@ -67,6 +67,7 @@ pub(crate) enum Follow {
     /// Rest the pointer on the toolbar's Done reading until its tooltip
     /// is up (0.5 s and its 0.15 s entrance).
     HoverDone,
+    HoverViewed,
     /// Choose Done reading in More.
     MoreDone,
     /// Whether this visit was finished.
@@ -694,11 +695,14 @@ pub(super) fn run(
                     .center();
                 click(cx, any, at);
             }
-            Follow::HoverDone => {
+            Follow::HoverDone | Follow::HoverViewed => {
                 draw(cx, any);
-                let at = crate::reader::ReaderView::shots_done_at()
-                    .expect("Done reading drawn")
-                    .center();
+                let at = if matches!(step, Follow::HoverViewed) {
+                    probe("first-viewed").expect("Viewed drawn")
+                } else {
+                    crate::reader::ReaderView::shots_done_at().expect("Done reading drawn")
+                }
+                .center();
                 cx.update_window(any, |_, window, cx| {
                     let event = gpui::MouseMoveEvent {
                         position: at,
@@ -1702,6 +1706,24 @@ fn folder_mark_notice_in_the_footer() {
     folder_scene("light", "classic", 1200., MARK, "notice");
     folder_scene("light", "classic", 740., MARK, "notice-740");
     folder_scene("light", "classic", 470., MARK, "notice-470");
+}
+
+#[test]
+fn viewed_hint_without_the_filter() {
+    folder_scene(
+        "light",
+        "classic",
+        900.,
+        &[Follow::HoverViewed],
+        "viewed-hint",
+    );
+    folder_scene(
+        "light",
+        "classic",
+        900.,
+        &[Follow::Do(TreeOp::UnviewedOnly), Follow::HoverViewed],
+        "viewed-filtered",
+    );
 }
 
 /// The toolbar offers Done reading even at partial progress and at the

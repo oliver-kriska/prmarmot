@@ -199,11 +199,14 @@ fn filtering_is_a_reference_and_never_runs_a_shortcut() {
     let matches = rows();
     assert_eq!(
         matches.len(),
-        2,
-        "board search and reader Find: {matches:?}"
+        3,
+        "board search, changes Find and overview Find: {matches:?}"
     );
     assert_eq!(matches[0].0, None);
     assert_eq!(matches[1].0, Some("Reader"));
+    assert_eq!(matches[1].1, "Find in loaded changes");
+    assert_eq!(matches[2].0, Some("Reader"));
+    assert_eq!(matches[2].1, "Find in overview");
     assert_eq!(sheet.place().0, 0.);
     assert_eq!(sheet.list(), list);
     sheet.shoot("keys-sheet-filter-light");
@@ -279,7 +282,9 @@ fn the_sheet_shows_there_is_more_below() {
 /// and nothing for the keys to move.
 #[test]
 fn a_tall_window_shows_the_whole_list_without_a_thumb() {
-    let mut sheet = open("light", 1440.);
+    // With Find in overview the list needs 1,141 pt, one more than a
+    // 1,440 pt window leaves after reserving 300 pt for the rest of the sheet.
+    let mut sheet = open("light", 1500.);
     let (_, max) = sheet.place();
     assert_eq!(max, 0., "the whole list fits");
     let run = sheet.right_edge_run();

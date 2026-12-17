@@ -10,6 +10,48 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+#[cfg(all(target_os = "macos", test))]
+thread_local! {
+    pub(crate) static ANNOUNCEMENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub fn announce(message: &str) {
+    ANNOUNCEMENTS.with_borrow_mut(|words| words.push(message.to_owned()));
+}
+
+/// GPUI has no live regions. Announce a short status without moving focus.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn announce(message: &str) {
+    use objc2::{runtime::AnyObject, MainThreadMarker};
+    use objc2_app_kit::{
+        NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+        NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+        NSAccessibilityPriorityLevel, NSApplication,
+    };
+    use objc2_foundation::{NSDictionary, NSNumber, NSString};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let message = NSString::from_str(message);
+    let priority = NSNumber::new_isize(NSAccessibilityPriorityLevel::Medium.0);
+    // SAFETY: the element is the main-thread application. AppKit's keys
+    // take an NSString and NSNumber respectively, alive through the post.
+    unsafe {
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey],
+            &[&message, &priority],
+        );
+        NSAccessibilityPostNotificationWithUserInfo(
+            &app,
+            NSAccessibilityAnnouncementRequestedNotification,
+            Some(&info),
+        );
+    }
+}
+
 /// Read at launch, appearance changes and window activation; no polling.
 pub fn reduce_transparency() -> bool {
     #[cfg(target_os = "macos")]

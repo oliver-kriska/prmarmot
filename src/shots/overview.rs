@@ -21,6 +21,20 @@ use crate::app::RootView;
 use crate::state::AppState;
 use crate::table::BoardTableDelegate;
 
+// GPUI samples this process-wide flag once, before the first window.
+fn run_with_accessibility() -> bool {
+    if std::env::var("GPUI_A11Y_ACTIVE").as_deref() == Ok("1") {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("GPUI_A11Y_ACTIVE", "1")
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 struct Board {
     cx: HeadlessAppContext,
     any: AnyWindowHandle,
@@ -132,6 +146,16 @@ fn open_with_links(setup: Setup, inbox: Option<async_channel::Receiver<Option<St
 }
 
 impl Board {
+    fn accessibility_tree(&mut self) -> serde_json::Value {
+        let tree = self
+            .cx
+            .update_window(self.any, |_, window, _| {
+                window.debug_a11y_tree_json().unwrap()
+            })
+            .unwrap();
+        serde_json::from_str(&tree).unwrap()
+    }
+
     fn id_of(&mut self, number: u64) -> String {
         let state = self.state.clone();
         self.cx.update(|cx| {
