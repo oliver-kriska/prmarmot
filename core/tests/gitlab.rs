@@ -847,6 +847,91 @@ fn a_watched_batch_gitlab_fails_is_left_out_of_the_refresh() {
     );
 }
 
+/// A field error on one watched MR can recur in exactly the same batch
+/// every refresh. Don't lose the other MR's updates or trust the failed one.
+#[test]
+fn a_watched_error_with_a_path_keeps_its_batch_partners_without_retrying() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let p = provider(move |q, vars| {
+        Ok(if q.contains("GitlabVersion") {
+            version()
+        } else if q.contains("GitlabAuthored") {
+            page(vec![project_mr(1)], None)
+        } else if q.contains("GitlabTracked") {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut body = tracked_aliases(vars, project_mr);
+            if q.contains("...Facts") {
+                body["data"]["mr0"] = Value::Null;
+                body["errors"] = json!([{"message":"refused", "path":["mr0"]}]);
+            } else {
+                body["data"]["mr0"]["state"] = json!("merged");
+                body["data"]["mr1"]["state"] = json!("closed");
+                body["errors"] = json!([
+                    {"message":"failed", "path":["mr1","state"]},
+                    {"message":"failed", "path":["mr2"]}
+                ]);
+            }
+            body
+        } else {
+            json!({"data":{"project":null}})
+        })
+    });
+    let rows = watched_ids(&[11, 12]);
+    let states = watched_ids(&[21, 22, 23, 24]);
+    for _ in 0..2 {
+        let board = watching(&p, &rows, &states).unwrap();
+        use TrackedPrStatus::{Merged, Open};
+        assert_eq!(
+            left(&board),
+            [
+                ("12".into(), Open, true),
+                ("21".into(), Merged, false),
+                ("24".into(), Open, false)
+            ]
+        );
+        assert!(!board.truncated);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        p.fetch_tracked(&rows, "robin", &Default::default()),
+        Err(GhError::GraphqlErrors(_))
+    ));
+    assert!(matches!(
+        p.fetch_tracked_status(&states),
+        Err(GhError::GraphqlErrors(_))
+    ));
+}
+
+#[test]
+fn a_watched_error_outside_the_asked_aliases_still_rejects_the_batch() {
+    for path in [
+        Value::Null,
+        json!([]),
+        json!(["mr2"]),
+        json!(["mr01"]),
+        json!(["scope"]),
+    ] {
+        let p = provider(move |q, vars| {
+            Ok(if q.contains("GitlabVersion") {
+                version()
+            } else if q.contains("GitlabAuthored") {
+                page(vec![project_mr(1)], None)
+            } else if q.contains("GitlabTracked") {
+                let mut body = tracked_aliases(vars, project_mr);
+                body["errors"] =
+                    json!([{"message":"field", "path":["mr1"]}, {"message":"other", "path":path}]);
+                body
+            } else {
+                json!({"data":{"project":null}})
+            })
+        });
+        let board = watching(&p, &watched_ids(&[11, 12]), &watched_ids(&[21, 22])).unwrap();
+        assert!(board.tracked.is_empty());
+        assert_eq!(board.rows.len(), 1);
+    }
+}
+
 /// An alias the code rejects (a state it does not know, another merge
 /// request's id, or no alias at all) is left out of the refresh, and the
 /// other alias of its batch is kept. Never read as closed or merged.

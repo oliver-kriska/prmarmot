@@ -490,6 +490,29 @@ fn checked(body: Value) -> Result<Value, GhError> {
     Ok(body)
 }
 
+/// Unlike a page, watched MRs are independent top-level selections. Only
+/// isolate errors if every path names an alias we asked for. Remove the
+/// failed aliases entirely: a null from a field error isn't lost access.
+fn checked_watches(mut body: Value, count: usize) -> Result<Value, GhError> {
+    if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
+        let mut failed: BTreeMap<_, _> = (0..count).map(|i| (format!("mr{i}"), false)).collect();
+        for error in errors {
+            let Some(slot) = error["path"][0]
+                .as_str()
+                .and_then(|alias| failed.get_mut(alias))
+            else {
+                return checked(body);
+            };
+            *slot = true;
+        }
+        if let Some(data) = body.get_mut("data").and_then(Value::as_object_mut) {
+            data.retain(|alias, _| failed.get(alias) == Some(&false));
+            body["errors"].take();
+        }
+    }
+    checked(body)
+}
+
 #[derive(Clone, Debug)]
 struct Cursor {
     search: Search,
@@ -564,7 +587,11 @@ impl GitlabProvider {
         Ok(self.remember(Fields::for_metadata(&body["data"]["metadata"])))
     }
 
-    fn facts(&self, make: impl Fn(Fields) -> query::Request) -> Result<(Value, Fields), GhError> {
+    fn facts(
+        &self,
+        make: impl Fn(Fields) -> query::Request,
+        check: impl FnOnce(Value) -> Result<Value, GhError>,
+    ) -> Result<(Value, Fields), GhError> {
         let mut fields = self.fields()?;
         let mut body = make(fields).send(self.transport.as_ref())?;
         if body["errors"]
@@ -574,7 +601,7 @@ impl GitlabProvider {
             self.remember(fields);
             body = make(fields).send(self.transport.as_ref())?;
         }
-        Ok((checked(body)?, fields))
+        Ok((check(body)?, fields))
     }
 
     /// At most four size reads per search page, even across projects. The
@@ -775,16 +802,19 @@ impl GitlabProvider {
         }
         for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
             let read = |first| {
-                self.facts(|fields| {
-                    cursor.search.page(
-                        scope,
-                        me,
-                        first,
-                        cursor.after.as_deref(),
-                        &pagination.filter,
-                        fields.lighter(true),
-                    )
-                })
+                self.facts(
+                    |fields| {
+                        cursor.search.page(
+                            scope,
+                            me,
+                            first,
+                            cursor.after.as_deref(),
+                            &pagination.filter,
+                            fields.lighter(true),
+                        )
+                    },
+                    checked,
+                )
             };
             let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
             // One more request at most, and only when it asks for fewer rows.
@@ -901,14 +931,22 @@ impl GitlabProvider {
         let mut sources = Vec::new();
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
+            let check = |body| {
+                if in_refresh {
+                    checked_watches(body, ids.len())
+                } else {
+                    checked(body)
+                }
+            };
             let read = if full {
-                self.facts(|f| {
-                    query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment())
-                })
+                self.facts(
+                    |f| query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment()),
+                    check,
+                )
             } else {
                 query::by_id("Tracked", &ids, "id state", "")
                     .send(self.transport.as_ref())
-                    .and_then(checked)
+                    .and_then(check)
                     .map(|body| (body, Fields::for_metadata(&Value::Null)))
             };
             let (mut body, fields) = match read {
