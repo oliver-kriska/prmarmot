@@ -286,7 +286,7 @@ impl RootView {
         };
         target.threads = true;
         target.thread_comment = Some(comment);
-        target.resume = state.place(&row.id).cloned();
+        target.resume = state.kept_place(&row.id).cloned();
         self.reader_row = Some(row.id.clone());
         self.show_reader(target, window, cx);
     }

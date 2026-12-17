@@ -127,7 +127,8 @@ impl Render for DescriptionSheet {
         let pictures = crate::reader::media::Pictures {
             cache: root.media.clone(),
             provider: provider.into(),
-            sheet_scroll: Some(self.scroll.clone()),
+            scroll: self.scroll.clone(),
+            in_sheet: true,
             rows: Default::default(),
         };
         let body = match &shown {
@@ -188,7 +189,7 @@ impl Render for DescriptionSheet {
                         v_flex()
                             .relative()
                             .min_h_0()
-                            .child(pictures.anchor(&self.scroll))
+                            .child(pictures.anchor())
                             .child(page)
                             .child(chrome::sheet_scrollbar(&self.scroll, cx)),
                     )

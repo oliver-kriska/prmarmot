@@ -600,9 +600,8 @@ pub fn returns_to_place(held: Option<&str>, loaded: &str, visit: &Visit) -> bool
     held == Some(loaded) && !visit.replaces_saved()
 }
 
-/// GitHub says the pull request is closed or merged: its place goes, and
-/// this visit saves none (R44). Missing, inaccessible or unknown is not
-/// closed.
+/// Only a confirmed close or merge hides a place on exit (R44). The
+/// place and its Viewed marks stay until normal expiry.
 pub fn confirmed_closed(pull: &PullIdentity) -> bool {
     matches!(
         pull.state,
@@ -1082,19 +1081,18 @@ mod tests {
         assert!(!returns_to_place(Some("big.lock"), "big.lock", &chose));
     }
 
-    /// R44 (P12): only GitHub's own word that the pull request is closed
-    /// or merged removes its place.
+    /// R44 (P12): missing or unknown is not closed.
     #[test]
-    fn only_a_confirmed_close_or_merge_removes_a_place() {
+    fn only_a_confirmed_close_or_merge_hides_a_place() {
         use prmarmot_core::reader::comparison::PullState;
-        for (state, removes) in [
+        for (state, hides) in [
             (PullState::Open, false),
             (PullState::Closed, true),
             (PullState::Merged, true),
             (PullState::Unknown, false),
         ] {
             let pull = PullIdentity { state, ..pull() };
-            assert_eq!(confirmed_closed(&pull), removes, "{state:?}");
+            assert_eq!(confirmed_closed(&pull), hides, "{state:?}");
         }
     }
 

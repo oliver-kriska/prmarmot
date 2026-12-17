@@ -64,6 +64,152 @@ const SUMMARY: &str = "A pull request used to appear in two groups when a review
     The grouping rule lives in `src/turns.rs`.";
 
 #[test]
+fn copy_identity_from_the_reader_toolbar() {
+    let mut board = open(Setup::default());
+    let reader = board.read_atlas();
+    board.shoot("reader-copy-toolbar");
+    let title = board.probe("reader-title").unwrap();
+    for (key, expected) in [
+        (
+            "reader-copy-reference",
+            "https://github.com/demo-labs/atlas/pull/128",
+        ),
+        ("reader-copy-head", "board/turns"),
+        ("reader-copy-base", "main"),
+    ] {
+        if key == "reader-copy-head" {
+            board.press("tab");
+            board.shoot("reader-copy-focus");
+            board.press("enter");
+        } else {
+            board.click_control(key);
+        }
+        let copied = board
+            .cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(expected));
+        assert_eq!(board.probe("reader-title"), Some(title));
+        assert_eq!(
+            board.cx.update(|cx| board.root.read(cx).shots_reader()),
+            Some(reader.clone())
+        );
+        board.shoot(key);
+    }
+    board.finish();
+}
+
+#[test]
+fn reader_toolbar_keeps_the_title_before_optional_actions() {
+    for glacier in [false, true] {
+        let skin = if glacier { "glacier" } else { "classic" };
+        for width in [1100, 1200] {
+            let mut board = open(Setup {
+                width: width as f32,
+                glacier,
+                ..Setup::default()
+            });
+            let reader = board.read_atlas();
+            board.shoot(&format!("reader-title-{skin}-{width}"));
+            let natural = board
+                .cx
+                .update_window(board.any, |_, window, cx| {
+                    let title = &reader.read(cx).pull().unwrap().title;
+                    let run = window.text_style().to_run(title.len());
+                    window
+                        .text_system()
+                        .layout_line(title, window.rem_size(), &[run], None)
+                        .width
+                })
+                .unwrap();
+            let shown = board.probe("reader-title").unwrap().size.width;
+            assert!(
+                shown >= natural.min(px(220.)),
+                "{skin} {width}: {shown:?} of {natural:?}"
+            );
+            if width == 1200 {
+                board
+                    .cx
+                    .update(|cx| reader.update(cx, |r, cx| r.shots_long_identity(cx)));
+                board.shoot(&format!("reader-long-{skin}-{width}"));
+            }
+            board.finish();
+        }
+    }
+}
+
+#[test]
+fn a_freshness_answer_never_replaces_the_open_comparison() {
+    use crate::state::freshness::{ReaderRefresh, Snapshot};
+    for width in [1440, 900, 740, 470] {
+        let mut board = open(Setup {
+            width: width as f32,
+            ..Setup::default()
+        });
+        let before_open = std::time::Instant::now();
+        let reader = board.read_atlas();
+        board
+            .cx
+            .update(|cx| reader.update(cx, |r, cx| r.shots_long_identity(cx)));
+        board.shoot(&format!("reader-long-{width}"));
+        let before = board.cx.update(|cx| reader.read(cx).shots_headers());
+        let send = |board: &mut Board, started| {
+            let id = "PR_demoAtlas128";
+            let answer = serde_json::json!({"data":{"node":{
+                "id":id, "state":if width == 740 {"CLOSED"} else {"MERGED"},
+                "headRefOid":"new", "baseRefName":"main", "baseRefOid":"base"
+            }}});
+            board.cx.update(|cx| {
+                board.state.update(cx, |_, cx| {
+                    cx.emit(ReaderRefresh {
+                        id: id.into(),
+                        started,
+                        revision: Snapshot::parse(id, &answer),
+                    })
+                })
+            });
+            board.cx.run_until_parked();
+        };
+        send(&mut board, before_open);
+        assert!(board.probe("reader-latest").is_none());
+        let started = std::time::Instant::now();
+        send(&mut board, started);
+        board.shoot(&format!("reader-changed-{width}"));
+        let latest = board.probe("reader-latest").expect("visible reload action");
+        assert!(latest.left() >= px(0.) && latest.right() <= px(width as f32));
+        assert_eq!(
+            before,
+            board.cx.update(|cx| reader.read(cx).shots_headers())
+        );
+        if width == 900 {
+            board
+                .cx
+                .update(|cx| reader.update(cx, |r, cx| r.mark_folder("src", true, cx)));
+            send(&mut board, std::time::Instant::now());
+            assert!(board.probe("reader-footer-undo").is_some());
+            board.shoot("reader-changed-undo");
+            std::env::set_var("PRMARMOT_DEMO_READER_MISSING", "1");
+            board.click_control("reader-latest");
+            settle(&mut board.cx, Duration::from_secs(20), |cx| {
+                reader
+                    .read(cx)
+                    .shots_notice()
+                    .is_some_and(|(s, undo)| !undo && s != prmarmot_core::reader::copy::LOADING)
+            });
+            std::env::remove_var("PRMARMOT_DEMO_READER_MISSING");
+            assert!(board.probe("reader-latest").is_some());
+            board.shoot("reader-changed-failed");
+            board.click_control("reader-latest");
+            settle(&mut board.cx, Duration::from_secs(20), |cx| {
+                reader.read(cx).shots_pull_state().is_none()
+            });
+            send(&mut board, started);
+            assert!(board.probe("reader-latest").is_none());
+        }
+        board.finish();
+    }
+}
+
+#[test]
 fn the_description_keeps_the_live_diff_and_its_place() {
     let mut board = open(Setup::default());
     let reader = board.read_atlas();

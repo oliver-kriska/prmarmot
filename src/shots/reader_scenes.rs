@@ -292,15 +292,20 @@ fn review_progress_at_the_last_file() {
             });
             SHOTS_DRAWN.with(|set| {
                 let set = set.borrow();
-                for key in ["progress-top-check", "progress-footer-check"] {
-                    assert_eq!(set.contains(key), done, "{key}");
-                }
-                for key in ["progress-top-track", "progress-footer-track"] {
-                    assert_eq!(set.contains(key), !done, "{key}");
-                }
+                assert_eq!(set.contains("progress-top-check"), done);
+                assert_eq!(set.contains("progress-top-track"), !done);
+                assert!(!set.contains("progress-footer-check"));
+                assert!(!set.contains("progress-footer-track"));
             });
             SHOTS_BOUNDS.with(|map| {
-                let top = map.borrow()["reader-top-count"];
+                let map = map.borrow();
+                assert!(!map.contains_key("reader-footer-count"));
+                assert_eq!(
+                    map.contains_key("reader-filter-count"),
+                    suffix == "filtered",
+                    "Unviewed only keeps the count even at zero matches"
+                );
+                let top = map["reader-top-count"];
                 let right = if width == 1100. { 280. } else { width };
                 assert!(
                     (f32::from(top.right()) - (right - 8.)).abs() <= 1.,
@@ -372,6 +377,15 @@ fn review_progress_without_a_rail() {
         } else {
             let view = resume(&mut board, place);
             let probe = HoldProbe { any, view: &view };
+            SHOTS_DRAWN.with(|set| set.borrow_mut().clear());
+            probe.draw(&mut board.cx);
+            SHOTS_DRAWN.with(|set| assert!(set.borrow().contains("progress-top-track")));
+            SHOTS_BOUNDS.with(|map| {
+                let map = map.borrow();
+                assert!(map.contains_key("reader-top-count"));
+                assert!(!map.contains_key("reader-footer-shown"));
+                assert!(!map.contains_key("reader-footer-count"));
+            });
             shoot(&mut board.cx, any, "reader-progress-single");
             SHOTS_DRAWN.with(|set| set.borrow_mut().clear());
             board
@@ -458,14 +472,20 @@ fn review_progress_on_a_paged_comparison() {
         probe.draw(cx);
         SHOTS_DRAWN.with(|set| {
             assert_eq!(set.borrow().contains("progress-top-check"), total == 1000);
-            assert_eq!(
-                set.borrow().contains("progress-footer-check"),
-                total == 1000
-            );
-            assert!(!set.borrow().contains("progress-footer-track"));
             assert!(!set.borrow().contains("progress-top-track"));
         });
-        SHOTS_BOUNDS.with(|map| assert!(map.borrow().contains_key("reader-footer-count")));
+        SHOTS_BOUNDS.with(|map| {
+            let map = map.borrow();
+            assert!(
+                map.contains_key("reader-top-count"),
+                "even a long partial value stays"
+            );
+            assert!(!map.contains_key("reader-footer-count"));
+            assert_eq!(map.contains_key("reader-filter-count"), total > 1000);
+            if total > 1000 {
+                assert!(map.contains_key("reader-footer-shown"));
+            }
+        });
         shoot(cx, any, &format!("reader-progress-{name}"));
         if total == 1000 {
             cx.update_window(any, |_, window, cx| {
@@ -1038,6 +1058,32 @@ fn reader_load_remaining() {
             &atlas("atlas-128-kept"),
         );
     }
+}
+
+#[test]
+fn reader_load_remaining_from_the_narrow_shown_count() {
+    use crate::app::SHOTS_BOUNDS;
+    let fixture = atlas("atlas-128-kept");
+    let pull = serde_json::from_slice(&std::fs::read(fixture.join("pull.json")).unwrap()).unwrap();
+    let mut board = open_pr_board_at(&fixture, false, 900.);
+    let any = board.window;
+    let view = resume(&mut board, saved_place(&pull, "src/turns.rs"));
+    let probe = HoldProbe { any, view: &view };
+    let cx = &mut board.cx;
+    SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    probe.draw(cx);
+    let shown = SHOTS_BOUNDS.with(|map| map.borrow()["reader-footer-shown"]);
+    tree_follow::click(cx, any, shown.center());
+    SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
+    probe.draw(cx);
+    SHOTS_BOUNDS.with(|map| {
+        let map = map.borrow();
+        assert!(map.contains_key("reader-picker-load-remaining"));
+        assert!(map.contains_key("reader-top-count"));
+        assert!(!map.contains_key("reader-filter-count"));
+    });
+    shoot(cx, any, "reader-load-remaining-picker");
+    board.finish();
 }
 
 #[test]

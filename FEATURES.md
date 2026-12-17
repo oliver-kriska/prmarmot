@@ -946,20 +946,26 @@ values in the code. New features get the next free number in their area.
   are reading and offers **Load latest changes**. A failed open says why ("The request timed out. Try again in a
   moment.", "This sign-in can't read changes for this repository.", …) with **Try again** or **Check sign-in**, and
   **Open in browser**. _since v0.23.0_
+  A board refresh checks the head commit and target branch without moving your place. If the refreshed board
+  doesn't include the PR, a visible reader asks GitHub for its revision and state at most once per refresh
+  interval. The footer keeps the commit you're reading visible until a verified reload, even after a failed
+  attempt. **Load latest changes** moves from the toolbar to the footer when space is tight. _unreleased_
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
   (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
   Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in
   part), YAML and Zig; Kotlin, C#, Scala and C++ read as plain text for now; Vue, XML and property lists borrow
   HTML's colours and Dockerfiles Bash's) is on by default; Settings → **Reading changes** → **Syntax colouring** or
   `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
-  within a line are highlighted. In a window narrower than 1,100 points, Reload and Open in browser move into
-  **More**, the file list becomes a picker over the code, and the footer drops its line count. _since v0.23.0_
+  within a line are highlighted. In a window narrower than 1,100 points, the file list becomes a picker over
+  the code. _since v0.23.0_ As the toolbar runs out of room, **Recent reads**, **Open in browser**,
+  **Reload changes** and **Description** move into **More**, in that order. _unreleased_
   When a nearby insertion or deletion shifts an edit in a small block, word highlights follow the edit.
   With as many lines added as removed, the reader pairs lines by position unless another line matches better.
   If a shift is ambiguous or would highlight unrelated words opposite each other, the reader highlights only
   the changed lines. _since v0.26.0_
-- **F-reader-5** The footer counts what is shown: "91 of 93 files shown · 12,006 lines · 2 of 93 viewed", and has
-  Previous/Next file with Previous/Next change (or thread). **More** holds Find, every step, the comment modes,
+- **F-reader-5** The footer shows the line count when it fits. It adds "26 of 28 files shown" only when the
+  list is incomplete or the reader can't show every file. The footer has Previous/Next file with Previous/Next
+  change (or thread); narrow windows keep the second pair. **More** holds Find, every step, the comment modes,
   **Collapse loaded files** / **Expand loaded files**, **Reading settings…** and **Keyboard shortcuts**; a step at
   its end is greyed out. _since v0.23.0_ The steps sit under a **Navigate** heading and the comment modes under
   **Comments**, in the same menu; **Open PR…** comes before **Reading settings…** and **Keyboard shortcuts**, which
@@ -971,8 +977,10 @@ values in the code. New features get the next free number in their area.
   shows the full path. A closed folder counts its files and says "Reading" when the file you are reading is inside.
   PRs with up to 200 files open with every folder open; larger ones open the folders leading to the first file.
   "Find file by path" filters by any part of a path, old names included; **Unviewed only** hides the files you
-  have viewed. Keys in the list: ↑ ↓, Home, End, → and ← to open, close or move between folders, Enter to open a
-  folder or read the file. The order of the code never changes: the tree is a map of it. _since v0.23.0_
+  have viewed. The count beside the filter shows matches, even zero, and says "loaded" for a partial list.
+  A complete list with no filter doesn't repeat the file total. Keys in the list: ↑ ↓, Home, End, → and ← to
+  open, close or move between folders, Enter to open a folder or read the file. The order of the code never
+  changes: the tree is a map of it. _since v0.23.0_
 - **F-reader-7** The current file, for the tree and for `v`, `,` and `.`, is the one whose header is readable at the
   top of the code. Its tree row has a thin stroke at the list's edge over a quiet tint, and its header carries the
   same stroke; hovering a row only shades it, and keyboard focus draws a ring. A file you pick (in the tree, with
@@ -1029,7 +1037,9 @@ values in the code. New features get the next free number in their area.
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
   change in …"). `Shift+D` (View → **Continue Last Read**, _since v0.24.0_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
-  closed PR's place is forgotten. _since v0.23.0_ The submenu is now **Forget reading position and viewed marks**,
+  closed PR leaves both lists once confirmed, after you leave if you're reading it. Viewed marks stay until their
+  normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _unreleased_
+  The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
   viewed marks for owner/repo#N on this computer." _since v0.25.0_
@@ -1124,29 +1134,33 @@ values in the code. New features get the next free number in their area.
 - **F-reader-23** A folder in **Files** marks its files at once: right-click it, use its **⋯** button or
   `Shift+F10`, and choose "Mark 2 files as viewed" or "Mark 1 file as unviewed"; `v` on a folder marks the rest
   viewed, or all unviewed when every file is. Under a filter only the files it shows are marked, and the command
-  says so ("Mark 3 matching files as viewed"). What changed is said once in the footer, beside the progress, with
-  **Undo**; nothing above it moves. A closed folder shows a mark for none, some or all of its files viewed and
+  says so ("Mark 3 matching files as viewed"). The footer reports the change with **Undo**; nothing above
+  it moves. A closed folder shows a mark for none, some or all of its files viewed and
   "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
   computer, for up to 1,000 files per PR. _since v0.25.0_
-- **F-reader-24** The footer shows review progress: a thin bar beside "2 of 6 viewed".
-  It counts every changed file, binary and unavailable ones too, and a file changed since you viewed it
-  no longer counts; filters and loading files don't change the numbers. While the file list is still loading
-  there is no bar and the footer says "2 viewed among 40 loaded". Where the footer runs out of room the line count
-  goes first, then the bar, then the count reads "2/6 viewed"; **Previous** and **Next** always stay. _since v0.25.0_
-  Progress also appears beside **Files** and **Threads**. Viewing the last file replaces both bars with a
-  circled check and "All 6 files viewed". This leaves open threads and **Done reading** alone. _since v0.27.0_
+  Marking a folder viewed closes it in the current list without moving the code. **Undo** reopens a folder
+  the mark closed unless you changed it by hand. Ticking the last file also closes its immediate folder if
+  every file inside is known to be viewed and you haven't reopened it yourself. _unreleased_
+- **F-reader-24** Review progress shows "2/6 viewed" with a thin bar when it fits.
+  The total includes binary and unavailable files. A file changed since you viewed it no longer counts as viewed.
+  Filtering the tree or loading deferred files doesn't change the count. An incomplete list shows "2 viewed among
+  40 loaded" without a bar. _since v0.25.0_ Viewing the last file replaces the bar with a circled check and
+  "All 6 files viewed". This leaves open threads and **Done reading** alone. _since v0.27.0_
+  Progress appears once, beside **Files** and **Threads** in the file list, the picker or the buttons that open
+  it (beside **Threads** alone for one file). The footer no longer repeats it. _unreleased_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
   key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
   file being read, Files says "Current file hidden by filter" with **Clear filters**. _since v0.25.0_
-- **F-reader-26** **Done reading**, beside the footer's progress while it fits, in **More** at any width, and on
-  the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
+- **F-reader-26** **Done reading**, in **More** at any width and on the menu of a board row with a saved place,
+  returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
-  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
-  itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
-  the footer button's tooltip and accessible description. Nothing is sent to GitHub. _since v0.25.0_
+  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
+  sent to GitHub. _since v0.25.0_ **Done reading** sits beside **Back** in the toolbar at every width. The button
+  highlights when all files are loaded and viewed on a verified comparison with no known newer revision.
+  Its tooltip and **More** explain which marks you keep. _unreleased_
 - **F-reader-27** The overview and the reader's Description sheet show pictures. GitHub uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
@@ -1192,6 +1206,9 @@ values in the code. New features get the next free number in their area.
   switching windows pauses it until you resume. Only one video plays per window.
   WebM and larger files keep **Open on GitHub** instead of **Play**.
   GitHub only. _unreleased_
+- **F-reader-32** Click the PR reference in the reader toolbar to copy its URL, or either branch to copy its
+  full name. Right-click the reference or press `Shift+F10` for the URL, number (`#128`), full reference
+  (`demo-labs/atlas#128`) and any branch names that don't fit in the toolbar. _unreleased_
 
 ## Platform notes
 

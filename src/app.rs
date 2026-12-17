@@ -1113,13 +1113,7 @@ impl RootView {
         // Ordinary quit flushes the open reader's place (R38).
         cx.on_app_quit(|this: &mut Self, cx| {
             this.media.update(cx, |media, cx| media.stop_video(cx));
-            if let Some((reader, _)) = this.reader.as_ref() {
-                let place = reader.read(cx).place(cx);
-                if let (Some(place), Some(account)) = (place, this.reader_account.clone()) {
-                    this.state
-                        .update(cx, |state, _| state.save_place_now(&account, place));
-                }
-            }
+            this.leave_reading(true, cx);
             async {}
         })
         .detach();
@@ -3209,12 +3203,6 @@ impl RootView {
             },
         };
         target.resume = Some(place);
-        if let Some((reader, _)) = self.reader.as_ref() {
-            // Leaving one reader for another saves the first (R38).
-            let leaving = reader.read(cx).place(cx);
-            self.save_place_as_read(leaving, cx);
-            self.reader = None;
-        }
         self.reader_row = row.map(|row| row.id);
         self.show_reader(target, window, cx);
     }
@@ -3339,19 +3327,11 @@ impl RootView {
                 thread_comment: None,
             },
         };
-        target.resume = match row.as_ref() {
-            Some(row) => state.kept_place(&row.id).cloned(),
-            None => state
-                .recent_places()
-                .into_iter()
-                .find(|place| place.repo == pull.repo && place.number == pull.number),
-        };
+        // Open PR… knows the stable ID even off the board. Finished reads
+        // are absent from Recent reads but still carry their Viewed marks.
+        target.resume = state.kept_place(&pull.node_id).cloned();
         target.known = Some(pull);
-        if let Some((reader, _)) = self.reader.as_ref() {
-            let leaving = reader.read(cx).place(cx);
-            self.save_place_as_read(leaving, cx);
-            self.reader = None;
-        } else {
+        if self.reader.is_none() {
             self.reader_row = row.map(|row| row.id);
         }
         self.show_reader(target, window, cx);
@@ -3387,7 +3367,6 @@ impl RootView {
             let target = reader.read(cx).target();
             (target.repo.clone(), target.number, target.url.clone())
         };
-        let leaving = reader.read(cx).place(cx);
         let state = self.state.read(cx);
         let me = state.me.clone();
         let row = state
@@ -3425,13 +3404,18 @@ impl RootView {
         target.resume = match row.as_ref() {
             Some(row) => state.kept_place(&row.id).cloned(),
             None => state
-                .recent_places()
-                .into_iter()
-                .find(|place| place.repo == repo && place.number == number),
+                .reading
+                .as_ref()
+                .and_then(|reading| {
+                    reading
+                        .places
+                        .iter()
+                        .find(|p| p.repo == repo && p.number == number)
+                })
+                .and_then(|p| state.kept_place(&p.pr_id))
+                .cloned(),
         };
         target.came_from = Some(from);
-        self.save_place_as_read(leaving, cx);
-        self.reader = None;
         self.show_reader(target, window, cx);
     }
 
@@ -3522,6 +3506,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Recent reads, Open PR… and a layer switch all leave the old
+        // reader for another one without going back to the board.
+        self.leave_reading(false, cx);
+        self.reader = None;
         self.leave_reader_description(window, cx);
         let provider = self.state.read(cx).transport.clone();
         let defaults = crate::reader::Defaults {
@@ -3534,6 +3522,18 @@ impl RootView {
         target.layers = self.layers_for(&target.repo, target.number, cx);
         self.done_notice = None;
         self.reader_account = self.state.read(cx).reading_account();
+        if self.reader_account.is_some() {
+            self.state.update(cx, |state, _| {
+                if let Some(pull) = &target.known {
+                    state.reading_started(
+                        &pull.node_id,
+                        crate::reader::places::confirmed_closed(pull),
+                    );
+                } else if let Some(place) = &target.resume {
+                    state.reading_started(&place.pr_id, false);
+                }
+            });
+        }
         let reader =
             cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
         let subscription = cx.subscribe_in(
@@ -3570,10 +3570,13 @@ impl RootView {
                 crate::reader::ReaderEvent::OpenPr => this.open_pr_sheet(None, window, cx),
                 crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
                 crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
-                crate::reader::ReaderEvent::Closed(pr_id) => {
-                    let pr_id = pr_id.clone();
-                    this.state
-                        .update(cx, |state, cx| state.forget_place(&pr_id, cx));
+                crate::reader::ReaderEvent::Reading { pr_id, closed } => {
+                    if this.reader_account.is_some()
+                        && this.reader_account == this.state.read(cx).reading_account()
+                    {
+                        this.state
+                            .update(cx, |state, _| state.reading_started(pr_id, *closed));
+                    }
                 }
                 crate::reader::ReaderEvent::Finished(pr_id, place) => {
                     let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
@@ -3683,24 +3686,29 @@ impl RootView {
             return;
         };
         let place = reader.read(cx).place(cx);
-        self.save_place_as_read(place, cx);
+        if let (Some(place), Some(account)) = (place, &self.reader_account) {
+            self.state
+                .update(cx, |state, cx| state.save_place(account, place, cx));
+        }
     }
 
-    /// Save a reader's place under the account it was read in (R46).
-    fn save_place_as_read(
-        &mut self,
-        place: Option<prmarmot_core::reader::place::Place>,
-        cx: &mut Context<Self>,
-    ) {
-        if let (Some(place), Some(account)) = (place, self.reader_account.clone()) {
-            self.state
-                .update(cx, |state, cx| state.save_place(&account, place, cx));
-        }
+    /// Unlike a checkpoint, leaving consumes any confirmation of closure,
+    /// including one received while reading without moving in the diff.
+    fn leave_reading(&self, quitting: bool, cx: &mut App) {
+        let (Some((reader, _)), Some(account)) = (&self.reader, &self.reader_account) else {
+            return;
+        };
+        let reader = reader.read(cx);
+        let place = reader.place(cx);
+        let closed = reader.closed_id().map(str::to_owned);
+        self.state.update(cx, |state, cx| {
+            state.leave_reading(account, place, closed, quitting, cx)
+        });
     }
 
     fn close_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Back flushes the place before the reader goes (R38).
-        self.save_reader_place(cx);
+        self.leave_reading(false, cx);
         self.leave_reader_description(window, cx);
         if let Some((reader, _)) = self.reader.take() {
             self.reader_mode = reader.read(cx).mode();
@@ -4277,6 +4285,30 @@ impl RootView {
     /// once its rows are in place; on a plain refresh, keep the current
     /// selection but clamp it if the row count shrank.
     fn observe_state(state: &Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(
+            state,
+            window,
+            |this, state, event: &crate::state::freshness::ReaderRefresh, window, cx| {
+                let Some((reader, _)) = &this.reader else {
+                    return;
+                };
+                if this.reader_account != state.read(cx).reading_account()
+                    || !reader.read(cx).accepts_refresh(event)
+                {
+                    return;
+                }
+                if let Some(revision) = &event.revision {
+                    reader.update(cx, |reader, cx| {
+                        reader.observe_revision(event.started, revision, cx)
+                    });
+                } else if window.is_visible() {
+                    state.update(cx, |state, cx| {
+                        state.check_off_board(event, this.refresh, cx)
+                    });
+                }
+            },
+        )
+        .detach();
         cx.observe_in(state, window, |this: &mut Self, state, window, cx| {
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.

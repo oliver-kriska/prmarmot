@@ -9,8 +9,7 @@ use std::{
 
 use gpui::{
     canvas, div, px, AnyElement, App, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, ScrollHandle, SharedString,
-    Styled, Window,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, Window,
 };
 use gpui_component::ActiveTheme;
 
@@ -32,7 +31,7 @@ impl Pictures {
         self.rows.playable.get().then(|| {
             div()
                 .flex_none()
-                .px(px(if self.sheet_scroll.is_some() { 0. } else { 24. }))
+                .px(px(if self.in_sheet { 0. } else { 24. }))
                 .py(px(6.))
                 .border_b_1()
                 .border_color(cx.theme().border)
@@ -44,10 +43,10 @@ impl Pictures {
         })
     }
 
-    pub fn anchor(&self, scroll: &ScrollHandle) -> impl IntoElement {
+    pub fn anchor(&self) -> impl IntoElement {
         let rows = self.rows.clone();
         let cache = self.cache.clone();
-        let scroll = scroll.clone();
+        let scroll = self.scroll.clone();
         canvas(
             move |edge, window, cx| {
                 let offset = scroll.offset();

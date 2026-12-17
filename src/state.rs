@@ -2,6 +2,8 @@
 //! All GitHub work happens on the background executor; results hop back to
 //! the UI thread via `this.update`.
 
+pub(crate) mod freshness;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,6 +23,7 @@ use prmarmot_core::github::gh_cli::RepoDiscovery;
 use prmarmot_core::github::rate_limit::{rate_limited_wait_secs, RateLimitInfo};
 use prmarmot_core::github::GhError;
 use prmarmot_core::provider::{Provider, RequestNoun};
+use prmarmot_core::reader::place::{Place, Places, MAX_READING_PLACES};
 use prmarmot_core::search::RemoteFilter;
 use prmarmot_core::status::{paused_text_for, retrying_text, PauseReason};
 use prmarmot_local::board_cache::{self, CachedBoard};
@@ -434,6 +437,7 @@ pub struct AppState {
     /// This account's reading places (spec §6), beside, never inside, the
     /// attention state. `None` until signed in.
     pub reading: Option<prmarmot_local::reading_state::ReadingState>,
+    place_checks: PlaceChecks,
     /// The last save of places failed: they are this session's only (R46).
     pub reading_session_only: bool,
     /// One write of places at a time; a change meanwhile writes once more
@@ -668,6 +672,7 @@ impl AppState {
             cache: QueueCache::default(),
             attention: None,
             reading: None,
+            place_checks: PlaceChecks::default(),
             reading_session_only: false,
             reading_writing: false,
             reading_gate: prmarmot_local::reading_state::WriteGate::default(),
@@ -904,6 +909,8 @@ impl AppState {
                     Ok((connection, (attention, reading), board)) => {
                         state.attention = Some(Arc::new(attention));
                         state.install_reading(Some(reading));
+                        state.place_checks.verifying_login = connection.login_remembered;
+                        state.place_checks.pending = None;
                         state.transport = connection.transport;
                         state.connection += 1;
                         state.me = Some(connection.login);
@@ -1084,7 +1091,16 @@ impl AppState {
                             cx.notify();
                         }
                     }
-                    _ => {}
+                    Ok(_) => {
+                        state.place_checks.verifying_login = false;
+                        // The first board can beat verification. Only this
+                        // same login may use its answers and send more IDs.
+                        if let Some(tracked) = state.place_checks.pending.take() {
+                            state.apply_place_status(&tracked, cx);
+                            state.check_places(&tracked, cx);
+                            cx.notify();
+                        }
+                    }
                 }
             });
         })
@@ -1649,6 +1665,7 @@ impl AppState {
         }
         self.tracked_loaded = board.tracked.len();
         self.process_tracked(&board.tracked, cx);
+        self.apply_place_status(&board.tracked, cx);
         let shown: HashSet<&str> = board.rows.iter().map(|row| row.id.as_str()).collect();
         let observed: Vec<&BoardRow> = board
             .rows
@@ -1662,12 +1679,21 @@ impl AppState {
             )
             .collect();
         self.process_accepted_rows(&observed, mode, cx);
-        self.rate = board.rate;
+        self.rate = board.rate.take();
         let synced = Some(Local::now());
         if key == self.current_key() {
+            self.reader_refresh(&board, cx);
             self.retry_attempts = 0; // loaded: the next failure starts over
             self.preview = false;
             self.rows = board.rows;
+            if self.place_checks.verifying_login {
+                for item in &mut board.tracked {
+                    item.row = None;
+                }
+                self.place_checks.pending = Some(board.tracked);
+            } else {
+                self.check_places(&board.tracked, cx);
+            }
             self.truncated = board.truncated;
             self.total = board.total;
             self.rows_filter = sent_filter;
@@ -2260,9 +2286,186 @@ fn marked(reading: &prmarmot_local::reading_state::ReadingState) -> Vec<String> 
         .collect()
 }
 
+/// One reader and one hourly status batch per account. Neither belongs to
+/// a queue: changing the board or its filters does not reset either.
+#[derive(Default)]
+struct PlaceChecks {
+    active: Option<String>,
+    closed: bool,
+    last_attempt: Option<Instant>,
+    last_reader_check: Option<freshness::ReaderCheck>,
+    reader_wait: Option<gpui::Task<()>>,
+    verifying_login: bool,
+    /// Only the latest board's bounded tracked statuses, never its rows.
+    pending: Option<Vec<TrackedPr>>,
+}
+
+impl PlaceChecks {
+    fn candidates(
+        &self,
+        places: &Places,
+        shown: impl Fn(&str) -> bool,
+        tracked: &[TrackedPr],
+        now: Instant,
+    ) -> Vec<String> {
+        if self.verifying_login
+            || self
+                .last_attempt
+                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(3600))
+        {
+            return Vec::new();
+        }
+        // Search rows are open. Their absence proves nothing. Don't ask
+        // twice for a watched PR, even when access was refused.
+        places
+            .recent(Utc::now())
+            .into_iter()
+            .filter(|p| self.active.as_deref() != Some(p.pr_id.as_str()))
+            .filter(|p| !shown(&p.pr_id))
+            .filter(|p| !tracked.iter().any(|t| t.pr_id == p.pr_id))
+            .take(MAX_READING_PLACES)
+            .map(|p| p.pr_id.clone())
+            .collect()
+    }
+
+    fn apply(&mut self, places: &mut Places, tracked: &[TrackedPr]) -> bool {
+        let now = Utc::now();
+        let mut changed = false;
+        for item in tracked {
+            let closed = match item.status {
+                TrackedPrStatus::Closed | TrackedPrStatus::Merged => true,
+                TrackedPrStatus::Open => false,
+                TrackedPrStatus::Inaccessible => continue,
+            };
+            // Check again at delivery: the reader could have opened
+            // while this answer was in flight.
+            if self.active.as_ref() == Some(&item.pr_id) {
+                self.closed = closed;
+            } else if closed {
+                changed |= places.finish(&item.pr_id, now);
+            }
+        }
+        changed
+    }
+
+    fn leave(
+        &mut self,
+        reading: &mut prmarmot_local::reading_state::ReadingState,
+        account: &SnapshotNamespace,
+        place: Option<Place>,
+        closed_id: Option<String>,
+    ) -> bool {
+        if account != reading.namespace() {
+            return false;
+        }
+        let active = self.active.take();
+        let closed = closed_id.or(active.filter(|_| self.closed));
+        self.closed = false;
+        let now = Utc::now();
+        let saved = place.is_some_and(|place| reading.save_for(account, place, now));
+        let finished = closed.is_some_and(|id| reading.places.finish(&id, now));
+        saved || finished
+    }
+}
+
 /// Reading places (spec R35-R46). Every change is written off the UI thread;
 /// a failed write keeps this run's places in memory only.
 impl AppState {
+    /// After the first board and then at most hourly, use one GitHub nodes
+    /// query. GitLab splits at 20; Pushin would spend one request per PR.
+    fn check_places(&mut self, tracked: &[TrackedPr], cx: &mut Context<Self>) {
+        if self.setup != SetupStatus::Ready
+            || self.transport.display_name() != prmarmot_core::provider::GITHUB_NAME
+        {
+            return;
+        }
+        let Some(reading) = &self.reading else { return };
+        let now = Instant::now();
+        let shown = |id: &str| self.rows.iter().any(|row| row.id == id);
+        let ids = self
+            .place_checks
+            .candidates(&reading.places, shown, tracked, now);
+        if ids.is_empty() || !self.budget_allows(cx) {
+            return;
+        }
+        self.place_checks.last_attempt = Some(now); // failures count too
+        let connection = self.connection;
+        let provider = self.transport.clone();
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { provider.fetch_tracked_status(&ids) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.connection != connection || state.setup != SetupStatus::Ready {
+                    return;
+                }
+                match answer {
+                    Ok(answer) => {
+                        if answer.rate.is_some() {
+                            state.rate = answer.rate;
+                        }
+                        state.apply_place_status(&answer.tracked, cx);
+                    }
+                    Err(
+                        error @ (GhError::RateLimited { .. } | GhError::ProviderRateLimited { .. }),
+                    ) => {
+                        state.fetch_failed(state.current_key(), error, cx);
+                    }
+                    Err(_) => return, // best effort, never fail or retry the board
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_place_status(&mut self, tracked: &[TrackedPr], cx: &mut Context<Self>) {
+        if self.place_checks.verifying_login {
+            return;
+        }
+        if let Some(reading) = &mut self.reading {
+            if self.place_checks.apply(&mut reading.places, tracked) {
+                self.generation += 1;
+                self.write_places(cx);
+            }
+        }
+    }
+
+    /// Protect the saved ID while loading, then the actual identity the
+    /// provider returned. The board-return row can be a different layer.
+    pub fn reading_started(&mut self, pr_id: &str, closed: bool) {
+        if self.place_checks.active.as_deref() != Some(pr_id) {
+            self.place_checks.active = Some(pr_id.to_owned());
+        }
+        self.place_checks.closed = closed;
+    }
+
+    /// A checkpoint must not consume deferred evidence. On exit, save the
+    /// final marks first, then hide the place even if this was only a peek.
+    pub fn leave_reading(
+        &mut self,
+        account: &SnapshotNamespace,
+        place: Option<Place>,
+        closed_id: Option<String>,
+        quitting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading) = self.reading.as_mut() else {
+            return;
+        };
+        let before = marked(reading);
+        if !self.place_checks.leave(reading, account, place, closed_id) {
+            return;
+        }
+        if quitting {
+            self.flush_places_now();
+        } else {
+            self.remark(before);
+            self.write_places(cx);
+        }
+    }
+
     /// Save a deliberate visit and write the file.
     pub fn save_place(
         &mut self,
@@ -2288,19 +2491,12 @@ impl AppState {
             .map(|reading| reading.namespace().clone())
     }
 
-    /// Quit: save and write now, on this thread, so the write is done
+    /// Quit: write now, on this thread, so the write is done
     /// before the process ends (R38 "flush on ordinary quit").
-    pub fn save_place_now(
-        &mut self,
-        account: &SnapshotNamespace,
-        place: prmarmot_core::reader::place::Place,
-    ) {
+    fn flush_places_now(&mut self) {
         let Some(reading) = self.reading.as_mut() else {
             return;
         };
-        if !reading.save_for(account, place, chrono::Utc::now()) {
-            return;
-        }
         // After any write still in flight, never before it (P15).
         let gate = &self.reading_gate;
         let written = reading
@@ -2396,6 +2592,9 @@ impl AppState {
     /// write order go with them, so an account without places never
     /// shows the previous one's warning (review nit).
     fn install_reading(&mut self, reading: Option<prmarmot_local::reading_state::ReadingState>) {
+        if self.reading.as_ref().map(|r| r.namespace()) != reading.as_ref().map(|r| r.namespace()) {
+            self.place_checks = PlaceChecks::default();
+        }
         self.reading_session_only = session_only(reading.as_ref());
         self.reading = reading;
         self.reading_gate = Default::default();
@@ -2843,6 +3042,136 @@ mod tests {
         }
     }
     use super::*;
+
+    fn history(count: u64) -> prmarmot_local::reading_state::ReadingState {
+        let mut reading = prmarmot_local::reading_state::ReadingState::empty(
+            SnapshotNamespace::new("github.com", "ana"),
+        );
+        let now = Utc::now();
+        for number in 1..=count {
+            let place = Place {
+                pr_id: format!("PR_{number}"),
+                repo: "tools/demo".into(),
+                number,
+                inserted: 0,
+                visited_at: now,
+                base_ref: "main".into(),
+                base_oid: None,
+                head_oid: None,
+                anchor: crate::reader::places::header_anchor("src/lib.rs"),
+                threads_visit_cutoff: None,
+                viewed: vec![prmarmot_core::reader::viewed::mark(
+                    "src/lib.rs",
+                    Some("0123456789abcdef"),
+                )
+                .unwrap()],
+                unviewed: vec![],
+                finished_at: None,
+            };
+            reading.places.save(place, now).unwrap();
+        }
+        reading
+    }
+
+    fn status(id: &str, status: TrackedPrStatus) -> TrackedPr {
+        TrackedPr {
+            pr_id: id.into(),
+            status,
+            row: None,
+        }
+    }
+
+    #[test]
+    fn place_checks_only_ask_for_uncovered_recent_reads_at_most_hourly() {
+        let mut checks = PlaceChecks::default();
+        let start = Instant::now();
+        let shown = |id: &str| id == "PR_1";
+        let tracked = [status("PR_2", TrackedPrStatus::Inaccessible)];
+        let mut places = history(5).places;
+        assert!(checks
+            .candidates(&Places::default(), shown, &tracked, start)
+            .is_empty());
+        assert_eq!(
+            checks
+                .candidates(&history(32).places, |_| false, &[], start)
+                .len(),
+            32
+        );
+        places.finish("PR_3", Utc::now());
+        checks.active = Some("PR_4".into());
+        let ask = |checks: &PlaceChecks, secs| {
+            checks.candidates(&places, shown, &tracked, start + Duration::from_secs(secs))
+        };
+        assert_eq!(ask(&checks, 0), ["PR_5"]);
+        checks.last_attempt = Some(start);
+        assert!(ask(&checks, 3599).is_empty());
+        assert_eq!(ask(&checks, 3600), ["PR_5"]);
+        checks.verifying_login = true;
+        assert!(ask(&checks, 3600).is_empty());
+    }
+
+    #[test]
+    fn place_checks_only_hide_confirmed_closures_and_keep_marks_and_expiry() {
+        use TrackedPrStatus::*;
+        let mut places = history(5).places;
+        let mut checks = PlaceChecks::default();
+        let now = Utc::now();
+        let before = places.get("PR_5", now).unwrap().clone();
+        let answer = [
+            status("PR_1", Open),
+            status("PR_2", Inaccessible),
+            status("PR_4", Closed),
+            status("PR_5", Merged),
+        ];
+        assert!(checks.apply(&mut places, &answer));
+        assert!(!checks.apply(&mut places, &answer));
+        assert_eq!(places.marked(now), ["PR_1", "PR_2", "PR_3"]);
+        assert_eq!(places.last(now).unwrap().pr_id, "PR_3");
+        let kept = places.get("PR_5", now).unwrap();
+        assert_eq!(kept.viewed, before.viewed);
+        assert_eq!(kept.visited_at, before.visited_at);
+        assert!(places
+            .get(
+                "PR_5",
+                before.visited_at + prmarmot_core::reader::place::ttl()
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn place_checks_defer_an_in_flight_close_until_after_the_final_save() {
+        let mut reading = history(1);
+        let account = reading.namespace().clone();
+        let mut checks = PlaceChecks {
+            active: Some("PR_1".into()),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        assert!(!checks.apply(
+            &mut reading.places,
+            &[status("PR_1", TrackedPrStatus::Closed)]
+        ));
+        let mut last = reading.places.last(now).unwrap().clone();
+        last.viewed.push(
+            prmarmot_core::reader::viewed::mark("src/a.rs", Some("0123456789abcdef")).unwrap(),
+        );
+        assert!(checks.leave(&mut reading, &account, Some(last), None));
+        assert!(reading.places.recent(now).is_empty());
+        assert_eq!(reading.places.get("PR_1", now).unwrap().viewed.len(), 2);
+        assert!(checks.active.is_none());
+    }
+
+    #[test]
+    fn place_checks_accept_freshness_on_exit_without_a_move_only_in_the_same_account() {
+        let mut reading = history(1);
+        let mut checks = PlaceChecks::default();
+        let other = SnapshotNamespace::new("github.com", "bo");
+        let account = reading.namespace().clone();
+        assert!(!checks.leave(&mut reading, &other, None, Some("PR_1".into())));
+        assert!(reading.places.last(Utc::now()).is_some());
+        assert!(checks.leave(&mut reading, &account, None, Some("PR_1".into())));
+        assert!(reading.places.last(Utc::now()).is_none());
+    }
 
     #[test]
     fn a_notification_for_a_pr_off_the_board_still_opens_it() {

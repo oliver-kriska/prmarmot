@@ -49,20 +49,17 @@ pub(crate) enum Follow {
         viewed: usize,
         folded: usize,
     },
-    /// The footer's notice is up beside the steps, all of it inside the
-    /// window, and the count is drawn (or gave way to it).
-    FooterSlot {
-        count: bool,
-    },
+    /// The notice, Undo and steps fit below the code; progress stays above.
+    FooterSlot,
     /// The row drawn with the keyboard ring, by its real path.
     Ring(Option<&'static str>),
     /// The reader finishes the pull request.
     Finish,
-    /// Press the footer's Done reading where it was drawn; it must be.
+    /// Press the toolbar's Done reading where it was drawn; it must be.
     ClickDone,
-    /// Whether the footer draws Done reading now.
+    /// Whether the toolbar draws Done reading now.
     DoneShown(bool),
-    /// Rest the pointer on the footer's Done reading until its tooltip
+    /// Rest the pointer on the toolbar's Done reading until its tooltip
     /// is up (0.5 s and its 0.15 s entrance).
     HoverDone,
     /// Choose Done reading in More.
@@ -626,24 +623,27 @@ pub(super) fn run(
                 assert_eq!(layout(), layout_before, "nothing moves as it goes");
                 assert_eq!(probe("reader-footer-notice"), None, "the slot is empty");
             }
-            Follow::FooterSlot { count } => {
+            Follow::FooterSlot => {
                 draw(cx, any);
                 let slot = probe("reader-footer-notice").expect("the notice in the footer");
                 let steps = probe("reader-footer-steps").expect("the steps stay");
                 let width = cx
                     .update_window(any, |_, window, _| window.viewport_size().width)
                     .expect("width");
-                let drawn = probe("reader-footer-count");
-                println!("follow {name} footer slot {slot:?}, steps {steps:?}, count {drawn:?}");
+                let progress = probe("reader-top-count").expect("progress beside the navigation");
+                let undo = probe("reader-footer-undo").expect("Undo stays with the notice");
+                assert!(progress.bottom() <= slot.top());
+                assert!(undo.left() > slot.left() && undo.right() <= slot.right() + gpui::px(0.5));
                 assert!(
                     slot.right() <= steps.left(),
                     "the notice never crowds the steps"
                 );
                 assert!(steps.right() <= width, "the steps inside the window");
-                assert_eq!(drawn.is_some(), count, "the count beside the notice");
-                if let Some(drawn) = drawn {
-                    assert!(drawn.right() <= slot.left(), "the count before the notice");
-                }
+                assert!(
+                    probe("reader-footer-shown").is_none(),
+                    "all six files are shown"
+                );
+                assert!(probe("reader-footer-count").is_none());
             }
             Follow::Ring(want) => {
                 draw(cx, any);
@@ -689,7 +689,7 @@ pub(super) fn run(
             Follow::DoneShown(want) => {
                 draw(cx, any);
                 let drawn = crate::reader::ReaderView::shots_done_at().is_some();
-                assert_eq!(drawn, want, "Done reading in the footer");
+                assert_eq!(drawn, want, "Done reading in the toolbar");
             }
             Follow::MoreDone => {
                 cx.update_window(any, |_, window, cx| {
@@ -1201,6 +1201,11 @@ fn tree_follow_folded_and_held_back_probe() {
 #[test]
 fn folder_marked_viewed_in_one_step() {
     const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Fold("lib", true)),
+        Follow::Do(TreeOp::Fold("lib/atlas/board", true)),
+        Follow::Do(TreeOp::Fold("lib/atlas/turns", true)),
+        Follow::Do(TreeOp::ScrollRail(52.)),
+        Follow::Snapshot,
         Follow::MarkFolder {
             folder: "lib/atlas/board",
             on: true,
@@ -1208,10 +1213,16 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        Follow::IsOpen("lib/atlas/board", false),
+        Follow::Since {
+            folds: 1,
+            list_moved: false,
+        },
         Follow::Notice {
             text: "40 files marked viewed",
             folded: 41,
         },
+        Follow::Do(TreeOp::Fold("lib/atlas/board", true)),
         Follow::MarkFolder {
             folder: "lib/atlas/board",
             on: true,
@@ -1219,9 +1230,11 @@ fn folder_marked_viewed_in_one_step() {
             refused: 0,
             viewed: 40,
         },
+        Follow::IsOpen("lib/atlas/board", true),
         // Reading below the folder: 100 files fold above the line at the
         // top, which holds.
         Follow::Do(TreeOp::CodeTo("web/src/w010.ts", 3)),
+        Follow::Do(TreeOp::Fold("src", true)),
         Follow::MarkFolder {
             folder: "src",
             on: true,
@@ -1233,10 +1246,12 @@ fn folder_marked_viewed_in_one_step() {
             text: "100 files marked viewed",
             folded: 141,
         },
+        Follow::IsOpen("src", false),
         Follow::Undo {
             viewed: 40,
             folded: 41,
         },
+        Follow::IsOpen("src", true),
         Follow::MarkFolder {
             folder: "lib",
             on: false,
@@ -1262,17 +1277,21 @@ fn folder_marked_viewed_in_one_step() {
 #[test]
 fn folder_mark_under_a_filter_covers_the_matching_files() {
     const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Fold("web", true)),
         Follow::Do(TreeOp::View("web/src/w001.ts")),
         Follow::Do(TreeOp::View("web/src/w002.ts")),
         Follow::Do(TreeOp::Filter("w01")),
         Follow::MarkFolder {
-            folder: "web",
+            folder: "web/src",
             on: true,
             changed: 10,
             refused: 0,
             viewed: 12,
         },
+        Follow::IsOpen("web", false),
+        Follow::Tally("web/src", 55, 12),
         Follow::Do(TreeOp::Filter("")),
+        Follow::IsOpen("web", true),
         Follow::Do(TreeOp::UnviewedOnly),
         Follow::MarkFolder {
             folder: "web",
@@ -1288,6 +1307,7 @@ fn folder_mark_under_a_filter_covers_the_matching_files() {
             refused: 0,
             viewed: 55,
         },
+        Follow::IsOpen("web", true),
     ];
     follow_scene("light", STEPS, "mark-filtered");
 }
@@ -1437,12 +1457,22 @@ fn folder_row_keys_and_more() {
         Follow::TreeFocused(true),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src", false),
+        Follow::Expect {
+            label: "closed-around-reading",
+            current: "src/turns.rs",
+            mark: Want::Folder("src"),
+            shown: Some(true),
+        },
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("src", 3, 0),
+        Follow::IsOpen("src", false),
         // On a file, `v` is that file's tick.
         Follow::Do(TreeOp::CursorTo("lib/atlas/board.ex")),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("lib/atlas", 1, 1),
+        Follow::Cursor("lib/atlas"),
+        Follow::IsOpen("lib", false),
         Follow::Do(TreeOp::Press("v")),
         Follow::Tally("lib/atlas", 1, 0),
         Follow::Do(TreeOp::HoverRow("lib/atlas")),
@@ -1460,6 +1490,62 @@ fn folder_row_keys_and_more() {
         Follow::Cursor("web/src"),
     ];
     folder_scene("light", "classic", 1200., STEPS, "keys");
+}
+
+/// A last match is not the last file. Completing a nested folder from
+/// the code closes just that row, even when its parent is now done too.
+#[test]
+fn folder_last_tick_keeps_code_focus_and_respects_a_reopen() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Filter("turns.rs")),
+        Follow::Do(TreeOp::View("src/turns.rs")),
+        Follow::IsOpen("src", true),
+        Follow::Do(TreeOp::Filter("")),
+        Follow::Do(TreeOp::View("src/lib.rs")),
+        Follow::Do(TreeOp::Jump("src/board/group.rs")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src", true),
+        Follow::IsOpen("src/board", false),
+        Follow::Cursor("src/board"),
+        Follow::TreeFocused(false),
+        Follow::Expect {
+            label: "last-file",
+            current: "src/board/group.rs",
+            mark: Want::Folder("src/board"),
+            shown: Some(true),
+        },
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 2),
+        Follow::IsOpen("src/board", false),
+        Follow::Do(TreeOp::Fold("src/board", true)),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Tally("src", 3, 3),
+        Follow::IsOpen("src/board", true),
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "last-tick");
+}
+
+#[test]
+fn folder_cursor_skips_a_removed_branch_under_unviewed_only() {
+    const STEPS: &[Follow] = &[
+        Follow::Do(TreeOp::Jump("src/turns.rs")),
+        Follow::Do(TreeOp::UnviewedOnly),
+        Follow::Do(TreeOp::Focus),
+        Follow::Do(TreeOp::CursorTo("src/board")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src/lib.rs"),
+        Follow::Do(TreeOp::CursorTo("web/src/board.ts")),
+        Follow::Do(TreeOp::Press("v")),
+        Follow::Cursor("src/turns.rs"),
+        Follow::Expect {
+            label: "unchanged",
+            current: "src/turns.rs",
+            mark: Want::Own,
+            shown: Some(true),
+        },
+    ];
+    folder_scene("light", "classic", 1200., STEPS, "cursor");
 }
 
 /// A folder's menu opened from the keyboard: the ring leaves the folder's
@@ -1497,13 +1583,9 @@ fn folder_menu_takes_the_focus_ring() {
     }
 }
 
-/// The footer's review progress on the demo's six files: one quiet 84 × 4
-/// bar beside the count, "2 of 6 viewed" and Done reading; every file
-/// viewed, "All 6 files viewed" and a full bar. Both appearances, both
-/// skins; at the narrow width the line count goes first; then, as the room
-/// measured runs out, the track, then the count is said "2/6 viewed" with
-/// Done reading still beside it (470 pt here).
-const FOOTER: &[Follow] = &[
+/// Two files viewed, then all six: the check replaces the track beside
+/// Files and Threads. Keep the existing shot names for comparison.
+const PROGRESS: &[Follow] = &[
     Follow::Do(TreeOp::Jump("src/turns.rs")),
     Follow::Do(TreeOp::View("src/lib.rs")),
     Follow::Viewed(2),
@@ -1518,19 +1600,18 @@ const FOOTER: &[Follow] = &[
 ];
 
 #[test]
-fn footer_review_progress() {
+fn review_progress_beside_navigation() {
     for skin in ["classic", "glacier"] {
         for theme in ["light", "dark"] {
-            folder_scene(theme, skin, 1200., FOOTER, "footer");
+            folder_scene(theme, skin, 1200., PROGRESS, "footer");
         }
     }
-    folder_scene("light", "classic", 900., FOOTER, "footer-900");
-    folder_scene("light", "classic", 740., FOOTER, "footer-740");
-    folder_scene("light", "classic", 470., FOOTER, "footer-470");
+    folder_scene("light", "classic", 900., PROGRESS, "footer-900");
+    folder_scene("light", "classic", 740., PROGRESS, "footer-740");
+    folder_scene("light", "classic", 470., PROGRESS, "footer-470");
 }
 
-/// A folder mark's notice shares the footer with the progress: wide, both;
-/// narrow, the count gives way to it, then Done reading; the steps never.
+/// The notice and Undo never displace progress, even at 470 pt.
 #[test]
 fn folder_mark_notice_in_the_footer() {
     const MARK: &[Follow] = &[
@@ -1541,33 +1622,19 @@ fn folder_mark_notice_in_the_footer() {
             refused: 0,
             viewed: 2,
         },
-        Follow::FooterSlot { count: true },
-        Follow::Shoot("noticed"),
-    ];
-    const NARROW: &[Follow] = &[
-        Follow::MarkFolder {
-            folder: "web",
-            on: true,
-            changed: 1,
-            refused: 0,
-            viewed: 2,
-        },
-        Follow::FooterSlot { count: false },
-        Follow::DoneShown(false),
+        Follow::FooterSlot,
+        Follow::DoneShown(true),
         Follow::Shoot("noticed"),
     ];
     folder_scene("light", "classic", 1200., MARK, "notice");
     folder_scene("light", "classic", 740., MARK, "notice-740");
-    folder_scene("light", "classic", 470., NARROW, "notice-470");
+    folder_scene("light", "classic", 470., MARK, "notice-470");
 }
 
-/// Done reading beside the count finishes the visit at partial progress,
-/// with no confirmation; it stays beside the count while it fits (740 and
-/// 470 pt here) and leaves only when it would crowd the steps (460 pt,
-/// the widest where it does on this pull request); More offers it at
-/// every width.
+/// The toolbar offers Done reading even at partial progress and at the
+/// smallest width. More still explains what the command keeps.
 #[test]
-fn done_reading_from_the_footer_and_from_more() {
+fn done_reading_from_the_toolbar_and_from_more() {
     const FOOTER_DONE: &[Follow] = &[
         Follow::Do(TreeOp::View("src/lib.rs")),
         Follow::DoneShown(true),
@@ -1579,7 +1646,7 @@ fn done_reading_from_the_footer_and_from_more() {
     folder_scene("light", "classic", 740., FOOTER_DONE, "done-footer-740");
     folder_scene("light", "classic", 470., FOOTER_DONE, "done-footer-470");
     const MORE_DONE: &[Follow] = &[
-        Follow::DoneShown(false),
+        Follow::DoneShown(true),
         Follow::Finished(false),
         Follow::MoreDone,
         Follow::Finished(true),

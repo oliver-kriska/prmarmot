@@ -50,7 +50,7 @@ fn press(height: f32, keys: &[bool]) -> (f32, Vec<MoreItem>) {
                 let record = record.clone();
                 fill_menu(
                     popup,
-                    (false, prmarmot_core::provider::RequestNoun::Pull),
+                    (None, prmarmot_core::provider::RequestNoun::Pull),
                     |_| (true, false),
                     move |item, _, _| record.borrow_mut().push(item),
                     None,
@@ -188,7 +188,7 @@ fn more_with_done(theme: &str) -> (gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui
             let menu = PopupMenu::build(window, cx, |popup, window, cx| {
                 fill_menu(
                     popup,
-                    (false, prmarmot_core::provider::RequestNoun::Pull),
+                    (None, prmarmot_core::provider::RequestNoun::Pull),
                     |item| (true, item == MoreItem::ExpandComments),
                     |_, _, _| {},
                     None,
