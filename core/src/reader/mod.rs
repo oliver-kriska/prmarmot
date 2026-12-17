@@ -20,6 +20,7 @@ pub mod load;
 pub mod marks;
 pub mod media;
 pub mod open;
+pub mod overview_find;
 pub mod patch;
 pub mod place;
 pub mod progress;
