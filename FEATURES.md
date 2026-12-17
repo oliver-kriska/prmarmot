@@ -159,6 +159,8 @@ values in the code. New features get the next free number in their area.
   🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.
   - It needs one repository: with All repositories selected its tab is disabled and says why.
+  - When there is no saved board, the desktop asks for 15 PRs first, then continues with the usual page size.
+    Refreshing a board already on screen starts at its usual size. _unreleased_
   - Its sections are Involving me's, anyone's PRs in each (F-board-5), plus **Requested from you**, which holds the
     same PRs as the Review queue's section of that name, team requests included.
   - Your own PRs keep their My PRs Note, a PR asking for your review gets its Review queue Note, and anyone else's

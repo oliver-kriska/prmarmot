@@ -422,6 +422,30 @@ pub trait Provider: Send + Sync {
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<BoardFetch, GhError>;
 
+    /// First desktop load of All open, with no saved board to display.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_cold_all_open(
+        &self,
+        scope: &BoardScope,
+        me: &str,
+        cfg: &BoardConfig,
+        filter: &RemoteFilter,
+        tracked: Tracked<'_>,
+        pages: crate::board::PageSize,
+        progress: &mut dyn FnMut(FetchProgress),
+    ) -> Result<BoardFetch, GhError> {
+        self.fetch_view_with_progress(
+            Mode::AllOpen,
+            scope,
+            me,
+            cfg,
+            filter,
+            tracked,
+            pages,
+            progress,
+        )
+    }
+
     fn fetch_more(
         &self,
         mode: Mode,

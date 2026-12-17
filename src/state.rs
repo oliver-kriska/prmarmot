@@ -1580,6 +1580,8 @@ impl AppState {
 
         // At most a handful of events a refresh (`FetchProgress`).
         let (progress_tx, progress_rx) = async_channel::bounded::<FetchProgress>(8);
+        let cold_all_open =
+            mode == Mode::AllOpen && self.last_synced.is_none() && self.rows.is_empty();
         cx.spawn(async move |this, cx| {
             let fetching = cx.background_executor().spawn(async move {
                 // The `gh` subprocess blocks; that is fine on the
@@ -1592,6 +1594,17 @@ impl AppState {
                 let mut report = |event: FetchProgress| {
                     let _ = progress_tx.try_send(event);
                 };
+                if cold_all_open {
+                    return transport.fetch_cold_all_open(
+                        &scope,
+                        &me,
+                        &config,
+                        &filter,
+                        tracked,
+                        page_size,
+                        &mut report,
+                    );
+                }
                 transport.fetch_view_with_progress(
                     mode,
                     &scope,
