@@ -91,6 +91,8 @@ mod draw;
 #[cfg(target_os = "macos")]
 mod player;
 #[cfg(target_os = "macos")]
+mod still;
+#[cfg(target_os = "macos")]
 pub(crate) use player::sweep;
 
 pub use demo::DemoFetch;
@@ -271,6 +273,8 @@ struct Job {
 /// any cancelled work starts again when its slot is next drawn.
 struct ParkedOverview {
     same_pr: bool,
+    #[cfg(target_os = "macos")]
+    stills: still::Page,
     states: HashMap<String, State>,
     ended: VecDeque<String>,
     accepted: HashMap<String, LoadTicket>,
@@ -317,6 +321,8 @@ pub struct MediaCache {
     rendered: Rendered,
     asker: Option<Asker>,
     ask: Option<Task<()>>,
+    #[cfg(target_os = "macos")]
+    stills: still::Page,
     #[cfg(target_os = "macos")]
     active: Option<player::Active>,
 }
@@ -375,6 +381,8 @@ impl MediaCache {
             rendered: Rendered::default(),
             asker: None,
             ask: None,
+            #[cfg(target_os = "macos")]
+            stills: still::Page::default(),
             #[cfg(target_os = "macos")]
             active: None,
         }
@@ -602,28 +610,42 @@ impl MediaCache {
         let started = std::thread::Builder::new()
             .name("picture fetch".into())
             .spawn(move || {
-                let deadline = Instant::now() + FETCH_TIME;
+                let started = Instant::now();
+                let deadline = started + FETCH_TIME;
                 let remaining = move || deadline.saturating_duration_since(Instant::now());
-                let result = if probe {
-                    fetcher.probe(&ticket, &remaining)
+                let result = if probe && cfg!(target_os = "macos") {
+                    fetcher.probe_preview(&ticket, &remaining)
+                } else if probe {
+                    (fetcher.probe(&ticket, &remaining), None)
                 } else {
-                    fetcher.fetch(&ticket, &remaining)
+                    (fetcher.fetch(&ticket, &remaining), None)
                 };
-                let _ = tx.send_blocking(result);
+                let _ = tx.send_blocking((result, started));
             })
             .is_ok();
         let generation = self.generation;
         let key = url.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = match started {
+            let reply = match started {
                 true => rx.recv().await.ok(),
                 false => None,
-            }
-            .unwrap_or(Fetched::Failed {
-                status: None,
-                retry: true,
-            });
+            };
             let _ = this.update_in(cx, |this, window, cx| {
+                let result = match reply {
+                    Some(((result, _preview), _started)) => {
+                        #[cfg(target_os = "macos")]
+                        if generation == this.generation {
+                            if let (Fetched::Video(video), Some(data)) = (&result, _preview) {
+                                this.stills.offer(&key, video.format, data, _started);
+                            }
+                        }
+                        result
+                    }
+                    None => Fetched::Failed {
+                        status: None,
+                        retry: true,
+                    },
+                };
                 this.fetched(key, generation, result, window, cx);
             });
         });
@@ -772,6 +794,13 @@ impl MediaCache {
         while self.drawn_bytes > MAX_DRAWN_BYTES {
             // A hidden overview never takes space from the visible sheet.
             if let Some(overview) = &mut self.parked {
+                #[cfg(target_os = "macos")]
+                if overview
+                    .stills
+                    .evict(window, &mut self.drawn_bytes, &self.near)
+                {
+                    continue;
+                }
                 let oldest = overview
                     .states
                     .iter()
@@ -783,6 +812,10 @@ impl MediaCache {
                     self.release(state, window);
                     continue;
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if self.stills.evict(window, &mut self.drawn_bytes, &self.near) {
+                continue;
             }
             let oldest = self
                 .states
@@ -911,6 +944,8 @@ impl MediaCache {
             }
             self.parked = Some(ParkedOverview {
                 same_pr,
+                #[cfg(target_os = "macos")]
+                stills: std::mem::take(&mut self.stills),
                 states,
                 ended: std::mem::take(&mut self.ended),
                 accepted: std::mem::take(&mut self.accepted),
@@ -925,6 +960,8 @@ impl MediaCache {
     pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video(cx);
         self.cancel_pending();
+        #[cfg(target_os = "macos")]
+        self.stills.clear(window, &mut self.drawn_bytes);
         for (url, state) in std::mem::take(&mut self.states) {
             if matches!(state, State::Ready { .. }) && !self.accepted.contains_key(&url) {
                 self.states.insert(url, state);
@@ -944,6 +981,11 @@ impl MediaCache {
         let Some(overview) = self.parked.take() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        {
+            self.stills.clear(window, &mut self.drawn_bytes);
+            self.stills = overview.stills;
+        }
         let pictures = std::mem::replace(&mut self.states, overview.states);
         for (url, state) in pictures {
             if !overview.same_pr {
@@ -961,6 +1003,8 @@ impl MediaCache {
     }
 
     pub fn stop_video(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.stills.stop();
         #[cfg(target_os = "macos")]
         if let Some(active) = self.active.take() {
             active.stop(_cx);
@@ -993,6 +1037,8 @@ impl MediaCache {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_video(cx);
         self.cancel_pending();
+        #[cfg(target_os = "macos")]
+        self.stills.clear(window, &mut self.drawn_bytes);
         for state in std::mem::take(&mut self.states).into_values() {
             self.release(state, window);
         }
@@ -1006,6 +1052,8 @@ impl MediaCache {
     }
 
     fn cancel_pending(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.stills.stop();
         self.generation += 1;
         self.tasks.clear();
         if self.ask.take().is_some() {

@@ -17,6 +17,43 @@ use super::{Clip, MediaCache, Phase, Player, Reveal};
 const TRIANGLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3Q6 1 8 2L22 11Q24 12 22 13L8 22Q6 23 6 21Z"/></svg>"#;
 const CONTROLS_HEIGHT: f32 = 60.;
 
+struct Stage {
+    width: Pixels,
+    height: Pixels,
+    ratio: Option<f32>,
+}
+
+impl Stage {
+    fn new(dimensions: Option<(u32, u32)>, in_sheet: bool, window: &Window) -> Self {
+        // Leave room for the sheet chrome, notice, caption and controls.
+        let height = if in_sheet {
+            (window.viewport_size().height - px(380.)).clamp(px(112.), px(MAX_HEIGHT))
+        } else {
+            px(MAX_HEIGHT)
+        };
+        let ratio = dimensions.map(|(w, h)| w as f32 / h as f32);
+        let width = ratio.map_or(px(MAX_WIDTH), |r| {
+            (height * r).clamp(px(320.), px(MAX_WIDTH))
+        });
+        Self {
+            width,
+            height,
+            ratio,
+        }
+    }
+
+    fn fit<S: Styled>(&self, element: S, cx: &App) -> S {
+        let element = element.w_full().max_w(self.width).bg(cx.theme().muted);
+        match self.ratio {
+            Some(ratio) => element
+                .aspect_ratio(ratio)
+                .min_h(px(112.))
+                .max_h(self.height),
+            None => element.h(self.height),
+        }
+    }
+}
+
 pub(in crate::reader::media) fn play(
     clip: Clip,
     cache: &Entity<MediaCache>,
@@ -101,15 +138,19 @@ impl RenderOnce for Play {
             (112., 52.)
         };
         let label = if close { "Close player" } else { "Play" };
-        gpui_base::Button::new(id)
+        let frame = self.cache.read(cx).stills.picture(&self.clip.media.url);
+        let over_image = frame.is_some();
+        let reserved = !self.in_table && self.cache.read(cx).stills.reserved(&self.clip.media.url);
+        let stage =
+            reserved.then(|| Stage::new(self.clip.video.dimensions, self.clip.in_sheet, window));
+        let button = gpui_base::Button::new(id)
             .track_focus(&focus)
             .accessibility_label(format!("{label}: {}", self.clip.name))
             .relative()
-            .w_full()
-            .h(px(height))
+            .when_some(stage.as_ref(), |b, s| s.fit(b, cx))
+            .when(!reserved, |b| b.w_full().h(px(height)).bg(theme.muted))
             .flex_none()
             .rounded(px(6.))
-            .bg(theme.muted)
             .border_1()
             .border_color(theme.border)
             .cursor_pointer()
@@ -120,18 +161,62 @@ impl RenderOnce for Play {
             .when(!close, |b| {
                 b.aria_description(DISCLOSURE)
                     .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new(DISCLOSURE).build(w, cx))
+                    .when(self.cache.read(cx).stills.busy(), |b| {
+                        let cache = self.cache.clone();
+                        let url = self.clip.media.url.clone();
+                        let scroll = self.clip.scroll.clone();
+                        b.child(
+                            canvas(
+                                move |bounds, w, cx| {
+                                    let visible =
+                                        scroll.bounds().intersect(&w.content_mask().bounds);
+                                    if bounds.intersects(&visible) {
+                                        cache.update(cx, |c, _| {
+                                            c.stills.visible(
+                                                &url,
+                                                bounds.size.width.into(),
+                                                bounds.size.height.into(),
+                                                w.scale_factor(),
+                                            )
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                    })
+                    .when_some(frame, |b, image| {
+                        b.overflow_hidden().child(
+                            gpui::img(gpui::ImageSource::Render(image))
+                                .object_fit(gpui::ObjectFit::Contain)
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                    })
                     .child(
                         h_flex()
                             .size(px(disc))
                             .justify_center()
                             .rounded_full()
                             .bg(theme.primary)
-                            .child(
-                                gpui::svg()
-                                    .data(TRIANGLE)
-                                    .size(px(disc * 0.5))
-                                    .text_color(theme.primary_foreground),
-                            ),
+                            .when(over_image, |d| {
+                                d.bg(gpui::rgba(0x121416ed))
+                                    .border_1()
+                                    .border_color(gpui::white())
+                            })
+                            .child(gpui::svg().data(TRIANGLE).size(px(disc * 0.5)).text_color(
+                                if over_image {
+                                    gpui::white()
+                                } else {
+                                    theme.primary_foreground
+                                },
+                            )),
                     )
                     .children(crate::app::shots_probe("video-play"))
             })
@@ -143,8 +228,17 @@ impl RenderOnce for Play {
                         cache.start_video(self.clip.clone(), focus.clone(), w, cx);
                     }
                 })
-            })
-            .into_any_element()
+            });
+        // Give the aspect ratio the same containing width as the player.
+        // Otherwise the row centres it in space measured at the full column width.
+        match stage {
+            Some(s) => v_flex()
+                .w_full()
+                .max_w(s.width)
+                .child(button)
+                .into_any_element(),
+            None => button.into_any_element(),
+        }
     }
 }
 
@@ -241,12 +335,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Leave room for the sheet chrome, notice, caption and controls.
-        let height = if self.in_sheet {
-            (window.viewport_size().height - px(380.)).clamp(px(112.), px(MAX_HEIGHT))
-        } else {
-            px(MAX_HEIGHT)
-        };
+        let stage = Stage::new(self.dimensions, self.in_sheet, window);
         let view = cx.weak_entity();
         let visibility = canvas(
             move |bounds, w, cx| {
@@ -365,19 +454,17 @@ impl Render for Player {
                 panel.on_key_down(keep_sheet_position)
             })
             .w_full()
-            .max_w(px(MAX_WIDTH))
+            .max_w(stage.width)
             .gap(px(4.))
             .text_size(px(13.))
             .child(
-                div()
+                stage
+                    .fit(div(), cx)
                     .id("video-picture")
                     .relative()
-                    .w_full()
-                    .h(height)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.muted)
                     .overflow_hidden()
                     .children(crate::app::shots_probe("video-picture"))
                     .when(picture, |d| {
@@ -385,17 +472,12 @@ impl Render for Player {
                             .tab_index(0)
                             .aria_label(format!("{action}: {}", self.name))
                             .cursor_pointer()
-                            .bg(gpui::black())
                             .focus_visible(|s| s.border_color(theme.ring))
                             .on_click(cx.listener(|p, _, w, cx| p.toggle(w, cx)))
                             .children(frame)
                     })
                     .when(!has_frame, |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .when(picture, |d| d.text_color(gpui::white()))
-                            .child(title)
+                        d.flex().items_center().justify_center().child(title)
                     })
                     .child(visibility),
             )

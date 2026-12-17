@@ -39,6 +39,19 @@ impl Movies {
 }
 
 impl Board {
+    fn still(&mut self, n: u32, ready: bool) {
+        let media = self.media();
+        self.cx
+            .update_window(self.any, |_, w, cx| {
+                media.update(cx, |cache, cx| {
+                    cache.shots_still(&upload(n), ready, w);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        self.rest(Duration::from_millis(100));
+    }
+
     fn play_clip(&mut self, n: u32) {
         let focus = crate::reader::media::SHOTS_FOCUS.with(|map| map.borrow()[&upload(n)].clone());
         self.cx
@@ -80,6 +93,83 @@ impl Board {
         if copies == 0 {
             assert_eq!(after.2, 0);
         }
+    }
+}
+
+#[test]
+fn playback_fits_the_track_before_the_download_finishes() {
+    for theme in ["light", "dark"] {
+        for (dimensions, width, name) in [
+            (Some((1420, 1000)), 511., "landscape"),
+            (Some((1920, 1080)), 640., "wide"),
+            (Some((1200, 1200)), 360., "square"),
+            (Some((900, 1600)), 320., "portrait"),
+            (None, 660., "unknown"),
+        ] {
+            let url = upload(1);
+            let clip = super::Video { dimensions, ..CLIP };
+            let mock = Mock::new(vec![(url.clone(), Fetched::Video(clip))]);
+            let mut board =
+                overview_at(&format!("[Offline maps]({url})"), theme, &mock, 960., 1120.);
+            board.settle_pictures();
+            let area = board.probe("video-play").unwrap();
+            if name == "portrait" {
+                mock.movies.replies.lock().unwrap().push(Ok(b"tall"));
+            }
+            mock.hold(true);
+            board.play_clip(1);
+            let picture = board.probe("video-picture").unwrap();
+            assert_eq!(picture.origin, area.origin);
+            assert!(
+                (picture.size.width - px(width)).abs() <= px(3.),
+                "{picture:?}"
+            );
+            assert!((picture.size.height - px(360.)).abs() <= px(3.));
+            mock.hold(false);
+            board.rest(Duration::from_millis(100));
+            assert_eq!(board.player().0, "Playing");
+            assert_eq!(board.probe("video-picture"), Some(picture));
+            board.shoot(&format!("overview-fitted-{name}-{theme}"));
+            board.press("escape");
+            assert_eq!(board.probe("video-play"), Some(area));
+            board.finish();
+        }
+    }
+}
+
+#[test]
+fn the_first_frame_and_player_share_the_reserved_area() {
+    for (theme, width) in [("light", 470.), ("dark", 960.)] {
+        let url = upload(1);
+        let clip = super::Video {
+            dimensions: Some((1600, 1000)),
+            ..CLIP
+        };
+        let mock = Mock::new(vec![(url.clone(), Fetched::Video(clip))]);
+        let mut board = overview_at(
+            &format!("[Offline maps]({url})"),
+            theme,
+            &mock,
+            width,
+            1120.,
+        );
+        board.settle_pictures();
+        board.still(1, false);
+        let area = board.probe("video-play").unwrap();
+        assert!(area.size.height > px(112.) && area.size.height <= px(360.));
+        board.shoot(&format!("overview-still-waiting-{theme}"));
+        board.still(1, true);
+        assert_eq!(board.stats().drawn_bytes, 480 * 300 * 4);
+        assert_eq!(board.probe("video-play"), Some(area));
+        assert!(mock.movies.seen.lock().unwrap().is_empty());
+        board.stopped("", 0);
+        board.shoot(&format!("overview-still-{theme}"));
+        board.play_clip(1);
+        assert_eq!(board.probe("video-picture"), Some(area));
+        board.shoot(&format!("overview-still-playing-{theme}"));
+        board.press("escape");
+        assert_eq!(board.probe("video-play"), Some(area));
+        board.finish();
     }
 }
 
