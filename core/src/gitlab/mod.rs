@@ -431,8 +431,32 @@ fn tracked_status(mr: &Value, id: &str) -> Result<TrackedPrStatus, GhError> {
     }
 }
 
-/// An error no watched row causes on its own: a refused sign-in or a rate
-/// limit, which every later read would meet too.
+/// The first client deadline applies across watched rows, their follow-ups
+/// and states, even though a board page is read between them.
+#[derive(PartialEq)]
+enum WatchReads {
+    PageOnly,
+    Standalone,
+    Refresh,
+    TimedOut,
+}
+
+impl WatchReads {
+    /// Page details are optional. For watched details a server refusal
+    /// (including a completed 503) is still local to that request.
+    fn detail_failed(&mut self, error: GhError) -> Result<(), GhError> {
+        match self {
+            Self::PageOnly => Ok(()),
+            Self::Refresh if matches!(error, GhError::Timeout(_)) => {
+                *self = Self::TimedOut;
+                Ok(())
+            }
+            _ if matches!(error, GhError::Timeout(_)) || ends_refresh(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn ends_refresh(error: &GhError) -> bool {
     matches!(
         error,
@@ -464,6 +488,29 @@ fn checked(body: Value) -> Result<Value, GhError> {
         .filter(|d| d.is_object())
         .ok_or_else(|| invalid("missing data"))?;
     Ok(body)
+}
+
+/// Unlike a page, watched MRs are independent top-level selections. Only
+/// isolate errors if every path names an alias we asked for. Remove the
+/// failed aliases entirely: a null from a field error isn't lost access.
+fn checked_watches(mut body: Value, count: usize) -> Result<Value, GhError> {
+    if let Some(errors) = body["errors"].as_array().filter(|e| !e.is_empty()) {
+        let mut failed: BTreeMap<_, _> = (0..count).map(|i| (format!("mr{i}"), false)).collect();
+        for error in errors {
+            let Some(slot) = error["path"][0]
+                .as_str()
+                .and_then(|alias| failed.get_mut(alias))
+            else {
+                return checked(body);
+            };
+            *slot = true;
+        }
+        if let Some(data) = body.get_mut("data").and_then(Value::as_object_mut) {
+            data.retain(|alias, _| failed.get(alias) == Some(&false));
+            body["errors"].take();
+        }
+    }
+    checked(body)
 }
 
 #[derive(Clone, Debug)]
@@ -540,7 +587,11 @@ impl GitlabProvider {
         Ok(self.remember(Fields::for_metadata(&body["data"]["metadata"])))
     }
 
-    fn facts(&self, make: impl Fn(Fields) -> query::Request) -> Result<(Value, Fields), GhError> {
+    fn facts(
+        &self,
+        make: impl Fn(Fields) -> query::Request,
+        check: impl FnOnce(Value) -> Result<Value, GhError>,
+    ) -> Result<(Value, Fields), GhError> {
         let mut fields = self.fields()?;
         let mut body = make(fields).send(self.transport.as_ref())?;
         if body["errors"]
@@ -550,13 +601,32 @@ impl GitlabProvider {
             self.remember(fields);
             body = make(fields).send(self.transport.as_ref())?;
         }
-        Ok((checked(body)?, fields))
+        Ok((check(body)?, fields))
     }
 
     /// At most four size reads per search page, even across projects. The
     /// notes selection is much heavier: two four-PR batches at most. Neither
     /// failure turns a successful search into an empty board.
-    fn enrich(&self, rows: &mut [BoardRow], mode: Mode, me: &str, cfg: &BoardConfig) {
+    fn enrich(
+        &self,
+        rows: &mut [BoardRow],
+        mode: Mode,
+        me: &str,
+        cfg: &BoardConfig,
+        watch: &mut WatchReads,
+    ) -> Result<(), GhError> {
+        let mut detail = |request: query::Request| -> Result<Option<Value>, GhError> {
+            if *watch == WatchReads::TimedOut {
+                return Ok(None);
+            }
+            match request.send(self.transport.as_ref()).and_then(checked) {
+                Ok(body) => Ok(Some(body)),
+                Err(e) => {
+                    watch.detail_failed(e)?;
+                    Ok(None)
+                }
+            }
+        };
         let mut groups: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for row in rows.iter() {
             if groups.len() < MAX_SIZE_PROJECTS || groups.contains_key(&row.repo) {
@@ -564,10 +634,7 @@ impl GitlabProvider {
             }
         }
         for (path, iids) in groups {
-            let Ok(body) = query::size(&path, &iids)
-                .send(self.transport.as_ref())
-                .and_then(checked)
-            else {
+            let Some(body) = detail(query::size(&path, &iids))? else {
                 continue;
             };
             if let Some(found) = body
@@ -590,7 +657,7 @@ impl GitlabProvider {
             }
         }
         if me.is_empty() {
-            return;
+            return Ok(());
         }
         let mut selected: Vec<_> = rows
             .iter()
@@ -604,10 +671,7 @@ impl GitlabProvider {
             .collect();
         for batch in ids.chunks(4) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
-            let Ok(body) = query::by_id("Turns", &ids, query::TURNS, "")
-                .send(self.transport.as_ref())
-                .and_then(checked)
-            else {
+            let Some(body) = detail(query::by_id("Turns", &ids, query::TURNS, ""))? else {
                 continue;
             };
             for (i, id) in ids.iter().enumerate() {
@@ -616,6 +680,7 @@ impl GitlabProvider {
                 }
             }
         }
+        Ok(())
     }
 
     /// Native stacks for one page's rows, and the watched rows read with it,
@@ -672,17 +737,23 @@ impl GitlabProvider {
         Ok(())
     }
 
-    /// [`Self::stacks`] for rows that may ask it: never an error. A failed
+    /// [`Self::stacks`] for rows that may ask it. A failed
     /// read leaves the rows without native stacks (drawn from branches on
     /// the board); a refused one also sets `lighter`, the step a view keeps.
     /// Where the view keeps that step, or the server has no `stack`, nothing
     /// is asked.
-    fn stack_rows(&self, rows: &mut [&mut BoardRow], fields: Fields, lighter: &mut bool) {
+    fn stack_rows(
+        &self,
+        rows: &mut [&mut BoardRow],
+        fields: Fields,
+        lighter: &mut bool,
+        watch: &mut WatchReads,
+    ) -> Result<(), GhError> {
         if !fields.stack || *lighter {
             for row in rows.iter_mut() {
                 row.capabilities.native_stacks = false;
             }
-            return;
+            return Ok(());
         }
         if let Err(e) = self.stacks(rows, fields) {
             for row in rows.iter_mut() {
@@ -691,7 +762,9 @@ impl GitlabProvider {
             // Kept like a refused page's step: no later page or refresh of
             // this view walks into the same refusal.
             *lighter = refused(&e);
+            watch.detail_failed(e)?;
         }
+        Ok(())
     }
 
     /// One board page per ready search. `watched` are the view's watched
@@ -704,9 +777,17 @@ impl GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
         board: &mut BoardFetch,
-        watched: &mut [BoardRow],
+        watch: &mut WatchReads,
     ) -> Result<(), GhError> {
-        let mut watched = Some(watched);
+        let mut watched: Vec<_> = if *watch == WatchReads::Refresh {
+            board
+                .tracked
+                .iter_mut()
+                .filter_map(|t| t.row.as_mut())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut small = board.pagination.small_pages();
         // GitLab's last step: 30 rows and no `stack` follow-up, kept for the
         // view like GitHub's 15-row pages. Pages never carry `stack`.
@@ -721,16 +802,19 @@ impl GitlabProvider {
         }
         for cursor in pagination.cursors.iter_mut().filter(|c| c.ready()) {
             let read = |first| {
-                self.facts(|fields| {
-                    cursor.search.page(
-                        scope,
-                        me,
-                        first,
-                        cursor.after.as_deref(),
-                        &pagination.filter,
-                        fields.lighter(true),
-                    )
-                })
+                self.facts(
+                    |fields| {
+                        cursor.search.page(
+                            scope,
+                            me,
+                            first,
+                            cursor.after.as_deref(),
+                            &pagination.filter,
+                            fields.lighter(true),
+                        )
+                    },
+                    checked,
+                )
             };
             let mut first = cursor.budget.min(if small { SMALL } else { PAGE });
             // One more request at most, and only when it asks for fewer rows.
@@ -785,17 +869,14 @@ impl GitlabProvider {
                 source.push(node);
                 page.push(row);
             }
-            let with = if page.is_empty() {
-                None
+            let mut asked: Vec<_> = page.iter_mut().collect();
+            if !asked.is_empty() && !watched.is_empty() {
+                asked.extend(std::mem::take(&mut watched));
+                self.stack_rows(&mut asked, fields, &mut lighter, watch)?;
             } else {
-                watched.take()
-            };
-            let mut asked: Vec<&mut BoardRow> = page
-                .iter_mut()
-                .chain(with.into_iter().flat_map(|rows| rows.iter_mut()))
-                .collect();
-            self.stack_rows(&mut asked, fields, &mut lighter);
-            self.enrich(&mut page, mode, me, cfg);
+                self.stack_rows(&mut asked, fields, &mut lighter, &mut WatchReads::PageOnly)?;
+            }
+            self.enrich(&mut page, mode, me, cfg, &mut WatchReads::PageOnly)?;
             for (mut row, node) in page.into_iter().zip(source) {
                 model::annotate(&mut row, node);
                 if let Some(old) = board.rows.iter_mut().find(|r| r.id == row.id) {
@@ -812,13 +893,8 @@ impl GitlabProvider {
         board.truncated = pagination.cursors.iter().any(|c| c.more)
             || board.access.pull_requests > 0
             || pagination.tracked_truncated;
-        if let (Some(rows), Some(fields)) = (watched.filter(|rows| !rows.is_empty()), self.known())
-        {
-            self.stack_rows(
-                &mut rows.iter_mut().collect::<Vec<_>>(),
-                fields,
-                &mut lighter,
-            );
+        if let Some(fields) = self.known().filter(|_| !watched.is_empty()) {
+            self.stack_rows(&mut watched, fields, &mut lighter, watch)?;
         }
         if lighter {
             board.pagination.mark_pages(PageSize::Tiny);
@@ -832,19 +908,19 @@ impl GitlabProvider {
     }
 
     /// Watched merge requests by id: rows (`full`) or states only. In a
-    /// refresh (`in_refresh`), a batch GitLab fails or an alias the code
+    /// refresh, a batch GitLab fails or an alias the code
     /// rejects is left out of the results, and the refresh goes on: the
-    /// front end keeps that id's last state. Sign-in and rate-limit errors
-    /// still end it. Read alone (`pr`, `watch --pr`), every error is the
-    /// answer, as before.
+    /// front end keeps that id's last state. A client timeout stops only
+    /// watched reads. Read alone (`pr`, `watch --pr`), every error is the answer.
     fn tracked(
         &self,
         ids: &[String],
         full: bool,
         me: &str,
         cfg: &BoardConfig,
-        in_refresh: bool,
+        watch: &mut WatchReads,
     ) -> Result<TrackedFetch, GhError> {
+        let in_refresh = *watch == WatchReads::Refresh;
         let mut tracked = Vec::new();
         if ids.len() > if full { MAX_TRACKED_ROWS } else { MAX_TRACKED }
             || ids.iter().any(|id| !valid_gid(id))
@@ -855,18 +931,30 @@ impl GitlabProvider {
         let mut sources = Vec::new();
         for batch in ids.chunks(if full { 2 } else { 20 }) {
             let ids: Vec<_> = batch.iter().map(String::as_str).collect();
+            let check = |body| {
+                if in_refresh {
+                    checked_watches(body, ids.len())
+                } else {
+                    checked(body)
+                }
+            };
             let read = if full {
-                self.facts(|f| {
-                    query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment())
-                })
+                self.facts(
+                    |f| query::by_id("Tracked", &ids, "...Facts", &f.lighter(true).fragment()),
+                    check,
+                )
             } else {
                 query::by_id("Tracked", &ids, "id state", "")
                     .send(self.transport.as_ref())
-                    .and_then(checked)
+                    .and_then(check)
                     .map(|body| (body, Fields::for_metadata(&Value::Null)))
             };
             let (mut body, fields) = match read {
                 Ok(read) => read,
+                Err(GhError::Timeout(_)) if in_refresh => {
+                    *watch = WatchReads::TimedOut;
+                    break;
+                }
                 Err(e) if in_refresh && !ends_refresh(&e) => continue,
                 Err(e) => return Err(e),
             };
@@ -901,12 +989,15 @@ impl GitlabProvider {
         }
         // Share the board's follow-up budget across all facts batches. Turns
         // can rewrite the Note, so apply GitLab's annotations afterwards.
-        if !rows.is_empty() {
-            self.enrich(&mut rows, Mode::AllOpen, me, cfg);
-            for (mut row, (index, mr)) in rows.into_iter().zip(sources) {
-                model::annotate(&mut row, &mr);
-                tracked[index].row = Some(row);
+        if !rows.is_empty() && *watch != WatchReads::TimedOut {
+            self.enrich(&mut rows, Mode::AllOpen, me, cfg, watch)?;
+        }
+        for (mut row, (index, mr)) in rows.into_iter().zip(sources) {
+            if *watch == WatchReads::TimedOut {
+                row.capabilities.native_stacks = false;
             }
+            model::annotate(&mut row, &mr);
+            tracked[index].row = Some(row);
         }
         Ok(TrackedFetch {
             tracked,
@@ -1102,18 +1193,14 @@ impl Provider for GitlabProvider {
         // Watched rows first, without `stack`: their stacks share the first
         // page's stack read instead of riding in their own two-row reads.
         let n = tracked.rows.len().min(MAX_TRACKED_ROWS);
-        let mut watched = self
-            .tracked(&tracked.rows[..n], true, me, cfg, true)?
+        let mut watch = WatchReads::Refresh;
+        board.tracked = self
+            .tracked(&tracked.rows[..n], true, me, cfg, &mut watch)?
             .tracked;
-        let slots: Vec<usize> = (0..watched.len())
-            .filter(|&i| watched[i].row.is_some())
-            .collect();
-        let mut rows: Vec<BoardRow> = watched.iter_mut().filter_map(|t| t.row.take()).collect();
-        self.advance(mode, scope, me, cfg, &mut board, &mut rows)?;
-        for (i, row) in slots.into_iter().zip(rows) {
-            watched[i].row = Some(row);
+        self.advance(mode, scope, me, cfg, &mut board, &mut watch)?;
+        if watch == WatchReads::TimedOut {
+            return Ok(board);
         }
-        board.tracked = watched;
         let other: Vec<_> = tracked.rows[n..]
             .iter()
             .chain(tracked.status)
@@ -1121,7 +1208,7 @@ impl Provider for GitlabProvider {
             .cloned()
             .collect();
         board.tracked.extend(
-            self.tracked(&other, false, "", &BoardConfig::default(), true)?
+            self.tracked(&other, false, "", &BoardConfig::default(), &mut watch)?
                 .tracked,
         );
         board.rate = self.transport.request_budget();
@@ -1160,7 +1247,7 @@ impl Provider for GitlabProvider {
     ) -> Result<BoardFetch, GhError> {
         let mut board = current.clone();
         if board.pagination.can_load_more(mode) {
-            self.advance(mode, scope, me, cfg, &mut board, &mut [])?;
+            self.advance(mode, scope, me, cfg, &mut board, &mut WatchReads::PageOnly)?;
         }
         Ok(board)
     }
@@ -1171,7 +1258,7 @@ impl Provider for GitlabProvider {
         me: &str,
         cfg: &BoardConfig,
     ) -> Result<TrackedFetch, GhError> {
-        let mut fetch = self.tracked(ids, true, me, cfg, false)?;
+        let mut fetch = self.tracked(ids, true, me, cfg, &mut WatchReads::Standalone)?;
         if let Some(fields) = self.known() {
             let mut rows: Vec<_> = fetch
                 .tracked
@@ -1179,14 +1266,20 @@ impl Provider for GitlabProvider {
                 .filter_map(|t| t.row.as_mut())
                 .collect();
             let mut refused = self.alone_refused.load(Ordering::Relaxed);
-            self.stack_rows(&mut rows, fields, &mut refused);
+            self.stack_rows(&mut rows, fields, &mut refused, &mut WatchReads::Standalone)?;
             self.alone_refused.store(refused, Ordering::Relaxed);
             fetch.rate = self.transport.request_budget();
         }
         Ok(fetch)
     }
     fn fetch_tracked_status(&self, ids: &[String]) -> Result<TrackedFetch, GhError> {
-        self.tracked(ids, false, "", &BoardConfig::default(), false)
+        self.tracked(
+            ids,
+            false,
+            "",
+            &BoardConfig::default(),
+            &mut WatchReads::Standalone,
+        )
     }
 
     fn resolve_pr(&self, repo: &str, number: u64) -> Result<String, GhError> {
