@@ -4303,7 +4303,7 @@ impl RootView {
                     });
                 } else if window.is_visible() {
                     state.update(cx, |state, cx| {
-                        state.check_off_board(event.id.clone(), this.refresh, cx)
+                        state.check_off_board(event, this.refresh, cx)
                     });
                 }
             },

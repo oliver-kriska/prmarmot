@@ -1138,24 +1138,29 @@ values in the code. New features get the next free number in their area.
   it moves. A closed folder shows a mark for none, some or all of its files viewed and
   "3 files · 1 viewed" (where room is short, "3 files", then no count, before its name is cut). Marks stay on this
   computer, for up to 1,000 files per PR. _since v0.25.0_
-- **F-reader-24** Review progress appears once, beside **Files** and **Threads** in the file list, the picker
-  or the buttons that open it (beside **Threads** alone for one file). "2/6 viewed" has a thin bar when it fits.
+  Marking a folder viewed closes it in the current list without moving the code. **Undo** reopens a folder
+  the mark closed unless you changed it by hand. Ticking the last file also closes its immediate folder if
+  every file inside is known to be viewed and you haven't reopened it yourself. _unreleased_
+- **F-reader-24** Review progress shows "2/6 viewed" with a thin bar when it fits.
   The total includes binary and unavailable files. A file changed since you viewed it no longer counts as viewed.
   Filtering the tree or loading deferred files doesn't change the count. An incomplete list shows "2 viewed among
   40 loaded" without a bar. _since v0.25.0_ Viewing the last file replaces the bar with a circled check and
   "All 6 files viewed". This leaves open threads and **Done reading** alone. _since v0.27.0_
+  Progress appears once, beside **Files** and **Threads** in the file list, the picker or the buttons that open
+  it (beside **Threads** alone for one file). The footer no longer repeats it. _unreleased_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
   key went to it, it waits, then catches up once; scrolling the code catches it up at once. When a filter hides the
   file being read, Files says "Current file hidden by filter" with **Clear filters**. _since v0.25.0_
-- **F-reader-26** **Done reading**, beside **Back** in the toolbar, in **More** at any width, and on
-  the menu of a board row with a saved place, returns to the board and takes the pull request out of **Continue**
+- **F-reader-26** **Done reading**, in **More** at any width and on the menu of a board row with a saved place,
+  returns to the board and takes the pull request out of **Continue**
   and **Recent reads**, at any progress and without asking. The board says "Removed #128 from Continue and Recent
   reads." ("Removed demo-labs/atlas#128 …" when it shows all repositories) with **Undo**, which puts it back where
-  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file; it says so
-  itself, "Removes this PR from Continue and Recent reads. Keeps your viewed marks.", under it in **More** and as
-  the toolbar button's tooltip and accessible description. Nothing is sent to GitHub. _since v0.25.0_
+  it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
+  sent to GitHub. _since v0.25.0_ **Done reading** sits beside **Back** in the toolbar at every width. The button
+  highlights when all files are loaded and viewed on a verified comparison with no known newer revision.
+  Its tooltip and **More** explain which marks you keep. _unreleased_
 - **F-reader-27** The overview and the reader's Description sheet show pictures. GitHub uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
@@ -1201,6 +1206,9 @@ values in the code. New features get the next free number in their area.
   switching windows pauses it until you resume. Only one video plays per window.
   WebM and larger files keep **Open on GitHub** instead of **Play**.
   GitHub only. _unreleased_
+- **F-reader-32** Click the PR reference in the reader toolbar to copy its URL, or either branch to copy its
+  full name. Right-click the reference or press `Shift+F10` for the URL, number (`#128`), full reference
+  (`demo-labs/atlas#128`) and any branch names that don't fit in the toolbar. _unreleased_
 
 ## Platform notes
 
