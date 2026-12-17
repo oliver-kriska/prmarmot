@@ -13,6 +13,7 @@ use crate::github::rate_limit::{RateLimitInfo, RequestWindow};
 use crate::github::{response::graphql_body, GhError, GithubTransport, Headers, TextBody};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const CLIENT_TIMEOUT: &str = "GitLab request exceeded 60s";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// How much of a 503's body is read for GitLab's reason: its timeout answer
 /// is about a hundred bytes.
@@ -110,17 +111,23 @@ impl HttpTransport {
         let mut res = req
             .send(graphql_body(query, vars, ids).to_string().as_str())
             .map_err(|e| match e {
-                ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
+                ureq::Error::Timeout(_) => GhError::Timeout(CLIENT_TIMEOUT.into()),
                 _ => GhError::Network("GitLab request failed".into()),
             })?;
         let status = res.status().as_u16();
         if status == 503 {
-            let body = res
+            let body = match res
                 .body_mut()
                 .with_config()
                 .limit(UNAVAILABLE_BYTES)
                 .read_to_vec()
-                .unwrap_or_default();
+            {
+                Ok(body) => body,
+                Err(ureq::Error::Timeout(_)) => {
+                    return Err(GhError::Timeout(CLIENT_TIMEOUT.into()))
+                }
+                Err(_) => Vec::new(),
+            };
             return Err(unavailable(&body));
         }
         let header = |k: &str| res.headers().get(k)?.to_str().ok();
@@ -155,7 +162,10 @@ impl GithubTransport for HttpTransport {
             .with_config()
             .limit(MAX_BYTES as u64)
             .read_to_vec()
-            .map_err(|_| GhError::Network("Could not read GitLab response".into()))?;
+            .map_err(|e| match e {
+                ureq::Error::Timeout(_) => GhError::Timeout(CLIENT_TIMEOUT.into()),
+                _ => GhError::Network("Could not read GitLab response".into()),
+            })?;
         response_body(status, &body)
     }
 
@@ -197,7 +207,7 @@ impl GithubTransport for HttpTransport {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
         let mut res = req.call().map_err(|e| match e {
-            ureq::Error::Timeout(_) => GhError::Timeout("GitLab request exceeded 60s".into()),
+            ureq::Error::Timeout(_) => GhError::Timeout(CLIENT_TIMEOUT.into()),
             _ => GhError::Network("GitLab request failed".into()),
         })?;
         let status = res.status().as_u16();

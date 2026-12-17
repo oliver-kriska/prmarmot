@@ -662,10 +662,8 @@ fn left(board: &BoardFetch) -> Vec<(String, TrackedPrStatus, bool)> {
         .collect()
 }
 
-/// A watched PR whose read, or one of its detail reads, fails (not with a
-/// 404) no longer fails the refresh: that PR is left out of the results
-/// and the next one is read. Before, the refresh failed after its board
-/// pages had been read.
+/// A refusal for one watched PR or one of its details leaves that PR out
+/// of the results and the next one is read.
 #[test]
 fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     let refused = |status| GhError::Http {
@@ -676,8 +674,7 @@ fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     fake.edit(|d| {
         d.refused.insert(format!("{PULLS}/2/reviews"), refused(403));
         d.refused.insert(format!("{PULLS}/3"), refused(500));
-        d.refused
-            .insert(format!("{PULLS}/4"), GhError::Timeout("fixture".into()));
+        d.refused.insert(format!("{PULLS}/4"), refused(503));
     });
     let board = watching(&fake).unwrap();
     assert_eq!(board.rows.len(), 1);
@@ -696,16 +693,20 @@ fn a_watched_pr_whose_read_fails_is_left_out_of_the_refresh() {
     );
 }
 
-/// A refused token or a rate limit on a watched PR's read, or on one of its
-/// detail reads, still ends the refresh.
 #[test]
-fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
+fn a_watched_read_stops_on_sign_in_errors_rate_limits_or_client_timeouts() {
     let limited = GhError::ProviderRateLimited {
         provider: "Pushin",
         reset_epoch: None,
         retry_after_secs: Some(60),
     };
     for (path, error) in [
+        (format!("{PULLS}/2"), GhError::Timeout("fixture".into())),
+        (
+            format!("{PULLS}/2/comments"),
+            GhError::Timeout("fixture".into()),
+        ),
+        (format!("{PULLS}/3"), GhError::Timeout("fixture".into())),
         (format!("{PULLS}/2"), GhError::PushinTokenRejected),
         (format!("{PULLS}/2/comments"), GhError::PushinTokenRejected),
         (format!("{PULLS}/3"), limited.clone()),
@@ -715,7 +716,9 @@ fn a_refused_token_or_rate_limit_on_a_watched_pr_still_ends_the_refresh() {
         fake.edit(|d| {
             d.refused.insert(path.clone(), error.clone());
         });
-        assert_eq!(watching(&fake).unwrap_err(), error, "{path}");
+        let refreshed = watching(&fake);
+        assert_eq!(fake.count(&format!("{PULLS}/4")), 0, "{path}");
+        assert_eq!(refreshed.unwrap_err(), error, "{path}");
     }
 }
 

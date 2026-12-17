@@ -505,9 +505,8 @@ impl PushinProvider {
                 board.truncated = true;
                 break;
             }
-            // One PR whose read or detail read fails is left out of this
-            // refresh, and the next one is read: the front end keeps its
-            // last state. A missing PR (404) is still "unavailable".
+            // A row-specific failure keeps the last state for that PR.
+            // A missing PR (404) is still "unavailable".
             match self.tracked_one(&mut state, id, me, cfg, full) {
                 Ok(tracked) => board.tracked.push(tracked),
                 Err(e) if ends_refresh(&e) => return Err(e),
@@ -567,12 +566,13 @@ impl PushinProvider {
     }
 }
 
-/// A refused token (401) or a rate limit (429, or 403 with Pushin's limit
-/// headers): every later read would meet it too, so it ends a refresh.
+/// Stop on a refused token or a rate limit, and don't spend another
+/// client deadline on each remaining PR when the host stops answering.
 fn ends_refresh(error: &GhError) -> bool {
     matches!(
         error,
-        GhError::PushinTokenRejected
+        GhError::Timeout(_)
+            | GhError::PushinTokenRejected
             | GhError::ProviderRateLimited { .. }
             | GhError::RateLimited { .. }
     )

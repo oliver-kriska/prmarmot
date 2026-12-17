@@ -874,16 +874,21 @@ fn a_watched_alias_the_code_rejects_is_left_out_of_the_refresh() {
     );
 }
 
-/// A refused sign-in or a rate limit is not one row's doing: it still ends
-/// the refresh, from a row batch or a state batch.
+/// A client timeout stops the refresh at the first stalled batch, unlike
+/// a 503 from GitLab for a particular query.
 #[test]
-fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
+fn a_watched_read_stops_on_sign_in_errors_rate_limits_or_client_timeouts() {
+    // Two batches each (two rows or twenty states per request).
+    let rows = watched_ids(&[31, 32, 33]);
+    let states = watched_ids(&(41..=61).collect::<Vec<_>>());
     let limited = || GhError::ProviderRateLimited {
         provider: "GitLab",
         reset_epoch: None,
         retry_after_secs: Some(60),
     };
     for (full, error) in [
+        (true, GhError::Timeout("fixture".into())),
+        (false, GhError::Timeout("fixture".into())),
         (true, GhError::GitlabNotAuthenticated),
         (
             true,
@@ -896,9 +901,15 @@ fn a_sign_in_or_rate_limit_error_in_a_watched_read_still_ends_the_refresh() {
         let expected = error.clone();
         let p = watched_provider(
             |iid, _| Some(project_mr(iid)),
-            move |_, asked_full| (asked_full == full).then(|| error.clone()),
+            move |first, asked_full| {
+                if asked_full != full {
+                    return None;
+                }
+                assert_eq!(first, if full { 31 } else { 41 }, "unexpected later batch");
+                Some(error.clone())
+            },
         );
-        let refreshed = watching(&p, &watched_ids(&[31]), &watched_ids(&[32]));
+        let refreshed = watching(&p, &rows, &states);
         assert_eq!(refreshed.unwrap_err(), expected, "full {full}");
     }
 }

@@ -431,12 +431,13 @@ fn tracked_status(mr: &Value, id: &str) -> Result<TrackedPrStatus, GhError> {
     }
 }
 
-/// An error no watched row causes on its own: a refused sign-in or a rate
-/// limit, which every later read would meet too.
+/// Don't spend another client deadline on each remaining batch. A server
+/// refusal (including a 503 for a slow query) can still be batch-specific.
 fn ends_refresh(error: &GhError) -> bool {
     matches!(
         error,
-        GhError::NotInstalled
+        GhError::Timeout(_)
+            | GhError::NotInstalled
             | GhError::NotAuthenticated
             | GhError::GitlabNotAuthenticated
             | GhError::GlabNotAuthenticated(_)
@@ -834,8 +835,8 @@ impl GitlabProvider {
     /// Watched merge requests by id: rows (`full`) or states only. In a
     /// refresh (`in_refresh`), a batch GitLab fails or an alias the code
     /// rejects is left out of the results, and the refresh goes on: the
-    /// front end keeps that id's last state. Sign-in and rate-limit errors
-    /// still end it. Read alone (`pr`, `watch --pr`), every error is the
+    /// front end keeps that id's last state. Sign-in errors, rate limits and
+    /// client timeouts end it. Read alone (`pr`, `watch --pr`), every error is the
     /// answer, as before.
     fn tracked(
         &self,
