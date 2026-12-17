@@ -230,6 +230,12 @@ pub trait Provider: Send + Sync {
 
     fn capabilities(&self) -> Capabilities;
 
+    /// Select at most this many watches and snoozes before advancing the
+    /// rotation, so a provider's smaller batch never skips the same IDs.
+    fn max_tracked_per_refresh(&self) -> usize {
+        50
+    }
+
     /// `cached` allows the CLI's existing ten-minute `gh api user` cache.
     /// A remembered login remains the session's responsibility.
     fn viewer_login(&self, cached: bool) -> Result<String, GhError>;
