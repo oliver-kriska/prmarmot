@@ -5584,6 +5584,7 @@ impl ReaderView {
             _ => None,
         };
         let marker_view = view.clone();
+        let unviewed_only = self.unviewed_only;
         let diff = Diff::new(&ready.state)
             .span_highlights(layered(
                 ready
@@ -5609,6 +5610,7 @@ impl ReaderView {
                     narrow,
                     &counts,
                     &viewed,
+                    unviewed_only,
                     &shows,
                     &view,
                     &url,
@@ -5944,6 +5946,7 @@ fn header(
     narrow: bool,
     counts: &HashMap<String, (usize, bool)>,
     viewed: &ViewedSets,
+    unviewed_only: bool,
     shows: &HeaderShows,
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
@@ -5993,10 +5996,19 @@ fn header(
             .label(copy::VIEWED)
             .checked(is_viewed)
             .small()
+            .when(!unviewed_only, |check| {
+                check.tooltip(
+                    "Press . for the next file. Turn on Unviewed only to skip viewed files.",
+                )
+            })
             .on_click(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| this.toggle_viewed(at, cx));
             })
     };
+    #[cfg(all(test, feature = "shots"))]
+    let viewed_box = div().relative().child(viewed_box).when(at == 0, |wrapper| {
+        wrapper.children(crate::app::shots_probe("first-viewed"))
+    });
     let painted = painted.clone();
     v_flex()
         .w_full()
