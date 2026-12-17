@@ -949,7 +949,7 @@ values in the code. New features get the next free number in their area.
   A board refresh checks the head commit and target branch without moving your place. If the refreshed board
   doesn't include the PR, a visible reader asks GitHub for its revision and state at most once per refresh
   interval. The footer keeps the commit you're reading visible until a verified reload, even after a failed
-  attempt. **Load latest changes** moves from the toolbar to the footer when space is tight. _unreleased_
+  attempt. **Load latest changes** moves from the toolbar to the footer when space is tight. _since v0.28.0_
 - **F-reader-4** **Unified** or **Split**, switched in the toolbar and kept as `reader_layout`. Syntax colouring
   (Astro, Bash and other shell files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript, JSON, Lua,
   Make, Markdown, PHP, Protocol Buffers, Python, Ruby, Rust, SQL, Svelte, Swift, TOML, TypeScript (TSX only in
@@ -958,7 +958,7 @@ values in the code. New features get the next free number in their area.
   `reader_syntax = false` turns it off, and files over 2,000 lines or 256 KB are drawn without it. Changed words
   within a line are highlighted. In a window narrower than 1,100 points, the file list becomes a picker over
   the code. _since v0.23.0_ As the toolbar runs out of room, **Recent reads**, **Open in browser**,
-  **Reload changes** and **Description** move into **More**, in that order. _unreleased_
+  **Reload changes** and **Description** move into **More**, in that order. _since v0.28.0_
   When a nearby insertion or deletion shifts an edit in a small block, word highlights follow the edit.
   With as many lines added as removed, the reader pairs lines by position unless another line matches better.
   If a shift is ambiguous or would highlight unrelated words opposite each other, the reader highlights only
@@ -1038,7 +1038,7 @@ values in the code. New features get the next free number in their area.
   change in …"). `Shift+D` (View → **Continue Last Read**, _since v0.24.0_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
   closed PR leaves both lists once confirmed, after you leave if you're reading it. Viewed marks stay until their
-  normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _unreleased_
+  normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _since v0.28.0_
   The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
@@ -1142,14 +1142,14 @@ values in the code. New features get the next free number in their area.
   the mark closed unless you changed it by hand. Ticking the last file also closes its immediate folder if
   every file inside is known to be viewed and you haven't reopened it yourself. If `v` in **Files** closed
   the folder this way, pressing `v` again before another command undoes only the last tick and returns
-  the cursor to that file. _unreleased_
+  the cursor to that file. _since v0.28.0_
 - **F-reader-24** Review progress shows "2/6 viewed" with a thin bar when it fits.
   The total includes binary and unavailable files. A file changed since you viewed it no longer counts as viewed.
   Filtering the tree or loading deferred files doesn't change the count. An incomplete list shows "2 viewed among
   40 loaded" without a bar. _since v0.25.0_ Viewing the last file replaces the bar with a circled check and
   "All 6 files viewed". This leaves open threads and **Done reading** alone. _since v0.27.0_
   Progress appears once, beside **Files** and **Threads** in the file list, the picker or the buttons that open
-  it (beside **Threads** alone for one file). The footer no longer repeats it. _unreleased_
+  it (beside **Threads** alone for one file). The footer no longer repeats it. _since v0.28.0_
 - **F-reader-25** **Files** follows the code as you scroll: a closed folder holding the file you are reading opens,
   and closes again once you read past it; folders you opened or closed yourself stay as you left them, and one you
   closed while reading inside it shows "Reading". While the pointer or a menu is on the tree, or your last click or
@@ -1162,7 +1162,7 @@ values in the code. New features get the next free number in their area.
   it was without opening it. Its Viewed marks are kept, and opening it again starts at the first file. Nothing is
   sent to GitHub. _since v0.25.0_ **Done reading** sits beside **Back** in the toolbar at every width. The button
   highlights when all files are loaded and viewed on a verified comparison with no known newer revision.
-  Its tooltip and **More** explain which marks you keep. _unreleased_
+  Its tooltip and **More** explain which marks you keep. _since v0.28.0_
 - **F-reader-27** The overview and the reader's Description sheet show pictures. GitHub uploads and repository images load by
   themselves once they are near the part of the page being read (never inside a folded section until it opens), each
   at most 660 × 360 points and never enlarged or cropped. Pictures of one paragraph sit side by side when they fit and
@@ -1196,11 +1196,11 @@ values in the code. New features get the next free number in their area.
   the description with Details and the overview and never asks for comments. _since v0.26.0_
   The sheet shows pictures as in F-reader-27 and F-reader-28. Reopening it on the same diff reuses GitHub pictures
   still in memory. Pictures from other sites ask again. With a video open (F-reader-31), `Esc` closes the player
-  first. Press `i` to close both at once. _unreleased_
+  first. Press `i` to close both at once. _since v0.28.0_
 - **F-reader-30** When a GitHub upload comes into view in the overview or Description sheet, PR Marmot checks for video
   details. A video shows its format, duration and size when known, with **Open on GitHub**. A link on its own or
   alone in a table cell can become a video row. Other links stay links. A row that changes above you keeps your
-  place unless you're scrolling or dragging. GitHub only. _unreleased_
+  place unless you're scrolling or dragging. GitHub only. _since v0.28.0_
 - **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
   the overview or Description sheet. The player fits the recording, including portrait videos, without cropping it.
   When available, the first frame appears behind **Play**. PR Marmot allows up to five seconds and 1 MiB
@@ -1211,14 +1211,14 @@ values in the code. New features get the next free number in their area.
   **Close**, `Esc` or leaving the description removes the copy. Scrolling the video out of view or
   switching windows pauses it until you resume. Only one video plays per window.
   WebM and larger files keep **Open on GitHub** instead of **Play**.
-  GitHub only. _unreleased_
+  GitHub only. _since v0.28.0_
 - **F-reader-32** Click the PR reference in the reader toolbar to copy its URL, or either branch to copy its
   full name. Right-click the reference or press `Shift+F10` for the URL, number (`#128`), full reference
-  (`demo-labs/atlas#128`) and any branch names that don't fit in the toolbar. _unreleased_
+  (`demo-labs/atlas#128`) and any branch names that don't fit in the toolbar. _since v0.28.0_
 - **F-reader-33** Follow a GitHub PR or Files link in a description or comment, then use **Back** to return
   to the previous read. **Done reading** finishes only the linked PR and returns to the same place.
   Comment, commit and check links stay in the browser. On macOS, other apps can open a PR with
-  [`prmarmot://`](docs/pr-links.md). _unreleased_
+  [`prmarmot://`](docs/pr-links.md). _since v0.28.0_
 
 ## Platform notes
 
