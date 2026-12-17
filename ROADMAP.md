@@ -25,9 +25,9 @@ and long-running performance unverified; the rounded-clipping renderer patch was
   app onto GPUI Fast, so a new 12–24 h soak of a shipped build is owed. It does not block releases
   (decided 2026-12-10).
 
-## Where things stand — 2026-12-11
+## Where things stand — 2026-12-17
 
-- **v0.25.0** (2026-12-11) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
+- **v0.28.0** (2026-12-17) is the current release: Developer-ID-signed and notarized `.app`, Homebrew cask in
   `oliver-kriska/homebrew-tap`, and `prmarmot-cli` bundled in the app and linked by the cask, with its
   shell completions. Homebrew, the install script and `make install` all use the same
   `/Applications/prmarmot.app`.
