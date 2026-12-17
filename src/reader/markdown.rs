@@ -540,16 +540,14 @@ pub(crate) fn toggle_details(id: &str, window: &mut gpui::Window, cx: &mut App) 
 /// a click (or Space and Return on the chevron), and what it holds below
 /// when open. Nothing else about it does anything.
 fn details(id: &str, summary: &[Inline], blocks: &[Block], prose: bool, cx: &App) -> AnyElement {
-    let open = cx
-        .try_global::<OpenDetails>()
-        .is_some_and(|details| details.is_open(id));
+    let (open, toggle) = matches::disclosure(id, cx);
     let name = prmarmot_core::reader::comment::plain_text(&[Block::Paragraph(summary.to_vec())]);
     let tip = if open {
         copy::HIDE_DETAILS
     } else {
         copy::SHOW_DETAILS
     };
-    let key = id.to_owned();
+    let press = toggle.clone();
     let chevron = Button::new(SharedString::from(format!("mdd-toggle-{id}")))
         .xsmall()
         .ghost()
@@ -561,14 +559,13 @@ fn details(id: &str, summary: &[Inline], blocks: &[Block], prose: bool, cx: &App
         .accessibility_label(name)
         .tooltip(tip)
         .aria_expanded(open)
-        .on_click(move |_, window, cx| toggle_details(&key, window, cx));
-    let key = id.to_owned();
+        .on_click(move |_, window, cx| press(window, cx));
     let header = h_flex()
         .id(SharedString::from(format!("mdd-{id}")))
         .items_center()
         .gap_1()
         .cursor_pointer()
-        .on_click(move |_, window, cx| toggle_details(&key, window, cx))
+        .on_click(move |_, window, cx| toggle(window, cx))
         .child(chevron)
         .child(div().flex_1().min_w_0().child(paragraph(
             &format!("{id}-s"),

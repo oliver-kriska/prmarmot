@@ -22,6 +22,7 @@ pub(super) struct OverviewPage {
     pub(super) scroll: ScrollHandle,
     pub(super) focus: FocusHandle,
     find: Option<find::Search>,
+    pub(super) landed_bot: Option<String>,
 }
 
 /// The description loads of one connection.
@@ -80,6 +81,7 @@ pub(crate) const EXTERNAL_LINK_ICON: &str = "icons/external-link.svg";
 /// hub 1800 #3); scenes read where the keyboard is from them.
 pub(crate) struct Keys {
     pub(crate) read_overview: gpui::FocusHandle,
+    pub(crate) find: gpui::FocusHandle,
     pub(crate) facts: gpui::FocusHandle,
     pub(crate) conversation: gpui::FocusHandle,
     pub(crate) retry: gpui::FocusHandle,
@@ -99,6 +101,7 @@ impl Keys {
     pub(super) fn new(cx: &mut App) -> Self {
         Self {
             read_overview: cx.focus_handle(),
+            find: cx.focus_handle(),
             facts: cx.focus_handle(),
             conversation: cx.focus_handle(),
             retry: cx.focus_handle(),
@@ -242,6 +245,7 @@ impl RootView {
         if self.descriptions.connection != connection {
             if let Some(page) = &mut self.overview {
                 page.find = None;
+                page.landed_bot = None;
             }
             self.descriptions = Descriptions {
                 connection,
@@ -641,6 +645,7 @@ impl RootView {
             scroll: ScrollHandle::new(),
             focus,
             find: None,
+            landed_bot: None,
         });
         self.media
             .update(cx, |media, cx| media.open_body(asker, cx));
@@ -785,15 +790,17 @@ impl RootView {
                     .child(
                         crate::skin::quiet(Button::new("overview-find"), cx)
                             .small()
+                            .track_focus(&self.overview_keys.find)
                             .label("Find")
                             .tooltip(if cfg!(target_os = "macos") {
                                 "Find in overview (⌘F)"
                             } else {
                                 "Find in overview (Ctrl+F)"
                             })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.find_overview(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.overview_keys.find.focus(window, cx);
+                                this.find_overview(window, cx);
+                            })),
                     )
                     .child(
                         div()

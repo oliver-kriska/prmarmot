@@ -3583,6 +3583,7 @@ impl RootView {
     ) {
         // Recent reads, Open PR… and a layer switch all leave the old
         // reader for another one without going back to the board.
+        self.close_overview_find(window, cx);
         self.links.back = None;
         self.leave_reading(false, cx);
         self.reader = None;

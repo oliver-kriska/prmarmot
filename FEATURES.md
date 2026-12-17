@@ -1232,6 +1232,10 @@ values in the code. New features get the next free number in their area.
   to the previous read. **Done reading** finishes only the linked PR and returns to the same place.
   Comment, commit and check links stay in the browser. On macOS, other apps can open a PR with
   [`prmarmot://`](docs/pr-links.md). _since v0.28.0_
+- **F-reader-34** **Find** in the overview (⌘F or Ctrl+F) searches the description and loaded conversation.
+  Enter and Shift+Enter move between matches, opening folded bot posts and details as needed. Comments
+  hidden by GitHub stay out of results until you open them. Esc leaves the current passage open.
+  **Load earlier** adds older comments to the search without changing the selected match. _unreleased_
 
 ## Platform notes
 

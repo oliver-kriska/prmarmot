@@ -10,9 +10,24 @@ pub(super) struct Search {
     _events: gpui::Subscription,
     index: Index,
     pub(super) marks: Rc<Marks>,
+    scroll: ScrollHandle,
+    original: gpui::Pixels,
+    invoker: Option<FocusHandle>,
     status: Option<String>,
     spoken: String,
     overflow: bool,
+}
+
+impl OverviewPage {
+    pub(in crate::app) fn reveals(&self, id: &str) -> bool {
+        self.landed_bot.as_deref() == Some(id)
+            || self
+                .find
+                .as_ref()
+                .and_then(|bar| bar.marks.active())
+                .and_then(|hit| hit.entry.as_deref())
+                == Some(id)
+    }
 }
 
 impl Search {
@@ -46,20 +61,24 @@ impl Search {
                 .position(|hit| hit.id == old.id && hit.span == old.span)
         });
         self.overflow = overflow;
-        self.marks = Rc::new(Marks::new(hits));
+        let old = self.marks.clone();
+        self.marks = Rc::new(Marks::new(hits, self.scroll.clone()));
         if self.marks.hits.is_empty() {
+            if old.active().is_some() {
+                self.scroll.set_offset(gpui::point(px(0.), self.original));
+            }
             self.say(match refused {
                 Some(search::Refused::Empty) => None,
                 Some(search::Refused::TooLong) => Some(copy::QUERY_TOO_LONG.into()),
                 None => Some("No matches in loaded text.".into()),
             });
         } else {
-            self.select(same.unwrap_or(0));
+            self.select(same.unwrap_or(0), same.map(|_| old.as_ref()));
         }
     }
 
-    fn select(&mut self, at: usize) {
-        self.marks.current.set(at);
+    fn select(&mut self, at: usize, keep: Option<&Marks>) {
+        self.marks.select(at, keep);
         let mut text = copy::match_of(at + 1, self.marks.hits.len());
         if self.overflow {
             text.push_str(" · First 1000 matches shown");
@@ -86,6 +105,19 @@ impl Search {
 }
 
 impl RootView {
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_overview_find(
+        &self,
+        cx: &App,
+    ) -> Option<(String, Option<f32>, std::ops::Range<usize>)> {
+        let bar = self.overview.as_ref()?.find.as_ref()?;
+        Some((
+            bar.spoken.clone(),
+            bar.marks.y.get().map(f32::from),
+            bar.input.read(cx).selected_range(),
+        ))
+    }
+
     pub(super) fn find_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) || self.reader.is_some() {
             return;
@@ -93,7 +125,9 @@ impl RootView {
         let Some(page) = self.overview.as_mut() else {
             return;
         };
+        let opening = page.find.is_none();
         let bar = page.find.get_or_insert_with(|| {
+            let invoker = window.focused(cx);
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(FIND_OVERVIEW));
             let events = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
                 InputEvent::Change => {
@@ -110,6 +144,9 @@ impl RootView {
                 _events: events,
                 index: Index::default(),
                 marks: Rc::default(),
+                scroll: page.scroll.clone(),
+                original: page.scroll.offset().y,
+                invoker,
                 status: None,
                 spoken: String::new(),
                 overflow: false,
@@ -119,7 +156,9 @@ impl RootView {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
-        self.recount_overview(cx);
+        if opening {
+            self.recount_overview(cx);
+        }
         cx.notify();
     }
 
@@ -147,7 +186,7 @@ impl RootView {
             &page.row_id,
             description.as_ref().map_or(&[], |d| d.blocks()),
             conversation.iter().flat_map(|c| &c.entries),
-            |id| self.conversations.unfolded.iter().any(|open| open == id),
+            |id| self.conversations.opened(id, true),
         );
         if let Some(bar) = self.overview.as_mut().and_then(|page| page.find.as_mut()) {
             bar.index = index;
@@ -161,7 +200,7 @@ impl RootView {
         };
         if let Some(at) = search::step(bar.marks.hits.len(), Some(bar.marks.current.get()), forward)
         {
-            bar.select(at);
+            bar.select(at, None);
             cx.notify();
         }
     }
@@ -174,10 +213,18 @@ impl RootView {
         let Some(page) = self.overview.as_mut() else {
             return false;
         };
-        let Some(_bar) = page.find.take() else {
+        let Some(bar) = page.find.take() else {
             return false;
         };
-        page.focus.focus(window, cx);
+        if let Some(hit) = bar.marks.active() {
+            bar.marks.keep_details(window, cx);
+            page.landed_bot = hit.entry.clone();
+        }
+        bar.invoker
+            .as_ref()
+            .filter(|handle| page.focus.contains(handle, window))
+            .unwrap_or(&page.focus)
+            .focus(window, cx);
         cx.notify();
         true
     }

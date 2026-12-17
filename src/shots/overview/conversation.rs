@@ -8,6 +8,8 @@
 use super::*;
 use prmarmot_core::github::{GhError, GithubTransport, Headers, TextBody};
 
+mod find;
+
 /// A transport that answers nothing, under a provider without the
 /// conversation.
 struct Offline;
@@ -197,7 +199,7 @@ fn a_folded_entry_unfolds_on_a_click() {
     let root = board.root.clone();
     board
         .cx
-        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_3", cx)));
+        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_3", false, cx)));
     let mut expected = with_earlier(&HEAD_CARDS);
     expected[2] =
         "card: Dec 10, 09:15 · atlas-build | Offline fixture passed on iOS 18 and Android 15."
@@ -702,7 +704,7 @@ fn a_hidden_comment_shows_none_of_its_words_until_opened() {
     let root = board.root.clone();
     board
         .cx
-        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_4", cx)));
+        .update(|cx| root.update(cx, |app, cx| app.shots_unfold("IC_284_4", true, cx)));
     assert!(board
         .conversation()
         .iter()
