@@ -1029,7 +1029,9 @@ values in the code. New features get the next free number in their area.
   went ("This pull request changed since you stopped.", "Your line is no longer in the diff. Showing a nearby
   change in …"). `Shift+D` (View → **Continue Last Read**, _since v0.24.0_) continues the last place. View → **Recent reads** and the header's **Continue #N** list
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
-  closed PR's place is forgotten. _since v0.23.0_ The submenu is now **Forget reading position and viewed marks**,
+  closed PR leaves both lists once confirmed, after you leave if you're reading it. Viewed marks stay until their
+  normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _unreleased_
+  The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
   viewed marks for owner/repo#N on this computer." _since v0.25.0_

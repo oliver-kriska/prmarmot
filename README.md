@@ -877,7 +877,9 @@ here. **Open in browser** takes you to GitHub for any of that.
   reader remembers where you were, for up to 32 PRs per account and 30 days.
   **Resume** returns to the same line when the commits prove it is the same,
   and otherwise says where it took you instead. The View menu's **Recent reads**
-  lists your places and can clear them. Places hold paths, line numbers and
+  lists your places and can clear them. Confirmed closed or merged PRs leave
+  both lists when you're out of the reader, keeping their Viewed marks.
+  Places hold paths, line numbers and
   commit ids, never code or comment text.
 - **Done reading** (beside **Back**, or in **More**) returns to the
   board even if you haven't viewed every file. **Read changes** replaces

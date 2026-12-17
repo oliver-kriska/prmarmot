@@ -132,9 +132,9 @@ pub enum ReaderEvent {
     CheckSignIn,
     /// More → Open PR…: the window's sheet (hub 1411, Task 4).
     OpenPr,
-    /// GitHub said this pull request (its node ID) is closed or merged:
-    /// the window forgets its place (R44).
-    Closed(String),
+    /// The loaded identity can differ from the saved route. Protect its
+    /// place while reading, even when already closed or merged.
+    Reading { pr_id: String, closed: bool },
     /// Deliberate navigation settled: the window saves [`ReaderView::place`]
     /// (R38).
     Checkpoint,
@@ -389,9 +389,6 @@ pub struct ReaderView {
     /// The load in `_load` is a reload from a failed or empty page, so the
     /// threads it finds stale are asked for again (N14); never on first open.
     reloading: bool,
-    /// GitHub said this pull request is closed or merged: its place is
-    /// forgotten and none is saved on exit; the code stays (R44).
-    closed: bool,
     /// The reader finished this pull request in this visit: no place is
     /// saved, on exit or at a checkpoint, until it moves or ticks a file
     /// again, which reads it again.
@@ -1250,7 +1247,6 @@ impl ReaderView {
             seeds: load::Generations::default(),
             _load: None,
             reloading: false,
-            closed: false,
             finished: false,
             held_return: None,
             viewed: Rc::default(),
@@ -2263,13 +2259,21 @@ impl ReaderView {
         }));
     }
 
-    /// GitHub's own answer about this pull request: closed or merged
-    /// removes its place, once, with no request of its own (R44).
-    fn note_state(&mut self, pull: &PullIdentity, cx: &mut Context<Self>) {
-        if !self.closed && places::confirmed_closed(pull) {
-            self.closed = true;
-            cx.emit(ReaderEvent::Closed(pull.node_id.clone()));
+    fn note_state(&self, pull: &PullIdentity, cx: &mut Context<Self>) {
+        if !pull.node_id.is_empty() {
+            cx.emit(ReaderEvent::Reading {
+                pr_id: pull.node_id.clone(),
+                closed: places::confirmed_closed(pull),
+            });
         }
+    }
+
+    /// Read the live identity on exit: a freshness check may have found
+    /// a close or merge without rebuilding the diff or emitting an event.
+    pub(crate) fn closed_id(&self) -> Option<&str> {
+        let pull = self.pull()?;
+        (places::confirmed_closed(pull) && !pull.node_id.is_empty())
+            .then_some(pull.node_id.as_str())
     }
 
     /// Recent reads in the toolbar (wide) or More (narrow).
@@ -2478,7 +2482,7 @@ impl ReaderView {
     /// changes) and a fresh open saves the first file; moved, the line at
     /// the top, or the thread opened last with that line as its fallback.
     pub fn place(&self, cx: &App) -> Option<prmarmot_core::reader::place::Place> {
-        if self.closed || self.finished {
+        if self.finished {
             return None;
         }
         let Body::Ready(ready) = &self.body else {
