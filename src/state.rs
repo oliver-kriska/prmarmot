@@ -384,7 +384,7 @@ pub struct AppState {
     /// `rows` are part of a first load still running ([`FetchProgress::Rows`]):
     /// shown so a view with nothing yet is not blank for the 10 s GitHub can
     /// take, but not the board — nothing is observed, counted or saved from
-    /// them, and they go when the view is left. See [`Self::showing_preview`].
+    /// them. While off screen they belong only to the running fetch.
     preview: bool,
     /// [`Self::prefetch_other_view`] has run (or had nothing to do) this run.
     prefetched: bool,
@@ -410,6 +410,8 @@ pub struct AppState {
     /// fetch alone: its answer lands in that queue's cache, so switching
     /// back costs no second request. Bounded by [`MAX_CACHED_QUEUES`].
     slots: HashMap<QueueKey, FetchSlot>,
+    /// Unique even when a queue is evicted and reopened before its reply.
+    fetch_epoch: u64,
     /// A board request of this run has answered, rows or error, so work
     /// that waits for the first board (repository discovery) may start;
     /// rows restored from the last run do not count.
@@ -485,12 +487,20 @@ struct CachedQueue {
 /// A queue: one view in one scope.
 pub(crate) type QueueKey = (BoardScope, Mode);
 
-/// One queue's fetch state. `epoch` is bumped when a running fetch can no
-/// longer be trusted — a config or sign-in change (every queue) or a new All
-/// open filter (that queue) — and an answer from an older epoch is dropped.
-#[derive(Debug, Clone, Copy, Default)]
+/// Only the visible part of a cumulative progress event. No cursors,
+/// tracked rows, budget or sync time can come back with it.
+struct Preview {
+    rows: Vec<BoardRow>,
+    truncated: bool,
+    total: Option<u64>,
+    access: AccessGaps,
+}
+
+#[derive(Default)]
 struct FetchSlot {
     epoch: u64,
+    filter: RemoteFilter,
+    preview: Option<Preview>,
     /// A refresh or Load more is running.
     in_flight: bool,
     /// When the last refresh started, so the timer and a switch back do
@@ -664,6 +674,7 @@ impl AppState {
             retry_attempts: 0,
             retry_epoch: 0,
             slots: HashMap::new(),
+            fetch_epoch: 0,
             fetched_this_run: false,
             board_save_revision: 0,
             board_save_task: None,
@@ -700,16 +711,20 @@ impl AppState {
     /// Move the active queue's rows into the cache before we leave it, so
     /// returning to it restores instantly.
     fn stash_current(&mut self) {
-        let rows = std::mem::take(&mut self.rows);
-        self.preview = false;
+        let key = self.current_key();
+        if self.preview {
+            if let Some(slot) = self.slots.get_mut(&key).filter(|slot| slot.in_flight) {
+                slot.preview = Some(Preview {
+                    rows: std::mem::take(&mut self.rows),
+                    truncated: self.truncated,
+                    total: self.total,
+                    access: self.access,
+                });
+            }
+            self.clear_preview();
+        }
         let queue = CachedQueue {
-            // Rows of a load that has not finished are not kept: the load
-            // lands in the cache when it does.
-            rows: if self.last_synced.is_some() {
-                rows
-            } else {
-                Vec::new()
-            },
+            rows: std::mem::take(&mut self.rows),
             last_synced: self.last_synced,
             truncated: self.truncated,
             pagination: std::mem::take(&mut self.pagination),
@@ -717,7 +732,7 @@ impl AppState {
             rows_filter: std::mem::take(&mut self.rows_filter),
             used: 0,
         };
-        self.cache.insert(self.current_key(), queue);
+        self.cache.insert(key, queue);
     }
 
     /// The open queue.
@@ -725,14 +740,14 @@ impl AppState {
         (self.scope.clone(), self.mode)
     }
 
-    fn slot(&self, key: &QueueKey) -> FetchSlot {
-        self.slots.get(key).copied().unwrap_or_default()
+    fn last_started(&self) -> Option<Instant> {
+        self.slots.get(&self.current_key())?.started
     }
 
     /// `key`'s slot, made if it is new. Past the bound, a slot with nothing
     /// running that is not the open queue's goes first, then the one whose
     /// fetch started longest ago (its answer is then dropped).
-    fn slot_mut(&mut self, key: &QueueKey) -> &mut FetchSlot {
+    fn start_fetch(&mut self, key: &QueueKey, filter: RemoteFilter, load_more: bool) -> u64 {
         if !self.slots.contains_key(key) && self.slots.len() >= MAX_CACHED_QUEUES {
             let current = self.current_key();
             let victim = self
@@ -745,7 +760,30 @@ impl AppState {
                 self.slots.remove(&victim);
             }
         }
-        self.slots.entry(key.clone()).or_default()
+        self.fetch_epoch += 1;
+        let slot = self.slots.entry(key.clone()).or_default();
+        *slot = FetchSlot {
+            epoch: self.fetch_epoch,
+            in_flight: true,
+            started: if load_more {
+                slot.started
+            } else {
+                Some(Instant::now())
+            },
+            filter,
+            ..FetchSlot::default()
+        };
+        self.fetch_epoch
+    }
+
+    fn finish_fetch(&mut self, key: &QueueKey, epoch: u64) -> bool {
+        let Some(slot) = self.slots.get_mut(key).filter(|s| s.epoch == epoch) else {
+            return false;
+        };
+        slot.in_flight = false;
+        slot.step = None;
+        slot.preview = None;
+        true
     }
 
     /// Show the open queue from its cached rows, or empty when it has not
@@ -753,6 +791,19 @@ impl AppState {
     /// last [`FRESH_ON_SWITCH`] (All open: with the search box's chips) or
     /// its refresh is still running.
     fn restore_queue(&mut self, cx: &mut Context<Self>) {
+        self.restore_rows();
+        let fresh = self.last_synced.is_some_and(|synced| {
+            (Local::now() - synced)
+                .to_std()
+                .is_ok_and(|age| age < FRESH_ON_SWITCH)
+        }) && (self.mode != Mode::AllOpen || self.rows_filter == self.remote_filter);
+        if !fresh {
+            self.refresh(cx); // background-update the queue we just switched to
+        }
+        cx.notify();
+    }
+
+    fn restore_rows(&mut self) {
         self.error = None;
         self.access = AccessGaps::default(); // the refresh says again
         self.cancel_retry();
@@ -765,16 +816,17 @@ impl AppState {
         self.pagination = queue.pagination;
         self.total = queue.total;
         self.rows_filter = queue.rows_filter;
-        self.generation += 1; // observers push the restored (or empty) rows
-        let fresh = self.last_synced.is_some_and(|synced| {
-            (Local::now() - synced)
-                .to_std()
-                .is_ok_and(|age| age < FRESH_ON_SWITCH)
-        }) && (self.mode != Mode::AllOpen || self.rows_filter == self.remote_filter);
-        if !fresh {
-            self.refresh(cx); // background-update the queue we just switched to
+        self.generation += 1;
+        if self.mode == Mode::AllOpen
+            && self
+                .slots
+                .get(&key)
+                .is_some_and(|s| s.filter != self.remote_filter)
+        {
+            self.slots.remove(&key);
+        } else if self.last_synced.is_none() {
+            self.show_preview(&key);
         }
-        cx.notify();
     }
 
     /// Signed in, and a board request of this run has answered, rows or
@@ -795,24 +847,27 @@ impl AppState {
 
     /// The open queue has a refresh or Load more running.
     pub fn syncing(&self) -> bool {
-        self.slot(&self.current_key()).in_flight
+        self.slots
+            .get(&self.current_key())
+            .is_some_and(|s| s.in_flight)
     }
 
-    /// Drop whatever the open scope's `mode` fetch brings back.
-    fn invalidate(&mut self, mode: Mode) {
-        let slot = self.slot_mut(&(self.scope.clone(), mode));
-        slot.epoch += 1;
-        slot.in_flight = false;
-        slot.step = None;
+    fn clear_preview(&mut self) {
+        if self.preview {
+            self.preview = false;
+            self.rows.clear();
+            self.total = None;
+            self.truncated = false;
+            self.access = AccessGaps::default();
+            self.rows_filter = RemoteFilter::default();
+            self.generation += 1;
+        }
     }
 
     /// Drop whatever every running fetch brings back.
     fn invalidate_all(&mut self) {
-        for slot in self.slots.values_mut() {
-            slot.epoch += 1;
-            slot.in_flight = false;
-            slot.step = None;
-        }
+        self.slots.clear();
+        self.clear_preview();
     }
 
     /// A pin or repo-picker switch. The old scope's rows go to the cache and
@@ -845,15 +900,17 @@ impl AppState {
         if self.mode != Mode::AllOpen {
             return;
         }
+        self.slots.remove(&self.current_key());
+        self.clear_preview();
         self.filter_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(FILTER_DEBOUNCE).await;
             let _ = this.update(cx, |state, cx| {
-                if state.mode != Mode::AllOpen || state.rows_filter == state.remote_filter {
+                if state.mode != Mode::AllOpen
+                    || state.syncing()
+                    || (state.last_synced.is_some() && state.rows_filter == state.remote_filter)
+                {
                     return;
                 }
-                // A new search: the in-flight one and its cursors are for
-                // the old filter.
-                state.invalidate(Mode::AllOpen);
                 state.pagination = state.pagination.restarted();
                 state.refresh(cx);
             });
@@ -1264,11 +1321,16 @@ impl AppState {
     }
 
     pub fn wake_timed_snoozes(&mut self, cx: &mut Context<Self>) {
+        let rows = if self.preview {
+            &[]
+        } else {
+            self.rows.as_slice()
+        };
         let woke = self
             .attention
             .as_mut()
             .map(Arc::make_mut)
-            .map(|attention| attention.wake_due(&self.rows, Utc::now()))
+            .map(|attention| attention.wake_due(rows, Utc::now()))
             .unwrap_or_default();
         if !woke.is_empty() {
             self.schedule_persist(cx);
@@ -1312,7 +1374,7 @@ impl AppState {
     /// is `interval` old, or a whole `interval` when it already is (a back-off
     /// or a running fetch held the last one up).
     pub fn refresh_wait(&self, interval: Duration) -> Duration {
-        match self.slot(&self.current_key()).started {
+        match self.last_started() {
             Some(started) if started.elapsed() < interval => interval - started.elapsed(),
             _ => interval,
         }
@@ -1324,8 +1386,7 @@ impl AppState {
     /// by another.
     pub fn refresh_if_due(&mut self, interval: Duration, cx: &mut Context<Self>) {
         let due = self
-            .slot(&self.current_key())
-            .started
+            .last_started()
             .is_none_or(|started| started.elapsed() + Duration::from_secs(1) >= interval);
         if due {
             self.refresh(cx);
@@ -1406,7 +1467,7 @@ impl AppState {
     fn fetch_queue(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let current = mode == self.mode;
         let key = (self.scope.clone(), mode);
-        if self.setup != SetupStatus::Ready || self.slot(&key).in_flight {
+        if self.setup != SetupStatus::Ready || self.slots.get(&key).is_some_and(|s| s.in_flight) {
             return;
         }
         if mode == Mode::AllOpen && self.scope.is_all() {
@@ -1421,13 +1482,12 @@ impl AppState {
         if !self.budget_allows(cx) {
             return;
         }
-        let epoch = {
-            let slot = self.slot_mut(&key);
-            slot.in_flight = true;
-            slot.started = Some(Instant::now());
-            slot.step = None;
-            slot.epoch
+        let filter = if mode == Mode::AllOpen {
+            self.remote_filter.clone()
+        } else {
+            RemoteFilter::default()
         };
+        let epoch = self.start_fetch(&key, filter.clone(), false);
         if current {
             self.error = None;
             // A scheduled retry is this refresh now; the attempt count stays
@@ -1440,11 +1500,6 @@ impl AppState {
         let transport = self.transport.clone();
         let scope = self.scope.clone();
         let config = self.config.clone();
-        let filter = if mode == Mode::AllOpen {
-            self.remote_filter.clone()
-        } else {
-            RemoteFilter::default()
-        };
         let sent_filter = filter.clone();
         const MAX_TRACKED_PER_REFRESH: usize = 50;
         let (tracked_ids, tracked_total) = if current {
@@ -1467,7 +1522,7 @@ impl AppState {
         let on_board: HashSet<&str> = self.rows.iter().map(|row| row.id.as_str()).collect();
         let (tracked_status, tracked_rows): (Vec<String>, Vec<String>) =
             tracked_ids.into_iter().partition(|id| {
-                on_board.contains(id.as_str())
+                (!self.preview && on_board.contains(id.as_str()))
                     || self
                         .attention
                         .as_ref()
@@ -1497,7 +1552,9 @@ impl AppState {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let running = this.update(cx, |state, cx| {
-                let slot = state.slot(&ticking);
+                let Some(slot) = state.slots.get(&ticking) else {
+                    return false;
+                };
                 let running = slot.in_flight && slot.epoch == epoch;
                 if running && slot.step.is_some() && ticking == state.current_key() {
                     cx.notify();
@@ -1512,7 +1569,6 @@ impl AppState {
 
         // At most a handful of events a refresh (`FetchProgress`).
         let (progress_tx, progress_rx) = async_channel::bounded::<FetchProgress>(8);
-        let preview_filter = sent_filter.clone();
         cx.spawn(async move |this, cx| {
             let fetching = cx.background_executor().spawn(async move {
                 // The `gh` subprocess blocks; that is fine on the
@@ -1539,7 +1595,9 @@ impl AppState {
             // Ends when the fetch drops its sender, i.e. when it returns.
             while let Ok(event) = progress_rx.recv().await {
                 let shown = this.update(cx, |state, cx| {
-                    state.fetch_progress(&key, epoch, event, &preview_filter, cx);
+                    if state.fetch_progress(&key, epoch, event) {
+                        cx.notify();
+                    }
                 });
                 if shown.is_err() {
                     break;
@@ -1548,14 +1606,9 @@ impl AppState {
             let fetched = fetching.await;
 
             let _ = this.update(cx, |state, cx| {
-                let Some(slot) = state.slots.get_mut(&key) else {
-                    return; // the slot went to a newer queue; a newer fetch owns it
-                };
-                if slot.epoch != epoch {
-                    return; // the filter, config or sign-in changed; a newer fetch owns it
+                if !state.finish_fetch(&key, epoch) {
+                    return;
                 }
-                slot.in_flight = false;
-                slot.step = None;
                 state.fetched_this_run = true;
                 match fetched {
                     Ok(board) => {
@@ -1573,45 +1626,56 @@ impl AppState {
         .detach();
     }
 
-    /// What a running refresh reported: the request it now waits for, or rows
-    /// to show early. Early rows go only to the open view while it has never
-    /// loaded — a board already on screen stays until the whole answer
-    /// replaces it, rather than losing half its rows for a few seconds.
-    fn fetch_progress(
-        &mut self,
-        key: &QueueKey,
-        epoch: u64,
-        event: FetchProgress,
-        sent_filter: &RemoteFilter,
-        cx: &mut Context<Self>,
-    ) {
+    /// Retain only the newest cumulative preview, and only until this
+    /// queue has an accepted board (even an empty one). Repaint if visible.
+    fn fetch_progress(&mut self, key: &QueueKey, epoch: u64, event: FetchProgress) -> bool {
         let current = *key == self.current_key();
         let Some(slot) = self.slots.get_mut(key) else {
-            return;
+            return false;
         };
         if slot.epoch != epoch || !slot.in_flight {
-            return;
+            return false;
         }
         match event {
             FetchProgress::Step { step, retry } => slot.step = Some((step, retry)),
             FetchProgress::Rows(board) => {
-                if !current || self.last_synced.is_some() {
-                    return;
+                let synced = if current {
+                    self.last_synced
+                } else {
+                    self.cache.entries.get(key).and_then(|q| q.last_synced)
+                };
+                if synced.is_some() {
+                    return false;
                 }
-                let mut board = *board;
-                self.keep_known_conflicts(&mut board.rows, key.1);
-                self.rows = board.rows;
-                self.truncated = board.truncated;
-                self.total = board.total;
-                self.access = board.access;
-                self.rows_filter = sent_filter.clone();
-                self.preview = true;
-                self.generation += 1;
+                slot.preview = Some(Preview {
+                    rows: board.rows,
+                    truncated: board.truncated,
+                    total: board.total,
+                    access: board.access,
+                });
+                if current {
+                    self.show_preview(key);
+                    self.generation += 1;
+                }
             }
         }
-        if current {
-            cx.notify();
-        }
+        current
+    }
+
+    fn show_preview(&mut self, key: &QueueKey) {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return;
+        };
+        let Some(mut preview) = slot.preview.take() else {
+            return;
+        };
+        self.rows_filter = slot.filter.clone();
+        self.keep_known_conflicts(&mut preview.rows, key.1);
+        self.rows = preview.rows;
+        self.truncated = preview.truncated;
+        self.total = preview.total;
+        self.access = preview.access;
+        self.preview = true;
     }
 
     /// The open view shows rows from a first load that is still running, or
@@ -1623,7 +1687,7 @@ impl AppState {
     /// The open view's progress line while a refresh runs and has said which
     /// request it waits for; `None` otherwise.
     pub fn fetch_progress_text(&self) -> Option<String> {
-        let slot = self.slot(&self.current_key());
+        let slot = self.slots.get(&self.current_key())?;
         if !slot.in_flight {
             return None;
         }
@@ -1856,12 +1920,7 @@ impl AppState {
         }
         let mode = self.mode;
         let key = self.current_key();
-        let epoch = {
-            let slot = self.slot_mut(&key);
-            slot.in_flight = true;
-            slot.step = None;
-            slot.epoch
-        };
+        let epoch = self.start_fetch(&key, self.rows_filter.clone(), true);
         self.error = None;
         cx.notify();
         let transport = self.transport.clone();
@@ -1882,13 +1941,9 @@ impl AppState {
                 .spawn(async move { transport.fetch_more(mode, &scope, &me, &config, &current) })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                let Some(slot) = state.slots.get_mut(&key) else {
-                    return;
-                };
-                if slot.epoch != epoch {
+                if !state.finish_fetch(&key, epoch) {
                     return;
                 }
-                slot.in_flight = false;
                 match fetched {
                     Ok(board) => state.accept_more(key, board, cx),
                     Err(error) => state.fetch_failed(key, error, cx),
@@ -3249,6 +3304,135 @@ mod tests {
             last_synced: Some(Local::now()),
             ..CachedQueue::default()
         }
+    }
+
+    fn switching_board() -> AppState {
+        let file = crate::config::FileConfig::default();
+        let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
+        AppState::new(
+            BoardScope::Repository("acme/widgets".into()),
+            Mode::Authored,
+            BoardConfig::default(),
+            Arc::new(prmarmot_core::github::provider::GithubProvider::for_cli(
+                "github.com",
+            )),
+            Arc::new(ConfiguredConnector::new(auth)),
+            AttentionPreferences::from_file(&file),
+        )
+    }
+
+    fn switch(state: &mut AppState, mode: Mode) {
+        state.stash_current();
+        state.mode = mode;
+        state.restore_rows();
+    }
+
+    fn partial(numbers: &[u64]) -> FetchProgress {
+        FetchProgress::Rows(Box::new(BoardFetch {
+            rows: numbers
+                .iter()
+                .map(|&number| BoardRow {
+                    id: format!("PR_{number}"),
+                    number,
+                    ..BoardRow::default()
+                })
+                .collect(),
+            rate: None,
+            truncated: true,
+            pagination: BoardPagination::default(),
+            tracked: Vec::new(),
+            access: AccessGaps {
+                ci: 1,
+                ..AccessGaps::default()
+            },
+            total: Some(45),
+        }))
+    }
+
+    #[test]
+    fn a_first_page_survives_a_round_trip_only_while_its_request_runs() {
+        let mut state = switching_board();
+        let key = state.current_key();
+        let epoch = state.start_fetch(&key, RemoteFilter::default(), false);
+        assert!(state.fetch_progress(&key, epoch, partial(&[7])));
+        switch(&mut state, Mode::Review);
+        assert!(state.rows.is_empty());
+        assert!(state.boards_to_save().is_empty());
+        switch(&mut state, Mode::Authored);
+        assert!(state.showing_preview() && state.syncing());
+        assert_eq!(state.rows[0].number, 7);
+        assert_eq!(state.total, Some(45));
+        assert_eq!(state.access.ci, 1);
+        assert!(state.truncated);
+        assert!(state.boards_to_save().is_empty());
+        assert!(loaded_badge_sources(
+            &state.scope,
+            state.mode,
+            &state.rows,
+            state.last_synced.is_some(),
+            &state.cache
+        )
+        .is_empty());
+        switch(&mut state, Mode::Review);
+        assert!(state.finish_fetch(&key, epoch));
+        switch(&mut state, Mode::Authored);
+        assert!(state.rows.is_empty() && !state.syncing());
+        assert_eq!(state.total, None);
+    }
+
+    #[test]
+    fn entering_a_prefetch_shows_the_latest_cumulative_page_without_waiting() {
+        let mut state = switching_board();
+        state.last_synced = Some(Local::now());
+        let key = (state.scope.clone(), Mode::Review);
+        let epoch = state.start_fetch(&key, RemoteFilter::default(), false);
+        assert!(!state.fetch_progress(&key, epoch, partial(&[1])));
+        assert!(!state.fetch_progress(&key, epoch, partial(&[1, 3])));
+        switch(&mut state, Mode::Review);
+        assert_eq!(
+            state.rows.iter().map(|r| r.number).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(state.showing_preview());
+        let saved = (state.scope.clone(), Mode::Authored);
+        let refresh = state.start_fetch(&saved, RemoteFilter::default(), false);
+        state.fetch_progress(&saved, refresh, partial(&[4]));
+        switch(&mut state, Mode::Authored);
+        assert!(state.last_synced.is_some() && state.rows.is_empty());
+    }
+
+    #[test]
+    fn account_change_drops_visible_and_hidden_previews_and_rejects_late_replies() {
+        let mut state = switching_board();
+        let key = state.current_key();
+        let old = state.start_fetch(&key, RemoteFilter::default(), false);
+        state.fetch_progress(&key, old, partial(&[7]));
+        let other = (state.scope.clone(), Mode::Review);
+        let hidden = state.start_fetch(&other, RemoteFilter::default(), false);
+        state.fetch_progress(&other, hidden, partial(&[9]));
+        state.invalidate_all();
+        state.start_fetch(&key, RemoteFilter::default(), false);
+        assert!(!state.fetch_progress(&key, old, partial(&[8])));
+        assert!(!state.finish_fetch(&key, old));
+        assert!(state.rows.is_empty() && state.syncing());
+        switch(&mut state, Mode::Review);
+        assert!(state.rows.is_empty() && !state.syncing());
+    }
+
+    #[test]
+    fn changing_chips_elsewhere_discards_the_old_all_open_preview_on_return() {
+        use prmarmot_core::search::{FilterChip, Qualifier};
+        let mut state = switching_board();
+        state.remote_filter = RemoteFilter::from_chips(&[FilterChip::new(Qualifier::Label, "bug")]);
+        switch(&mut state, Mode::AllOpen);
+        let key = state.current_key();
+        let old = state.start_fetch(&key, state.remote_filter.clone(), false);
+        state.fetch_progress(&key, old, partial(&[7]));
+        switch(&mut state, Mode::Review);
+        state.remote_filter = RemoteFilter::default();
+        switch(&mut state, Mode::AllOpen);
+        assert!(state.rows.is_empty() && !state.syncing());
+        assert!(!state.finish_fetch(&key, old));
     }
 
     #[test]

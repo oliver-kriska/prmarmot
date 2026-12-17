@@ -79,7 +79,7 @@ impl AppState {
 
     pub(super) fn reader_refresh(&mut self, board: &BoardFetch, cx: &mut Context<Self>) {
         self.place_checks.reader_wait = None;
-        let Some(started) = self.slot(&self.current_key()).started else {
+        let Some(started) = self.last_started() else {
             return;
         };
         if self.place_checks.verifying_login || self.setup != SetupStatus::Ready {

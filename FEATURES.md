@@ -128,6 +128,9 @@ values in the code. New features get the next free number in their area.
   repository switch keeps the selection the same way, so a pin brings back the PR you were on, and a refresh
   still running when you switch, to another view or another repository, lands in that queue's cache when it
   answers instead of being thrown away. _since v0.19.0_
+  Switch back during a first load and you can open the PRs already fetched, including pages that arrived
+  while you were away. The app waits for the completed board before saving it or sending notifications.
+  _unreleased_
 - **F-board-12** The header counts:
   - PRs this view has loaded.
   - How many of them need you, counted over the view on screen; snoozed PRs never count. _since v0.8.1_ It is the
