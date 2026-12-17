@@ -587,6 +587,10 @@ impl Provider for PushinProvider {
         Capabilities::PUSHIN
     }
 
+    fn max_tracked_per_refresh(&self) -> usize {
+        MAX_TRACKED
+    }
+
     fn viewer_login(&self, _cached: bool) -> Result<String, GhError> {
         let mut state = self.begin();
         let user: model::User = decode(self.get(&mut state, "user", &[])?.body)?;

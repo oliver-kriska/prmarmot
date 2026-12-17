@@ -414,7 +414,14 @@ fn answer(path: &str, query: &[(String, String)]) -> Option<Value> {
                 .map(pull_json)
                 .collect::<Vec<_>>())
         }
-        ["repos", "demo-labs", "atlas", "pulls", n] => pull_json(pull(n)?),
+        ["repos", "demo-labs", "atlas", "pulls", n] => match n.parse().ok()? {
+            number @ 101..=125 => {
+                let mut closed = pull_json(&Pull { number, ..PULLS[0] });
+                closed["state"] = json!("closed");
+                closed
+            }
+            _ => pull_json(pull(n)?),
+        },
         ["repos", "demo-labs", "atlas", "pulls", n, "reviews"] => {
             let pull = pull(n)?;
             json!(if later_page {
@@ -1316,6 +1323,61 @@ fn pushin_whole_path() {
         pushin_choose(theme);
         pushin_agents(theme);
     }
+}
+
+#[test]
+fn pushin_refresh_rotates_through_more_than_twenty_watches() {
+    use prmarmot_local::attention_state::TrackedStatus;
+
+    let fixture = Fixture::start();
+    let mut board = boot("light", &fixture, "repo");
+    board.loaded(Mode::Authored);
+    let state = board.state.clone();
+    settle(&mut board.cx, Duration::from_secs(30), |cx| {
+        state.read(cx).attention.is_some()
+    });
+    board.cx.update(|cx| {
+        state.update(cx, |s, _| {
+            let mut row = s.rows[0].clone();
+            let attention = Arc::make_mut(s.attention.as_mut().unwrap());
+            for number in 101..=125 {
+                row.number = number;
+                row.id = format!("pushin:{REPO}#{number}");
+                row.url = format!("{WEB}/{REPO}/pulls/{number}");
+                attention.toggle_watch(&row);
+                attention.apply_tracked_status(&row.id, TrackedStatus::Closed);
+            }
+        });
+    });
+
+    let mut watched = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let before = fixture.seen().len();
+        board
+            .cx
+            .update(|cx| state.update(cx, |s, cx| s.refresh(cx)));
+        board.loaded(Mode::Authored);
+        board.cx.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.error, None);
+            assert_eq!(s.tracked_total, 25);
+            assert!(!s.truncated);
+        });
+        let seen = fixture.seen();
+        assert!(seen.iter().all(|s| s.fault.is_none()));
+        let turn: Vec<_> = (101..=125)
+            .filter(|number| {
+                let path = format!("repos/{REPO}/pulls/{number}");
+                seen[before..].iter().any(|s| s.path == path)
+            })
+            .collect();
+        assert_eq!(turn.len(), 20);
+        watched.extend(turn);
+    }
+    assert_eq!(watched.len(), 25);
+    board.finish();
+    fixture.stop();
+    std::env::remove_var("PRMARMOT_PUSHIN_TOKEN");
 }
 
 /// A saved filter with a term Pushin cannot answer is drawn unavailable and

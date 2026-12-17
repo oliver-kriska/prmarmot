@@ -9,7 +9,8 @@
 //! part of the page (a prepaint probe), never before, so a picture inside a
 //! folded `<details>` is not fetched until it is opened. A video or a lone
 //! upload link waits until it is visible. Its probe shares the picture
-//! queue and keeps only the format, size and duration, never the bytes.
+//! queue. On macOS, a pending first frame can keep checked ranges in
+//! memory while offscreen, within the same 1 MiB per clip and 4 MiB per page.
 //!
 //! Bounds, and the worst case each allows:
 //! - Fetches: at most [`MAX_FETCHES`] per window in flight, each on its own
