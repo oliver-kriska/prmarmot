@@ -10,14 +10,7 @@ const WEB: &str = "https://github.com/demo-labs/atlas/pull/128/files";
 
 #[test]
 fn linked_paragraphs_read_once() {
-    // GPUI samples this process-wide flag once, before the first window.
-    if std::env::var("GPUI_A11Y_ACTIVE").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env("GPUI_A11Y_ACTIVE", "1")
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if !run_with_accessibility() {
         return;
     }
     let mut board = open(Setup::default());
@@ -43,13 +36,7 @@ fn linked_paragraphs_read_once() {
                 .unwrap();
             board.rest(Duration::from_millis(300));
         }
-        let tree = board
-            .cx
-            .update_window(board.any, |_, window, _| {
-                window.debug_a11y_tree_json().unwrap()
-            })
-            .unwrap();
-        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let tree = board.accessibility_tree();
         let nodes = tree["nodes"].as_object().unwrap();
         let spoken = nodes
             .values()

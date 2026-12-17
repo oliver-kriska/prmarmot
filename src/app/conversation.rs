@@ -388,6 +388,17 @@ impl RootView {
         self.run_conversation_step(Step::Fetch { key, before }, cx);
     }
 
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_answer_conversation(&mut self, page: Page, cx: &mut Context<Self>) {
+        let (key, before) = self
+            .conversations
+            .held
+            .take()
+            .flatten()
+            .expect("held request");
+        self.conversation_arrived(&key, before, Ok(page), cx);
+    }
+
     /// The conversation's scroll children, in order: its heading (with Load
     /// earlier), the cards or what stands for them, and the link to it on
     /// the provider with what the history notice says.

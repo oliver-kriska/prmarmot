@@ -139,6 +139,13 @@ pub(super) fn disclosure(
     })
 }
 
+// Beyond the last glyph GPUI returns the nearest byte index in Err.
+fn line_end(layout: &gpui::TextLayout, y: Pixels) -> usize {
+    layout
+        .index_for_position(point(Pixels::MAX, y + layout.line_height() * 0.5))
+        .unwrap_or_else(std::convert::identity)
+}
+
 pub(super) fn styled(
     id: &str,
     text: String,
@@ -187,7 +194,7 @@ pub(super) fn styled(
                     style = *base;
                     end = end.min(run.end);
                     run.start = end;
-                    if run.is_empty() {
+                    if run.start == run.end {
                         original.next();
                     }
                 }
@@ -215,19 +222,40 @@ pub(super) fn styled(
         let marks = marks.clone();
         canvas(
             move |_, window, cx| {
-                let from = layout.position_for_index(span.start)?;
-                marks.measured(from.y, layout.line_height(), window, cx);
+                let mut from = layout.position_for_index(span.start)?;
                 let to = layout.position_for_index(span.end)?;
-                Some((from, to, layout.bounds(), layout.line_height()))
+                let height = layout.line_height();
+                // GPUI puts a wrap boundary at the end of the preceding
+                // line. A hit starting there begins on the following one.
+                if from.y < to.y && line_end(&layout, from.y) == span.start {
+                    from = point(layout.bounds().left(), from.y + height);
+                }
+                marks.measured(from.y, height, window, cx);
+                Some((from, to, layout, height))
             },
             move |_, rect, window, _| {
-                let Some((from, to, bounds, height)) = rect else {
+                let Some((from, to, layout, height)) = rect else {
                     return;
                 };
-                let mut y = from.y;
-                while y <= to.y && height > px(0.) {
-                    let left = if y == from.y { from.x } else { bounds.left() };
-                    let right = if y == to.y { to.x } else { bounds.right() };
+                if height <= px(0.) {
+                    return;
+                }
+                let last = ((to.y - from.y) / height).round() as usize;
+                for line in 0..=last {
+                    let y = from.y + height * line as f32;
+                    let left = if line == 0 {
+                        from.x
+                    } else {
+                        layout.bounds().left()
+                    };
+                    let right = if line == last {
+                        to.x
+                    } else {
+                        let end = line_end(&layout, y);
+                        layout
+                            .position_for_index(end)
+                            .map_or(layout.bounds().right(), |p| p.x)
+                    };
                     if right > left {
                         let area = Bounds::new(
                             point(left - px(1.), y),
@@ -235,7 +263,6 @@ pub(super) fn styled(
                         );
                         window.paint_quad(outline(area, stroke, BorderStyle::Solid));
                     }
-                    y += height;
                 }
             },
         )

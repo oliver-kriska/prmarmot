@@ -24,6 +24,7 @@ fn example(body: &str, theme: &str, glacier: bool, wide: bool, long: bool) -> Bo
             board.state.update(cx, |state, cx| {
                 let row = state.rows.iter_mut().find(|row| row.number == 284).unwrap();
                 row.repo = "atlas-mobile-engineering/trail-maps-and-navigation-offline-storage-compatibility-tests-for-android-and-ios".into();
+                state.generation += 1;
                 cx.notify();
             });
         }
@@ -38,7 +39,7 @@ fn example(body: &str, theme: &str, glacier: bool, wide: bool, long: bool) -> Bo
 }
 
 impl Board {
-    fn edit_find(&mut self) {
+    pub(in crate::shots::overview) fn edit_find(&mut self) {
         self.cx
             .update_window(self.any, |_, window, cx| {
                 window.dispatch_action(Box::new(crate::app::FocusSearch), cx);
@@ -48,7 +49,7 @@ impl Board {
         self.drawn_overview();
     }
 
-    fn type_query(&mut self, query: &str) {
+    pub(in crate::shots::overview) fn type_query(&mut self, query: &str) {
         for letter in query.chars() {
             self.cx
                 .update_window(self.any, |_, window, cx| {
@@ -146,6 +147,140 @@ fn active_link_between_prose_and_code() {
 }
 
 #[test]
+fn outline_across_a_line_break() {
+    let phrase = "when the network drops the last saved copy of the trail is still available to the reader even after a restart";
+    let mut board = example(
+        &format!("Try turning on airplane mode before relaunching the app. Check that {phrase}."),
+        "light",
+        false,
+        false,
+        false,
+    );
+    board.edit_find();
+    board.type_query(phrase);
+    board
+        .result(phrase, Some("Match 1 of 1"), "Match 1 of 1, description")
+        .unwrap();
+    board.shoot("overview-find-wrapped");
+    board.finish();
+}
+
+#[test]
+fn typing_waits_but_stepping_speaks_immediately() {
+    let heard = || crate::platform::ANNOUNCEMENTS.with(|words| words.take());
+    let mut board = example("Cache a tile. Cache a map. Cache the index. Cache the route. Cache the zoom level. Cache a preview. Cache the date.", "light", false, false, false);
+    board.edit_find();
+    heard();
+    board.type_query("cac");
+    board.advance(Duration::from_millis(350));
+    board.type_query("he");
+    board.advance(Duration::from_millis(350));
+    assert!(heard().is_empty());
+    board.advance(Duration::from_millis(160));
+    assert_eq!(heard(), ["Match 1 of 7, description"]);
+    board.press("enter");
+    assert_eq!(heard(), ["Match 2 of 7, description"]);
+    board.shoot("overview-find-seven");
+    board.press("backspace");
+    board.press("shift-enter");
+    assert_eq!(heard(), ["Match 7 of 7, description"]);
+    board.advance(Duration::from_secs(1));
+    assert!(heard().is_empty());
+    board.type_query("x");
+    board.press("escape");
+    board.advance(Duration::from_secs(1));
+    assert!(heard().is_empty());
+    board.finish();
+}
+
+/// Time a real field edit through the corresponding painted frame. The
+/// fixture bypasses pagination, not parsing, indexing or card rendering.
+#[test]
+#[ignore = "headless input latency; run by name with --ignored --nocapture --test-threads=1"]
+fn overview_typing() {
+    use prmarmot_core::reader::conversation::parse_answer;
+    use serde_json::json;
+    for repeats in [2, 245] {
+        let mut board = open(Setup {
+            width: 900.,
+            height: 560.,
+            ..Setup::default()
+        });
+        let body =
+            "Čaj a záznam pre GitHub. The author explains what changed in this review and why. "
+                .repeat(repeats);
+        let comments: Vec<_> = (0..200).map(|i| json!({"__typename":"IssueComment","id":format!("card-{i}"),"author":{"login":"alex"},"body":body})).collect();
+        let page = parse_answer(
+            &json!({"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":comments}}}}}),
+        )
+        .unwrap();
+        board.hold_conversation();
+        board.open_overview_of(284);
+        board.cx.update(|cx| {
+            board
+                .root
+                .update(cx, |app, cx| app.shots_answer_conversation(page, cx))
+        });
+        assert_eq!(
+            board
+                .conversation_settled()
+                .iter()
+                .filter(|l| l.starts_with("card: "))
+                .count(),
+            200
+        );
+        board.settle_pictures();
+        board.edit_find();
+        board.type_query("záznam");
+        let mut times = [vec![], vec![]];
+        for round in 0..=20 {
+            for (i, key) in ["x", "backspace"].into_iter().enumerate() {
+                let stroke = gpui::Keystroke {
+                    modifiers: Default::default(),
+                    key: key.into(),
+                    key_char: (i == 0).then(|| key.into()),
+                };
+                SHOTS_FIND.set(None);
+                let start = std::time::Instant::now();
+                board
+                    .cx
+                    .update_window(board.any, |_, window, cx| {
+                        window.dispatch_keystroke(stroke, cx);
+                    })
+                    .unwrap();
+                let elapsed = start.elapsed();
+                let (query, status) = SHOTS_FIND.take().expect("focused field painted");
+                assert_eq!(query, if i == 0 { "záznamx" } else { "záznam" });
+                assert_eq!(
+                    status.as_deref(),
+                    Some(if i == 0 {
+                        "No matches in loaded text."
+                    } else if repeats == 2 {
+                        "Match 1 of 400"
+                    } else {
+                        "Match 1 of 1000 · First 1000 matches shown"
+                    })
+                );
+                if round > 0 {
+                    times[i].push(elapsed);
+                }
+                board.cx.run_until_parked();
+            }
+        }
+        for (name, mut samples) in ["miss", "hit"].into_iter().zip(times) {
+            samples.sort();
+            println!(
+                "200 comments, {} bytes, {name}: median {:?}, p95 {:?}",
+                body.len() * 200,
+                (samples[9] + samples[10]) / 2,
+                samples[18]
+            );
+        }
+        board.finish();
+    }
+}
+
+#[test]
 fn only_the_landed_disclosures_stay_open() {
     let body = format!(
         "The trail is saved on disk.\n\n{}",
@@ -197,6 +332,9 @@ fn only_the_landed_disclosures_stay_open() {
 
 #[test]
 fn hidden_until_explicitly_opened() {
+    if !run_with_accessibility() {
+        return;
+    }
     let mut board = example(
         "Restore downloaded maps at launch.",
         "dark",
@@ -209,6 +347,23 @@ fn hidden_until_explicitly_opened() {
     let none = "No matches in loaded text.";
     assert_eq!(board.result("flaky", Some(none), none), None);
     assert!(board.conversation().iter().all(|l| !l.contains("flaky")));
+    let tree = board.accessibility_tree();
+    assert!(!tree.to_string().contains("The first run above"));
+    let nodes = tree["nodes"].as_object().unwrap();
+    for (role, label) in [
+        ("SearchInput", "Find in overview"),
+        ("Button", "Previous match"),
+        ("Button", "Next match"),
+        ("Button", "Close Find"),
+        ("Label", none),
+    ] {
+        assert!(
+            nodes
+                .values()
+                .any(|node| node["aria"]["role"] == role && node["aria"]["label"] == label),
+            "missing {role} {label}"
+        );
+    }
     board.shoot("overview-find-hidden");
     board.cx.update(|cx| {
         board
@@ -222,6 +377,10 @@ fn hidden_until_explicitly_opened() {
             "Match 1 of 1, comment by ivo-lane",
         )
         .unwrap();
+    assert!(board
+        .accessibility_tree()
+        .to_string()
+        .contains("Match 1 of 1, comment by ivo-lane"));
     board.shoot("overview-find-opened");
     board.finish();
 }
@@ -256,6 +415,62 @@ fn earlier_keeps_the_same_comment_and_line() {
         board.conversation_requests(),
         ["conversation 284 -", "conversation 284 c-284-1"]
     );
+    board.finish();
+}
+
+#[test]
+fn find_follows_the_front_page_and_esc_dismisses_the_dialog_first() {
+    let mut board = example("Store a local backup.", "light", false, false, false);
+    board.edit_find();
+    board.type_query("backup");
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::app::ShowShortcuts), cx);
+        })
+        .unwrap();
+    board.cx.run_until_parked();
+    assert!(board.has_sheet());
+    board.press("escape");
+    board.advance(Duration::from_millis(350));
+    assert!(!board.has_sheet());
+    board
+        .result("backup", Some("Match 1 of 1"), "Match 1 of 1, description")
+        .unwrap();
+
+    std::env::set_var(
+        "PRMARMOT_DEMO_READER",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128"),
+    );
+    let root = board.root.clone();
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| {
+                app.shots_view_inline_thread("PRRC_turns_1", window, cx)
+            })
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    while board
+        .cx
+        .update(|cx| root.read(cx).shots_reader_landing(cx))
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        board.rest(Duration::from_millis(20));
+    }
+    SHOTS_FIND.set(None);
+    board.edit_find();
+    assert_eq!(SHOTS_FIND.take(), Some((String::new(), None)));
+    assert!(board
+        .cx
+        .update(|cx| root.read(cx).shots_overview_find(cx))
+        .is_none());
+    board.press("escape");
+    board.press("escape");
+    board.press("cmd-f");
+    assert_eq!(board.result("", None, ""), None);
     board.finish();
 }
 

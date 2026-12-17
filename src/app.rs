@@ -3697,8 +3697,6 @@ impl RootView {
         cx.notify();
     }
 
-    /// Where a dialog's focus goes back to: the reader's code while a reader
-    /// is open (spec R51), otherwise the table.
     /// Where focus goes when a dialog closes, decided at close: a reload that
     /// finished meanwhile has replaced the code a handle taken at open would
     /// name (N7, earlier finding #10).
@@ -3707,9 +3705,10 @@ impl RootView {
     }
 
     fn focus_target(&self, cx: &App) -> gpui::FocusHandle {
-        match &self.reader {
-            Some((reader, _)) => reader.read(cx).code_focus(cx),
-            None => self.table.focus_handle(cx),
+        match (&self.reader, &self.overview) {
+            (Some((reader, _)), _) => reader.read(cx).code_focus(cx),
+            (None, Some(page)) => page.focus_target(cx),
+            (None, None) => self.table.focus_handle(cx),
         }
     }
 

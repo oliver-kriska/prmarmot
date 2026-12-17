@@ -15,10 +15,18 @@ pub(super) struct Search {
     invoker: Option<FocusHandle>,
     status: Option<String>,
     spoken: String,
+    #[cfg(target_os = "macos")]
+    announcement: Option<gpui::Task<()>>,
     overflow: bool,
 }
 
 impl OverviewPage {
+    pub(in crate::app) fn focus_target(&self, cx: &App) -> FocusHandle {
+        self.find
+            .as_ref()
+            .map_or_else(|| self.focus.clone(), |bar| bar.input.focus_handle(cx))
+    }
+
     pub(in crate::app) fn reveals(&self, id: &str) -> bool {
         self.landed_bot.as_deref() == Some(id)
             || self
@@ -52,7 +60,7 @@ impl Search {
         )
     }
 
-    fn run(&mut self, keep: bool, cx: &App) {
+    fn run(&mut self, keep: bool, cx: &mut Context<RootView>) {
         let result = self.index.search(&self.input.read(cx).value());
         let refused = result.as_ref().err().copied();
         let (hits, overflow) = result.unwrap_or_default();
@@ -75,6 +83,20 @@ impl Search {
         } else {
             self.select(same.unwrap_or(0), same.map(|_| old.as_ref()));
         }
+        // Replacing the task cancels the previous count. Closing Find
+        // drops the task too, even if the user left before the pause.
+        #[cfg(target_os = "macos")]
+        {
+            self.announcement = (!self.spoken.is_empty()).then(|| {
+                let words = self.spoken.clone();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    crate::platform::announce(&words);
+                })
+            });
+        }
     }
 
     fn select(&mut self, at: usize, keep: Option<&Marks>) {
@@ -94,10 +116,6 @@ impl Search {
                 copy::match_of(self.marks.current.get() + 1, self.marks.hits.len()),
                 hit.source
             );
-        }
-        #[cfg(all(target_os = "macos", not(test)))]
-        if !spoken.is_empty() && spoken != self.spoken {
-            crate::platform::announce(&spoken);
         }
         self.status = status;
         self.spoken = spoken;
@@ -149,6 +167,8 @@ impl RootView {
                 invoker,
                 status: None,
                 spoken: String::new(),
+                #[cfg(target_os = "macos")]
+                announcement: None,
                 overflow: false,
             }
         });
@@ -162,7 +182,7 @@ impl RootView {
         cx.notify();
     }
 
-    pub(in crate::app) fn recount_overview(&mut self, cx: &App) {
+    pub(in crate::app) fn recount_overview(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.overview.as_ref().filter(|page| page.find.is_some()) else {
             return;
         };
@@ -201,11 +221,16 @@ impl RootView {
         if let Some(at) = search::step(bar.marks.hits.len(), Some(bar.marks.current.get()), forward)
         {
             bar.select(at, None);
+            #[cfg(target_os = "macos")]
+            {
+                bar.announcement = None;
+                crate::platform::announce(&bar.spoken);
+            }
             cx.notify();
         }
     }
 
-    pub(super) fn close_overview_find(
+    pub(in crate::app) fn close_overview_find(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

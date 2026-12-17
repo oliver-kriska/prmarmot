@@ -10,6 +10,16 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+#[cfg(all(target_os = "macos", test))]
+thread_local! {
+    pub(crate) static ANNOUNCEMENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub fn announce(message: &str) {
+    ANNOUNCEMENTS.with_borrow_mut(|words| words.push(message.to_owned()));
+}
+
 /// GPUI has no live regions. Announce a short status without moving focus.
 #[cfg(all(target_os = "macos", not(test)))]
 pub fn announce(message: &str) {
