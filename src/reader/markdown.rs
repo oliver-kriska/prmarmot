@@ -1,7 +1,5 @@
 //! Drawing a comment's parsed Markdown (core `reader::comment`) as native,
-//! inert text (spec R32, R33). Links are the only actions, and they only
-//! ever open an `http(s)` URL in the browser on a click; images show their
-//! alt text; nothing here loads anything.
+//! inert text (spec R32, R33). Only a deliberate click follows a web link.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -9,11 +7,10 @@ use std::ops::Range;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, App, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    StyledText, UnderlineStyle,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    UnderlineStyle,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::tooltip::Tooltip;
 use gpui_component::Sizable;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use prmarmot_core::reader::comment::{self, Align, Block, Inline};
@@ -627,8 +624,11 @@ pub(crate) fn inline_code_fill(theme: &gpui_component::Theme) -> gpui::Hsla {
 const INLINE_CODE_WASH: f32 = 0.1;
 
 fn paragraph(id: &str, inlines: &[Inline], base: Marks, prose: bool, cx: &App) -> AnyElement {
+    flat_paragraph(id, flatten(inlines, base), prose, cx)
+}
+
+fn flat_paragraph(id: &str, flat: Flat, prose: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let flat = flatten(inlines, base);
     let link = theme.link;
     let code_bg = inline_code_fill(theme);
     let quiet = theme.muted_foreground;
@@ -659,44 +659,41 @@ fn paragraph(id: &str, inlines: &[Inline], base: Marks, prose: bool, cx: &App) -
             )
         })
         .collect();
-    let styled = StyledText::new(flat.text).with_highlights(highlights);
-    let (ranges, urls): (Vec<_>, Vec<String>) = flat.links.into_iter().unzip();
-    let described = (!urls.is_empty()).then(|| {
-        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
-        copy::links_description(&urls)
-    });
-    let text = if ranges.is_empty() {
-        styled.into_any_element()
-    } else {
-        // Every link names its exact target before it is clicked (P9).
-        let tips: Vec<(Range<usize>, SharedString)> = ranges
-            .iter()
-            .cloned()
-            .zip(urls.iter().map(|url| SharedString::from(url.clone())))
-            .collect();
-        InteractiveText::new(SharedString::from(format!("md-{id}")), styled)
-            .tooltip(move |index, window, cx| {
-                tips.iter()
-                    .find(|(range, _)| range.contains(&index))
-                    .map(|(_, url)| Tooltip::new(url.clone()).build(window, cx))
-            })
-            .on_click(ranges, move |index, _, cx| {
-                if let Some(url) = urls.get(index) {
-                    // A deliberate click on an http(s) link, nothing else.
-                    crate::open::open_web_url(cx, url);
-                }
-            })
-            .into_any_element()
-    };
-    div()
+    let paragraph = div()
         .id(SharedString::from(format!("mdp-{id}")))
         .role(gpui::Role::Paragraph)
-        .when_some(described, |p, text| p.aria_description(text))
         .when(!prose, |p| p.text_sm())
         .whitespace_normal()
-        .children(crate::app::shots_text_size(id))
-        .child(text)
+        .children(crate::app::shots_text_size(id));
+    if flat.links.is_empty() {
+        return paragraph
+            .child(StyledText::new(flat.text).with_highlights(highlights))
+            .into_any_element();
+    }
+    paragraph
+        .child(crate::app::links::LinkedText {
+            id: format!("md-{id}").into(),
+            styled: StyledText::new(flat.text.clone()).with_highlights(highlights),
+            text: flat.text,
+            links: flat.links,
+        })
         .into_any_element()
+}
+
+/// Details shows only the leading block. Retain the same line clamp, never
+/// expose a destination from later, unseen paragraphs in its preview.
+pub(crate) fn linked_preview(id: &str, block: &Block, cx: &App) -> Option<AnyElement> {
+    let inlines = match block {
+        Block::Paragraph(items) | Block::Heading(items) | Block::Details { summary: items, .. } => {
+            items
+        }
+        _ => return None,
+    };
+    let flat = flatten(inlines, Marks::default());
+    flat.links
+        .iter()
+        .any(|(_, url)| url.contains("/pull/"))
+        .then(|| flat_paragraph(id, flat, true, cx))
 }
 
 /// A suggested change's label (R33): it always says it is a suggestion,

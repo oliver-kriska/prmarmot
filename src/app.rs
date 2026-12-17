@@ -47,6 +47,7 @@ use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion}
 pub(crate) mod chrome;
 pub(crate) mod conversation;
 mod details;
+pub(crate) mod links;
 pub(crate) mod open_pr;
 pub(crate) mod overview;
 mod pump;
@@ -357,12 +358,15 @@ struct SettingsSession {
     return_focus: Option<FocusHandle>,
 }
 
+type Reader = (Entity<crate::reader::ReaderView>, gpui::Subscription);
+
 pub struct RootView {
     /// The open diff reader, shown in place of the board; `None` on the
     /// board. Dropping it releases everything the reader held.
-    reader: Option<(Entity<crate::reader::ReaderView>, gpui::Subscription)>,
+    reader: Option<Reader>,
+    links: links::Links,
     /// The reader's modal belongs to the diff, not to one connection's loads.
-    reader_description: Option<gpui_component::dialog::DialogId>,
+    reader_description: Option<(gpui_component::dialog::DialogId, gpui::ScrollHandle)>,
     /// The board row the open reader came from, by stable ID.
     reader_row: Option<String>,
     /// The open PR overview, shown in place of the board (under an open
@@ -1331,6 +1335,7 @@ impl RootView {
             notification_clicks: std::collections::VecDeque::new(),
             onboarding,
             reader: None,
+            links: links::Links::default(),
             reader_description: None,
             reader_row: None,
             overview: None,
@@ -3218,7 +3223,17 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_active_dialog(cx) {
+        self.present_open_pr(prefill, false, window, cx);
+    }
+
+    fn present_open_pr(
+        &mut self,
+        prefill: Option<String>,
+        follow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) && !(follow && self.reader_description.is_some()) {
             return;
         }
         if !self.opens_links(cx) {
@@ -3228,6 +3243,9 @@ impl RootView {
         let provider = state.transport.clone();
         let noun = provider.noun();
         let host = web_host(state);
+        let connection = state.connection;
+        let source = window.focused(cx);
+        let previous = source.clone();
         // `#123` means the repository on screen: the reader's PR, or the
         // board's one repository; never a highlighted row.
         let here = match &self.reader {
@@ -3237,9 +3255,23 @@ impl RootView {
         let view = cx.entity().downgrade();
         let opened: open_pr::Opened = std::rc::Rc::new(move |pull, window, cx| {
             let view = view.clone();
+            let source = source.clone();
             window.defer(cx, move |window, cx| {
-                window.close_dialog(cx);
-                let _ = view.update(cx, |this, cx| this.open_pulled(pull, window, cx));
+                let _ = view.update(cx, |this, cx| {
+                    if follow {
+                        let Some((_, id)) = this.links.opening.take() else {
+                            return;
+                        };
+                        window.close_dialog_by_id(id, cx);
+                        if !this.can_follow(connection, cx) {
+                            return;
+                        }
+                        this.follow_pull(pull, source, window, cx);
+                    } else {
+                        window.close_dialog(cx);
+                        this.open_pulled(pull, window, cx);
+                    }
+                });
             });
         });
         let view = cx.entity().downgrade();
@@ -3258,16 +3290,25 @@ impl RootView {
             .with(|slot| *slot.borrow_mut() = Some((cx.entity().downgrade(), sheet.downgrade())));
         let focus = self.return_focus(cx);
         let content = sheet.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let id = window.open_dialog(cx, move |dialog, _, _| {
             let focus = focus.clone();
+            let previous = previous.clone();
             dialog
                 .title(prmarmot_core::reader::copy::open_request(noun))
                 .w(px(468.))
                 .close_button(true)
                 .child(content.clone())
-                .on_close(move |_, window, cx| focus.focus(window, cx))
+                .on_close(move |_, window, cx| match &previous {
+                    Some(handle) if follow => handle.focus(window, cx),
+                    _ => focus.focus(window, cx),
+                })
         });
-        sheet.update(cx, |sheet, cx| sheet.focus(window, cx));
+        if follow {
+            self.links.opening = Some((connection, id));
+            sheet.update(cx, |sheet, cx| sheet.open(window, cx));
+        } else {
+            sheet.update(cx, |sheet, cx| sheet.focus(window, cx));
+        }
     }
 
     /// Board Search's route to Open PR…: the sheet, prefilled with what
@@ -3457,10 +3498,10 @@ impl RootView {
                 state
                     .kept_place(pr_id)
                     .map(|place| (place.repo.clone(), place.number)),
-                state.scope.is_all(),
+                state.scope.is_all() || self.links.back.is_some(),
             )
         };
-        // A board across repositories says which one (design).
+        // The linked request can belong to a different repository.
         self.done_notice = match (finished, place) {
             (true, Some((repo, number))) => Some(DoneNotice {
                 pr_id: pr_id.to_owned(),
@@ -3508,6 +3549,7 @@ impl RootView {
     ) {
         // Recent reads, Open PR… and a layer switch all leave the old
         // reader for another one without going back to the board.
+        self.links.back = None;
         self.leave_reading(false, cx);
         self.reader = None;
         self.leave_reader_description(window, cx);
@@ -3539,55 +3581,60 @@ impl RootView {
         let subscription = cx.subscribe_in(
             &reader,
             window,
-            |this, _reader, event: &crate::reader::ReaderEvent, window, cx| match event {
-                crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
-                crate::reader::ReaderEvent::ShowDescription => {
-                    this.show_reader_description(window, cx);
+            |this, sender, event: &crate::reader::ReaderEvent, window, cx| {
+                // A checkpoint or late response from the return target must
+                // never act on the reader now in front of it.
+                if this.reader.as_ref().is_none_or(|(view, _)| view != sender) {
+                    return;
                 }
-                crate::reader::ReaderEvent::ShowShortcuts => {
-                    if !window.has_active_dialog(cx) {
-                        this.show_shortcuts(window, cx);
+                match event {
+                    crate::reader::ReaderEvent::Back => this.close_reader(window, cx),
+                    crate::reader::ReaderEvent::ShowDescription => {
+                        this.show_reader_description(window, cx);
                     }
-                }
-                crate::reader::ReaderEvent::ReadingSettings(invoker) => {
-                    if !window.has_active_dialog(cx) {
-                        this.show_config(window, cx);
-                        if let Some(session) = &mut this.settings {
-                            // Back to More on close, wherever the menu left
-                            // focus while it shut (hub 1203 C).
-                            session.return_focus = Some(invoker.clone());
-                            session
-                                .view
-                                .update(cx, |settings, cx| settings.show_reading(window, cx));
+                    crate::reader::ReaderEvent::ShowShortcuts => {
+                        if !window.has_active_dialog(cx) {
+                            this.show_shortcuts(window, cx);
                         }
                     }
-                }
-                crate::reader::ReaderEvent::CheckSignIn => {
-                    if !window.has_active_dialog(cx) {
-                        this.show_config(window, cx);
+                    crate::reader::ReaderEvent::ReadingSettings(invoker) => {
+                        if !window.has_active_dialog(cx) {
+                            this.show_config(window, cx);
+                            if let Some(session) = &mut this.settings {
+                                // Back to More on close, wherever the menu left
+                                // focus while it shut (hub 1203 C).
+                                session.return_focus = Some(invoker.clone());
+                                session
+                                    .view
+                                    .update(cx, |settings, cx| settings.show_reading(window, cx));
+                            }
+                        }
                     }
-                }
-                crate::reader::ReaderEvent::OpenPr => this.open_pr_sheet(None, window, cx),
-                crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
-                crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
-                crate::reader::ReaderEvent::Reading { pr_id, closed } => {
-                    if this.reader_account.is_some()
-                        && this.reader_account == this.state.read(cx).reading_account()
-                    {
-                        this.state
-                            .update(cx, |state, _| state.reading_started(pr_id, *closed));
+                    crate::reader::ReaderEvent::CheckSignIn => {
+                        if !window.has_active_dialog(cx) {
+                            this.show_config(window, cx);
+                        }
                     }
-                }
-                crate::reader::ReaderEvent::Finished(pr_id, place) => {
-                    let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
-                    let account = this.reader_account.clone();
-                    this.finish_reading(account.as_ref(), &pr_id, place, cx);
-                    // Done reading returns to the board; the place is
-                    // finished, so Back's save finds nothing to keep.
-                    this.close_reader(window, cx);
-                }
-                crate::reader::ReaderEvent::OpenLayer(number) => {
-                    this.open_layer(*number, window, cx)
+                    crate::reader::ReaderEvent::OpenPr => this.open_pr_sheet(None, window, cx),
+                    crate::reader::ReaderEvent::Checkpoint => this.save_reader_place(cx),
+                    crate::reader::ReaderEvent::ResolvedChanged => this.sync_menus(cx),
+                    crate::reader::ReaderEvent::Reading { pr_id, closed } => {
+                        if this.reader_account.is_some()
+                            && this.reader_account == this.state.read(cx).reading_account()
+                        {
+                            this.state
+                                .update(cx, |state, _| state.reading_started(pr_id, *closed));
+                        }
+                    }
+                    crate::reader::ReaderEvent::Finished(pr_id, place) => {
+                        let (pr_id, place) = (pr_id.clone(), place.as_deref().cloned());
+                        let account = this.reader_account.clone();
+                        this.finish_reading(account.as_ref(), &pr_id, place, cx);
+                        this.close_reader(window, cx);
+                    }
+                    crate::reader::ReaderEvent::OpenLayer(number) => {
+                        this.open_layer(*number, window, cx)
+                    }
                 }
             },
         );
@@ -3732,6 +3779,9 @@ impl RootView {
                 })
                 .detach();
             }
+        }
+        if self.return_from_link(window, cx) {
+            return;
         }
         // Back to the overview the reader was opened from, or the board.
         match self.overview.as_ref() {
@@ -4292,16 +4342,23 @@ impl RootView {
                 let Some((reader, _)) = &this.reader else {
                     return;
                 };
-                if this.reader_account != state.read(cx).reading_account()
-                    || !reader.read(cx).accepts_refresh(event)
-                {
+                if this.reader_account != state.read(cx).reading_account() {
                     return;
                 }
                 if let Some(revision) = &event.revision {
-                    reader.update(cx, |reader, cx| {
-                        reader.observe_revision(event.started, revision, cx)
-                    });
-                } else if window.is_visible() {
+                    let previous = this
+                        .links
+                        .back
+                        .as_ref()
+                        .and_then(|from| from.reader.as_ref());
+                    for view in std::iter::once(reader).chain(previous.map(|(view, _)| view)) {
+                        if view.read(cx).accepts_refresh(event) {
+                            view.update(cx, |reader, cx| {
+                                reader.observe_revision(event.started, revision, cx)
+                            });
+                        }
+                    }
+                } else if reader.read(cx).accepts_refresh(event) && window.is_visible() {
                     state.update(cx, |state, cx| {
                         state.check_off_board(event, this.refresh, cx)
                     });
@@ -4310,6 +4367,7 @@ impl RootView {
         )
         .detach();
         cx.observe_in(state, window, |this: &mut Self, state, window, cx| {
+            this.link_connection_changed(window, cx);
             // The view can change without a window at hand (a scope change
             // falls back from All open), so the placeholder follows it here.
             let mode = state.read(cx).mode;
@@ -4626,6 +4684,9 @@ impl RootView {
                 }
             })
             .child(TitleBar::new().when(glacier, |bar| bar.bg(gpui::transparent_black())))
+            .when(self.reader_description.is_none(), |view| {
+                view.children(self.reading_notices(cx.weak_entity(), cx))
+            })
             .child(div().flex_1().min_h_0().child(reader))
     }
 }
@@ -4822,7 +4883,7 @@ impl Render for RootView {
             .child(self.render_update_banners(cx))
             .child(self.render_tools(window, cx))
             .children(self.render_freshness_notice(cx))
-            .children(self.render_done_notice(cx))
+            .children(self.reading_notices(cx.weak_entity(), cx))
             // Full-bleed table (spec §5): the window IS the table; 13 px
             // cells at Size::Small density. A right-hand Details panel sits
             // beside it and takes its width from the table's. Glacier sets

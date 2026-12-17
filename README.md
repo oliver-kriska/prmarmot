@@ -825,6 +825,12 @@ here. **Open in browser** takes you to GitHub for any of that.
   `owner/repo#123` (`#123` in a one-repository board or inside a PR) and opens
   it in the reader without changing the board, even when it is in a repository
   the board doesn't show.
+- **Follow a PR:** click a plain GitHub PR link in a description or comment to
+  read it here. **Back** returns to the previous PR, one hop deep. `⌘`-click
+  (`Ctrl`-click on Linux) opens the browser instead. Tab to the paragraph and
+  press Return to open or choose a link, or `Shift+F10` for browser actions.
+  Links to a specific comment, commit or check stay in the browser. On macOS
+  you can also [open a PR from another app](docs/pr-links.md).
 - **Unified or Split:** the toolbar switches between them, and your choice is
   where the next PR starts. Syntax colouring covers Astro, Bash and other shell
   files, C, CMake, CSS, diffs, EJS, Elixir, ERB, Go, HTML, Java, JavaScript,

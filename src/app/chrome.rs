@@ -380,61 +380,98 @@ impl RootView {
             )
     }
 
-    /// "Removed #128 from Continue and Recent reads." with Undo and
-    /// Dismiss, after Done reading finished a place.
-    pub(super) fn render_done_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let notice = self.done_notice.as_ref()?;
+    /// Draw on the visible surface, including a restored Description sheet.
+    pub(super) fn reading_notices(
+        &self,
+        root: gpui::WeakEntity<Self>,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         let theme = cx.theme();
-        Some(
-            h_flex()
-                .id("board-done-notice")
-                .role(gpui::Role::Status)
-                .aria_label(notice.text.clone())
-                .flex_shrink_0()
-                .px(px(crate::design::HEADER_PAD_X))
-                .py_1()
-                .gap_2()
-                .bg(theme.muted)
-                .border_b_1()
-                .border_color(theme.border)
-                // Undo directly after the sentence; Dismiss at the trailing
-                // edge (design).
-                .child(
-                    div()
-                        .relative()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .truncate()
-                        .text_size(type_size::SMALL)
-                        .text_color(theme.foreground)
-                        .child(notice.text.clone())
-                        .children(crate::app::shots_probe("board-done-text")),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .child(
-                            Button::new("board-done-undo")
-                                .small()
-                                .ghost()
-                                .label(prmarmot_core::reader::copy::UNDO)
-                                .on_click(cx.listener(|this, _, _, cx| this.undo_done_reading(cx))),
-                        )
-                        .children(crate::app::shots_probe("board-done-undo")),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("board-done-dismiss")
-                        .small()
-                        .ghost()
-                        .label(prmarmot_core::reader::copy::DISMISS)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.done_notice = None;
-                            cx.notify();
-                        })),
-                ),
-        )
+        let done = self
+            .done_notice
+            .as_ref()
+            .map(|notice| (notice.text.clone(), false));
+        let pending = self.pending_link().map(|text| (text.into(), true));
+        done.into_iter()
+            .chain(pending)
+            .map(|(text, offer)| {
+                let (id, action, dismiss, label) = if offer {
+                    (
+                        "pending-link",
+                        "pending-link-open",
+                        "pending-link-dismiss",
+                        "Open",
+                    )
+                } else {
+                    (
+                        "board-done-notice",
+                        "board-done-undo",
+                        "board-done-dismiss",
+                        prmarmot_core::reader::copy::UNDO,
+                    )
+                };
+                let accept = root.clone();
+                let dismiss_root = root.clone();
+                h_flex()
+                    .id(id)
+                    .role(gpui::Role::Status)
+                    .aria_label(text.clone())
+                    .flex_shrink_0()
+                    .px(px(crate::design::HEADER_PAD_X))
+                    .py_1()
+                    .gap_2()
+                    .bg(theme.muted)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .truncate()
+                            .text_size(type_size::SMALL)
+                            .text_color(theme.foreground)
+                            .child(text)
+                            .when(!offer, |line| line.children(shots_probe("board-done-text"))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(Button::new(action).small().ghost().label(label).on_click(
+                                move |_, window, cx| {
+                                    let _ = accept.update(cx, |this, cx| {
+                                        if offer {
+                                            this.answer_link(true, window, cx);
+                                        } else {
+                                            this.undo_done_reading(cx);
+                                        }
+                                    });
+                                },
+                            ))
+                            .children(shots_probe(action)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(dismiss)
+                            .small()
+                            .ghost()
+                            .label(prmarmot_core::reader::copy::DISMISS)
+                            .children(shots_probe(dismiss))
+                            .on_click(move |_, window, cx| {
+                                let _ = dismiss_root.update(cx, |this, cx| {
+                                    if offer {
+                                        this.answer_link(false, window, cx);
+                                    } else {
+                                        this.done_notice = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     pub(super) fn render_freshness_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {

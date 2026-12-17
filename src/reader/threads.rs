@@ -1015,6 +1015,9 @@ impl super::ReaderView {
                 this._review = None;
                 this.review.add_page(page, first);
                 this.offer_latest_for_threads();
+                if this.suspended {
+                    return;
+                }
                 this.resume_thread(window, cx);
                 this.enter_threads(window, cx);
                 cx.notify();
@@ -1063,15 +1066,22 @@ impl super::ReaderView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this._replies = None;
                 this.review.add_replies(&thread, page);
-                if let Some(next) = this.review.next_waiting() {
-                    // Its slot was marked loading when it was asked for.
-                    this.review.replies.remove(&next);
-                    this.load_replies(&next, window, cx);
-                }
+                this.next_replies(window, cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn next_replies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suspended || self._replies.is_some() {
+            return;
+        }
+        if let Some(next) = self.review.next_waiting() {
+            // Its slot was marked loading when it was asked for.
+            self.review.replies.remove(&next);
+            self.load_replies(&next, window, cx);
+        }
     }
 
     fn toggle_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2000,8 +2010,8 @@ pub(super) fn render_card(
                         MenuEntry::Link { label, url } => {
                             let url = url.clone();
                             menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, _, cx| {
-                                    crate::open::open_web_url(cx, &url);
+                                move |_, window, cx| {
+                                    crate::app::links::follow(&url, window, cx);
                                 },
                             ))
                         }

@@ -418,11 +418,13 @@ fn retry_reads_the_open_pr_not_the_selected_row() {
 }
 
 pub(super) fn read_selected_atlas(board: &mut Board) -> PathBuf {
+    let id = board.id_of(284);
     let fixture = crate::shots::fixture_variant(
         ATLAS.as_ref(),
         "description",
         |pull| {
             pull["number"] = 284.into();
+            pull["node_id"] = id.into();
             pull["html_url"] = "https://github.com/demo-labs/atlas/pull/284".into();
             pull["title"] = "Keep offline trail maps available after restart".into();
         },
