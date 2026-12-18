@@ -33,16 +33,6 @@ pub(super) fn fit_repos(
     result
 }
 
-/// Short forms only for these complete statuses. Owner prefixes, remedies
-/// and check names can contain the same punctuation as a status.
-pub(super) fn short_status(primary: &str) -> &str {
-    match primary {
-        "team requested, nobody responded" => "team requested, no reviews",
-        "available for review · no human has looked yet" => "available · no human review",
-        _ => primary,
-    }
-}
-
 pub fn fit_compact(cols: &mut [Column], need: ContentNeed, number: f32) {
     let title = cols
         .iter()

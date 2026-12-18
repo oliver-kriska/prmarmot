@@ -500,6 +500,14 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
                     }
                     let current = table.read(cx).delegate().column_widths();
                     assert_eq!(current.len() == 3, open && two_line, "{}", scene.name);
+                    if open && two_line {
+                        assert_compact_notes(
+                            table.read(cx).delegate(),
+                            state.read(cx).mode,
+                            scene.skin,
+                            cx,
+                        );
+                    }
                     if exercise_resize {
                         let table = table.read(cx);
                         assert_eq!(table.delegate().multi_len(), 2);
@@ -526,6 +534,7 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
                 .unwrap();
             cx.update(|cx| {
                 let d = table.read(cx).delegate();
+                assert_compact_notes(d, state.read(cx).mode, scene.skin, cx);
                 for &n in numbers {
                     let row = state
                         .read(cx)
@@ -613,6 +622,46 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
     std::env::remove_var("PRMARMOT_DEMO_WAITING");
     let _ = std::fs::remove_dir_all(home);
     path
+}
+
+/// At 900 pt the Glacier Review queue needs both short forms, with or
+/// without right Details. Only the painted text can change.
+fn assert_compact_notes(
+    d: &crate::table::BoardTableDelegate,
+    mode: prmarmot_core::board::Mode,
+    skin: &str,
+    cx: &gpui::App,
+) {
+    use gpui_component::table::TableDelegate;
+    use prmarmot_core::board::{compact_note_primary, Mode};
+
+    let numbers: &[u64] = match mode {
+        Mode::Review => &[527, 529],
+        Mode::AllOpen => &[527],
+        Mode::Authored => return,
+    };
+    for &number in numbers {
+        let ix = d
+            .shots_pr_rows()
+            .into_iter()
+            .find(|&i| d.row(i).unwrap().number == number)
+            .unwrap();
+        let row = d.row(ix).unwrap();
+        let drawn = &d.shots_drawn[&row.id];
+        let long = d.noun.note_presentation(row).primary;
+        let short = compact_note_primary(&long);
+        assert_ne!(short, long);
+        if (mode == Mode::Review && skin == "glacier") || drawn.note_primary != long {
+            assert_eq!(drawn.note_primary, short, "#{number}");
+        }
+        assert_eq!(drawn.note_tooltip.lines().next(), Some(long.as_str()));
+        assert!(d.row_label(ix, cx).unwrap().contains(long.as_str()));
+        let (_, details) = crate::table::row_copy_items(row, mode, d.noun)
+            .into_iter()
+            .find(|(label, _)| *label == "Copy all details")
+            .unwrap();
+        assert!(details.lines().any(|line| line == long));
+    }
 }
 
 /// Then::DoneReading: only the row with a saved place offers Done
@@ -3765,6 +3814,7 @@ fn narrow_board() {
                                 (900, "review") => {
                                     Then::CheckTitles(&[527, 528, 524, 529, 526, 525])
                                 }
+                                (900, "all") => Then::CheckTitles(&[527]),
                                 _ => Then::Nothing,
                             },
                         },

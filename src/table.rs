@@ -23,7 +23,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::table::{Column, TableDelegate, TableState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, ActiveTheme, Sizable};
-use prmarmot_core::board::{BoardRow, Ci, Mode};
+use prmarmot_core::board::{compact_note_primary, BoardRow, Ci, Mode};
 use prmarmot_core::cells::{
     common_labels, label_order, review_cell, NotePresentation, ReviewCell, Tone,
 };
@@ -1192,6 +1192,8 @@ pub(crate) struct ShotsDrawn {
     pub cue: bool,
     /// The title text, as elided.
     pub title: String,
+    pub note_primary: String,
+    pub note_tooltip: String,
     /// The builds-on fact, with its " · ", when drawn.
     pub fact: Option<String>,
 }
@@ -2916,7 +2918,7 @@ impl BoardTableDelegate {
         let mut primary_w = measure_width(window, &primary);
         let primary = if primary_w > room {
             let text = if narrow {
-                compact::short_status(&primary)
+                compact_note_primary(&primary)
             } else {
                 &primary
             };
@@ -2928,6 +2930,12 @@ impl BoardTableDelegate {
         } else {
             primary
         };
+        #[cfg(all(test, feature = "shots"))]
+        {
+            let drawn = self.shots_drawn.entry(row.id.clone()).or_default();
+            drawn.note_primary = primary.clone();
+            drawn.note_tooltip = tooltip.clone();
+        }
         cell = cell.child(if capsule {
             status_capsule(primary_color, primary, cx)
         } else {
@@ -3284,11 +3292,19 @@ impl BoardTableDelegate {
             let primary_w = cache.width(window, plain_face, &parts.primary);
             // The phrase Note never gives up (`note_floor_phrase`); a calm
             // note's whole sentence can be as wide as a title.
-            let head = note_floor_phrase(&parts.primary, self.noun);
+            let primary = parts.primary.as_str();
             let head = if narrow {
-                compact::short_status(head.split(" — ").next().unwrap_or(head))
+                // A compact status can itself contain a separator. Reserve
+                // its whole width, including the no-human-review cue.
+                let short = compact_note_primary(primary);
+                if short != primary {
+                    short
+                } else {
+                    let head = note_floor_phrase(primary, self.noun);
+                    head.split(" — ").next().unwrap_or(head)
+                }
             } else {
-                head
+                note_floor_phrase(primary, self.noun)
             };
             let head_w = cache.width(window, plain_face, head);
             let tail_w = cache.width(window, plain_face, &parts.tail);

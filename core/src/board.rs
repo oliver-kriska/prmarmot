@@ -1298,9 +1298,7 @@ pub(crate) fn classify_other_author(row: &mut BoardRow, named: Named) {
         match row.review_state {
             ReviewState::Approved => "approved".to_owned(),
             ReviewState::Commented => "review comments received".to_owned(),
-            ReviewState::Waiting if only_teams_asked(row) => {
-                "team requested, nobody responded".to_owned()
-            }
+            ReviewState::Waiting if only_teams_asked(row) => TEAM_REQUEST_NOTE.to_owned(),
             ReviewState::Waiting => "awaiting review".to_owned(),
             ReviewState::None | ReviewState::Changes => "open".to_owned(),
         }
@@ -2395,7 +2393,7 @@ fn authored_note(row: &BoardRow) -> String {
             _ if row.replied() > 0 => format!("✅ {}", replied_text(row.replied())),
             ReviewState::Commented => "🟢 commented — awaiting approval".to_string(),
             ReviewState::Waiting if only_teams_asked(row) => {
-                "✅ awaiting review — team requested, nobody responded".to_string()
+                format!("✅ awaiting review — {TEAM_REQUEST_NOTE}")
             }
             _ => "✅ awaiting review".to_string(),
         },
@@ -2414,6 +2412,19 @@ fn authored_note(row: &BoardRow) -> String {
             }
         }
         _ => String::new(),
+    }
+}
+
+const TEAM_REQUEST_NOTE: &str = "team requested, nobody responded";
+
+/// A shorter display form for a complete Note primary when space runs out.
+/// Keep the full primary for tooltips, accessibility and copying.
+pub fn compact_note_primary(primary: &str) -> &str {
+    match primary {
+        // All open can still list a bot review while the team has not replied.
+        TEAM_REQUEST_NOTE => "awaiting team review",
+        "available for review · no human has looked yet" => "available · no human review",
+        _ => primary,
     }
 }
 
@@ -2454,7 +2465,7 @@ pub(crate) fn review_note(row: &BoardRow, me: &str) -> String {
                     .iter()
                     .any(|r| r.eq_ignore_ascii_case(me) && !row.requested_teams.contains(r))
             {
-                "🔵 team requested, nobody responded".to_string()
+                format!("🔵 {TEAM_REQUEST_NOTE}")
             } else {
                 "🔵 needs your review".to_string()
             }

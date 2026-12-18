@@ -482,6 +482,21 @@ fn an_agent_s_unreviewed_pr_says_no_human_has_looked_yet() {
     let row = derive_one(v.clone(), Mode::Review);
     assert_eq!(row.category, Category::Todo);
     assert_eq!(row.note, "🔵 needs your review · no human has looked yet");
+    let requested = crate::cells::note_presentation(&row).primary;
+    assert_eq!(compact_note_primary(&requested), requested);
+    let available = derive_review_row(
+        &pr(v.clone()),
+        "acme/widgets",
+        "me",
+        &cfg(),
+        QueueProvenance::Available,
+    );
+    let primary = crate::cells::note_presentation(&available).primary;
+    assert_eq!(primary, "available for review · no human has looked yet");
+    assert_eq!(
+        compact_note_primary(&primary),
+        "available · no human review"
+    );
     // All open, and Involving me, which names the author as for anyone else.
     assert_eq!(
         derive_one(v.clone(), Mode::AllOpen).note,
@@ -943,12 +958,30 @@ fn team_slug_counts_as_requested_reviewer() {
         rows[0].note,
         "alice's PR · team requested, nobody responded"
     );
+    let named = crate::cells::note_presentation(&rows[0]).primary;
+    assert_eq!(compact_note_primary(&named), named);
 
     // The review queue: asked only through the team, and nobody reviewed.
     v["author"] = json!({"login": "alice"});
     let row = derive_one(v.clone(), Mode::Review);
     assert_eq!(row.category, Category::Todo);
     assert_eq!(row.note, "🔵 team requested, nobody responded");
+    let primary = crate::cells::note_presentation(&row).primary;
+    assert_eq!(compact_note_primary(&primary), "awaiting team review");
+
+    // In All open, a bot can have reviewed while the team still owes a reply.
+    let mut bot_only = v.clone();
+    bot_only["reviews"]["nodes"] = json!([{
+        "author": {"login": "checker", "__typename": "Bot"},
+        "state": "COMMENTED", "submittedAt": "2026-07-21T10:00:00Z"
+    }]);
+    let row = derive_one(bot_only, Mode::AllOpen);
+    assert_eq!(row.reviews.len(), 1);
+    assert!(row.reviews[0].bot);
+    let primary = crate::cells::note_presentation(&row).primary;
+    assert_eq!(primary, "team requested, nobody responded");
+    assert_eq!(compact_note_primary(&primary), "awaiting team review");
+
     let mut by_name = v.clone();
     by_name["reviewRequests"]["nodes"]
         .as_array_mut()
