@@ -296,9 +296,11 @@ enum Then {
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
-    let theme = scene.theme;
-    let mut config =
-        demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin));
+    board_scene_in(scene, demo_config(scene.theme))
+}
+
+fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
+    let mut config = config.replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin));
     if scene.waiting {
         config = config
             .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/waiting\"")
@@ -3611,6 +3613,46 @@ fn diff_colours_picker() {
         assert_eq!(chosen, expected);
         assert!(shoot(&mut cx, any, name).exists());
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[test]
+fn narrow_board() {
+    for skin in ["classic", "glacier"] {
+        for theme in ["light", "dark"] {
+            for view in ["authored", "review", "all"] {
+                let mut config = demo_config(theme)
+                    .replace("view = \"authored\"", &format!("view = \"{view}\""));
+                if view == "all" {
+                    config = config.replace("scope = \"all\"", "scope = \"repo\"");
+                }
+                let mut widths = vec![900];
+                if theme == "light" && view == "authored" {
+                    let inset = if skin == "glacier" {
+                        crate::skin::SHEET_INSET as u32
+                    } else {
+                        0
+                    };
+                    widths.extend([1000, 1119 + inset, 1120 + inset, 1440]);
+                }
+                for width in widths {
+                    board_scene_in(
+                        &BoardScene {
+                            theme,
+                            skin,
+                            width: width as f32,
+                            select: Some(1),
+                            hover: Some(3),
+                            reading: None,
+                            waiting: false,
+                            name: format!("board-{view}-{skin}-{width}-{theme}"),
+                            then: Then::Nothing,
+                        },
+                        config.clone(),
+                    );
+                }
+            }
+        }
     }
 }
 
