@@ -2907,9 +2907,14 @@ impl BoardTableDelegate {
             - px(if narrow { 0. } else { GAP_1P5 * 3. });
         let mut primary_w = measure_width(window, &primary);
         let primary = if primary_w > room {
-            let shortened =
-                self.fits
-                    .elide(window, (at, CellPart::NotePrimary), &primary, room, None);
+            let text = if narrow {
+                compact::short_status(&primary)
+            } else {
+                &primary
+            };
+            let shortened = self
+                .fits
+                .elide(window, (at, CellPart::NotePrimary), text, room, None);
             primary_w = measure_width(window, &shortened);
             shortened
         } else {
@@ -3268,7 +3273,7 @@ impl BoardTableDelegate {
             // note's whole sentence can be as wide as a title.
             let head = note_floor_phrase(&parts.primary, self.noun);
             let head = if narrow {
-                head.split(" — ").next().unwrap_or(head)
+                compact::short_status(head.split(" — ").next().unwrap_or(head))
             } else {
                 head
             };

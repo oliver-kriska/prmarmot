@@ -283,7 +283,7 @@ struct BoardScene<'a> {
 enum Then {
     #[default]
     Nothing,
-    CheckActionTitles,
+    CheckTitles(&'static [u64]),
     Details {
         two_line: bool,
     },
@@ -518,7 +518,7 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
                 });
             }
         }
-        Then::CheckActionTitles => {
+        Then::CheckTitles(numbers) => {
             let table = crate::table::SHOTS_TABLE
                 .with(|slot| slot.borrow().clone())
                 .unwrap()
@@ -526,7 +526,7 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
                 .unwrap();
             cx.update(|cx| {
                 let d = table.read(cx).delegate();
-                for n in [1842, 415, 418, 416, 414, 413, 412] {
+                for &n in numbers {
                     let row = state
                         .read(cx)
                         .rows
@@ -3758,10 +3758,14 @@ fn narrow_board() {
                             reading: None,
                             waiting: false,
                             name: format!("board-{view}-{skin}-{width}-{theme}"),
-                            then: if width == 900 && view == "authored" {
-                                Then::CheckActionTitles
-                            } else {
-                                Then::Nothing
+                            then: match (width, view) {
+                                (900, "authored") => {
+                                    Then::CheckTitles(&[1842, 415, 418, 416, 414, 413, 412])
+                                }
+                                (900, "review") => {
+                                    Then::CheckTitles(&[527, 528, 524, 529, 526, 525])
+                                }
+                                _ => Then::Nothing,
                             },
                         },
                         config.clone(),
