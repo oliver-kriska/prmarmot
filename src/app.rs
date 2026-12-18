@@ -44,8 +44,6 @@ use crate::table::{
 use crate::theme::ThemePref;
 use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion};
 
-const BOARD_SIZE: gpui_component::Size = gpui_component::Size::Small;
-
 pub(crate) mod chrome;
 pub(crate) mod conversation;
 mod details;
@@ -494,8 +492,8 @@ pub struct RootView {
     detail_title_whole: bool,
     /// Manually-resized column widths, remembered per (queue, width class) so a
     /// background refresh or a same-class window resize can't reset a layout the
-    /// user dragged. Bounded by construction: 3 views × 3 classes × 2 scopes
-    /// = 18 entries.
+    /// user dragged. Bounded by construction: 3 views × 4 classes × 2 scopes
+    /// = 24 entries.
     col_overrides: HashMap<(Mode, TableWidthClass, bool), Vec<Pixels>>,
     /// Measured Title, Note and number widths of the shown rows, with the display
     /// version they were measured at; `None` until measured or after a look
@@ -1782,7 +1780,8 @@ impl RootView {
                 if position.scroll_rows != 0 {
                     let scroll = table.vertical_scroll_handle.0.borrow();
                     let mut offset = scroll.base_handle.offset();
-                    offset.y -= BOARD_SIZE.table_row_height() * position.scroll_rows as f32;
+                    offset.y -= self.width_class.row_size().table_row_height()
+                        * position.scroll_rows as f32;
                     scroll.base_handle.set_offset(offset);
                 }
                 position.caret
@@ -2434,7 +2433,11 @@ impl RootView {
         let all_repos = self.state.read(cx).scope.is_all();
         let mut cols = columns_for(mode, self.width_class, self.table_width(cx), all_repos);
         if let Some((_, need, number)) = self.content_need {
-            if self.width_class == TableWidthClass::Compact {
+            if self.width_class == TableWidthClass::TwoLine {
+                let extra = (px(number) - cols[0].width).max(px(0.));
+                cols[0].width += extra;
+                cols[1].width -= extra;
+            } else if self.width_class == TableWidthClass::Compact {
                 crate::table::fit_compact(&mut cols, need, number);
             } else if crate::skin::glacier(cx) {
                 crate::table::fit_to_content(&mut cols, need, all_repos);
@@ -2526,6 +2529,8 @@ impl RootView {
     fn fit_columns(&mut self, cx: &mut Context<Self>) {
         let width = self.table_width(cx);
         let new_class = TableWidthClass::from_width(width);
+        let old_height = self.width_class.row_size().table_row_height();
+        let new_height = new_class.row_size().table_row_height();
         let class_changed = new_class != self.width_class;
         if class_changed {
             self.content_need = None;
@@ -2548,6 +2553,14 @@ impl RootView {
             }
             table.delegate_mut().set_columns(new_class, cols);
             table.refresh(cx);
+            if old_height != new_height {
+                // Each section and PR still occupies one list slot. Keep the
+                // same top slot and fraction as the slots change height.
+                let scroll = table.vertical_scroll_handle.0.borrow();
+                let mut offset = scroll.base_handle.offset();
+                offset.y = new_height * (offset.y / old_height);
+                scroll.base_handle.set_offset(offset);
+            }
         });
     }
 
@@ -4557,7 +4570,8 @@ impl RootView {
                         })
                         .child(
                             DataTable::new(&self.table)
-                                .with_size(BOARD_SIZE)
+                                .with_size(self.width_class.row_size())
+                                .header_row_height(px(30.))
                                 .stripe(false)
                                 .bordered(false),
                         )
@@ -4840,9 +4854,7 @@ impl Render for RootView {
             }
         });
         let glacier = crate::skin::glacier(cx);
-        if (glacier || self.width_class == TableWidthClass::Compact)
-            && matches!(body, BodyState::Loaded)
-        {
+        if (glacier || self.width_class.narrow()) && matches!(body, BodyState::Loaded) {
             self.fit_to_content(window, cx);
         }
         let preview = self.settings.as_ref().and_then(|session| {

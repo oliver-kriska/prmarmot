@@ -71,9 +71,10 @@ enum DisplayRow {
 
 /// Viewport-width buckets that drive the responsive column layout. Kept a
 /// small closed set (not raw pixels) so the per-(mode, class) manual-resize
-/// overrides in `app.rs` stay bounded (3 modes × 3 classes × 2 scopes = 18).
+/// overrides in `app.rs` stay bounded (3 modes × 4 classes × 2 scopes = 24).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableWidthClass {
+    TwoLine,
     Compact,
     Medium,
     Wide,
@@ -85,12 +86,22 @@ pub const COMPACT_MAX: f32 = 1120.0;
 const WIDE_MIN: f32 = 1360.0;
 
 impl TableWidthClass {
-    fn narrow(self) -> bool {
-        self == Self::Compact
+    pub fn narrow(self) -> bool {
+        matches!(self, Self::Compact | Self::TwoLine)
+    }
+
+    pub fn row_size(self) -> gpui_component::Size {
+        if self == Self::TwoLine {
+            gpui_component::Size::Size(px(48.))
+        } else {
+            gpui_component::Size::Small
+        }
     }
 
     pub fn from_width(width: f32) -> Self {
-        if width < COMPACT_MAX {
+        if width < 850. {
+            Self::TwoLine
+        } else if width < COMPACT_MAX {
             Self::Compact
         } else if width < WIDE_MIN {
             Self::Medium
@@ -588,6 +599,23 @@ pub fn columns_for(
     viewport_width: f32,
     all_repos: bool,
 ) -> Vec<Column> {
+    if class == TableWidthClass::TwoLine {
+        let meta = if mode == Mode::Authored {
+            ColumnKind::Review
+        } else {
+            ColumnKind::Author
+        };
+        let mut padding = gpui_component::Size::Small.table_cell_padding();
+        padding.top = px(4.);
+        padding.bottom = px(4.);
+        return vec![
+            ColumnKind::Pr.column(92.).paddings(padding),
+            Column::new(ColumnKind::Title.key(), "Title / Note")
+                .width(px(viewport_width - SCROLLBAR_MARGIN - 92. - 100.))
+                .paddings(padding),
+            meta.column(100.).paddings(padding),
+        ];
+    }
     let compact = class == TableWidthClass::Compact;
     let show_labels = !compact;
     let (pr_w, ci_w, review_w, author_w, threads_w) = if compact {
@@ -596,7 +624,7 @@ pub fn columns_for(
         (PR_W, CI_W, REVIEW_W, AUTHOR_W, UNRESOLVED_W)
     };
     let labels_w = match class {
-        TableWidthClass::Compact => 0.0,
+        TableWidthClass::Compact | TableWidthClass::TwoLine => 0.0,
         TableWidthClass::Medium => LABELS_W,
         TableWidthClass::Wide => LABELS_W_WIDE,
     };
@@ -604,7 +632,7 @@ pub fn columns_for(
     // medium widths and folds into the Note (which states the review) when
     // compact.
     let mut all_open_review_w = match class {
-        TableWidthClass::Compact => 0.0,
+        TableWidthClass::Compact | TableWidthClass::TwoLine => 0.0,
         TableWidthClass::Medium => REVIEW_W_COMPACT,
         TableWidthClass::Wide => REVIEW_W,
     };
@@ -3071,7 +3099,29 @@ impl BoardTableDelegate {
     /// keeps the "… section" name `render_tr` gives it.
     pub fn cell_text(&self, row_ix: usize, col_ix: usize) -> Option<String> {
         let row = self.row(row_ix)?;
-        let text = match self.kinds.get(col_ix).copied().flatten()? {
+        let kind = self.kinds.get(col_ix).copied().flatten()?;
+        if self.class == TableWidthClass::TwoLine {
+            use ColumnKind::*;
+            let kinds: &[ColumnKind] = match kind {
+                Pr if self.mode == Mode::Review => &[Pr, Ci, Unresolved],
+                Pr => &[Pr, Ci],
+                Title => &[Title, Note],
+                _ if self.all_repos => &[Repo, kind],
+                _ => &[kind],
+            };
+            return Some(
+                kinds
+                    .iter()
+                    .filter_map(|&k| self.kind_text(row, k))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        self.kind_text(row, kind)
+    }
+
+    fn kind_text(&self, row: &BoardRow, kind: ColumnKind) -> Option<String> {
+        let text = match kind {
             ColumnKind::Pr => {
                 let mut parts = vec![format!("{}{}", self.noun.prefix(), row.number)];
                 parts.extend(self.changed.get(&row.id).map(|tip| tip.to_string()));
@@ -3351,8 +3401,33 @@ pub fn fit_to_content(cols: &mut [Column], need: ContentNeed, all_repos: bool) -
 }
 
 impl TableDelegate for BoardTableDelegate {
-    // The row's own name is the framework's default: these, joined with
-    // commas, so a selected row is read with its title, status and note.
+    // Read across in board order even when cells share a physical column.
+    fn row_label(&self, row_ix: usize, _cx: &App) -> Option<SharedString> {
+        use ColumnKind::*;
+        let row = self.row(row_ix)?;
+        let kinds = if self.class == TableWidthClass::TwoLine {
+            &[
+                Some(Pr),
+                self.all_repos.then_some(Repo),
+                Some(Title),
+                Some(Ci),
+                self.kinds[2],
+                (self.mode == Mode::Review).then_some(Unresolved),
+                Some(Note),
+            ][..]
+        } else {
+            &self.kinds[..]
+        };
+        let text = kinds
+            .iter()
+            .copied()
+            .flatten()
+            .filter_map(|k| self.kind_text(row, k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(text.into())
+    }
+
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
         self.cell_text(row_ix, col_ix).map(SharedString::from)
     }
@@ -3757,6 +3832,9 @@ impl TableDelegate for BoardTableDelegate {
         let Some(kind) = self.kinds.get(col_ix).copied().flatten() else {
             return div().into_any_element();
         };
+        if self.class == TableWidthClass::TwoLine {
+            return self.two_line_cell(at, row_ix, col_ix, window, cx);
+        }
         match kind {
             ColumnKind::Pr => self.pr_cell(at, row_ix, col_ix, window, cx),
             ColumnKind::Labels => self.labels_cell(at, row_ix, col_ix, window, cx),
@@ -5382,7 +5460,7 @@ mod tests {
         cols.iter().map(|c| f32::from(c.width)).sum()
     }
 
-    const ALL_CLASSES: [TableWidthClass; 3] = [
+    const SINGLE_LINE_CLASSES: [TableWidthClass; 3] = [
         TableWidthClass::Compact,
         TableWidthClass::Medium,
         TableWidthClass::Wide,
@@ -5451,6 +5529,8 @@ mod tests {
 
     #[test]
     fn width_class_thresholds() {
+        assert_eq!(TableWidthClass::from_width(849.), TableWidthClass::TwoLine);
+        assert_eq!(TableWidthClass::from_width(850.), TableWidthClass::Compact);
         assert_eq!(TableWidthClass::from_width(900.0), TableWidthClass::Compact);
         assert_eq!(
             TableWidthClass::from_width(1119.0),
@@ -5782,7 +5862,7 @@ mod tests {
                 Mode::AllOpen => &["pr", "title", "ci", "author", "note"],
             }
         };
-        for &class in &ALL_CLASSES {
+        for class in SINGLE_LINE_CLASSES {
             for mode in [Mode::Authored, Mode::Review, Mode::AllOpen] {
                 let cols = columns_for(mode, class, 900.0, false);
                 for key in required(mode) {
@@ -5849,7 +5929,10 @@ mod tests {
         use std::collections::HashMap;
         let mut overrides: HashMap<(Mode, TableWidthClass, bool), Vec<Pixels>> = HashMap::new();
         for mode in [Mode::Authored, Mode::Review, Mode::AllOpen] {
-            for &class in &ALL_CLASSES {
+            for class in SINGLE_LINE_CLASSES
+                .into_iter()
+                .chain([TableWidthClass::TwoLine])
+            {
                 for all_repos in [false, true] {
                     overrides.insert(
                         (mode, class, all_repos),
@@ -5858,10 +5941,10 @@ mod tests {
                 }
             }
         }
-        // 3 modes × 3 classes × 2 scopes — the map can never hold more.
-        assert_eq!(overrides.len(), 18);
+        // 3 modes × 4 classes × 2 scopes.
+        assert_eq!(overrides.len(), 24);
         overrides.insert((Mode::Authored, TableWidthClass::Wide, true), vec![px(9.0)]);
-        assert_eq!(overrides.len(), 18);
+        assert_eq!(overrides.len(), 24);
         // Each (mode, class, scope) layout is stored independently.
         assert_ne!(
             overrides[&(Mode::Authored, TableWidthClass::Compact, false)],

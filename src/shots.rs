@@ -284,6 +284,9 @@ enum Then {
     #[default]
     Nothing,
     CheckActionTitles,
+    Details {
+        two_line: bool,
+    },
     /// Several PRs selected, by their place among the PR rows.
     Select(&'static [usize]),
     /// The shortcut sheet open over the board.
@@ -325,8 +328,13 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
         cx.set_global(boot.look());
     });
     let mut state = None;
+    let height = if matches!(scene.then, Then::Details { .. }) {
+        560.
+    } else {
+        800.
+    };
     let window = cx
-        .open_window(size(px(scene.width), px(800.)), |window, cx| {
+        .open_window(size(px(scene.width), px(height)), |window, cx| {
             let (root, board) = boot.open(window, cx);
             state = Some(board);
             root
@@ -430,6 +438,86 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
+        Then::Details { two_line } => {
+            use gpui_component::table::TableDelegate;
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .unwrap();
+            let root = crate::app::SHOTS_ROOT
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .unwrap();
+            let identity = |cx: &mut gpui::App| {
+                let table = table.read(cx);
+                let selected = table.selected_row().unwrap();
+                (
+                    root.read(cx).shots_selected_id(cx).unwrap(),
+                    table.delegate().row_label(selected, cx).unwrap(),
+                )
+            };
+            let before = cx.update(identity);
+            let mut widths = cx.update(|cx| table.read(cx).delegate().column_widths());
+            // Cross the 849 boundary with a manual layout, a range, and a
+            // partially scrolled first row. The three share a single caret.
+            let exercise_resize = two_line && scene.width > 900.;
+            if exercise_resize {
+                widths[0] += px(5.);
+                widths[1] -= px(5.);
+                cx.update(|cx| {
+                    table.update(cx, |table, cx| {
+                        let ids = [1, 2].map(|i| table.delegate().shots_pr_id(i));
+                        table.delegate_mut().set_multi(ids);
+                        table
+                            .vertical_scroll_handle
+                            .0
+                            .borrow()
+                            .base_handle
+                            .set_offset(gpui::point(px(0.), px(-45.)));
+                        cx.emit(gpui_component::table::TableEvent::ColumnWidthsChanged(
+                            widths.clone(),
+                        ));
+                    })
+                });
+            }
+            for open in [true, false, true] {
+                cx.update(|cx| {
+                    root.update(cx, |app, cx| {
+                        if open {
+                            app.shots_open_details(cx)
+                        } else {
+                            app.shots_close_details(cx)
+                        }
+                    })
+                });
+                settle(&mut cx, Duration::from_secs(5), |_| true);
+                cx.update(|cx| {
+                    let (id, label) = identity(cx);
+                    assert_eq!(id, before.0, "{}", scene.name);
+                    // Medium also speaks Labels, which move to Details in Compact.
+                    if scene.width == 900. || !open {
+                        assert_eq!(label, before.1, "{}", scene.name);
+                    }
+                    let current = table.read(cx).delegate().column_widths();
+                    assert_eq!(current.len() == 3, open && two_line, "{}", scene.name);
+                    if exercise_resize {
+                        let table = table.read(cx);
+                        assert_eq!(table.delegate().multi_len(), 2);
+                        let y = table
+                            .vertical_scroll_handle
+                            .0
+                            .borrow()
+                            .base_handle
+                            .offset()
+                            .y;
+                        assert_eq!(y, px(if open { -72. } else { -45. }));
+                    }
+                    if !open {
+                        assert_eq!(current, widths);
+                    }
+                });
+            }
+        }
         Then::CheckActionTitles => {
             let table = crate::table::SHOTS_TABLE
                 .with(|slot| slot.borrow().clone())
@@ -3680,6 +3768,47 @@ fn narrow_board() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn narrow_details() {
+    for skin in ["classic", "glacier"] {
+        let inset = if skin == "glacier" {
+            crate::skin::SHEET_INSET as u32
+        } else {
+            0
+        };
+        for (view, theme, position, width) in [
+            ("authored", "light", "right", 900),
+            ("review", "dark", "right", 900),
+            ("all", "light", "right", 900),
+            ("authored", "dark", "bottom", 900),
+            ("authored", "light", "right", 1209 + inset),
+            ("authored", "light", "right", 1210 + inset),
+        ] {
+            let mut config = format!("details_position = \"{position}\"\n{}", demo_config(theme))
+                .replace("view = \"authored\"", &format!("view = \"{view}\""));
+            if view == "all" {
+                config = config.replace("scope = \"all\"", "scope = \"repo\"");
+            }
+            board_scene_in(
+                &BoardScene {
+                    theme,
+                    skin,
+                    width: width as f32,
+                    select: Some(1),
+                    hover: Some(3),
+                    reading: None,
+                    waiting: false,
+                    name: format!("details-{position}-{view}-{skin}-{width}-{theme}"),
+                    then: Then::Details {
+                        two_line: position == "right" && width < 1210 + inset,
+                    },
+                },
+                config,
+            );
         }
     }
 }

@@ -89,6 +89,61 @@ pub(super) fn matching_review(row: &BoardRow) -> Option<usize> {
 }
 
 impl BoardTableDelegate {
+    pub(super) fn two_line_cell(
+        &mut self,
+        at: usize,
+        row_ix: usize,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let column = gpui_component::v_flex()
+            .text_sm()
+            .w_full()
+            .h(px(40.))
+            .justify_center();
+        let line = || h_flex().w_full().h(px(20.)).flex_shrink_0();
+        match col_ix {
+            0 => {
+                let mut status = line().child(self.ci_cell(at, row_ix, col_ix, window, cx));
+                let row = &self.rows[at];
+                if self.mode == Mode::Review && row.unresolved > 0 {
+                    let count = format!(
+                        "{}{}",
+                        row.unresolved,
+                        if row.unresolved_capped { "+" } else { "" }
+                    );
+                    status = status.child(
+                        threads(&count, cx.theme().warning)
+                            .id(("thread-count", row_ix))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("{count} unresolved threads"))
+                                    .build(window, cx)
+                            }),
+                    );
+                }
+                column
+                    .child(line().child(self.pr_cell(at, row_ix, col_ix, window, cx)))
+                    .child(status)
+            }
+            1 => column
+                .child(line().child(self.title_cell(at, row_ix, col_ix, window, cx)))
+                .child(line().child(self.note_cell(at, row_ix, col_ix, window, cx))),
+            _ => {
+                let column = column.when(self.all_repos, |d| {
+                    d.child(line().child(self.repo_cell(at, row_ix, col_ix, window, cx)))
+                });
+                let meta = if self.mode == Mode::Authored {
+                    self.compact_review(at, row_ix, col_ix, window, cx.theme())
+                } else {
+                    self.author_cell(at, row_ix, col_ix, window, cx)
+                };
+                column.child(line().child(meta))
+            }
+        }
+        .into_any_element()
+    }
+
     pub(super) fn compact_review(
         &mut self,
         at: usize,
