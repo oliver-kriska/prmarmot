@@ -283,6 +283,10 @@ struct BoardScene<'a> {
 enum Then {
     #[default]
     Nothing,
+    CheckTitles(&'static [u64]),
+    Details {
+        two_line: bool,
+    },
     /// Several PRs selected, by their place among the PR rows.
     Select(&'static [usize]),
     /// The shortcut sheet open over the board.
@@ -296,9 +300,11 @@ enum Then {
 }
 
 fn board_scene(scene: &BoardScene) -> PathBuf {
-    let theme = scene.theme;
-    let mut config =
-        demo_config(theme).replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin));
+    board_scene_in(scene, demo_config(scene.theme))
+}
+
+fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
+    let mut config = config.replace("skin = \"classic\"", &format!("skin = \"{}\"", scene.skin));
     if scene.waiting {
         config = config
             .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/waiting\"")
@@ -322,8 +328,13 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
         cx.set_global(boot.look());
     });
     let mut state = None;
+    let height = if matches!(scene.then, Then::Details { .. }) {
+        560.
+    } else {
+        800.
+    };
     let window = cx
-        .open_window(size(px(scene.width), px(800.)), |window, cx| {
+        .open_window(size(px(scene.width), px(height)), |window, cx| {
             let (root, board) = boot.open(window, cx);
             state = Some(board);
             root
@@ -427,6 +438,118 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
+        Then::Details { two_line } => {
+            use gpui_component::table::TableDelegate;
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .unwrap();
+            let root = crate::app::SHOTS_ROOT
+                .with(|slot| slot.borrow().clone())
+                .and_then(|weak| weak.upgrade())
+                .unwrap();
+            let identity = |cx: &mut gpui::App| {
+                let table = table.read(cx);
+                let selected = table.selected_row().unwrap();
+                (
+                    root.read(cx).shots_selected_id(cx).unwrap(),
+                    table.delegate().row_label(selected, cx).unwrap(),
+                )
+            };
+            let before = cx.update(identity);
+            let mut widths = cx.update(|cx| table.read(cx).delegate().column_widths());
+            // Cross the 849 boundary with a manual layout, a range, and a
+            // partially scrolled first row. The three share a single caret.
+            let exercise_resize = two_line && scene.width > 900.;
+            if exercise_resize {
+                widths[0] += px(5.);
+                widths[1] -= px(5.);
+                cx.update(|cx| {
+                    table.update(cx, |table, cx| {
+                        let ids = [1, 2].map(|i| table.delegate().shots_pr_id(i));
+                        table.delegate_mut().set_multi(ids);
+                        table
+                            .vertical_scroll_handle
+                            .0
+                            .borrow()
+                            .base_handle
+                            .set_offset(gpui::point(px(0.), px(-45.)));
+                        cx.emit(gpui_component::table::TableEvent::ColumnWidthsChanged(
+                            widths.clone(),
+                        ));
+                    })
+                });
+            }
+            for open in [true, false, true] {
+                cx.update(|cx| {
+                    root.update(cx, |app, cx| {
+                        if open {
+                            app.shots_open_details(cx)
+                        } else {
+                            app.shots_close_details(cx)
+                        }
+                    })
+                });
+                settle(&mut cx, Duration::from_secs(5), |_| true);
+                cx.update(|cx| {
+                    let (id, label) = identity(cx);
+                    assert_eq!(id, before.0, "{}", scene.name);
+                    // Medium also speaks Labels, which move to Details in Compact.
+                    if scene.width == 900. || !open {
+                        assert_eq!(label, before.1, "{}", scene.name);
+                    }
+                    let current = table.read(cx).delegate().column_widths();
+                    assert_eq!(current.len() == 3, open && two_line, "{}", scene.name);
+                    if open && two_line {
+                        assert_compact_notes(
+                            table.read(cx).delegate(),
+                            state.read(cx).mode,
+                            scene.skin,
+                            cx,
+                        );
+                    }
+                    if exercise_resize {
+                        let table = table.read(cx);
+                        assert_eq!(table.delegate().multi_len(), 2);
+                        let y = table
+                            .vertical_scroll_handle
+                            .0
+                            .borrow()
+                            .base_handle
+                            .offset()
+                            .y;
+                        assert_eq!(y, px(if open { -72. } else { -45. }));
+                    }
+                    if !open {
+                        assert_eq!(current, widths);
+                    }
+                });
+            }
+        }
+        Then::CheckTitles(numbers) => {
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            cx.update(|cx| {
+                let d = table.read(cx).delegate();
+                assert_compact_notes(d, state.read(cx).mode, scene.skin, cx);
+                for &n in numbers {
+                    let row = state
+                        .read(cx)
+                        .rows
+                        .iter()
+                        .find(|row| row.number == n)
+                        .unwrap();
+                    assert_eq!(
+                        d.shots_drawn[&row.id].title, row.title,
+                        "{} #{n}",
+                        scene.name
+                    );
+                }
+            });
+        }
         Then::DoneReading => done_reading_on_the_board(&mut cx, any, &state, scene),
         Then::Select(places) => {
             let table = crate::table::SHOTS_TABLE
@@ -499,6 +622,46 @@ fn board_scene(scene: &BoardScene) -> PathBuf {
     std::env::remove_var("PRMARMOT_DEMO_WAITING");
     let _ = std::fs::remove_dir_all(home);
     path
+}
+
+/// At 900 pt the Glacier Review queue needs both short forms, with or
+/// without right Details. Only the painted text can change.
+fn assert_compact_notes(
+    d: &crate::table::BoardTableDelegate,
+    mode: prmarmot_core::board::Mode,
+    skin: &str,
+    cx: &gpui::App,
+) {
+    use gpui_component::table::TableDelegate;
+    use prmarmot_core::board::{compact_note_primary, Mode};
+
+    let numbers: &[u64] = match mode {
+        Mode::Review => &[527, 529],
+        Mode::AllOpen => &[527],
+        Mode::Authored => return,
+    };
+    for &number in numbers {
+        let ix = d
+            .shots_pr_rows()
+            .into_iter()
+            .find(|&i| d.row(i).unwrap().number == number)
+            .unwrap();
+        let row = d.row(ix).unwrap();
+        let drawn = &d.shots_drawn[&row.id];
+        let long = d.noun.note_presentation(row).primary;
+        let short = compact_note_primary(&long);
+        assert_ne!(short, long);
+        if (mode == Mode::Review && skin == "glacier") || drawn.note_primary != long {
+            assert_eq!(drawn.note_primary, short, "#{number}");
+        }
+        assert_eq!(drawn.note_tooltip.lines().next(), Some(long.as_str()));
+        assert!(d.row_label(ix, cx).unwrap().contains(long.as_str()));
+        let (_, details) = crate::table::row_copy_items(row, mode, d.noun)
+            .into_iter()
+            .find(|(label, _)| *label == "Copy all details")
+            .unwrap();
+        assert!(details.lines().any(|line| line == long));
+    }
 }
 
 /// Then::DoneReading: only the row with a saved place offers Done
@@ -2454,12 +2617,12 @@ enum StackScene {
 
 /// The stacks board (`PRMARMOT_DEMO_STACKS`) in one view, the scene's PR
 /// selected with Details open. Asserts what the rows and Details say.
-fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
+fn stack_scene(scene: StackScene, theme: &str, width: f32, position: &str) -> PathBuf {
     let view = match scene {
         StackScene::Chain | StackScene::Siblings => "review",
         StackScene::Approved | StackScene::ApprovedFiltered => "authored",
     };
-    let config = demo_config(theme)
+    let config = format!("details_position = \"{position}\"\n{}", demo_config(theme))
         .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
         .replace("scope = \"all\"", "scope = \"repo\"")
         .replace("view = \"authored\"", &format!("view = \"{view}\""));
@@ -2612,6 +2775,7 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
         &format!(
             "stack-order-{}-{}-{theme}",
             match scene {
+                StackScene::Chain if position == "right" => "chain-right",
                 StackScene::Chain => "chain",
                 StackScene::Siblings => "siblings",
                 StackScene::Approved => "approved",
@@ -2633,45 +2797,55 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
                 .unwrap_or_default()
         })
     };
-    let narrow = width < 1000.;
     match scene {
         StackScene::Chain => {
+            let compact = width < crate::table::COMPACT_MAX || position == "right";
+            let widths = cx.update(|cx| table.read(cx).delegate().column_widths());
+            assert_eq!(
+                widths[2] == px(36.),
+                compact,
+                "CI at {width} pt, {position}"
+            );
             let (add, write) = (drawn(&mut cx, 541), drawn(&mut cx, 542));
             println!(
-                "shots: {width} #541 cue={} {:?}; #542 {:?}",
+                "shots: {width} {position} #541 cue={} {:?}; #542 {:?}",
                 add.cue, add.title, write.title
             );
-            // The board tells the two layers apart by their own words.
-            assert!(add.title.starts_with("Ledger: add t"), "{:?}", add.title);
+            // Both layouts leave enough room for the cue and the words
+            // that distinguish the two layers, even with Details open.
+            assert!(add.cue, "#541's cue at {width} pt");
             assert!(
-                write.title.starts_with("Ledger: write"),
+                add.title.starts_with("Ledger: add the entry schema"),
                 "{:?}",
-                write.title
+                add.title
             );
-            assert_eq!(add.cue, !narrow, "#541's cue at {width} pt");
-            assert!(
-                drawn(&mut cx, 571).cue || narrow,
-                "#571's cue at {width} pt"
-            );
-            // Hover and selection never flip it: move both off #541, redraw.
+            assert!(!write.cue, "#542 must not read first at {width} pt");
+            assert_eq!(write.title, "Ledger: write entries in batches");
+            assert!(drawn(&mut cx, 571).cue, "#571's cue at {width} pt");
+            // Compare selected, hovered and idle. Only the wide board
+            // (1440 with Details below) can shorten a title for Diff.
             let other = id_of(&mut cx, 552);
-            cx.update_window(any, |_, window, cx| {
-                table.update(cx, |table, cx| {
-                    let ix = table.delegate().display_index_of_id(&other).expect("#552");
-                    table.set_selected_row(ix, cx);
-                    table.delegate_mut().shots_hover(None);
-                    cx.notify();
-                });
-                window.refresh();
-                let arena = window.draw(cx);
-                arena.clear(cx);
-            })
-            .expect("move the selection");
-            assert_eq!(
-                drawn(&mut cx, 541).cue,
-                add.cue,
-                "selection moved the cue at {width} pt"
-            );
+            for hover in [true, false] {
+                cx.update_window(any, |_, window, cx| {
+                    table.update(cx, |table, cx| {
+                        let rows = table.delegate();
+                        let ix = rows.display_index_of_id(&other).expect("#552");
+                        let first = rows.display_index_of_id(&selected_id).expect("#541");
+                        table.set_selected_row(ix, cx);
+                        table.delegate_mut().shots_hover(hover.then_some(first));
+                        cx.notify();
+                    });
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("move the selection");
+                let after = drawn(&mut cx, 541);
+                assert!(after.cue, "#541 lost its cue at {width} pt, hover={hover}");
+                if compact {
+                    assert_eq!(after.title, add.title, "{width} pt, hover={hover}");
+                }
+            }
         }
         StackScene::Approved => {
             let fact = drawn(&mut cx, 562).fact;
@@ -2682,7 +2856,7 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
                     .is_none_or(|f| f == " · Lower layer #561 is open"),
                 "{fact:?}"
             );
-            if !narrow {
+            if width >= 1000. {
                 assert!(fact.is_some(), "the fact returns at {width} pt");
             }
         }
@@ -2720,10 +2894,11 @@ fn stack_reading_order() {
                 StackScene::Siblings,
                 StackScene::Approved,
             ] {
-                stack_scene(scene, theme, width);
+                stack_scene(scene, theme, width, "auto");
             }
         }
-        stack_scene(StackScene::ApprovedFiltered, theme, 1440.);
+        stack_scene(StackScene::Chain, theme, 1440., "right");
+        stack_scene(StackScene::ApprovedFiltered, theme, 1440., "auto");
     }
 }
 
@@ -3611,6 +3786,161 @@ fn diff_colours_picker() {
         assert_eq!(chosen, expected);
         assert!(shoot(&mut cx, any, name).exists());
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[test]
+fn narrow_board() {
+    for skin in ["classic", "glacier"] {
+        for theme in ["light", "dark"] {
+            for view in ["authored", "review", "all"] {
+                let mut config = demo_config(theme)
+                    .replace("view = \"authored\"", &format!("view = \"{view}\""));
+                if view == "all" {
+                    config = config.replace("scope = \"all\"", "scope = \"repo\"");
+                }
+                let mut widths = vec![900];
+                if theme == "light" && view == "authored" {
+                    let inset = if skin == "glacier" {
+                        crate::skin::SHEET_INSET as u32
+                    } else {
+                        0
+                    };
+                    widths.extend([1000, 1119 + inset, 1120 + inset, 1440]);
+                }
+                for width in widths {
+                    board_scene_in(
+                        &BoardScene {
+                            theme,
+                            skin,
+                            width: width as f32,
+                            select: Some(1),
+                            hover: Some(3),
+                            reading: None,
+                            waiting: false,
+                            name: format!("board-{view}-{skin}-{width}-{theme}"),
+                            then: match (width, view) {
+                                (900, "authored") => {
+                                    Then::CheckTitles(&[1842, 415, 418, 416, 414, 413, 412])
+                                }
+                                (900, "review") => {
+                                    Then::CheckTitles(&[527, 528, 524, 529, 526, 525])
+                                }
+                                (900, "all") => Then::CheckTitles(&[527]),
+                                _ => Then::Nothing,
+                            },
+                        },
+                        config.clone(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_repo_names_survive_filtering() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    let mut board = open_pr_board_at(&fixture, false, 900.);
+    let table = crate::table::SHOTS_TABLE.with(|s| s.borrow().as_ref().unwrap().upgrade().unwrap());
+    let root = crate::app::SHOTS_ROOT.with(|s| s.borrow().as_ref().unwrap().upgrade().unwrap());
+    let paths = [
+        "alpha-east/shared",
+        "alpha-west/shared",
+        "bravo-east/shared",
+        "bravo-west/shared",
+        "team/indistinguishable-a",
+        "team/indistinguishable-b",
+    ];
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, cx| {
+            state.rows.truncate(paths.len());
+            for (row, path) in state.rows.iter_mut().zip(paths) {
+                // Namesakes are new PRs, outside the demo's saved snoozes.
+                row.id = format!("{path}#{}", row.number);
+                row.repo = path.into();
+            }
+            state.generation += 1;
+            cx.notify();
+        })
+    });
+    let labels = |cx: &mut gpui::App| {
+        let d = table.read(cx).delegate();
+        assert_eq!(d.column_widths()[1], px(76.));
+        d.shots_pr_rows()
+            .into_iter()
+            .map(|ix| {
+                let row = d.row(ix).unwrap();
+                assert_eq!(d.cell_text(ix, 1).as_deref(), Some(row.repo.as_str()));
+                (row.repo.clone(), d.shots_drawn[&row.id].repo.clone())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    settle(&mut board.cx, Duration::from_secs(5), |_| true);
+    let all = board.cx.update(labels);
+    println!("compact repo labels: {all:?}");
+    assert_eq!(
+        all.values().collect::<std::collections::HashSet<_>>().len(),
+        paths.len()
+    );
+    for path in &paths[..4] {
+        assert!(all[*path].starts_with(&path[..2]));
+    }
+    shoot(&mut board.cx, board.window, "board-namesakes");
+    board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            table.update(cx, |t, _| t.delegate_mut().shots_drawn.clear());
+            root.update(cx, |app, cx| {
+                app.shots_search("repo:bravo-east/shared", window, cx)
+            });
+        })
+        .unwrap();
+    settle(&mut board.cx, Duration::from_secs(5), |_| true);
+    let filtered = board.cx.update(labels);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[paths[2]], all[paths[2]]);
+    shoot(&mut board.cx, board.window, "board-namesakes-filtered");
+}
+
+#[test]
+fn narrow_details() {
+    for skin in ["classic", "glacier"] {
+        let inset = if skin == "glacier" {
+            crate::skin::SHEET_INSET as u32
+        } else {
+            0
+        };
+        for (view, theme, position, width) in [
+            ("authored", "light", "right", 900),
+            ("review", "dark", "right", 900),
+            ("all", "light", "right", 900),
+            ("authored", "dark", "bottom", 900),
+            ("authored", "light", "right", 1209 + inset),
+            ("authored", "light", "right", 1210 + inset),
+        ] {
+            let mut config = format!("details_position = \"{position}\"\n{}", demo_config(theme))
+                .replace("view = \"authored\"", &format!("view = \"{view}\""));
+            if view == "all" {
+                config = config.replace("scope = \"all\"", "scope = \"repo\"");
+            }
+            board_scene_in(
+                &BoardScene {
+                    theme,
+                    skin,
+                    width: width as f32,
+                    select: Some(1),
+                    hover: Some(3),
+                    reading: None,
+                    waiting: false,
+                    name: format!("details-{position}-{view}-{skin}-{width}-{theme}"),
+                    then: Then::Details {
+                        two_line: position == "right" && width < 1210 + inset,
+                    },
+                },
+                config,
+            );
+        }
     }
 }
 
