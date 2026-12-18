@@ -55,8 +55,8 @@ values in the code. New features get the next free number in their area.
 - **F-board-18** Which requested review in a stack to read first. In the Review queue, when two or more layers of one
   stack or branch tree ask for your review, the lowest of them reads **Review first** after its layer marker, in
   muted text; Details says "Review this before #43." (or "Other requested reviews build on this one."), and the
-  hover and a screen reader say the same. Where the words would crowd the title (with room kept for the row's Diff
-  button), they are left out and the title keeps the space. Only layers requested from you count: a snoozed layer, one Available to
+  hover and a screen reader say the same. Where the words would crowd the title, they are left out and the title
+  keeps the space. Only layers requested from you count: a snoozed layer, one Available to
   review, one you reviewed and a draft take no part, siblings get no cue, and a layer a filter hides still holds the
   cue back from the one above it. In My PRs and All open, an approved upper layer's Note ends with "Lower layer #41
   is open" (a native stack) or "Targets #41's branch" (a branch tree), muted, its tone unchanged; when the Note's
@@ -66,16 +66,21 @@ values in the code. New features get the next free number in their area.
   Details says "Outside this filter". "Layer 1 isn't loaded" appears only when the layer below is known to be
   missing. Sort, sections, counts and the Dock badge do not change. `prmarmot-cli` shows the same words, and its
   JSON carries `review_first`, `builds_on` and `stack.unloaded_below`. _since v0.24.0_
-- **F-board-7** Columns fit the table in three width classes.
+- **F-board-7** Columns fit the table's width.
   - Below 1,120 px wide the Labels column is hidden; from 1,360 px it gets wider.
   - The width is the table's, so with Details beside it (F-board-16) the columns fit what is left. _since v0.13.0_
   - With All repositories, Title and Note may narrow to 168 and 224 px to leave room for the Repo column, so the
     columns never run past the table's edge. _since v0.13.0_
-  - Note always gets at least as much room as Title.
   - A width you drag is kept for that queue and width class until you quit.
   - Columns can't be sorted or reordered.
 
   _since v0.2.0_
+- **F-board-21** The board switches to compact columns below 1,120 points of table width, with no new setting.
+  CI symbols, short repository names and review summaries leave more room for the title and Note. Repositories
+  with the same name stay distinct even when a filter hides one. **Diff** or
+  **Resume** appears only when it fits beside the whole title, so hovering or selecting a row never shortens it.
+  Below 850 points, each PR takes two lines: the Note sits below the title and CI below the PR number. One press
+  of `↓` still moves to the next PR. Tooltips and VoiceOver keep the full text. _unreleased_
 - **F-board-8** Ways to open and select a PR:
   - `↑` / `↓` selects a row.
   - `Enter`, `o`, or a double-click opens the PR in the browser.
@@ -158,8 +163,8 @@ values in the code. New features get the next free number in their area.
   row still has no room, the sync time and API budget move together to a quiet line below the header. The "need
   you" capsule (with "Partial" beside it on a partial board), the sync time and the API budget stay whole, and the
   explanation on hover keeps every number. _since v0.24.0_
-- **F-board-13** Draft rows are dimmed. Statuses show as coloured dots with text, never emoji; the one exception is
-  🐛 on a `bug` label. _since v0.1.0_
+- **F-board-13** Draft rows are dimmed. Statuses use coloured dots with text or compact symbols (F-board-21).
+  The only emoji is 🐛 on a `bug` label. _since v0.1.0_
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.
   - It needs one repository: with All repositories selected its tab is disabled and says why.
   - When there is no saved board, the desktop asks for 15 PRs first, then continues with the usual page size.
@@ -744,13 +749,13 @@ values in the code. New features get the next free number in their area.
   full-width table as it has always been) or Glacier, which sets the table and Details on an inset sheet with
   rounded corners and a shadow, gives every section a rail and a count capsule in its tone, parts rows with a
   hairline instead of zebra striping, marks the selected row with a rail (and an outline while the window is
-  active), and puts a failing check or a blocking note (a merge conflict, failing CI) in a capsule of its tone
-  while passing, approved, routine and waiting states stay a dot and a word, and an approved section's rail
+  active), and puts a blocking note (a merge conflict, failing CI) in a capsule of its tone. Outside the compact
+  layouts, failing CI gets a capsule too. Approved, routine and waiting states stay a dot and a word; an approved section's rail
   and count are muted. The current repository, Pin, the quick filters, Load more and the selected view say "on"
   one way: a tint of the link colour under the text, a step bolder, with a mark on the toggles; Search and
   Details keep their keycaps. A hovered row is a breath of the text colour, a selected row a stronger tint of
   the accent that stays under the pointer, and section headers take no hover. Label chips keep an opaque fill
-  with an edge on any row. Its Title column gets the room its longest title on screen needs first, up to the
+  with an edge on any row. From 1,120 points of table width, Title gets the room its longest title needs, up to the
   table's width less the widest Note's first phrase, which is never cut; the Note column takes the rest, to the
   table's edge, and shortens its tail. A dragged column width still wins. The "N need you" badge is amber, and
   red only while one of those PRs has a blocking problem. The counts, shortcuts and row heights are the same in
@@ -945,7 +950,7 @@ values in the code. New features get the next free number in their area.
 - **F-reader-1** **Read changes** shows a pull request's changes inside the app, read-only: nothing is written to
   GitHub, and there is no commenting, replying, resolving, approving or Viewed write-back. **Open in browser** opens
   the PR on GitHub. _since v0.23.0_
-- **F-reader-2** Ways in: a **Diff** button at the end of a hovered or selected row's title, `d` with one row
+- **F-reader-2** Ways in: **Diff** beside a hovered or selected row's title where it fits (F-board-21), `d` with one row
   selected, `⌘⏎` / `Ctrl+Enter`, **Read changes** in Details and in the footer, and View → **Read Selected PR's Changes** (_since v0.24.0_; was **Read Changes**). With a
   saved place they read **Resume** and **Continue reading**, and a book icon marks the row. With nothing selected the
   footer's button is disabled and says "Select one PR to read its changes." (where the footer is narrow, "Select

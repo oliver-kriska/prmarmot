@@ -456,13 +456,16 @@ Type size and corner radii are the app's own and no theme changes them.
 `glacier` sets the table on an inset sheet with rounded corners and a shadow,
 gives each section a rail and a count capsule in its tone, parts rows with a
 hairline instead of zebra striping, marks the selected row with a rail, and
-puts a failing check or a blocking note (a conflict, failing CI) in a capsule;
-passing, approved, routine and waiting states stay a dot and a word, and an
+puts a blocking note (a conflict, failing CI) in a capsule. Failing checks get
+a capsule too unless the table is compact. Approved, routine and waiting
+states stay a dot and a word, and an
 approved section's rail is quiet too. The current repository, Pin, the quick
 filters and the selected view all say "on" the same way: a tint of the link
-colour under the text, a step bolder. The Title column gets the room its
-longest title needs first; the Note column takes the rest and shortens its
-tail, but never its first phrase. Both skins draw with any colour set. In
+colour under the text, a step bolder. From 1,120 points of table width, the
+Title column gets the room its longest title needs first; the Note column
+takes the rest and shortens its tail, but never its first phrase. Below that,
+both skins use compact columns and, below 850 points, put the Note under the
+title. Both skins draw with any colour set. In
 every look, the selected segment of a Settings control is filled, edged in
 the link colour and set bolder, and with Studio, Mineral or a theme file the
 Save button and the sign-in buttons take the set's own accent.
@@ -548,8 +551,9 @@ Every feature, with its limits and the version it shipped in, is listed in
   last "ready for review", and drafts and PRs someone already reviewed show
   none. **Requested from you**, **Available to review**, and **Awaiting
   review** list the longest wait first. When only a team was asked and nobody
-  has reviewed, the Note says "team requested, nobody responded"; with nobody
-  asked at all, your PR's Note says "no reviewers".
+  has reviewed, the Note says "team requested, nobody responded" ("awaiting
+  team review" where space is tight). With nobody asked at all, your PR's
+  Note says "no reviewers".
 - **Evidence:** "CI failing" names the failing checks ("CI failing — lint,
   test (macOS)") and "changes requested" names who asked ("changes requested
   by bob"), in the Note and the notification. Details' Checks line ends with
@@ -656,16 +660,17 @@ Every feature, with its limits and the version it shipped in, is listed in
     `state:changes_requested` and `state:requested` also work. The state is
     checked on the loaded PRs, also in All open.
   - `ci:pass`, `ci:fail`, `ci:running`, `ci:none`, and `ci:hidden` keep PRs
-    whose CI column says that (`ci:none` is the column's "—"). `is:draft`
+    with that CI status (`ci:none` means no checks). `is:draft`
     keeps drafts, and `is:conflict` keeps PRs GitHub reports a merge conflict
     on. All are checked on the loaded PRs.
   - `is:agent` keeps PRs a coding agent or bot opened, `is:human` the ones a
     person opened. GitHub's `Bot` accounts count (Copilot, Claude, Dependabot
     and the like); `agent_authors` in config.toml adds logins or `*` patterns
     for an account an agent opens PRs from. An agent's PR that no person has
-    reviewed reads "no human has looked yet" (a `Bot` account's review does
-    not count, and a plain comment is not a review). The **Agents** button
-    beside **Stale** toggles the chip.
+    reviewed reads "no human has looked yet" or, where space is tight,
+    "no human review". A `Bot` account's review does not count, and a plain
+    comment is not a review. The **Agents** button beside **Stale** toggles
+    the chip.
   - Click a label (in the table or in Details), an author, or a repository to
     add it. **+n** lists the labels that didn't fit.
   - A chip's × removes it, and Backspace in an empty box removes the last one.
@@ -818,8 +823,9 @@ here. **Open in browser** takes you to GitHub for any of that.
 
 *Reading changes. Every repository, person and pull request shown is fictional.*
 
-- **Open it:** hover or select a row and click **Diff** at the end of its title,
-  or press `d`. Details and the footer have **Read changes** too. With a saved
+- **Open it:** select a row and press `d`, or click **Diff** on a hovered or
+  selected row. In compact rows **Diff** only appears beside a whole title.
+  Details and the footer have **Read changes** too. With a saved
   place they read **Resume** and **Continue reading**, and `Shift+D` continues
   the last PR you read. **Back to board** or `Esc` returns to the row you came
   from. Nothing is fetched until you open it.
