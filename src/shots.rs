@@ -2617,12 +2617,12 @@ enum StackScene {
 
 /// The stacks board (`PRMARMOT_DEMO_STACKS`) in one view, the scene's PR
 /// selected with Details open. Asserts what the rows and Details say.
-fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
+fn stack_scene(scene: StackScene, theme: &str, width: f32, position: &str) -> PathBuf {
     let view = match scene {
         StackScene::Chain | StackScene::Siblings => "review",
         StackScene::Approved | StackScene::ApprovedFiltered => "authored",
     };
-    let config = demo_config(theme)
+    let config = format!("details_position = \"{position}\"\n{}", demo_config(theme))
         .replace("repo = \"demo-labs/atlas\"", "repo = \"demo-labs/stacks\"")
         .replace("scope = \"all\"", "scope = \"repo\"")
         .replace("view = \"authored\"", &format!("view = \"{view}\""));
@@ -2775,6 +2775,7 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
         &format!(
             "stack-order-{}-{}-{theme}",
             match scene {
+                StackScene::Chain if position == "right" => "chain-right",
                 StackScene::Chain => "chain",
                 StackScene::Siblings => "siblings",
                 StackScene::Approved => "approved",
@@ -2796,45 +2797,55 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
                 .unwrap_or_default()
         })
     };
-    let narrow = width < 1000.;
     match scene {
         StackScene::Chain => {
+            let compact = width < crate::table::COMPACT_MAX || position == "right";
+            let widths = cx.update(|cx| table.read(cx).delegate().column_widths());
+            assert_eq!(
+                widths[2] == px(36.),
+                compact,
+                "CI at {width} pt, {position}"
+            );
             let (add, write) = (drawn(&mut cx, 541), drawn(&mut cx, 542));
             println!(
-                "shots: {width} #541 cue={} {:?}; #542 {:?}",
+                "shots: {width} {position} #541 cue={} {:?}; #542 {:?}",
                 add.cue, add.title, write.title
             );
-            // The board tells the two layers apart by their own words.
-            assert!(add.title.starts_with("Ledger: add t"), "{:?}", add.title);
+            // Both layouts leave enough room for the cue and the words
+            // that distinguish the two layers, even with Details open.
+            assert!(add.cue, "#541's cue at {width} pt");
             assert!(
-                write.title.starts_with("Ledger: write"),
+                add.title.starts_with("Ledger: add the entry schema"),
                 "{:?}",
-                write.title
+                add.title
             );
-            assert_eq!(add.cue, !narrow, "#541's cue at {width} pt");
-            assert!(
-                drawn(&mut cx, 571).cue || narrow,
-                "#571's cue at {width} pt"
-            );
-            // Hover and selection never flip it: move both off #541, redraw.
+            assert!(!write.cue, "#542 must not read first at {width} pt");
+            assert_eq!(write.title, "Ledger: write entries in batches");
+            assert!(drawn(&mut cx, 571).cue, "#571's cue at {width} pt");
+            // Compare selected, hovered and idle. Only the wide board
+            // (1440 with Details below) can shorten a title for Diff.
             let other = id_of(&mut cx, 552);
-            cx.update_window(any, |_, window, cx| {
-                table.update(cx, |table, cx| {
-                    let ix = table.delegate().display_index_of_id(&other).expect("#552");
-                    table.set_selected_row(ix, cx);
-                    table.delegate_mut().shots_hover(None);
-                    cx.notify();
-                });
-                window.refresh();
-                let arena = window.draw(cx);
-                arena.clear(cx);
-            })
-            .expect("move the selection");
-            assert_eq!(
-                drawn(&mut cx, 541).cue,
-                add.cue,
-                "selection moved the cue at {width} pt"
-            );
+            for hover in [true, false] {
+                cx.update_window(any, |_, window, cx| {
+                    table.update(cx, |table, cx| {
+                        let rows = table.delegate();
+                        let ix = rows.display_index_of_id(&other).expect("#552");
+                        let first = rows.display_index_of_id(&selected_id).expect("#541");
+                        table.set_selected_row(ix, cx);
+                        table.delegate_mut().shots_hover(hover.then_some(first));
+                        cx.notify();
+                    });
+                    window.refresh();
+                    let arena = window.draw(cx);
+                    arena.clear(cx);
+                })
+                .expect("move the selection");
+                let after = drawn(&mut cx, 541);
+                assert!(after.cue, "#541 lost its cue at {width} pt, hover={hover}");
+                if compact {
+                    assert_eq!(after.title, add.title, "{width} pt, hover={hover}");
+                }
+            }
         }
         StackScene::Approved => {
             let fact = drawn(&mut cx, 562).fact;
@@ -2845,7 +2856,7 @@ fn stack_scene(scene: StackScene, theme: &str, width: f32) -> PathBuf {
                     .is_none_or(|f| f == " · Lower layer #561 is open"),
                 "{fact:?}"
             );
-            if !narrow {
+            if width >= 1000. {
                 assert!(fact.is_some(), "the fact returns at {width} pt");
             }
         }
@@ -2883,10 +2894,11 @@ fn stack_reading_order() {
                 StackScene::Siblings,
                 StackScene::Approved,
             ] {
-                stack_scene(scene, theme, width);
+                stack_scene(scene, theme, width, "auto");
             }
         }
-        stack_scene(StackScene::ApprovedFiltered, theme, 1440.);
+        stack_scene(StackScene::Chain, theme, 1440., "right");
+        stack_scene(StackScene::ApprovedFiltered, theme, 1440., "auto");
     }
 }
 
