@@ -132,8 +132,7 @@ mod tests {
         assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 212);
     }
 
-    /// Hub 1229 #2: the hidden-thread marker is Lucide's outline speech
-    /// bubble, embedded; the eye-off it replaced is gone.
+    /// Hidden threads use the speech bubble. The eye-off marks hidden CI.
     #[test]
     fn the_hidden_thread_marker_is_the_speech_bubble() {
         let bytes = Assets
@@ -142,7 +141,10 @@ mod tests {
             .expect("the marker glyph is embedded");
         let svg = std::str::from_utf8(&bytes).unwrap();
         assert!(svg.contains("M22 17a2 2 0 0 1-2 2H6.828"), "{svg}");
-        assert!(Assets.load("icons/eye-off.svg").unwrap().is_none());
+        assert_eq!(
+            crate::reader::HIDDEN_THREAD_ICON,
+            "icons/message-square.svg"
+        );
     }
 
     /// The overview's Open on GitHub carries Lucide's external-link mark

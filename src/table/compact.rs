@@ -4,6 +4,35 @@
 use super::*;
 use prmarmot_core::board::{ReviewState, ReviewVerdict};
 
+/// Resolve collisions *after* measuring, across the loaded scope. Only
+/// indistinguishable painted labels need a short, path-ordered number.
+pub(super) fn fit_repos(
+    window: &mut Window,
+    labels: &HashMap<String, String>,
+    room: Pixels,
+) -> HashMap<String, String> {
+    let mut groups = HashMap::new();
+    for (path, label) in labels {
+        let shown = elide(window, label, room, None);
+        groups.entry(shown).or_insert_with(Vec::new).push(path);
+    }
+    let mut result = HashMap::with_capacity(labels.len());
+    let mut collisions = Vec::new();
+    for (label, paths) in groups {
+        if paths.len() == 1 {
+            result.insert(paths[0].clone(), label);
+        } else {
+            collisions.extend(paths);
+        }
+    }
+    collisions.sort_unstable();
+    for (i, path) in collisions.into_iter().enumerate() {
+        let numbered = format!("{}·{}", i + 1, labels[path]);
+        result.insert(path.clone(), elide(window, &numbered, room, None));
+    }
+    result
+}
+
 /// Short forms only for these complete statuses. Owner prefixes, remedies
 /// and check names can contain the same punctuation as a status.
 pub(super) fn short_status(primary: &str) -> &str {

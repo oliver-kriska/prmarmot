@@ -366,7 +366,6 @@ fn elide(window: &mut Window, text: &str, max_width: Pixels, weight: Option<Font
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CellPart {
     Title,
-    Repo,
     Author,
     ReviewNames,
     NotePrimary,
@@ -383,6 +382,8 @@ enum CellPart {
 struct CellFits {
     rem: Pixels,
     elided: HashMap<(usize, CellPart), (String, Pixels, String)>,
+    // At most one entry per repository in the current bounded board.
+    repos: HashMap<String, String>,
     chips: HashMap<usize, (f32, ChipFit)>,
 }
 
@@ -397,6 +398,7 @@ const MAX_CELL_FITS: usize = 4096;
 impl CellFits {
     fn clear(&mut self) {
         self.elided.clear();
+        self.repos.clear();
         self.chips.clear();
     }
 
@@ -1185,6 +1187,7 @@ pub struct BoardTableDelegate {
 #[cfg(all(test, feature = "shots"))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ShotsDrawn {
+    pub repo: String,
     /// "Review first" beside the title.
     pub cue: bool,
     /// The title text, as elided.
@@ -1270,6 +1273,7 @@ impl BoardTableDelegate {
     /// make a repository look like a different one. Replaced on each sync.
     pub fn set_loaded_repos(&mut self, rows: &[BoardRow]) {
         self.repo_labels.clear();
+        self.fits.repos.clear();
         if !self.all_repos {
             return;
         }
@@ -1285,8 +1289,8 @@ impl BoardTableDelegate {
                     .insert(paths[0].to_owned(), name.to_owned());
                 continue;
             }
-            // Skip a shared namespace, including long matching owner prefixes,
-            // so the distinguishing characters survive end truncation.
+            // Keep both the owner and the first distinguishing letters:
+            // alpha-east and bravo-east must not both become …east.
             paths.sort_unstable();
             for (i, &path) in paths.iter().enumerate() {
                 // The longest shared prefix is with a sorted neighbour.
@@ -1303,7 +1307,8 @@ impl BoardTableDelegate {
                     .max()
                     .unwrap_or_default();
                 let label = if common > 3 {
-                    format!("…{}", &path[common..])
+                    let owner: String = path[..common].chars().take(2).collect();
+                    format!("{owner}…{}", &path[common..])
                 } else {
                     path.to_owned()
                 };
@@ -2437,17 +2442,19 @@ impl BoardTableDelegate {
         let muted = theme.muted_foreground;
         let chip = FilterChip::new(Qualifier::Repo, row.repo.as_str());
         let text = if self.class.narrow() {
-            let label = self.repo_labels.get(&row.repo).unwrap_or(&row.repo);
-            self.fits.elide(
-                window,
-                (at, CellPart::Repo),
-                label,
-                self.columns[col_ix].width - px(CELL_PADDING),
-                None,
-            )
+            self.fits.check(window);
+            if self.fits.repos.is_empty() {
+                let room = self.columns[col_ix].width - px(CELL_PADDING);
+                self.fits.repos = compact::fit_repos(window, &self.repo_labels, room);
+            }
+            self.fits.repos.get(&row.repo).unwrap_or(&row.repo).clone()
         } else {
             row.repo.clone()
         };
+        #[cfg(all(test, feature = "shots"))]
+        {
+            self.shots_drawn.entry(row.id.clone()).or_default().repo = text.clone();
+        }
         div()
             .text_color(muted)
             .child(self.filter_target(("repo-filter", row_ix), text, Some(chip)))
@@ -2870,15 +2877,15 @@ impl BoardTableDelegate {
         } else {
             primary_color
         };
-        // pr_2: the terminal column needs an optical margin the 6px
-        // cell pad doesn't give (critique #4).
+        // Only a terminal Note needs an extra optical margin.
+        let terminal = self.class != TableWidthClass::TwoLine;
         let narrow = self.class.narrow();
         let mut cell = h_flex()
             .w_full()
             .when(!narrow, |d| d.gap_1p5())
             .items_center()
             .overflow_hidden()
-            .pr_2();
+            .when(terminal, |d| d.pr_2());
         if let Some(color) = dot_color.filter(|_| !capsule) {
             cell = cell.child(status_dot(color).when(narrow, |d| d.mr_1p5()));
         }
@@ -2903,7 +2910,8 @@ impl BoardTableDelegate {
         let room = self.columns[col_ix].width
             - wait_w
             - size_w
-            - px(CELL_PADDING + 8.0 + dot_region + ELIDE_SAFETY)
+            - px(CELL_PADDING + dot_region + ELIDE_SAFETY)
+            - px(if terminal { 8. } else { 0. })
             - px(if narrow { 0. } else { GAP_1P5 * 3. });
         let mut primary_w = measure_width(window, &primary);
         let primary = if primary_w > room {
@@ -2941,6 +2949,11 @@ impl BoardTableDelegate {
         if let Some((before, count)) = threads {
             let room = tail_room - measure_width(window, count) - px(20.);
             if room >= px(0.) {
+                let before = if !terminal && measure_width(window, before) > room {
+                    before.strip_prefix(" —").unwrap_or(before)
+                } else {
+                    before
+                };
                 let before = self
                     .fits
                     .elide(window, (at, CellPart::NoteTail), before, room, None);
@@ -5490,8 +5503,8 @@ mod tests {
         d.set_loaded_repos(&loaded);
         d.set_rows_and_attention(vec![loaded[1].clone()], RowAttention::default());
         assert_eq!(d.repo_labels["team/solo"], "solo");
-        assert_eq!(d.repo_labels["acme/one/north/shared"], "…north/shared");
-        assert_eq!(d.repo_labels["acme/one/south/shared"], "…south/shared");
+        assert_eq!(d.repo_labels["acme/one/north/shared"], "ac…north/shared");
+        assert_eq!(d.repo_labels["acme/one/south/shared"], "ac…south/shared");
         assert_eq!(d.repo_labels["other/shared"], "other/shared");
     }
 

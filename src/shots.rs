@@ -3777,6 +3777,71 @@ fn narrow_board() {
 }
 
 #[test]
+fn narrow_repo_names_survive_filtering() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/demo/reader/atlas-128");
+    let mut board = open_pr_board_at(&fixture, false, 900.);
+    let table = crate::table::SHOTS_TABLE.with(|s| s.borrow().as_ref().unwrap().upgrade().unwrap());
+    let root = crate::app::SHOTS_ROOT.with(|s| s.borrow().as_ref().unwrap().upgrade().unwrap());
+    let paths = [
+        "alpha-east/shared",
+        "alpha-west/shared",
+        "bravo-east/shared",
+        "bravo-west/shared",
+        "team/indistinguishable-a",
+        "team/indistinguishable-b",
+    ];
+    board.cx.update(|cx| {
+        board.state.update(cx, |state, cx| {
+            state.rows.truncate(paths.len());
+            for (row, path) in state.rows.iter_mut().zip(paths) {
+                // Namesakes are new PRs, outside the demo's saved snoozes.
+                row.id = format!("{path}#{}", row.number);
+                row.repo = path.into();
+            }
+            state.generation += 1;
+            cx.notify();
+        })
+    });
+    let labels = |cx: &mut gpui::App| {
+        let d = table.read(cx).delegate();
+        assert_eq!(d.column_widths()[1], px(76.));
+        d.shots_pr_rows()
+            .into_iter()
+            .map(|ix| {
+                let row = d.row(ix).unwrap();
+                assert_eq!(d.cell_text(ix, 1).as_deref(), Some(row.repo.as_str()));
+                (row.repo.clone(), d.shots_drawn[&row.id].repo.clone())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    settle(&mut board.cx, Duration::from_secs(5), |_| true);
+    let all = board.cx.update(labels);
+    println!("compact repo labels: {all:?}");
+    assert_eq!(
+        all.values().collect::<std::collections::HashSet<_>>().len(),
+        paths.len()
+    );
+    for path in &paths[..4] {
+        assert!(all[*path].starts_with(&path[..2]));
+    }
+    shoot(&mut board.cx, board.window, "board-namesakes");
+    board
+        .cx
+        .update_window(board.window, |_, window, cx| {
+            table.update(cx, |t, _| t.delegate_mut().shots_drawn.clear());
+            root.update(cx, |app, cx| {
+                app.shots_search("repo:bravo-east/shared", window, cx)
+            });
+        })
+        .unwrap();
+    settle(&mut board.cx, Duration::from_secs(5), |_| true);
+    let filtered = board.cx.update(labels);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[paths[2]], all[paths[2]]);
+    shoot(&mut board.cx, board.window, "board-namesakes-filtered");
+}
+
+#[test]
 fn narrow_details() {
     for skin in ["classic", "glacier"] {
         let inset = if skin == "glacier" {
