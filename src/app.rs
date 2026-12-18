@@ -497,10 +497,10 @@ pub struct RootView {
     /// user dragged. Bounded by construction: 3 views × 3 classes × 2 scopes
     /// = 18 entries.
     col_overrides: HashMap<(Mode, TableWidthClass, bool), Vec<Pixels>>,
-    /// Glacier: the widest Title and Note of the shown rows, with the display
+    /// Measured Title, Note and number widths of the shown rows, with the display
     /// version they were measured at; `None` until measured or after a look
     /// change (the weight they are measured at changes with the skin).
-    content_need: Option<(u64, crate::table::ContentNeed)>,
+    content_need: Option<(u64, crate::table::ContentNeed, f32)>,
     /// Whether a row the header's "need you" counts carries the danger tone,
     /// for the Glacier badge's colour.
     needs_you_danger: bool,
@@ -1770,6 +1770,9 @@ impl RootView {
                 .delegate_mut()
                 .set_section_order(self.section_order.clone());
             table.delegate_mut().empty = empty;
+            table
+                .delegate_mut()
+                .set_loaded_repos(&self.state.read(cx).rows);
             table.delegate_mut().set_rows_and_attention(rows, attention);
             table.refresh(cx);
             let target = if let Some(anchors) = anchors {
@@ -1837,7 +1840,7 @@ impl RootView {
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_scope(all_repos);
             table.delegate_mut().set_mode(mode);
-            table.delegate_mut().set_columns(cols);
+            table.delegate_mut().set_columns(self.width_class, cols);
             table.refresh(cx);
         });
     }
@@ -2411,7 +2414,7 @@ impl RootView {
         let cols = self.columns_for_current(mode, cx);
         self.table.update(cx, |table, cx| {
             table.delegate_mut().set_mode(mode);
-            table.delegate_mut().set_columns(cols);
+            table.delegate_mut().set_columns(self.width_class, cols);
             table.refresh(cx);
         });
         crate::config::persist_str(
@@ -2430,8 +2433,10 @@ impl RootView {
     fn columns_for_current(&self, mode: Mode, cx: &App) -> Vec<Column> {
         let all_repos = self.state.read(cx).scope.is_all();
         let mut cols = columns_for(mode, self.width_class, self.table_width(cx), all_repos);
-        if crate::skin::glacier(cx) {
-            if let Some((_, need)) = self.content_need {
+        if let Some((_, need, number)) = self.content_need {
+            if self.width_class == TableWidthClass::Compact {
+                crate::table::fit_compact(&mut cols, need, number);
+            } else if crate::skin::glacier(cx) {
                 crate::table::fit_to_content(&mut cols, need, all_repos);
             }
         }
@@ -2445,18 +2450,18 @@ impl RootView {
         cols
     }
 
-    /// Glacier: measure the widest Title and Note once per set of shown rows
+    /// Measure the widest Title and Note once per set of shown rows
     /// and fit the two elastic columns to them (`table::fit_to_content`), so a
     /// title is not cut short beside a Note column with room to spare. Runs
     /// from `render`, where the window's text system is at hand; a repeat
     /// render with the same rows does nothing.
     fn fit_to_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let version = self.table.read(cx).delegate().display_version();
-        if self.content_need.is_some_and(|(seen, _)| seen == version) {
+        if self.content_need.is_some_and(|(seen, ..)| seen == version) {
             return;
         }
-        let need = self.table.read(cx).delegate().content_need(window, cx);
-        self.content_need = Some((version, need));
+        let (need, number) = self.table.read(cx).delegate().content_need(window, cx);
+        self.content_need = Some((version, need, number));
         self.fit_columns(cx);
     }
 
@@ -2522,6 +2527,9 @@ impl RootView {
         let width = self.table_width(cx);
         let new_class = TableWidthClass::from_width(width);
         let class_changed = new_class != self.width_class;
+        if class_changed {
+            self.content_need = None;
+        }
         self.width_class = new_class;
         let mode = self.state.read(cx).mode;
         let all_repos = self.state.read(cx).scope.is_all();
@@ -2535,10 +2543,10 @@ impl RootView {
         let cols = self.columns_for_current(mode, cx);
         let next_widths: Vec<Pixels> = cols.iter().map(|c| c.width).collect();
         self.table.update(cx, |table, cx| {
-            if table.delegate().column_widths() == next_widths {
+            if !class_changed && table.delegate().column_widths() == next_widths {
                 return;
             }
-            table.delegate_mut().set_columns(cols);
+            table.delegate_mut().set_columns(new_class, cols);
             table.refresh(cx);
         });
     }
@@ -4242,7 +4250,10 @@ impl RootView {
             delegate.on_empty_action = Some(std::rc::Rc::new(move |action, window, cx| {
                 let _ = empty_view.update(cx, |this, cx| this.empty_action(action, window, cx));
             }));
-            delegate.set_columns(columns_for(mode, initial_class, initial_width, all_repos));
+            delegate.set_columns(
+                initial_class,
+                columns_for(mode, initial_class, initial_width, all_repos),
+            );
             TableState::new(delegate, window, cx)
                 .sortable(false)
                 .col_movable(false)
@@ -4829,7 +4840,9 @@ impl Render for RootView {
             }
         });
         let glacier = crate::skin::glacier(cx);
-        if glacier && matches!(body, BodyState::Loaded) {
+        if (glacier || self.width_class == TableWidthClass::Compact)
+            && matches!(body, BodyState::Loaded)
+        {
             self.fit_to_content(window, cx);
         }
         let preview = self.settings.as_ref().and_then(|session| {

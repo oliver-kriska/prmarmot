@@ -283,6 +283,7 @@ struct BoardScene<'a> {
 enum Then {
     #[default]
     Nothing,
+    CheckActionTitles,
     /// Several PRs selected, by their place among the PR rows.
     Select(&'static [usize]),
     /// The shortcut sheet open over the board.
@@ -429,6 +430,29 @@ fn board_scene_in(scene: &BoardScene, config: String) -> PathBuf {
     }
     match scene.then {
         Then::Nothing | Then::ReaderSheet => {}
+        Then::CheckActionTitles => {
+            let table = crate::table::SHOTS_TABLE
+                .with(|slot| slot.borrow().clone())
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            cx.update(|cx| {
+                let d = table.read(cx).delegate();
+                for n in [1842, 415, 418, 416, 414, 413, 412] {
+                    let row = state
+                        .read(cx)
+                        .rows
+                        .iter()
+                        .find(|row| row.number == n)
+                        .unwrap();
+                    assert_eq!(
+                        d.shots_drawn[&row.id].title, row.title,
+                        "{} #{n}",
+                        scene.name
+                    );
+                }
+            });
+        }
         Then::DoneReading => done_reading_on_the_board(&mut cx, any, &state, scene),
         Then::Select(places) => {
             let table = crate::table::SHOTS_TABLE
@@ -3646,7 +3670,11 @@ fn narrow_board() {
                             reading: None,
                             waiting: false,
                             name: format!("board-{view}-{skin}-{width}-{theme}"),
-                            then: Then::Nothing,
+                            then: if width == 900 && view == "authored" {
+                                Then::CheckActionTitles
+                            } else {
+                                Then::Nothing
+                            },
                         },
                         config.clone(),
                     );

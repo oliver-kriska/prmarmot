@@ -38,6 +38,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
+mod compact;
+pub use compact::fit_compact;
+
 use crate::design::type_size;
 use crate::design::{self, CHIP_HEIGHT, CHIP_PAD_X, CHIP_RADIUS, STATUS_DOT};
 use crate::skin::{
@@ -82,6 +85,10 @@ pub const COMPACT_MAX: f32 = 1120.0;
 const WIDE_MIN: f32 = 1360.0;
 
 impl TableWidthClass {
+    fn narrow(self) -> bool {
+        self == Self::Compact
+    }
+
     pub fn from_width(width: f32) -> Self {
         if width < COMPACT_MAX {
             Self::Compact
@@ -105,9 +112,7 @@ const REVIEW_W: f32 = 190.0;
 /// All open's Review column on a wide window: reviewer logins run long
 /// ("copilot-pull-request-reviewer") while its Notes are short status phrases.
 const REVIEW_W_ALL_OPEN_MAX: f32 = 320.0;
-const AUTHOR_W_COMPACT: f32 = 96.0;
 const AUTHOR_W: f32 = 116.0;
-const REPO_W_COMPACT: f32 = 120.0;
 const REPO_W: f32 = 168.0;
 /// Title and Note never shrink below these; at the 900px floor the total still
 /// fits without pushing Note offscreen.
@@ -350,6 +355,8 @@ fn elide(window: &mut Window, text: &str, max_width: Pixels, weight: Option<Font
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CellPart {
     Title,
+    Repo,
+    Author,
     ReviewNames,
     NotePrimary,
     NoteTail,
@@ -572,8 +579,8 @@ impl ColumnKind {
 /// Human scanning order (critique #3): identity first (PR), then
 /// WHAT it is (Title), then health (CI), then the merged Review / Author +
 /// Unresolved metadata, then Labels, then the Note. Fixed metadata columns get
-/// bounded widths; Title and Note split the remaining viewport with Note kept
-/// at least as wide as Title. Labels drop out in Compact. Pure — no GPUI
+/// bounded widths; Title and Note split the remaining viewport. Compact
+/// drops Labels and can give a whole title more room than Note. Pure — no GPUI
 /// context — so the layout is unit-tested directly.
 pub fn columns_for(
     mode: Mode,
@@ -583,8 +590,11 @@ pub fn columns_for(
 ) -> Vec<Column> {
     let compact = class == TableWidthClass::Compact;
     let show_labels = !compact;
-    let review_w = if compact { REVIEW_W_COMPACT } else { REVIEW_W };
-    let author_w = if compact { AUTHOR_W_COMPACT } else { AUTHOR_W };
+    let (pr_w, ci_w, review_w, author_w, threads_w) = if compact {
+        (88., 36., 96., 88., 64.)
+    } else {
+        (PR_W, CI_W, REVIEW_W, AUTHOR_W, UNRESOLVED_W)
+    };
     let labels_w = match class {
         TableWidthClass::Compact => 0.0,
         TableWidthClass::Medium => LABELS_W,
@@ -598,20 +608,18 @@ pub fn columns_for(
         TableWidthClass::Medium => REVIEW_W_COMPACT,
         TableWidthClass::Wide => REVIEW_W,
     };
-    let repo_w = if all_repos {
-        if compact {
-            REPO_W_COMPACT
-        } else {
-            REPO_W
-        }
+    let repo_w = if !all_repos {
+        0.
+    } else if compact {
+        76.
     } else {
-        0.0
+        REPO_W
     };
 
     let fixed_sum = match mode {
-        Mode::Authored => PR_W + CI_W + review_w + labels_w + repo_w,
-        Mode::Review => PR_W + CI_W + author_w + UNRESOLVED_W + labels_w + repo_w,
-        Mode::AllOpen => PR_W + CI_W + author_w + all_open_review_w + labels_w + repo_w,
+        Mode::Authored => pr_w + ci_w + review_w + labels_w + repo_w,
+        Mode::Review => pr_w + ci_w + author_w + threads_w + labels_w + repo_w,
+        Mode::AllOpen => pr_w + ci_w + author_w + all_open_review_w + labels_w + repo_w,
     };
     // Elastic remainder, floored so Title/Note always meet their minimums.
     // Every repository adds the Repo column, which the full minimums don't
@@ -620,13 +628,18 @@ pub fn columns_for(
     // the always-visible watch control.
     let title_min = if all_repos { 168.0 } else { TITLE_MIN };
     let note_min = if all_repos { 224.0 } else { NOTE_MIN };
-    let flexible = (viewport_width - fixed_sum - SCROLLBAR_MARGIN).max(title_min + note_min);
-    let mut title_w = ((flexible * TITLE_FLEX_RATIO / QUANTUM).round() * QUANTUM).max(title_min);
-    let mut note_w = (flexible - title_w).max(note_min);
-    if note_w < title_w {
-        // Never let Title out-grow Note — Note is the product.
-        title_w = note_w;
-    }
+    let flexible = viewport_width - fixed_sum - SCROLLBAR_MARGIN;
+    let (title_w, mut note_w) = if compact {
+        let title = (284. + (flexible - 580.).max(0.) / 2.)
+            .min(flexible - 240.)
+            .max(120.);
+        (title, (flexible - title).max(120.))
+    } else {
+        let flexible = flexible.max(title_min + note_min);
+        let title = ((flexible * TITLE_FLEX_RATIO / QUANTUM).round() * QUANTUM).max(title_min);
+        let note = (flexible - title).max(note_min);
+        (title.min(note), note)
+    };
     // All open on a wide window: Review takes what the Note has beyond the
     // Title's width, never the Title's share, so a long reviewer login stops
     // being cut off beside a Note column that is mostly empty.
@@ -641,13 +654,13 @@ pub fn columns_for(
     let col = |kind: ColumnKind, w: f32| kind.column(w);
     match mode {
         Mode::Authored => {
-            let mut cols = vec![col(ColumnKind::Pr, PR_W)];
+            let mut cols = vec![col(ColumnKind::Pr, pr_w)];
             if all_repos {
                 cols.push(col(ColumnKind::Repo, repo_w));
             }
             cols.extend([
                 col(ColumnKind::Title, title_w),
-                col(ColumnKind::Ci, CI_W),
+                col(ColumnKind::Ci, ci_w),
                 col(ColumnKind::Review, review_w),
             ]);
             if show_labels {
@@ -657,15 +670,15 @@ pub fn columns_for(
             cols
         }
         Mode::Review => {
-            let mut cols = vec![col(ColumnKind::Pr, PR_W)];
+            let mut cols = vec![col(ColumnKind::Pr, pr_w)];
             if all_repos {
                 cols.push(col(ColumnKind::Repo, repo_w));
             }
             cols.extend([
                 col(ColumnKind::Title, title_w),
-                col(ColumnKind::Ci, CI_W),
+                col(ColumnKind::Ci, ci_w),
                 col(ColumnKind::Author, author_w),
-                col(ColumnKind::Unresolved, UNRESOLVED_W),
+                col(ColumnKind::Unresolved, threads_w),
             ]);
             if show_labels {
                 cols.push(col(ColumnKind::Labels, labels_w));
@@ -677,9 +690,9 @@ pub fn columns_for(
         // author and label cells filter the whole repository when clicked.
         Mode::AllOpen => {
             let mut cols = vec![
-                col(ColumnKind::Pr, PR_W),
+                col(ColumnKind::Pr, pr_w),
                 col(ColumnKind::Title, title_w),
-                col(ColumnKind::Ci, CI_W),
+                col(ColumnKind::Ci, ci_w),
                 col(ColumnKind::Author, author_w),
             ];
             if !compact {
@@ -1082,6 +1095,8 @@ pub struct BoardTableDelegate {
     /// Bumped with every `rebuild_display`; see `display_version`.
     display_version: u64,
     columns: Vec<Column>,
+    class: TableWidthClass,
+    repo_labels: HashMap<String, String>,
     mode: Mode,
     all_repos: bool,
     /// Changed-marker tooltip text by PR id; present only for changed PRs.
@@ -1169,6 +1184,8 @@ impl BoardTableDelegate {
             display_version: 0,
             kinds: columns.iter().map(ColumnKind::of).collect(),
             columns,
+            class: TableWidthClass::Medium,
+            repo_labels: HashMap::new(),
             mode,
             all_repos,
             changed: HashMap::new(),
@@ -1214,10 +1231,57 @@ impl BoardTableDelegate {
     }
 
     /// Replace the whole column set (responsive relayout or a mode switch).
-    pub fn set_columns(&mut self, columns: Vec<Column>) {
+    pub fn set_columns(&mut self, class: TableWidthClass, columns: Vec<Column>) {
+        self.class = class;
         self.kinds = columns.iter().map(ColumnKind::of).collect();
         self.columns = columns;
         self.fits.clear();
+    }
+
+    /// Derive names before local search so filtering out a namesake cannot
+    /// make a repository look like a different one. Replaced on each sync.
+    pub fn set_loaded_repos(&mut self, rows: &[BoardRow]) {
+        self.repo_labels.clear();
+        if !self.all_repos {
+            return;
+        }
+        let repos: HashSet<_> = rows.iter().map(|r| r.repo.as_str()).collect();
+        let mut names = HashMap::new();
+        for repo in repos {
+            let name = repo.rsplit('/').next().unwrap_or(repo);
+            names.entry(name).or_insert_with(Vec::new).push(repo);
+        }
+        for (name, mut paths) in names {
+            if paths.len() == 1 {
+                self.repo_labels
+                    .insert(paths[0].to_owned(), name.to_owned());
+                continue;
+            }
+            // Skip a shared namespace, including long matching owner prefixes,
+            // so the distinguishing characters survive end truncation.
+            paths.sort_unstable();
+            for (i, &path) in paths.iter().enumerate() {
+                // The longest shared prefix is with a sorted neighbour.
+                let common = paths[i.saturating_sub(1)..paths.len().min(i + 2)]
+                    .iter()
+                    .filter(|&&other| other != path)
+                    .map(|other| {
+                        path.chars()
+                            .zip(other.chars())
+                            .take_while(|(a, b)| a == b)
+                            .map(|(c, _)| c.len_utf8())
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or_default();
+                let label = if common > 3 {
+                    format!("…{}", &path[common..])
+                } else {
+                    path.to_owned()
+                };
+                self.repo_labels.insert(path.to_owned(), label);
+            }
+        }
     }
 
     /// Current column widths, in column order — used to snapshot a manual
@@ -2289,7 +2353,7 @@ impl BoardTableDelegate {
     fn ci_cell(
         &mut self,
         at: usize,
-        _row_ix: usize,
+        row_ix: usize,
         _col_ix: usize,
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
@@ -2298,6 +2362,9 @@ impl BoardTableDelegate {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let glacier = crate::skin::glacier(cx);
+        if self.class.narrow() {
+            return compact::ci(row.ci, row_ix, theme);
+        }
         let cell: Div = match row.ci {
             // Glacier: the one exception in a capsule; pass and running
             // stay dot + word.
@@ -2333,17 +2400,29 @@ impl BoardTableDelegate {
         &mut self,
         at: usize,
         row_ix: usize,
-        _col_ix: usize,
-        _window: &mut Window,
+        col_ix: usize,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> AnyElement {
         let row = &self.rows[at];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let chip = FilterChip::new(Qualifier::Repo, row.repo.as_str());
+        let text = if self.class.narrow() {
+            let label = self.repo_labels.get(&row.repo).unwrap_or(&row.repo);
+            self.fits.elide(
+                window,
+                (at, CellPart::Repo),
+                label,
+                self.columns[col_ix].width - px(CELL_PADDING),
+                None,
+            )
+        } else {
+            row.repo.clone()
+        };
         div()
             .text_color(muted)
-            .child(self.filter_target(("repo-filter", row_ix), row.repo.clone(), Some(chip)))
+            .child(self.filter_target(("repo-filter", row_ix), text, Some(chip)))
             .into_any_element()
     }
 
@@ -2351,8 +2430,8 @@ impl BoardTableDelegate {
         &mut self,
         at: usize,
         row_ix: usize,
-        _col_ix: usize,
-        _window: &mut Window,
+        col_ix: usize,
+        window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> AnyElement {
         let row = &self.rows[at];
@@ -2360,7 +2439,18 @@ impl BoardTableDelegate {
             .author
             .as_deref()
             .map(|author| FilterChip::new(Qualifier::Author, author));
-        let text = row.author.clone().unwrap_or_else(|| "?".into());
+        let author = row.author.as_deref().unwrap_or("?");
+        let text = if self.class.narrow() {
+            self.fits.elide(
+                window,
+                (at, CellPart::Author),
+                author,
+                self.columns[col_ix].width - px(CELL_PADDING),
+                None,
+            )
+        } else {
+            author.to_owned()
+        };
         self.filter_target(("author-filter", row_ix), text, chip)
             .into_any_element()
     }
@@ -2402,6 +2492,9 @@ impl BoardTableDelegate {
         let row = &self.rows[at];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        if self.class.narrow() {
+            return self.compact_review(at, row_ix, col_ix, window, theme);
+        }
         let cell: Div = {
             // Merged Requested + Reviewed by: completed reviews win (they
             // supersede a pending request); else show who's requested; else
@@ -2556,7 +2649,7 @@ impl BoardTableDelegate {
         // the tooltip, Details and the spoken title still carry.
         if first {
             let title_w = measure_width_weighted(window, &row.title, title_weight);
-            let read_w = if self.reads_changes {
+            let read_w = if self.reads_changes && !self.class.narrow() {
                 let label = prmarmot_core::reader::entry::row_action(reading);
                 measure_width_weighted(window, label, None) + px(2.0 * (READ_PAD_X + 1.0) + GAP_1)
             } else {
@@ -2576,6 +2669,11 @@ impl BoardTableDelegate {
             .then(|| prmarmot_core::reader::entry::row_action(reading))
             .and_then(|label| {
                 let left = read_fits(avail, measure_width_weighted(window, label, None))?;
+                if self.class.narrow()
+                    && left < measure_width_weighted(window, &row.title, title_weight)
+                {
+                    return None;
+                }
                 avail = left;
                 Some(label)
             });
@@ -2746,14 +2844,15 @@ impl BoardTableDelegate {
         };
         // pr_2: the terminal column needs an optical margin the 6px
         // cell pad doesn't give (critique #4).
+        let narrow = self.class.narrow();
         let mut cell = h_flex()
             .w_full()
-            .gap_1p5()
+            .when(!narrow, |d| d.gap_1p5())
             .items_center()
             .overflow_hidden()
             .pr_2();
         if let Some(color) = dot_color.filter(|_| !capsule) {
-            cell = cell.child(status_dot(color));
+            cell = cell.child(status_dot(color).when(narrow, |d| d.mr_1p5()));
         }
         // The muted tail absorbs the ellipsis when the row is narrow;
         // the wait and size never elide. The primary is shortened only
@@ -2776,7 +2875,8 @@ impl BoardTableDelegate {
         let room = self.columns[col_ix].width
             - wait_w
             - size_w
-            - px(CELL_PADDING + 8.0 + dot_region + GAP_1P5 * 3. + ELIDE_SAFETY);
+            - px(CELL_PADDING + 8.0 + dot_region + ELIDE_SAFETY)
+            - px(if narrow { 0. } else { GAP_1P5 * 3. });
         let mut primary_w = measure_width(window, &primary);
         let primary = if primary_w > room {
             let shortened =
@@ -2797,8 +2897,28 @@ impl BoardTableDelegate {
         });
         let tail_room = room - primary_w;
         let mut left = tail_room;
+        let threads = if narrow && measure_width(window, &tail) > tail_room {
+            tail.strip_suffix(" unresolved")
+                .and_then(|s| s.rsplit_once(" · "))
+                .filter(|(_, n)| n.trim_end_matches('+').parse::<u64>().is_ok())
+        } else {
+            None
+        };
         // Below a few characters' room the tail would be a bare "…".
-        if !tail.is_empty() && tail_room >= px(TAIL_MIN) {
+        if let Some((before, count)) = threads {
+            let room = tail_room - measure_width(window, count) - px(20.);
+            if room >= px(0.) {
+                let before = self
+                    .fits
+                    .elide(window, (at, CellPart::NoteTail), before, room, None);
+                left = room - measure_width(window, &before);
+                cell = cell
+                    .child(div().text_color(muted).child(before))
+                    .child(compact::threads(count, muted));
+            } else {
+                left = px(0.);
+            }
+        } else if !tail.is_empty() && tail_room >= px(TAIL_MIN) {
             let tail = self
                 .fits
                 .elide(window, (at, CellPart::NoteTail), &tail, tail_room, None);
@@ -2987,6 +3107,11 @@ impl BoardTableDelegate {
             // The Details panel's "CI" fact, so "—" is not read as a dash.
             ColumnKind::Ci => format!("CI {}", row.ci.as_str()),
             ColumnKind::Review => match review_cell(row) {
+                ReviewCell::Reviewed { hover, summary, .. }
+                    if self.class.narrow() && compact::matching_review(row).is_none() =>
+                {
+                    format!("{hover} {summary}")
+                }
                 ReviewCell::Reviewed { hover, .. } | ReviewCell::Requested { hover, .. } => hover,
                 ReviewCell::NotRequested { text } => {
                     not_requested_words(row, text, self.provider).1
@@ -3028,9 +3153,11 @@ impl BoardTableDelegate {
     /// tail, wait and size), over the rows on screen. Each text is laid out
     /// once and its width kept (`TextWidths`), so a repeat call over the
     /// same texts only sums cached numbers.
-    pub fn content_need(&self, window: &mut Window, cx: &App) -> ContentNeed {
+    pub fn content_need(&self, window: &mut Window, cx: &App) -> (ContentNeed, f32) {
         let theme = cx.theme();
         let glacier = crate::skin::glacier(cx);
+        let narrow = self.class.narrow();
+        let mut number = 0_f32;
         let title_weight = glacier.then_some(FontWeight::MEDIUM);
         let mut need = ContentNeed::default();
         let mut titles = Vec::with_capacity(self.display.len());
@@ -3060,7 +3187,22 @@ impl BoardTableDelegate {
                 .map(|s| cache.width(window, title_face, s) + GAP_1)
                 .unwrap_or(0.0);
             let title_w = cache.width(window, title_face, &row.title);
-            titles.push(issue_w + stack_w + title_w + CELL_PADDING + ELIDE_SAFETY);
+            let book = if narrow && self.reading.contains(&row.id) {
+                BOOK_SIZE + GAP_1
+            } else {
+                0.
+            };
+            titles.push(issue_w + stack_w + book + title_w + CELL_PADDING + ELIDE_SAFETY);
+            if narrow {
+                let id = format!("{}{}", self.noun.prefix(), row.number);
+                let changed = if self.changed.contains_key(&row.id) {
+                    STATUS_DOT + GAP_1
+                } else {
+                    0.
+                };
+                number =
+                    number.max(cache.width(window, plain_face, &id) + CELL_PADDING + 24. + changed);
+            }
 
             let parts = self.note_parts(row);
             let (dot_color, _) = note_tone_colors(parts.tone, theme);
@@ -3074,11 +3216,13 @@ impl BoardTableDelegate {
             let primary_w = cache.width(window, plain_face, &parts.primary);
             // The phrase Note never gives up (`note_floor_phrase`); a calm
             // note's whole sentence can be as wide as a title.
-            let head_w = cache.width(
-                window,
-                plain_face,
-                note_floor_phrase(&parts.primary, self.noun),
-            );
+            let head = note_floor_phrase(&parts.primary, self.noun);
+            let head = if narrow {
+                head.split(" — ").next().unwrap_or(head)
+            } else {
+                head
+            };
+            let head_w = cache.width(window, plain_face, head);
             let tail_w = cache.width(window, plain_face, &parts.tail);
             let wait_w = match &parts.wait {
                 Some((label, _)) => cache.width(window, plain_face, label),
@@ -3089,15 +3233,22 @@ impl BoardTableDelegate {
                 None => 0.0,
             };
             let fixed = CELL_PADDING + 8.0 + dot_region + ELIDE_SAFETY;
-            let note_w = primary_w + tail_w + wait_w + size_w + fixed + GAP_1P5 * 3.;
+            let note_w = primary_w
+                + tail_w
+                + wait_w
+                + size_w
+                + fixed
+                + if narrow { 0. } else { GAP_1P5 * 3. };
             need.note = need.note.max(note_w);
             notes.push(note_w);
-            need.note_primary = need.note_primary.max(head_w + fixed);
+            need.note_primary = need
+                .note_primary
+                .max(head_w + fixed + if narrow { wait_w + size_w } else { 0. });
         }
         need.title_max = titles.iter().copied().fold(0.0, f32::max);
         need.title = title_claim(&mut titles);
         need.note_claim = title_claim(&mut notes);
-        need
+        (need, number.ceil())
     }
 }
 
@@ -5238,6 +5389,67 @@ mod tests {
     ];
 
     #[test]
+    fn compact_labels_distinguish_loaded_namesakes_even_after_filtering() {
+        let mut d = BoardTableDelegate::new(Mode::Authored, true);
+        let loaded: Vec<_> = [
+            "team/solo",
+            "acme/one/north/shared",
+            "acme/one/south/shared",
+            "other/shared",
+            "team/solo",
+        ]
+        .into_iter()
+        .map(|repo| BoardRow {
+            repo: repo.into(),
+            ..Default::default()
+        })
+        .collect();
+        d.set_loaded_repos(&loaded);
+        d.set_rows_and_attention(vec![loaded[1].clone()], RowAttention::default());
+        assert_eq!(d.repo_labels["team/solo"], "solo");
+        assert_eq!(d.repo_labels["acme/one/north/shared"], "…north/shared");
+        assert_eq!(d.repo_labels["acme/one/south/shared"], "…south/shared");
+        assert_eq!(d.repo_labels["other/shared"], "other/shared");
+    }
+
+    #[test]
+    fn compact_budget_grows_for_changed_long_numbers_without_losing_the_action() {
+        let mut cols = columns_for(Mode::Authored, TableWidthClass::Compact, 900., true);
+        assert_eq!(width_of(&cols, "title"), Some(284.));
+        assert_eq!(width_of(&cols, "note"), Some(296.));
+        fit_compact(
+            &mut cols,
+            ContentNeed {
+                title_max: 340.,
+                note_primary: 263.,
+                ..Default::default()
+            },
+            124.,
+        );
+        assert_eq!(width_of(&cols, "pr"), Some(124.));
+        assert_eq!(width_of(&cols, "note"), Some(263.));
+        assert_eq!(total_width(&cols), 876.);
+    }
+
+    #[test]
+    fn compact_review_never_pairs_an_approval_with_changes_requested() {
+        use prmarmot_core::board::{ReviewSummary, ReviewVerdict};
+        let mut r = row(1, Category::Action);
+        r.review_state = ReviewState::Changes;
+        let review = |name: &str, state| ReviewSummary {
+            login: Some(name.into()),
+            state,
+            submitted_at: None,
+            bot: false,
+        };
+        r.reviews = vec![review("alex", ReviewVerdict::Approved)];
+        assert_eq!(compact::matching_review(&r), None);
+        r.reviews
+            .push(review("sam", ReviewVerdict::ChangesRequested));
+        assert_eq!(compact::matching_review(&r), Some(1));
+    }
+
+    #[test]
     fn width_class_thresholds() {
         assert_eq!(TableWidthClass::from_width(900.0), TableWidthClass::Compact);
         assert_eq!(
@@ -5604,12 +5816,10 @@ mod tests {
     #[test]
     fn manual_widths_apply_only_when_count_matches() {
         let mut d = BoardTableDelegate::new(Mode::Authored, false);
-        d.set_columns(columns_for(
-            Mode::Authored,
+        d.set_columns(
             TableWidthClass::Wide,
-            1440.0,
-            false,
-        ));
+            columns_for(Mode::Authored, TableWidthClass::Wide, 1440.0, false),
+        );
         let n = d.column_widths().len();
 
         // A width vector of the wrong length (a mode-switch race) is rejected.
