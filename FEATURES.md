@@ -80,7 +80,7 @@ values in the code. New features get the next free number in their area.
   with the same name stay distinct even when a filter hides one. **Diff** or
   **Resume** appears only when it fits beside the whole title, so hovering or selecting a row never shortens it.
   Below 850 points, each PR takes two lines: the Note sits below the title and CI below the PR number. One press
-  of `↓` still moves to the next PR. Tooltips and VoiceOver keep the full text. _unreleased_
+  of `↓` still moves to the next PR. Tooltips and VoiceOver keep the full text. _since v0.29.0_
 - **F-board-8** Ways to open and select a PR:
   - `↑` / `↓` selects a row.
   - `Enter`, `o`, or a double-click opens the PR in the browser.
@@ -138,7 +138,7 @@ values in the code. New features get the next free number in their area.
   When rows arrive, the board keeps your selected PR in place where scrolling allows. If it disappears,
   selection moves to another selected PR, then the next surviving PR or the previous one. Releasing a click
   over a replacement never opens that PR.
-  _unreleased_
+  _since v0.29.0_
 - **F-board-12** The header counts:
   - PRs this view has loaded.
   - How many of them need you, counted over the view on screen; snoozed PRs never count. _since v0.8.1_ It is the
@@ -168,7 +168,7 @@ values in the code. New features get the next free number in their area.
 - **F-board-14** **All open** lists every open PR in one repository, whoever opened it.
   - It needs one repository: with All repositories selected its tab is disabled and says why.
   - When there is no saved board, the desktop asks for 15 PRs first, then continues with the usual page size.
-    Refreshing a board already on screen starts at its usual size. _unreleased_
+    Refreshing a board already on screen starts at its usual size. _since v0.29.0_
   - Its sections are Involving me's, anyone's PRs in each (F-board-5), plus **Requested from you**, which holds the
     same PRs as the Review queue's section of that name, team requests included.
   - Your own PRs keep their My PRs Note, a PR asking for your review gets its Review queue Note, and anyone else's
@@ -601,7 +601,7 @@ values in the code. New features get the next free number in their area.
   half-way, and every view shows its rows before the follow-up about open threads. A board already on screen stays as
   it is until the whole answer replaces it. _since v0.21.0_
   During a refresh, the header shows how old the saved rows are. You can open them while the update runs.
-  On first load it counts the rows already in, and a search with no matches says when more may arrive. _unreleased_
+  On first load it counts the rows already in, and a search with no matches says when more may arrive. _since v0.29.0_
 - **F-refresh-3** Each refresh is one GraphQL request.
   - My PRs and Involving me return up to 60 PRs and cost about 4 points.
   - The Review queue returns up to 60 requested and 60 candidate PRs and costs about 8 points.
@@ -678,7 +678,7 @@ values in the code. New features get the next free number in their area.
   _since v0.20.0_
   The app saves only unfiltered **All open** boards. The first time you upgrade from v0.28.0 or earlier,
   **All open** loads again because older files didn't record whether a filter limited the results.
-  **My PRs** and **Review queue** still restore from those files. _unreleased_
+  **My PRs** and **Review queue** still restore from those files. _since v0.29.0_
 
 ## Settings, theme, shortcuts
 
@@ -1240,7 +1240,7 @@ values in the code. New features get the next free number in their area.
 - **F-reader-34** **Find** in the overview (⌘F or Ctrl+F) searches the description and loaded conversation.
   Enter and Shift+Enter move between matches, opening folded bot posts and details as needed. Comments
   hidden by GitHub stay out of results until you open them. Esc leaves the current passage open.
-  **Load earlier** adds older comments to the search without changing the selected match. _unreleased_
+  **Load earlier** adds older comments to the search without changing the selected match. _since v0.29.0_
 
 ## Platform notes
 
