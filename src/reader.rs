@@ -4069,7 +4069,7 @@ pub(crate) enum FindAction {
     Close,
 }
 
-pub(crate) const FIND_OVERVIEW: &str = "Find in overview";
+pub(crate) const FIND_OVERVIEW: &str = prmarmot_core::reader::overview_find::PLACEHOLDER;
 
 /// Both pages share the field and actions. The overview adds the search
 /// scope and the source of the active match to its accessible status.

@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::reader::{find_row, markdown::matches::Marks, FindAction, FIND_OVERVIEW};
-use prmarmot_core::reader::{conversation, copy, find as search, overview_find::Index};
+use prmarmot_core::reader::{
+    conversation, find as search,
+    overview_find::{self, Index},
+};
 
 pub(super) struct Search {
     input: Entity<InputState>,
@@ -75,11 +78,7 @@ impl Search {
             if old.active().is_some() {
                 self.scroll.set_offset(gpui::point(px(0.), self.original));
             }
-            self.say(match refused {
-                Some(search::Refused::Empty) => None,
-                Some(search::Refused::TooLong) => Some(copy::QUERY_TOO_LONG.into()),
-                None => Some("No matches in loaded text.".into()),
-            });
+            self.say(overview_find::status_text(0, overflow, refused, None));
         } else {
             self.select(same.unwrap_or(0), same.map(|_| old.as_ref()));
         }
@@ -101,24 +100,23 @@ impl Search {
 
     fn select(&mut self, at: usize, keep: Option<&Marks>) {
         self.marks.select(at, keep);
-        let mut text = copy::match_of(at + 1, self.marks.hits.len());
-        if self.overflow {
-            text.push_str(" · First 1000 matches shown");
-        }
-        self.say(Some(text));
+        self.say(overview_find::status_text(
+            self.marks.hits.len(),
+            self.overflow,
+            None,
+            Some(at),
+        ));
     }
 
     fn say(&mut self, status: Option<String>) {
-        let mut spoken = status.clone().unwrap_or_default();
-        if let Some(hit) = self.marks.active() {
-            spoken = format!(
-                "{}, {}",
-                copy::match_of(self.marks.current.get() + 1, self.marks.hits.len()),
-                hit.source
-            );
-        }
+        self.spoken = overview_find::spoken(
+            self.marks.hits.len(),
+            self.marks
+                .active()
+                .map(|hit| (self.marks.current.get(), hit.source.as_str())),
+            status.as_deref(),
+        );
         self.status = status;
-        self.spoken = spoken;
     }
 }
 
