@@ -499,7 +499,7 @@ values in the code. New features get the next free number in their area.
   startup restricts existing regular snapshot files too, leaving symlinks and unrelated files alone. These are
   file permissions, not encryption. _since v0.20.0_
   **Disconnect…** in Settings (F-auth-7) and `prmarmot-cli auth logout` (F-cli-13) delete an account's files, one
-  they can't read included. _unreleased_
+  they can't read included. _since v0.30.0_
 
 ## Sharing
 
@@ -583,15 +583,15 @@ values in the code. New features get the next free number in their area.
   machine; revoking the grant at GitHub is a separate step. _since v0.9.0_
   **Disconnect…** asks first, then removes all PR Marmot keeps for that account: watches and snoozes, reading
   places and Viewed marks, saved boards, and the stored token when it is the one in use. Settings, themes and
-  other accounts stay. _unreleased_
+  other accounts stay. _since v0.30.0_
   - The board empties at once and the sign-in screen opens. An answer still on its way brings nothing back, and
-    **Open PR…** and the search for repositories wait for a sign-in. _unreleased_
-  - A GitHub CLI login or `PRMARMOT_TOKEN` stays: **Retry**, or opening the app again, uses it. _unreleased_
-  - If something can't be removed, the account stays connected and Settings names what is left. _unreleased_
+    **Open PR…** and the search for repositories wait for a sign-in. _since v0.30.0_
+  - A GitHub CLI login or `PRMARMOT_TOKEN` stays: **Retry**, or opening the app again, uses it. _since v0.30.0_
+  - If something can't be removed, the account stays connected and Settings names what is left. _since v0.30.0_
 - **F-auth-8** Settings and `prmarmot-cli auth status` name the sign-in in use, including `PRMARMOT_TOKEN`, and
   point out a stored token that goes unused while the GitHub CLI is signed in. _since v0.9.1_ **Remove unused
   token…** removes it alone, with its own account's files if that is another account. The account in use keeps
-  everything. _unreleased_
+  everything. _since v0.30.0_
 - **F-auth-9** `[auth] mode` or `PRMARMOT_AUTH` picks `auto`, `gh`, `device`, or `token`. `PRMARMOT_TOKEN` supplies a
   token for one run and is never stored. It comes before a GitHub CLI login, so it suits CI. _since v0.9.0_
 
@@ -686,7 +686,7 @@ values in the code. New features get the next free number in their area.
   With **All open** of one repository open, a switch to **My PRs** or the **Review queue** shows rows as recent as
   All open's last refresh at once, each sorted into that view's own sections with its own Notes, and the view's own
   refresh still follows and replaces them. These rows notify nothing, count nothing in the Dock badge and are not
-  saved. When All open did not load every open PR, or a filter narrowed it, nothing is reused. _unreleased_
+  saved. When All open did not load every open PR, or a filter narrowed it, nothing is reused. _since v0.30.0_
   Once a snapshot is one configured refresh interval old, **Showing older data** appears above the table with
   its age and updating, paused or failed status. It warns that PRs may have changed or merged and stays until a
   successful refresh, even for an empty snapshot. **Refresh now** is offered when not updating or rate-limited.
@@ -925,16 +925,16 @@ values in the code. New features get the next free number in their area.
 - **F-cli-13** `prmarmot-cli auth login`, `status`, and `logout` handle signing in from the terminal. `login` can
   use the device flow, `--with-token` on stdin, `--host` for Enterprise, or `--client-id`. _since v0.9.0_
   `logout` removes what PR Marmot keeps for the account in use, not only its stored token: watches and snoozes,
-  reading places and Viewed marks, saved boards, and its entries in `small-pages.json`. _unreleased_
+  reading places and Viewed marks, saved boards, and its entries in `small-pages.json`. _since v0.30.0_
   - It names the account and what goes, says it can't be undone, and asks. With no terminal it removes nothing and
-    exits 2 unless `--yes` is given. It exits 1 when you decline or something stayed. _unreleased_
+    exits 2 unless `--yes` is given. It exits 1 when you decline or something stayed. _since v0.30.0_
   - Settings, themes, and other accounts and hosts stay. A GitHub CLI login stays signed in, and so does
-    `PRMARMOT_TOKEN`; only the files of that account go. _unreleased_
+    `PRMARMOT_TOKEN`; only the files of that account go. _since v0.30.0_
   - A stored token that is unused beside a GitHub CLI login is removed alone, with its own account's files if that
-    is another account. The account in use keeps everything. _unreleased_
+    is another account. The account in use keeps everything. _since v0.30.0_
   - The token goes last: if a file can't be removed, the token stays and `logout` lists what is left. If it can't
-    find out whose token it is, it removes the token, keeps the files, and says so. _unreleased_
-  - Quit the app first: while it is open, it writes the files again. `logout` says so. _unreleased_
+    find out whose token it is, it removes the token, keeps the files, and says so. _since v0.30.0_
+  - Quit the app first: while it is open, it writes the files again. `logout` says so. _since v0.30.0_
 - **F-cli-14** `prmarmot-cli skill` prints an embedded skill for coding agents.
   - `skill install` installs it for Claude Code; `--agent agents` targets `~/.agents/skills` (Codex, Copilot,
     Cursor, Gemini CLI, OpenCode, Amp), and `--agent all` does both.
@@ -1084,7 +1084,7 @@ values in the code. New features get the next free number in their area.
   closed PR leaves both lists once confirmed, after you leave if you're reading it. Viewed marks stay until their
   normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _since v0.28.0_
   **Disconnect…** in Settings (F-auth-7) and `prmarmot-cli auth logout` (F-cli-13) remove the account's places and
-  Viewed marks at once. _unreleased_
+  Viewed marks at once. _since v0.30.0_
   The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and
