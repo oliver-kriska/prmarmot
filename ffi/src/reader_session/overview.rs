@@ -10,6 +10,7 @@ use super::markdown::{self, ReaderBlock};
 use super::ReaderClient;
 
 mod conversation;
+mod find;
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ReaderOverviewKey {
@@ -94,6 +95,7 @@ pub struct ReaderOverview {
     client: Arc<ReaderClient>,
     descriptions: Mutex<Loads>,
     conversations: Mutex<prmarmot_core::reader::conversation::Loads>,
+    finding: Mutex<find::Finding>,
 }
 
 fn failure(error: GhError, pause: &mut Pause, now_ms: u64, now_epoch: u64) -> Failure {
@@ -127,6 +129,7 @@ impl ReaderOverview {
             client,
             descriptions: Mutex::default(),
             conversations: Mutex::default(),
+            finding: Mutex::default(),
         })
     }
 

@@ -20,6 +20,49 @@ pub struct Match {
     pub source: String,
 }
 
+/// The overview's Find field, as both front ends label it.
+pub const PLACEHOLDER: &str = "Find in overview";
+/// The overview searches the words already loaded, not the changes.
+pub const NO_MATCHES: &str = "No matches in loaded text.";
+
+/// The words under the overview's Find field: nothing for an empty query,
+/// the refusal, "No matches in loaded text.", or "Match 2 of 3" (the count
+/// alone before a match is chosen), with " · First 1000 matches shown" when
+/// the search stopped at [`MAX_FIND_HITS`].
+pub fn status_text(
+    count: usize,
+    truncated: bool,
+    refused: Option<find::Refused>,
+    current: Option<usize>,
+) -> Option<String> {
+    use super::copy;
+    match refused {
+        Some(find::Refused::Empty) => return None,
+        Some(find::Refused::TooLong) => return Some(copy::QUERY_TOO_LONG.into()),
+        None => {}
+    }
+    if count == 0 {
+        return Some(NO_MATCHES.into());
+    }
+    let mut text = current.map_or_else(
+        || copy::match_count(count),
+        |at| copy::match_of(at + 1, count),
+    );
+    if truncated {
+        text.push_str(&format!(" \u{b7} First {MAX_FIND_HITS} matches shown"));
+    }
+    Some(text)
+}
+
+/// What a screen reader says: "Match 2 of 3, comment by alex" while a match
+/// is chosen, else the status words.
+pub fn spoken(count: usize, current: Option<(usize, &str)>, status: Option<&str>) -> String {
+    match current {
+        Some((at, source)) => format!("{}, {source}", super::copy::match_of(at + 1, count)),
+        None => status.unwrap_or_default().to_owned(),
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
     lines: Vec<Line>,
@@ -228,6 +271,37 @@ mod tests {
         assert_eq!(
             index.search("žltý").unwrap().0[5].entry.as_deref(),
             Some("hidden")
+        );
+    }
+
+    #[test]
+    fn status_and_spoken_words_are_the_desktop_s() {
+        use find::Refused;
+        assert_eq!(PLACEHOLDER, "Find in overview");
+        assert_eq!(status_text(0, false, Some(Refused::Empty), None), None);
+        assert_eq!(
+            status_text(0, false, Some(Refused::TooLong), None).as_deref(),
+            Some(super::super::copy::QUERY_TOO_LONG)
+        );
+        assert_eq!(
+            status_text(0, false, None, None).as_deref(),
+            Some("No matches in loaded text.")
+        );
+        assert_eq!(
+            status_text(3, false, None, Some(1)).as_deref(),
+            Some("Match 2 of 3")
+        );
+        assert_eq!(
+            status_text(1000, true, None, Some(0)).as_deref(),
+            Some("Match 1 of 1000 \u{b7} First 1000 matches shown")
+        );
+        assert_eq!(
+            spoken(3, Some((1, "comment by x")), Some("Match 2 of 3")),
+            "Match 2 of 3, comment by x"
+        );
+        assert_eq!(
+            spoken(0, None, Some("No matches in loaded text.")),
+            "No matches in loaded text."
         );
     }
 
