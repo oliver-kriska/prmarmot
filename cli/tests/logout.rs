@@ -5,8 +5,8 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -290,6 +290,22 @@ fn a_file_that_cannot_go_keeps_the_token() {
     assert!(out(&kept).is_empty() && home.has_token());
 }
 
+/// One whole request, body included: closing a socket with bytes still unread
+/// resets the connection, and the answer is lost.
+fn read_request(socket: &mut TcpStream) {
+    let mut reader = BufReader::new(socket);
+    let (mut line, mut length) = (String::new(), 0);
+    while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        line.clear();
+    }
+    let _ = reader.read_exact(&mut vec![0; length]);
+}
+
 /// A token from the environment, checked with a stand-in for the provider on
 /// 127.0.0.1: its account's files go, and the variable is the person's.
 #[test]
@@ -298,8 +314,7 @@ fn a_token_from_the_environment_loses_its_accounts_files() {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut socket in listener.incoming().flatten() {
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request);
+            read_request(&mut socket);
             let body = r#"{"data":{"currentUser":{"username":"morgan"},"metadata":{"version":"17.0.0","enterprise":false}}}"#;
             let _ = write!(
                 socket,
