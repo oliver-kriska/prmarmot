@@ -173,6 +173,16 @@ request after another, until no PR is left or a search holds 300 rows (step
 `MorePages`, with `rows` before each page); `hasMore` is then true only when
 GitHub refused a later page, so Load more retries. `fetchBoard` stays page one.
 
+An All open refresh that holds every open PR of its repository also returns
+`TrackedBoard.otherViews`: My PRs (`authored`) and the review queue (`review`)
+read from the same answers, as their own refreshes would read them. Show them at
+a switch in place of older rows, with All open's sync time, and still run the
+view's own refresh, which replaces them; `loadMore` and `hasMore` don't know
+them. `nil` means "not known to be complete", never "empty": it comes with every
+other view, across all repositories, with a `label:` or `author:` chip, when a
+page was refused or a PR moved while the pages were read, and when the
+open-thread follow-up failed or left out a row.
+
 ## Panics abort
 
 The `ios` profile in the workspace `Cargo.toml` sets `panic = "abort"`, which
