@@ -79,7 +79,7 @@ impl Repository {
             // Both halves in one request, or across all repositories in two.
             self.asked.lock().unwrap().push("review");
             json!({
-                "requested": {"pageInfo": whole, "nodes": self.matching(|pr| asks_me(pr))},
+                "requested": {"pageInfo": whole, "nodes": self.matching(asks_me)},
                 "available": {"pageInfo": whole,
                               "nodes": self.matching(|pr| !own(pr) && !asks_me(pr))}
             })
