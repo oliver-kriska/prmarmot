@@ -417,6 +417,7 @@ fn settle_turns(
         .take(MAX_TURN_IDS)
         .collect();
     if ids.is_empty() {
+        settle_derived_turns(fetched, &ids, &[], me, cfg);
         return;
     }
     progress(FetchProgress::Rows(Box::new(fetched.clone())));
@@ -439,15 +440,20 @@ fn settle_turns(
     else {
         return;
     };
+    let mut answers = Vec::new();
     for node in nodes.iter().filter(|node| !node.is_null()) {
         let Some(id) = node.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
         let turns = turns_of(node, me);
+        if fetched.pagination.derived.is_some() {
+            answers.push((id.to_owned(), turns.clone()));
+        }
         if let Some(row) = fetched.rows.iter_mut().find(|row| row.id == id) {
             apply_turns(row, turns, mode, me, cfg);
         }
     }
+    settle_derived_turns(fetched, &ids, &answers, me, cfg);
     // A row the answer moved (Action → Await, Done → Todo) takes the place
     // its new group gives it, by the view's own order: sorting by group
     // alone would leave it at the group's edge, ahead of rows the view puts
@@ -693,6 +699,19 @@ fn fetch_scoped_sized(
             let (prs, rate) = parse_search_response(&body)?;
             let page = page_info(&body, "search");
             let requested = requested_ids(&body);
+            // My PRs and the review queue read from the same nodes, for a
+            // front end to show on a switch (`take_other_views`): only for
+            // a whole repository without chips, the requested search answered.
+            let derived = (scope_repository.is_some()
+                && search == all_open_search_string(repo, "")
+                && body
+                    .pointer("/data/requested/nodes")
+                    .is_some_and(serde_json::Value::is_array))
+            .then(|| {
+                let mut views = DerivedViews::default();
+                views.add_page(&prs, &requested, repo, me, cfg);
+                std::sync::Arc::new(views)
+            });
             Ok(BoardFetch {
                 rows: derive_all_open_rows(&prs, repo, me, cfg, &requested),
                 rate,
@@ -701,6 +720,7 @@ fn fetch_scoped_sized(
                     authored: AliasCursor::from_page(page),
                     search: Some(search),
                     requested_ids: requested,
+                    derived,
                     ..Default::default()
                 },
                 tracked: derive_followed(&body, tracked, repo, me, cfg),
@@ -1018,6 +1038,9 @@ fn fetch_more_sized(
             next.total = issue_count(&body, "search").or(next.total);
             let requested = std::mem::take(&mut next.pagination.requested_ids);
             merge_all_open(&mut next.rows, &prs, repo, me, cfg, &requested);
+            if let Some(views) = next.pagination.derived.as_mut() {
+                std::sync::Arc::make_mut(views).add_page(&prs, &requested, repo, me, cfg);
+            }
             if let Some(held) = &mut next.pagination.cold_all_open_rows {
                 *held = next.rows.len();
             }
