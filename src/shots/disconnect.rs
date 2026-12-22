@@ -288,6 +288,46 @@ fn answers_still_out_at_a_disconnect_bring_nothing_back() {
 }
 
 #[test]
+fn a_field_in_edit_neither_stops_a_disconnect_nor_brings_anything_back() {
+    let mut board = open("light", || {});
+    board.saves();
+    assert!(board.has_board_file(), "something to remove");
+    let config = board.home.join("prmarmot/config.toml");
+    let before = std::fs::read_to_string(&config).ok();
+    let typed = |board: &mut Board, text: &str| {
+        board.root(|app, window, cx| {
+            let view = app.shots_settings_view().expect("Settings");
+            view.update(cx, |view, cx| view.shots_edit_refresh(text, window, cx));
+        });
+        board.rest();
+    };
+
+    // A value Save would refuse, focus still in the field.
+    board.open_settings();
+    typed(&mut board, "5");
+    board.ask(false);
+    let ended = board.confirm();
+    assert!(ended.contains("is disconnected"), "{ended}");
+    signed_out(&mut board, "at once");
+    board.saves();
+    assert_eq!(std::fs::read_to_string(&config).ok(), before, "unsaved");
+    assert_eq!(account_files(&board.state_dir()), Vec::<String>::new());
+
+    // The draft is still there to save. Settings stay, the account does not.
+    typed(&mut board, "120");
+    board.root(|app, window, cx| {
+        let view = app.shots_settings_view().expect("Settings");
+        view.update(cx, |view, cx| view.shots_save(window, cx));
+    });
+    board.saves();
+    let after = std::fs::read_to_string(&config).expect("saved settings");
+    assert!(after.contains("120"), "{after}");
+    signed_out(&mut board, "after Save");
+    assert_eq!(account_files(&board.state_dir()), Vec::<String>::new());
+    std::env::remove_var("PRMARMOT_DEMO_ALL_OPEN_COUNT");
+}
+
+#[test]
 fn an_unused_token_goes_alone_and_the_board_stays() {
     let mut board = open("dark", || {
         token_store(StoreKind::File)

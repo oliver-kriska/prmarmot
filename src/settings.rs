@@ -2178,6 +2178,19 @@ impl SettingsView {
         }
     }
 
+    /// Typing in the Refresh interval field, focus still in it.
+    pub(crate) fn shots_edit_refresh(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value(text.to_owned(), window, cx);
+        });
+    }
+
     /// The question's yes pressed.
     pub(crate) fn shots_confirm_removal(&mut self, cx: &mut Context<Self>) {
         self.confirm_removal(cx);
