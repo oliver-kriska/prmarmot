@@ -498,7 +498,8 @@ values in the code. New features get the next free number in their area.
   On macOS/Linux, board and attention snapshots and their temporary files are owner-only (`0600`). Desktop
   startup restricts existing regular snapshot files too, leaving symlinks and unrelated files alone. These are
   file permissions, not encryption. _since v0.20.0_
-  `prmarmot-cli auth logout` deletes an account's files (F-cli-13), one it can't read included. _unreleased_
+  **Disconnect…** in Settings (F-auth-7) and `prmarmot-cli auth logout` (F-cli-13) delete an account's files, one
+  they can't read included. _unreleased_
 
 ## Sharing
 
@@ -580,8 +581,17 @@ values in the code. New features get the next free number in their area.
   system's reason, instead of "GitHub could not be reached". _since v0.15.1_
 - **F-auth-7** Settings shows the host and the signed-in account. **Disconnect** removes a stored token from this
   machine; revoking the grant at GitHub is a separate step. _since v0.9.0_
+  **Disconnect…** asks first, then removes all PR Marmot keeps for that account: watches and snoozes, reading
+  places and Viewed marks, saved boards, and the stored token when it is the one in use. Settings, themes and
+  other accounts stay. _unreleased_
+  - The board empties at once and the sign-in screen opens. An answer still on its way brings nothing back, and
+    **Open PR…** and the search for repositories wait for a sign-in. _unreleased_
+  - A GitHub CLI login or `PRMARMOT_TOKEN` stays: **Retry**, or opening the app again, uses it. _unreleased_
+  - If something can't be removed, the account stays connected and Settings names what is left. _unreleased_
 - **F-auth-8** Settings and `prmarmot-cli auth status` name the sign-in in use, including `PRMARMOT_TOKEN`, and
-  point out a stored token that goes unused while the GitHub CLI is signed in. _since v0.9.1_
+  point out a stored token that goes unused while the GitHub CLI is signed in. _since v0.9.1_ **Remove unused
+  token…** removes it alone, with its own account's files if that is another account. The account in use keeps
+  everything. _unreleased_
 - **F-auth-9** `[auth] mode` or `PRMARMOT_AUTH` picks `auto`, `gh`, `device`, or `token`. `PRMARMOT_TOKEN` supplies a
   token for one run and is never stored. It comes before a GitHub CLI login, so it suits CI. _since v0.9.0_
 
@@ -1069,7 +1079,8 @@ values in the code. New features get the next free number in their area.
   your places; **Forget this place** and **Clear reading history for this account…** remove them. A merged or
   closed PR leaves both lists once confirmed, after you leave if you're reading it. Viewed marks stay until their
   normal expiry. GitHub checks remaining places in one batch after launch and at most hourly. _since v0.28.0_
-  `prmarmot-cli auth logout` removes the account's places and Viewed marks at once (F-cli-13). _unreleased_
+  **Disconnect…** in Settings (F-auth-7) and `prmarmot-cli auth logout` (F-cli-13) remove the account's places and
+  Viewed marks at once. _unreleased_
   The submenu is now **Forget reading position and viewed marks**,
   in **More**, beside **Continue #N** and in View → **Recent reads** alike. In **More** and beside **Continue #N**
   each row still reads `owner/repo #N`, and its tooltip and spoken name say "Clear the saved reading position and

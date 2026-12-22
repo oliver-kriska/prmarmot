@@ -333,21 +333,23 @@ Set `[auth] store = "file"` to use the file on macOS too — worth doing if the
 keychain prompts you once per binary, which it does because keychain access
 control is per-application.
 
-**Disconnecting.** Settings → **Disconnect** removes the token from this
-machine. `prmarmot-cli auth logout` removes everything PR Marmot keeps there for
-the account in use: its watches and snoozes, reading places and Viewed marks,
-saved boards, and the stored token. It says what goes and asks first, because it
-can't be undone. Your settings, themes and other accounts stay. Quit PR Marmot
-before you run it: an open app writes those files again.
+**Disconnecting.** Settings → **Disconnect…** and `prmarmot-cli auth logout`
+remove everything PR Marmot keeps on this machine for the account in use: its
+watches and snoozes, reading places and Viewed marks, saved boards, and the
+stored token. Both say what goes and ask first, because it can't be undone. Your
+settings, themes and other accounts stay. Quit PR Marmot before you run the
+command: an open app writes those files again.
 
-- With no terminal to ask on, it removes nothing and exits with code 2. Add
-  `--yes` in a script.
-- A GitHub CLI login stays signed in, and PR Marmot uses it again the next time
-  it opens. `gh auth logout` ends that one.
+- With no terminal to ask on, the command removes nothing and exits with code 2.
+  Add `--yes` in a script.
+- A GitHub CLI login stays signed in. After a Disconnect the app shows the
+  sign-in screen; **Retry**, or opening PR Marmot again, uses that login again.
+  `gh auth logout` ends it.
 - A stored token that sits unused beside a GitHub CLI login is removed on its
-  own; the account you are using keeps its files.
-- If something can't be removed, it names what stayed, keeps the token, and
-  exits with code 1.
+  own (**Remove unused token…** in Settings); the account you are using keeps
+  its files.
+- If something can't be removed, both name what stayed and keep the token. The
+  app stays connected; the command exits with code 1.
 
 Revoking PR Marmot's access at GitHub is a separate step you take at
 `https://github.com/settings/applications`: doing it from the app would need a
