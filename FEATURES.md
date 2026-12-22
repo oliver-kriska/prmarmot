@@ -672,6 +672,10 @@ values in the code. New features get the next free number in their area.
   of another shape or another account is still ignored. _since v0.21.0_ When a view has no saved board, the first
   board of a run is followed by one background load of the other of My PRs and the Review queue, after the open
   view's answer rather than beside it, so the first switch shows rows at once. _since v0.21.0_
+  With **All open** of one repository open, a switch to **My PRs** or the **Review queue** shows rows as recent as
+  All open's last refresh at once, each sorted into that view's own sections with its own Notes, and the view's own
+  refresh still follows and replaces them. These rows notify nothing, count nothing in the Dock badge and are not
+  saved. When All open did not load every open PR, or a filter narrowed it, nothing is reused. _unreleased_
   Once a snapshot is one configured refresh interval old, **Showing older data** appears above the table with
   its age and updating, paused or failed status. It warns that PRs may have changed or merged and stays until a
   successful refresh, even for an empty snapshot. **Refresh now** is offered when not updating or rate-limited.
