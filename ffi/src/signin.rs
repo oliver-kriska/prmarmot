@@ -257,6 +257,20 @@ pub fn device_request_declined_text() -> String {
     prmarmot_core::status::device_request_declined_text().to_owned()
 }
 
+/// Before a Disconnect: what goes for this account, and that it cannot be
+/// undone. Anything the app removes besides is for it to add.
+#[uniffi::export]
+pub fn disconnect_removes_text(login: String, host: String, token: bool) -> String {
+    prmarmot_core::status::disconnect_removes_text(&login, &host, token)
+}
+
+/// After a Disconnect that could not remove everything; list what stayed
+/// under it.
+#[uniffi::export]
+pub fn disconnect_incomplete_text(login: String, host: String) -> String {
+    prmarmot_core::status::disconnect_incomplete_text(&login, &host)
+}
+
 /// What the one-time-code screen says while it waits, with the page to open.
 #[uniffi::export]
 pub fn device_code_waiting_note(verification_uri: String) -> String {

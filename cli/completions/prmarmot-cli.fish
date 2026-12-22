@@ -100,6 +100,7 @@ complete -c prmarmot-cli -n "__fish_seen_subcommand_from auth; and not __fish_se
 complete -c prmarmot-cli -n "__fish_seen_subcommand_from auth" -l host -x -d 'GitHub host'
 complete -c prmarmot-cli -n "__fish_seen_subcommand_from auth" -l client-id -x -d 'OAuth client ID for that host'
 complete -c prmarmot-cli -n "__fish_seen_subcommand_from login" -l with-token -d 'Read a personal access token from standard input'
+complete -c prmarmot-cli -n "__fish_seen_subcommand_from logout" -l yes -d 'Remove without asking'
 
 # skill
 complete -c prmarmot-cli -n "__fish_seen_subcommand_from skill; and not __fish_seen_subcommand_from install" -a install -d 'Install as a user-level skill'

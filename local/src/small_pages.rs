@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use prmarmot_core::attention::SnapshotNamespace;
 use prmarmot_core::board::PageSize;
 
 /// How long a view stays on small pages after GitHub last gave up on it.
@@ -44,8 +45,47 @@ pub fn remember(key: &str, now: i64, pages: PageSize) {
     let _ = remember_at(&path(), key, now, pages);
 }
 
+pub(crate) const FILE: &str = "small-pages.json";
+
 fn path() -> PathBuf {
-    crate::config::state_root().join("small-pages.json")
+    crate::config::state_root().join(FILE)
+}
+
+/// Whether a key is one of this account's views: `host|account|…`.
+fn is_accounts(key: &str, account: &SnapshotNamespace) -> bool {
+    let mut parts = key.splitn(3, '|');
+    let (Some(host), Some(login)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    crate::account_files::same_account(&SnapshotNamespace::new(host, login), account)
+}
+
+/// Whether the file in `root` names `account`.
+pub(crate) fn names_account(root: &Path, account: &SnapshotNamespace) -> bool {
+    read(&root.join(FILE))
+        .keys()
+        .any(|key| is_accounts(key, account))
+}
+
+/// Take `account`'s views out of the file in `root`, for Disconnect. The
+/// file goes when nothing is left in it, or when it cannot be read: whose
+/// views it names is then unknown, and it only ever saves a request.
+pub(crate) fn forget(root: &Path, account: &SnapshotNamespace) -> std::io::Result<()> {
+    let path = root.join(FILE);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut views = read(&path);
+    let before = views.len();
+    views.retain(|key, _| !is_accounts(key, account));
+    if views.is_empty() {
+        return std::fs::remove_file(path);
+    }
+    if views.len() == before {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&views).map_err(std::io::Error::other)?;
+    crate::attention_state::atomic_write(&path, &bytes)
 }
 
 fn read(path: &Path) -> BTreeMap<String, i64> {
@@ -151,6 +191,45 @@ mod tests {
         );
         assert!(views.contains_key(&key("h", "a", &(MAX_VIEWS as i64 + 9).to_string(), "v")));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_disconnected_accounts_views_go_and_the_others_stay() {
+        let root = std::env::temp_dir().join(format!(
+            "prmarmot-small-pages-forget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(FILE);
+        let octo = SnapshotNamespace::new("github.com", "octo");
+        forget(&root, &octo).unwrap();
+
+        let mine = key("github.com", "octo", "acme/widgets", "all-open");
+        let others = [
+            key("github.com", "octo-two", "all", "review"),
+            key("ghe.acme.test", "octo", "all", "review"),
+        ];
+        // Fifteen rows writes two entries, and both are the account's.
+        remember_at(&path, &mine, 1_000, PageSize::Tiny).unwrap();
+        for other in &others {
+            remember_at(&path, other, 1_000, PageSize::Small).unwrap();
+        }
+        assert!(names_account(&root, &octo));
+        forget(&root, &octo).unwrap();
+        assert!(!names_account(&root, &octo));
+        let left = read(&path);
+        assert_eq!(left.len(), 2);
+        assert!(others.iter().all(|other| left.contains_key(other)));
+
+        // The last account's views, or a file nobody can read: no file.
+        std::fs::write(&path, format!(r#"{{"{mine}":1000}}"#)).unwrap();
+        forget(&root, &octo).unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, "not json").unwrap();
+        forget(&root, &octo).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Oliver, 2026-12-10: a view that needed 15 rows is remembered as 15,

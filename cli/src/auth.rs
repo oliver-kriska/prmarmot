@@ -8,10 +8,14 @@
 use std::io::{IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
+use prmarmot_core::attention::SnapshotNamespace;
 use prmarmot_core::github::device_flow::{DeviceFlow, DevicePoll, TokenSet};
 use prmarmot_core::github::{viewer_login, GhError};
+use prmarmot_core::status as words;
+use prmarmot_local::account_files;
 use prmarmot_local::auth::{token_store, StoredAuth, TokenKind};
 use prmarmot_local::config::{self, AuthMode, AuthSettings, ProviderKind};
+use prmarmot_local::disconnect::{disconnect, unused_token_account, StoredToken};
 use prmarmot_local::session::{self, GhLogin, SignIn, SignInNotes};
 
 /// What `auth` was asked to do.
@@ -23,7 +27,10 @@ pub enum Action {
         with_token: bool,
     },
     Status,
-    Logout,
+    Logout {
+        /// Remove without asking.
+        yes: bool,
+    },
 }
 
 /// Flags shared by the three actions.
@@ -40,6 +47,11 @@ pub enum Outcome {
     NotSignedIn,
     /// Failed; a GitLab sign-in refusal carries what the sign-in learnt.
     Failed(GhError, Option<prmarmot_core::gitlab::SignInFacts>),
+    /// A logout that needed `--yes`; nothing was removed.
+    Unconfirmed,
+    /// A logout that was declined, or that left something behind. Already
+    /// said on standard error.
+    Kept,
 }
 
 pub fn run(file: crate::ConfigFile, action: Action, options: Options, version: &str) -> Outcome {
@@ -63,7 +75,7 @@ pub fn run(file: crate::ConfigFile, action: Action, options: Options, version: &
         Action::Login { with_token: true } => login_with_token(&settings, &agent),
         Action::Login { with_token: false } => login_with_device_flow(&settings, &agent),
         Action::Status => status(&settings, &agent),
-        Action::Logout => logout(&settings),
+        Action::Logout { yes } => logout(&settings, &agent, yes),
     }
 }
 
@@ -347,27 +359,305 @@ fn status(settings: &AuthSettings, agent: &str) -> Outcome {
     }
 }
 
-fn logout(settings: &AuthSettings) -> Outcome {
-    let store = token_store(settings.store);
-    match store.load(&settings.token_namespace()) {
-        Err(error) => return Outcome::Failed(error.into(), None),
-        Ok(None) => {
-            println!("No stored token for {}.", settings.host);
-            return Outcome::Ok;
+/// Who PR Marmot is signed in as, for `logout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Live {
+    Nobody,
+    Account(String),
+    /// Signed in, but the account could not be found out.
+    Unknown(GhError),
+}
+
+/// What `logout` removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Plan {
+    Nothing,
+    /// The account in use: its files, and its token when it is ours.
+    Account {
+        login: String,
+        token: bool,
+    },
+    /// A stored token beside the login in use. `files` is the token's own
+    /// account, when that is known to be another one.
+    UnusedToken {
+        live: Result<String, GhError>,
+        files: Option<SnapshotNamespace>,
+    },
+    /// The token in use, of an account nobody could name.
+    TokenOnly,
+    Fail(GhError),
+}
+
+/// `borrowed` is whether the login in use is not the stored token: the
+/// GitHub CLI's, glab's, or one from the environment.
+fn logout_plan(stored: Option<&StoredAuth>, borrowed: bool, live: Live, state_host: &str) -> Plan {
+    let own = |stored: &StoredAuth| match &stored.login {
+        Some(login) => Plan::Account {
+            login: login.clone(),
+            token: true,
+        },
+        None => Plan::TokenOnly,
+    };
+    match (stored, live) {
+        (None, Live::Nobody) => Plan::Nothing,
+        (None, Live::Account(login)) => Plan::Account {
+            login,
+            token: false,
+        },
+        (None, Live::Unknown(error)) => Plan::Fail(error),
+        // No other login works, so the stored one is what there is to end.
+        (Some(stored), Live::Nobody) => own(stored),
+        (Some(_), Live::Account(login)) if !borrowed => Plan::Account { login, token: true },
+        (Some(_), Live::Unknown(_)) if !borrowed => Plan::TokenOnly,
+        (Some(stored), Live::Account(live)) => {
+            let account = SnapshotNamespace::new(state_host, &live);
+            Plan::UnusedToken {
+                files: unused_token_account(stored, state_host, Some(&account)),
+                live: Ok(live),
+            }
         }
-        Ok(Some(_)) => {}
+        (Some(_), Live::Unknown(error)) => Plan::UnusedToken {
+            live: Err(error),
+            files: None,
+        },
     }
-    if let Err(error) = store.delete(&settings.token_namespace()) {
-        return Outcome::Failed(error.into(), None);
+}
+
+/// The login in use when it is not the stored token, in words; None when it
+/// is the stored token, or when there is none.
+fn borrowed_login(settings: &AuthSettings, stored: Option<&StoredAuth>) -> Option<&'static str> {
+    let supplied = settings.inline_token.is_some();
+    match settings.provider {
+        ProviderKind::Gitlab if supplied && settings.mode != AuthMode::Glab => {
+            Some("PRMARMOT_GITLAB_TOKEN")
+        }
+        ProviderKind::Gitlab => {
+            (settings.mode == AuthMode::Glab || stored.is_none()).then_some("the glab login")
+        }
+        ProviderKind::Pushin => supplied.then_some("PRMARMOT_PUSHIN_TOKEN"),
+        ProviderKind::Github | ProviderKind::Unsupported => {
+            let gh = match settings.mode {
+                AuthMode::Auto => session::gh_login(&settings.host),
+                _ => GhLogin::SignedOut,
+            };
+            let kind = stored.map(|stored| stored.kind);
+            match session::sign_in_used(settings.mode, gh, kind, supplied) {
+                Some(SignIn::Supplied) => Some("PRMARMOT_TOKEN"),
+                Some(SignIn::GhCli) => Some("the GitHub CLI login"),
+                Some(SignIn::Stored) | None => None,
+            }
+        }
     }
+}
+
+/// The login PR Marmot turns to once its stored token is gone. Only `auto`
+/// looks further than the token, and on GitHub that is the GitHub CLI's.
+fn next_login(settings: &AuthSettings) -> Option<&'static str> {
+    (settings.provider == ProviderKind::Github
+        && settings.mode == AuthMode::Auto
+        && session::gh_login(&settings.host) == GhLogin::SignedIn)
+        .then_some("the GitHub CLI login")
+}
+
+fn live_account(
+    settings: &AuthSettings,
+    stored: Option<&StoredAuth>,
+    borrowed: Option<&str>,
+    agent: &str,
+) -> Live {
+    if borrowed.is_none() {
+        match stored {
+            None => return Live::Nobody,
+            // Remembered at sign-in: no request, so this works offline.
+            Some(StoredAuth {
+                login: Some(login), ..
+            }) => return Live::Account(login.clone()),
+            Some(_) => {}
+        }
+    }
+    match session::connect(settings, agent).and_then(|session| session.login_cached()) {
+        Ok(login) => Live::Account(login),
+        // A command-line login that is not there. A token that is refused is
+        // still somebody's.
+        Err(
+            GhError::NotInstalled
+            | GhError::NotAuthenticated
+            | GhError::GitlabNotAuthenticated
+            | GhError::GlabNotAuthenticated(_),
+        ) if borrowed.is_some() && settings.inline_token.is_none() => Live::Nobody,
+        Err(error) => Live::Unknown(error),
+    }
+}
+
+/// Ask before removing. Everything goes to standard error: standard output
+/// is for what was done.
+fn confirm(what: &str, files: bool, yes: bool) -> Result<(), Outcome> {
+    const OPEN_APP: &str = "while PR Marmot is open, it writes these files again";
+    if yes {
+        // Nobody is asked, but a script's log should still say it.
+        if files {
+            eprintln!("prmarmot-cli: note: {OPEN_APP}; quit it before a logout");
+        }
+        return Ok(());
+    }
+    eprintln!("{what}");
+    if files {
+        eprintln!("Quit PR Marmot first: {OPEN_APP}.");
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("prmarmot-cli: nothing was removed; without a terminal, add --yes to confirm");
+        return Err(Outcome::Unconfirmed);
+    }
+    eprint!("Continue? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if is_yes(&answer) {
+        return Ok(());
+    }
+    eprintln!("Nothing was removed.");
+    Err(Outcome::Kept)
+}
+
+fn is_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+fn logout(settings: &AuthSettings, agent: &str, yes: bool) -> Outcome {
+    let store = token_store(settings.store);
+    let key = settings.token_namespace();
+    let stored = match store.load(&key) {
+        Ok(stored) => stored,
+        Err(error) => return Outcome::Failed(error.into(), None),
+    };
+    let host = settings.host.as_str();
+    let state_host = settings.provider.state_host(host);
+    // Who this is has to be settled before anything goes: afterwards nobody
+    // can say whose files they were.
+    let borrowed = borrowed_login(settings, stored.as_ref());
+    let live = live_account(settings, stored.as_ref(), borrowed, agent);
+    let token = StoredToken {
+        store: store.as_ref(),
+        key: &key,
+    };
+    match logout_plan(stored.as_ref(), borrowed.is_some(), live, &state_host) {
+        Plan::Nothing => {
+            println!("No stored token for {host}.");
+            Outcome::Ok
+        }
+        Plan::Fail(error) => Outcome::Failed(error, None),
+        Plan::Account {
+            login,
+            token: has_token,
+        } => {
+            let account = SnapshotNamespace::new(&state_host, &login);
+            let login = crate::term::clean(&login);
+            if !has_token && !account_files::present(&account).any() {
+                println!("PR Marmot keeps nothing for {login} on {host}.");
+                return Outcome::Ok;
+            }
+            let what = format!(
+                "{} {}",
+                words::disconnect_removes_text(&login, host, has_token),
+                words::disconnect_keeps_text(
+                    borrowed
+                        .filter(|_| !has_token)
+                        .or_else(|| has_token.then(|| next_login(settings)).flatten())
+                )
+            );
+            if let Err(outcome) = confirm(&what, true, yes) {
+                return outcome;
+            }
+            if let Err(kept) = disconnect(Some(&account), has_token.then_some(token)) {
+                eprintln!("{}", words::disconnect_incomplete_text(&login, host));
+                for line in kept.lines() {
+                    eprintln!("  {line}");
+                }
+                return Outcome::Kept;
+            }
+            println!("Removed what PR Marmot kept for {login} on {host}.");
+            if has_token {
+                token_removed(settings);
+            }
+            Outcome::Ok
+        }
+        Plan::TokenOnly => {
+            let what = words::remove_token_only_text(host);
+            if let Err(outcome) = confirm(&what, false, yes) {
+                return outcome;
+            }
+            if let Err(kept) = disconnect(None, Some(token)) {
+                return token_kept(host, &kept.lines());
+            }
+            token_removed(settings);
+            eprintln!("{}", words::disconnect_unidentified_text(host));
+            Outcome::Kept
+        }
+        Plan::UnusedToken { live, files } => {
+            let whose = stored.as_ref().and_then(|stored| stored.login.as_deref());
+            let whose = whose.map(crate::term::clean);
+            let name = live.as_deref().ok().map(crate::term::clean);
+            let what = words::remove_unused_token_text(
+                whose.as_deref(),
+                host,
+                name.as_deref(),
+                files.is_some(),
+            );
+            if let Err(outcome) = confirm(&what, files.is_some(), yes) {
+                return outcome;
+            }
+            if let Err(kept) = disconnect(files.as_ref(), Some(token)) {
+                return token_kept(host, &kept.lines());
+            }
+            token_removed(settings);
+            match (&live, name, borrowed) {
+                (Ok(live), Some(name), Some(login)) => {
+                    println!("{name} is still signed in through {login}.");
+                    if account_files::present(&SnapshotNamespace::new(&state_host, live)).any() {
+                        println!(
+                            "To remove what PR Marmot keeps for {name} too, run `prmarmot-cli \
+                             auth logout` again."
+                        );
+                    }
+                }
+                (Err(error), _, _) => {
+                    let error = error.to_string();
+                    let error = crate::term::clean(&error);
+                    eprintln!(
+                        "Watches, reading places and saved boards stay, because PR Marmot could \
+                         not find out who is signed in: {error}"
+                    );
+                    return Outcome::Kept;
+                }
+                _ => {}
+            }
+            if whose.is_none() {
+                eprintln!("{}", words::disconnect_unidentified_text(host));
+                return Outcome::Kept;
+            }
+            Outcome::Ok
+        }
+    }
+}
+
+fn token_kept(host: &str, lines: &[String]) -> Outcome {
+    eprintln!("prmarmot-cli: the stored token for {host} was not removed:");
+    for line in lines {
+        eprintln!("  {line}");
+    }
+    Outcome::Kept
+}
+
+fn token_removed(settings: &AuthSettings) {
     println!("Removed the stored token for {}.", settings.host);
     if settings.provider == ProviderKind::Gitlab {
         println!("This removed the local copy, not the token on GitLab or the glab login.");
-        return Outcome::Ok;
+        return;
     }
     if settings.provider == ProviderKind::Pushin {
         println!("This removed the local copy, not the token on Pushin.");
-        return Outcome::Ok;
+        return;
     }
     // Honest wording: revoking the grant at GitHub needs the client secret we
     // deliberately do not have, so the user does that half themselves.
@@ -375,7 +665,6 @@ fn logout(settings: &AuthSettings) -> Outcome {
         "To revoke PR Marmot's access at GitHub as well, visit https://{}/settings/applications.",
         settings.host
     );
-    Outcome::Ok
 }
 
 /// "expires in 7h 32m" / "expired 2h ago", without pulling in a date library
@@ -414,6 +703,67 @@ fn minutes(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logout_removes_the_account_in_use_or_only_an_unused_token() {
+        let named = |login: &str| StoredAuth::pat("github.com", "ghp_fixture").with_login(login);
+        let unnamed = StoredAuth::pat("github.com", "ghp_fixture");
+        let plan = |stored: Option<&StoredAuth>, borrowed, live| {
+            logout_plan(stored, borrowed, live, "github.com")
+        };
+        let octo = || Live::Account("octo".into());
+        let offline = || GhError::Network("offline".into());
+        let account = |login: &str, token| Plan::Account {
+            login: login.into(),
+            token,
+        };
+
+        assert_eq!(plan(None, false, Live::Nobody), Plan::Nothing);
+        assert_eq!(
+            plan(Some(&named("octo")), false, octo()),
+            account("octo", true)
+        );
+        // The GitHub CLI's login, or PRMARMOT_TOKEN: no token of ours.
+        assert_eq!(plan(None, true, octo()), account("octo", false));
+        assert_eq!(
+            plan(None, true, Live::Unknown(offline())),
+            Plan::Fail(offline())
+        );
+        // Set to a login that is not there: the stored one is what is left.
+        assert_eq!(
+            plan(Some(&named("hubot")), true, Live::Nobody),
+            account("hubot", true)
+        );
+        assert_eq!(
+            plan(Some(&unnamed), false, Live::Unknown(offline())),
+            Plan::TokenOnly
+        );
+        // A token beside the login in use: never the live account's files.
+        let unused = |live, files: Option<&str>| Plan::UnusedToken {
+            live,
+            files: files.map(|login| SnapshotNamespace::new("github.com", login)),
+        };
+        let live = || Ok("octo".to_owned());
+        assert_eq!(
+            plan(Some(&named("hubot")), true, octo()),
+            unused(live(), Some("hubot"))
+        );
+        assert_eq!(
+            plan(Some(&named("octo")), true, octo()),
+            unused(live(), None)
+        );
+        assert_eq!(plan(Some(&unnamed), true, octo()), unused(live(), None));
+        assert_eq!(
+            plan(Some(&named("hubot")), true, Live::Unknown(offline())),
+            unused(Err(offline()), None)
+        );
+    }
+
+    #[test]
+    fn only_a_yes_confirms() {
+        assert!(is_yes("y\n") && is_yes(" YES \n"));
+        assert!(!is_yes("\n") && !is_yes("") && !is_yes("n\n") && !is_yes("yep\n"));
+    }
 
     #[test]
     fn expiry_reads_in_plain_words() {

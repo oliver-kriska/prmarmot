@@ -20,7 +20,7 @@
 //! because its signature changed. `store = "file"` avoids that entirely.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use prmarmot_core::github::device_flow::{DeviceFlow, TokenSet};
 use prmarmot_core::github::{AuthTransport, GhError, TokenSource};
@@ -101,7 +101,22 @@ impl StoredAuth {
         self.login = Some(login.into());
         self
     }
+
+    /// Whether this record is `other`'s sign-in, perhaps with a newer token:
+    /// not another account's, nor a token pasted over it. A login that was
+    /// never recorded cannot tell them apart.
+    fn is_same_sign_in(&self, other: &Self) -> bool {
+        let same_login = match (&self.login, &other.login) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+        self.kind == other.kind && self.client_id == other.client_id && same_login
+    }
 }
+
+/// Held while a token is deleted, and while a renewed one is checked and
+/// saved, so a sign-out in this process never lands between the two.
+static STORE_CHANGE: Mutex<()> = Mutex::new(());
 
 /// Read, write and forget the token for one host. Errors are strings because
 /// every caller renders them, and none can recover.
@@ -273,6 +288,7 @@ impl TokenStore for FileTokenStore {
     }
 
     fn delete(&self, host: &str) -> Result<(), StoreError> {
+        let _changing = STORE_CHANGE.lock().unwrap_or_else(PoisonError::into_inner);
         let mut file = self.read()?;
         if file.hosts.remove(&normalize_host(host)).is_none() {
             return Ok(());
@@ -325,6 +341,7 @@ impl TokenStore for KeychainTokenStore {
     }
 
     fn delete(&self, host: &str) -> Result<(), StoreError> {
+        let _changing = STORE_CHANGE.lock().unwrap_or_else(PoisonError::into_inner);
         match security_framework::passwords::delete_generic_password(
             KEYCHAIN_SERVICE,
             &normalize_host(host),
@@ -420,6 +437,18 @@ impl TokenSource for StoredTokenSource {
             .ok_or(GhError::NotAuthenticated)?;
         let flow = DeviceFlow::new(&auth.host, client_id);
         let refreshed = flow.refresh(transport.as_ref(), &refresh_token, now)?;
+        // The person may have signed out meanwhile, here or in another
+        // process. Saving would put back the token they removed, or replace
+        // the one they signed in with since.
+        let _changing = STORE_CHANGE.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.store.load(&self.host)? {
+            Some(stored) if stored.is_same_sign_in(auth) => {}
+            Some(_) => return Err(GhError::NotAuthenticated),
+            None => {
+                *state = None;
+                return Err(GhError::NotAuthenticated);
+            }
+        }
         auth.token = refreshed;
         // A store that cannot be written still leaves this process signed in;
         // the next launch would ask for a new sign-in, which is honest.
@@ -667,6 +696,77 @@ mod tests {
         assert_eq!(persisted.token.access_token, "ghu_new");
         assert_eq!(persisted.token.refresh_token.as_deref(), Some("ghr_new"));
         drop(dir);
+    }
+
+    /// The store as the person left it while GitHub answered the renewal.
+    struct ChangedMeanwhile {
+        reply: Arc<Replies>,
+        path: PathBuf,
+        now_stored: Option<StoredAuth>,
+    }
+
+    impl AuthTransport for ChangedMeanwhile {
+        fn post_form(
+            &self,
+            url: &str,
+            fields: &[(&str, &str)],
+        ) -> Result<serde_json::Value, GhError> {
+            let store = FileTokenStore {
+                path: self.path.clone(),
+            };
+            store.delete("github.com").unwrap();
+            if let Some(auth) = &self.now_stored {
+                store.save(auth).unwrap();
+            }
+            self.reply.post_form(url, fields)
+        }
+    }
+
+    #[test]
+    fn a_renewed_token_is_not_saved_over_a_sign_out_or_another_sign_in() {
+        let device = |token: &str, login: &str| {
+            let mut token = TokenSet::from_pat(token);
+            token.expires_at = Some(1_000);
+            token.refresh_token = Some("ghr_old".into());
+            StoredAuth::device("github.com", "Iv1.abc", token).with_login(login)
+        };
+        for now_stored in [
+            None,
+            Some(device("ghu_hubot", "hubot")),
+            Some(StoredAuth::pat("github.com", "ghp_pasted").with_login("octo")),
+        ] {
+            let (store, _dir) = temp_store();
+            store.save(&device("ghu_old", "octo")).unwrap();
+            let path = store.path.clone();
+            let reply = replies(vec![json!({
+                "access_token": "ghu_new",
+                "expires_in": 28800,
+                "refresh_token": "ghr_new",
+                "refresh_token_expires_in": 15_897_600
+            })]);
+            let source = StoredTokenSource::new(
+                Arc::new(store),
+                "github.com",
+                Some(Arc::new(ChangedMeanwhile {
+                    reply: reply.clone(),
+                    path: path.clone(),
+                    now_stored: now_stored.clone(),
+                })),
+            )
+            .with_clock(|| 2_000);
+            assert_eq!(source.token().unwrap_err(), GhError::NotAuthenticated);
+            assert_eq!(
+                FileTokenStore { path }.load("github.com").unwrap(),
+                now_stored,
+                "left as the person set it"
+            );
+            assert_eq!(reply.calls.load(Ordering::Relaxed), 1);
+            if now_stored.is_none() {
+                // Signed out for good: nothing is asked of GitHub again.
+                assert_eq!(source.token().unwrap_err(), GhError::NotAuthenticated);
+                assert_eq!(reply.calls.load(Ordering::Relaxed), 1);
+            }
+        }
     }
 
     #[test]

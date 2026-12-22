@@ -145,6 +145,8 @@ _prmarmot_cli() {
                 words="login status logout --help"
             elif [[ $action == login ]]; then
                 words="--with-token --host --client-id --help"
+            elif [[ $action == logout ]]; then
+                words="--yes --host --help"
             else
                 words="--host --help"
             fi

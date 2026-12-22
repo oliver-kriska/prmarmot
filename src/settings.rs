@@ -9,17 +9,21 @@ use gpui::{
 use gpui_component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, Sizable};
+use prmarmot_core::attention::SnapshotNamespace;
 use prmarmot_core::board::{issue_link_problem, IssueLinkField};
 use prmarmot_core::layout::{section_name_for, SectionOrder};
 use prmarmot_core::provider::Capabilities;
 use prmarmot_core::reader::copy as reader_copy;
+use prmarmot_core::status as words;
 
 use prmarmot_local::auth::{token_store, TokenKind};
-use prmarmot_local::config::{AuthSettings, EnvOverrides};
+use prmarmot_local::config::{AuthSettings, EnvOverrides, ProviderKind};
+use prmarmot_local::disconnect::{unused_token_account, StoredToken};
 use prmarmot_local::session::Connection;
 
 use crate::config::{self, SettingsUpdate};
 use crate::design::type_size;
+use crate::state::disconnect::{gh_is_next, login_kept, uses_stored_token, Disconnected};
 use crate::theme::ThemePref;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::IndexPath;
@@ -295,15 +299,15 @@ fn account_detail(
         }
         (Some((Connection::GhCli, login)), Some(stored)) => format!(
             "Using your GitHub CLI login as {login}. The token for {} stored in {} is unused \
-             while the GitHub CLI is signed in; Disconnect removes it.",
+             while the GitHub CLI is signed in; you can remove it on its own.",
             stored.who, stored.place
         ),
         (Some((_, login)), Some(stored)) => format!(
             "Using a stored token as {login} ({}). Token in {}.",
             stored.how, stored.place
         ),
-        // Disconnected while that token was in use: this session still holds
-        // it, but nothing is stored any more.
+        // Removed outside the app (`auth logout`, the keychain) while in use:
+        // this session still holds it, but nothing is stored any more.
         (Some((_, login)), None) => format!(
             "Signed out on this Mac; PR Marmot asks {login} to sign in again at the next refresh."
         ),
@@ -315,6 +319,41 @@ fn account_detail(
     }
 }
 
+/// How a Disconnect ended, in words; None when there was nothing to do.
+pub(crate) fn disconnected_text(outcome: &Disconnected) -> Option<String> {
+    match outcome {
+        Disconnected::Done(account) => Some(format!(
+            "{} on {} is disconnected.",
+            account.account,
+            ProviderKind::web_host(&account.host)
+        )),
+        Disconnected::Kept { account, lines } => Some(format!(
+            "{} {}",
+            words::disconnect_incomplete_text(
+                &account.account,
+                ProviderKind::web_host(&account.host)
+            ),
+            lines.join("; ")
+        )),
+        Disconnected::Nobody => None,
+    }
+}
+
+/// What the Account block waits for a yes to.
+enum Removal {
+    /// The account in use, with the stored token if it uses one.
+    Account,
+    /// A stored token that is not in use, with the files of its own account
+    /// when that is another one.
+    UnusedToken(Option<SnapshotNamespace>),
+}
+
+struct Ask {
+    removal: Removal,
+    /// What goes and what stays.
+    text: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SettingsEvent {
     LookChanged,
@@ -322,6 +361,8 @@ pub enum SettingsEvent {
     Back,
     Cancel,
     Saved,
+    /// Disconnect, confirmed.
+    Disconnect,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -404,9 +445,16 @@ pub struct SettingsView {
     account: Option<StoredAccount>,
     /// The sign-in the app connected with, and its login.
     live: Option<(Connection, String)>,
-    /// What happened after a Disconnect.
+    /// The account the app is connected as, by the key its files are kept
+    /// under; the app sets it, since the config file may name another host.
+    pub connected: Option<SnapshotNamespace>,
+    /// The question under the Account block, until answered.
+    ask: Option<Ask>,
+    /// Working out the question, or removing: the buttons wait.
+    account_busy: bool,
+    /// What happened after a Disconnect or a token's removal.
     account_message: Option<String>,
-    /// Bumped by Disconnect, so a keychain read that started before it does
+    /// Bumped by a removal, so a keychain read that started before it does
     /// not bring the removed token back.
     account_epoch: u64,
 }
@@ -560,6 +608,9 @@ impl SettingsView {
             auth,
             account,
             live,
+            connected: None,
+            ask: None,
+            account_busy: false,
             account_message: None,
             account_epoch: 0,
         };
@@ -968,16 +1019,77 @@ impl SettingsView {
                     .text_color(muted)
                     .child(detail),
             )
-            .when(self.account.is_some(), |block| {
-                block.child(
-                    self.follow(
-                        Row::Account,
-                        crate::skin::quiet(Button::new("settings-disconnect"), cx)
-                            .small()
-                            .label("Disconnect")
-                            .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
-                    ),
-                )
+            .when(
+                self.ask.is_none() && (self.connected.is_some() || self.unused_token()),
+                |block| {
+                    block.child(
+                        self.follow(
+                            Row::Account,
+                            h_flex()
+                                .gap_2()
+                                .when(self.connected.is_some(), |row| {
+                                    row.child(
+                                        crate::skin::quiet(Button::new("settings-disconnect"), cx)
+                                            .small()
+                                            .label("Disconnect…")
+                                            .disabled(self.account_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ask_disconnect(cx)
+                                            })),
+                                    )
+                                })
+                                .when(self.unused_token(), |row| {
+                                    row.child(
+                                        crate::skin::quiet(
+                                            Button::new("settings-remove-token"),
+                                            cx,
+                                        )
+                                        .small()
+                                        .label("Remove unused token…")
+                                        .disabled(self.account_busy)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.ask_remove_token(cx)),
+                                        ),
+                                    )
+                                }),
+                        ),
+                    )
+                },
+            )
+            .when_some(self.ask.as_ref(), |block, ask| {
+                let yes = match ask.removal {
+                    Removal::Account => "Disconnect",
+                    Removal::UnusedToken(_) => "Remove token",
+                };
+                block
+                    .child(div().text_size(type_size::SMALL).child(ask.text.clone()))
+                    .child(
+                        self.follow(
+                            Row::Account,
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-account-cancel")
+                                        .small()
+                                        .label("Cancel")
+                                        .disabled(self.account_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ask = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-account-confirm")
+                                        .small()
+                                        .danger()
+                                        .label(yes)
+                                        .disabled(self.account_busy)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.confirm_removal(cx)),
+                                        ),
+                                ),
+                        ),
+                    )
             })
             .when_some(self.account_message.clone(), |block, message| {
                 block.child(
@@ -989,38 +1101,167 @@ impl SettingsView {
             })
     }
 
-    /// Forget the token on this Mac. Revoking the grant at GitHub needs a
-    /// client secret PR Marmot deliberately does not have, so we say so rather
-    /// than pretend the app can do it.
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
-        match token_store(self.auth.store).delete(&self.auth.token_namespace()) {
-            Ok(()) => {
+    /// A token is stored that the app is not using.
+    fn unused_token(&self) -> bool {
+        let inline = self.auth.inline_token.is_some();
+        self.account.is_some()
+            && !self
+                .live
+                .as_ref()
+                .is_some_and(|(via, _)| uses_stored_token(*via, inline))
+    }
+
+    /// Say what a Disconnect removes, and ask.
+    fn ask_disconnect(&mut self, cx: &mut Context<Self>) {
+        let (Some(account), Some((via, _))) = (self.connected.clone(), self.live.clone()) else {
+            return;
+        };
+        let auth = self.auth.clone();
+        self.ask_with(cx, move || {
+            let token = uses_stored_token(via, auth.inline_token.is_some());
+            let kept = login_kept(via, &auth, token && gh_is_next(&auth));
+            let host = ProviderKind::web_host(&account.host);
+            Some(Ask {
+                removal: Removal::Account,
+                text: format!(
+                    "{} {}",
+                    words::disconnect_removes_text(&account.account, host, token),
+                    words::disconnect_keeps_text(kept)
+                ),
+            })
+        });
+    }
+
+    /// Say what goes with the stored token that is not in use, and ask.
+    fn ask_remove_token(&mut self, cx: &mut Context<Self>) {
+        let auth = self.auth.clone();
+        let connected = self.connected.clone();
+        self.ask_with(cx, move || {
+            let stored = token_store(auth.store)
+                .load(&auth.token_namespace())
+                .ok()
+                .flatten()?;
+            let state_host = auth.provider.state_host(&auth.host);
+            let files = unused_token_account(&stored, &state_host, connected.as_ref());
+            Some(Ask {
+                text: words::remove_unused_token_text(
+                    stored.login.as_deref(),
+                    &auth.host,
+                    connected.as_ref().map(|live| live.account.as_str()),
+                    files.is_some(),
+                ),
+                removal: Removal::UnusedToken(files),
+            })
+        });
+    }
+
+    /// Work out the question off the UI thread (it reads the keychain or the
+    /// GitHub CLI's login), then show it.
+    fn ask_with(
+        &mut self,
+        cx: &mut Context<Self>,
+        question: impl FnOnce() -> Option<Ask> + Send + 'static,
+    ) {
+        self.account_busy = true;
+        self.account_message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ask = cx
+                .background_executor()
+                .spawn(async move { question() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.account_busy = false;
+                if ask.is_none() {
+                    this.account_message = Some("The stored token could not be read.".into());
+                }
+                this.ask = ask;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_removal(&mut self, cx: &mut Context<Self>) {
+        let Some(ask) = self.ask.take() else {
+            return;
+        };
+        self.account_busy = true;
+        cx.notify();
+        let account = match ask.removal {
+            // The app holds the rest of this account, so the app removes it
+            // and answers with [`Self::disconnected`].
+            Removal::Account => return cx.emit(SettingsEvent::Disconnect),
+            Removal::UnusedToken(account) => account,
+        };
+        let auth = self.auth.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = token_store(auth.store);
+                    let key = auth.token_namespace();
+                    prmarmot_local::disconnect::disconnect(
+                        account.as_ref(),
+                        Some(StoredToken {
+                            store: store.as_ref(),
+                            key: &key,
+                        }),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.account_busy = false;
+                this.account_message = Some(match result {
+                    Ok(()) => {
+                        this.account_epoch += 1;
+                        this.account = None;
+                        format!("Removed the unused token. {}", this.revoke_text())
+                    }
+                    Err(kept) => format!("Not removed: {}", kept.lines().join("; ")),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The app's answer to [`SettingsEvent::Disconnect`].
+    pub(crate) fn disconnected(&mut self, outcome: &Disconnected, cx: &mut Context<Self>) {
+        self.account_busy = false;
+        self.account_message = disconnected_text(outcome);
+        if matches!(outcome, Disconnected::Done(_)) {
+            let live = self.live.take();
+            self.connected = None;
+            let inline = self.auth.inline_token.is_some();
+            if live.is_some_and(|(via, _)| uses_stored_token(via, inline)) {
                 self.account_epoch += 1;
                 self.account = None;
-                let what = match self.live {
-                    Some((Connection::GhCli, _)) => {
-                        "Removed the unused token; PR Marmot keeps using your GitHub CLI login."
-                    }
-                    _ => "Signed out on this Mac.",
-                };
-                self.account_message = Some(
-                    if self.auth.provider != prmarmot_local::config::ProviderKind::Github {
-                        format!(
-                            "Removed the stored token on this Mac, not the token on {}.",
-                            self.auth.provider.display_name()
-                        )
-                    } else {
-                        format!(
-                            "{what} To revoke PR Marmot's access at GitHub, visit \
-                     https://{}/settings/applications.",
-                            self.auth.host
-                        )
-                    },
-                );
+                self.account_message = self
+                    .account_message
+                    .take()
+                    .map(|text| format!("{text} {}", self.revoke_text()));
             }
-            Err(error) => self.account_message = Some(error.to_string()),
         }
         cx.notify();
+    }
+
+    /// Removing a token here does not revoke it. Revoking the grant at GitHub
+    /// needs a client secret PR Marmot deliberately does not have, so we say
+    /// where to do it rather than pretend the app can.
+    fn revoke_text(&self) -> String {
+        if self.auth.provider == ProviderKind::Github {
+            format!(
+                "To revoke PR Marmot's access at GitHub, visit \
+                 https://{}/settings/applications.",
+                self.auth.host
+            )
+        } else {
+            format!(
+                "The token still works on {} until you revoke it there.",
+                self.auth.provider.display_name()
+            )
+        }
     }
 
     /// Section order: one list for every view, each section moved with its up
@@ -1913,6 +2154,48 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The Account block's question and its last message, and whether it is
+    /// working on either.
+    pub(crate) fn shots_account(&self) -> (Option<String>, Option<String>, bool) {
+        (
+            self.ask.as_ref().map(|ask| ask.text.clone()),
+            self.account_message.clone(),
+            self.account_busy,
+        )
+    }
+
+    /// Whether Disconnect… and Remove unused token… are offered.
+    pub(crate) fn shots_account_offers(&self) -> (bool, bool) {
+        (self.connected.is_some(), self.unused_token())
+    }
+
+    /// Disconnect… or Remove unused token… pressed.
+    pub(crate) fn shots_ask_removal(&mut self, unused_token: bool, cx: &mut Context<Self>) {
+        if unused_token {
+            self.ask_remove_token(cx);
+        } else {
+            self.ask_disconnect(cx);
+        }
+    }
+
+    /// Typing in the Refresh interval field, focus still in it.
+    pub(crate) fn shots_edit_refresh(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_value(text.to_owned(), window, cx);
+        });
+    }
+
+    /// The question's yes pressed.
+    pub(crate) fn shots_confirm_removal(&mut self, cx: &mut Context<Self>) {
+        self.confirm_removal(cx);
+    }
+
     /// The draft's Syntax colouring and Include resolved threads.
     pub(crate) fn shots_reading_switches(&self) -> (bool, bool) {
         (self.reader.syntax, self.reader.resolved)
@@ -2312,16 +2595,19 @@ mod tests {
         assert!(FOLLOW_SECTION_ROWS + sections <= MAX_FOLLOW_ROWS);
     }
 
-    #[test]
-    fn settings_opens_with_the_token_it_connected_with_without_asking_the_keychain() {
-        let auth = |inline: Option<&str>| AuthSettings {
+    fn auth(inline: Option<&str>) -> AuthSettings {
+        AuthSettings {
             provider: Default::default(),
             host: "github.com".into(),
             client_id: "id".into(),
             mode: Default::default(),
             store: Default::default(),
             inline_token: inline.map(str::to_owned),
-        };
+        }
+    }
+
+    #[test]
+    fn settings_opens_with_the_token_it_connected_with_without_asking_the_keychain() {
         let device = (Connection::Device, "octocat".to_owned());
         let assumed = assumed_account(Some(&device), &auth(None)).unwrap();
         assert_eq!(assumed.who, "octocat");
@@ -2357,7 +2643,7 @@ mod tests {
             "{both}"
         );
         assert!(both.contains("is unused"), "{both}");
-        assert!(both.contains("Disconnect removes it"), "{both}");
+        assert!(both.contains("you can remove it on its own"), "{both}");
         assert_eq!(
             account_detail(
                 Some((Connection::Device, "octo")),
@@ -2379,6 +2665,44 @@ mod tests {
             "Using the token from PRMARMOT_TOKEN as octo."
         );
         assert!(account_detail(token, None, None, "github.com").contains("sign in again"));
+    }
+
+    #[test]
+    fn a_disconnect_names_the_login_the_next_launch_uses() {
+        let stored = auth(None);
+        assert_eq!(
+            login_kept(Connection::GhCli, &stored, false),
+            Some("the GitHub CLI login")
+        );
+        assert_eq!(login_kept(Connection::Token, &stored, false), None);
+        assert_eq!(
+            login_kept(Connection::Token, &stored, true),
+            Some("the GitHub CLI login")
+        );
+        assert_eq!(
+            login_kept(Connection::Token, &auth(Some("t")), true),
+            Some("PRMARMOT_TOKEN")
+        );
+    }
+
+    #[test]
+    fn a_failed_disconnect_says_who_is_still_connected_and_what_stayed() {
+        let account = SnapshotNamespace::new("github.com", "octo");
+        let kept = disconnected_text(&Disconnected::Kept {
+            account: account.clone(),
+            lines: vec!["the keychain is locked".into()],
+        })
+        .unwrap();
+        assert!(
+            kept.contains("octo on github.com is still connected"),
+            "{kept}"
+        );
+        assert!(kept.ends_with("the keychain is locked"), "{kept}");
+        assert_eq!(
+            disconnected_text(&Disconnected::Done(account)).as_deref(),
+            Some("octo on github.com is disconnected.")
+        );
+        assert_eq!(disconnected_text(&Disconnected::Nobody), None);
     }
 
     #[test]

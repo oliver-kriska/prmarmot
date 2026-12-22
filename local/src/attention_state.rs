@@ -390,6 +390,8 @@ impl AttentionState {
         Ok(bytes)
     }
 
+    /// Write the file. Dropped, as if written, once the account was
+    /// disconnected ([`crate::account_files`]).
     pub fn save(&self) -> Result<(), String> {
         if !self.writable {
             return Err(self
@@ -398,7 +400,9 @@ impl AttentionState {
                 .unwrap_or_else(|| "attention state is read-only".into()));
         }
         let path = state_path(self.snapshots.namespace());
-        atomic_write(&path, &self.to_bytes()?).map_err(|e| format!("{}: {e}", path.display()))
+        crate::account_files::write(&path, &self.to_bytes()?)
+            .map(|_| ())
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn is_changed(&self, pr_id: &str) -> bool {
@@ -661,9 +665,13 @@ pub fn state_path(namespace: &SnapshotNamespace) -> PathBuf {
     namespaced_path("attention", namespace)
 }
 
-/// `<state root>/<prefix>-<host>-<account>.json`, with anything but
-/// letters, digits, `.`, `-` and `_` in the two names replaced.
 pub(crate) fn namespaced_path(prefix: &str, namespace: &SnapshotNamespace) -> PathBuf {
+    crate::config::state_root().join(namespaced_name(prefix, namespace))
+}
+
+/// `<prefix>-<host>-<account>.json`, with anything but letters, digits, `.`,
+/// `-` and `_` in the two names replaced.
+pub(crate) fn namespaced_name(prefix: &str, namespace: &SnapshotNamespace) -> String {
     let safe = |value: &str| {
         value
             .chars()
@@ -679,17 +687,17 @@ pub(crate) fn namespaced_path(prefix: &str, namespace: &SnapshotNamespace) -> Pa
     if let Some(host) = namespace.host.strip_prefix("gitlab/") {
         // '+' cannot occur in a sanitized component. Besides separating the
         // providers this keeps (a-b, c) distinct from (a, b-c).
-        return crate::config::state_root().join(format!(
+        return format!(
             "{prefix}-gitlab+{}+{}.json",
             safe(host),
             safe(&namespace.account)
-        ));
+        );
     }
-    crate::config::state_root().join(format!(
+    format!(
         "{prefix}-{}-{}.json",
         safe(&namespace.host),
         safe(&namespace.account)
-    ))
+    )
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {

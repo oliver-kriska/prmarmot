@@ -36,7 +36,9 @@ Usage:
                                          (--since takes 12h, 3d, 1w, or YYYY-MM-DD; default 1d)
   prmarmot-cli auth login [--with-token] Sign in to GitHub without the `gh` CLI
   prmarmot-cli auth status               Show which account and token this machine uses
-  prmarmot-cli auth logout               Forget the stored token
+  prmarmot-cli auth logout [--yes]       Remove the account in use: its stored token,
+                                         watches and snoozes, reading places, and saved
+                                         boards; asks first
   prmarmot-cli skill                     Print the coding-agent skill (SKILL.md)
   prmarmot-cli skill install [--agent AGENT | --dir DIR] [--force]
                                          Install it as a user-level skill
@@ -116,6 +118,8 @@ Auth options:
                             has no client secret, so this value is public
       --with-token          Read a personal access token from standard input
                             instead of running the device flow
+      --yes                 With logout: remove without asking. Required when
+                            there is no terminal to ask on
 
 Skill install options:
       --agent AGENT         claude (default): $CLAUDE_CONFIG_DIR/skills or ~/.claude/skills
@@ -135,7 +139,8 @@ Exit codes: 0 ok, 1 GitHub, network, or file error, 2 usage error,
             6 --timeout reached.
 
 Reads ~/.config/prmarmot/config.toml and PR Marmot's watch/snooze state, never
-writes them (except `auth login`/`auth logout`, which write the token store).
+writes them (except `auth login`, which stores a token, and `auth logout`,
+which removes it with the account's watches, reading places, and saved boards).
 Authentication comes from PRMARMOT_TOKEN or a token pasted with `auth login
 --with-token`, else the GitHub CLI login (`gh auth login`), else signing in
 here with `prmarmot-cli auth login`.";
@@ -174,7 +179,9 @@ Usage:
   prmarmot-cli watch [mine|review] [options]
   prmarmot-cli watch --pr {reference} [--until CONDITION] [--timeout 30m]
   prmarmot-cli auth login --with-token   Read and store a token from standard input
-  prmarmot-cli auth status | logout      Check sign-in or forget the stored token
+  prmarmot-cli auth status               Check sign-in
+  prmarmot-cli auth logout [--yes]       Remove the account in use: its stored token,
+                                         watches, reading places, and saved boards
   prmarmot-cli skill [install [--agent AGENT | --dir DIR] [--force]]
   prmarmot-cli completions bash|zsh|fish
 
@@ -863,10 +870,12 @@ fn parse_auth(mut tokens: impl Iterator<Item = String>) -> Result<Command, Strin
         .next()
         .ok_or("auth needs an action: login, status, or logout")?;
     let mut with_token = false;
+    let mut yes = false;
     let mut options = auth::Options::default();
     while let Some(token) = tokens.next() {
         match token.as_str() {
             "--with-token" => with_token = true,
+            "--yes" => yes = true,
             "--host" => options.host = Some(tokens.next().ok_or("--host needs a value")?),
             "--client-id" => {
                 options.client_id = Some(tokens.next().ok_or("--client-id needs a value")?)
@@ -880,7 +889,7 @@ fn parse_auth(mut tokens: impl Iterator<Item = String>) -> Result<Command, Strin
     let action = match word.as_str() {
         "login" => auth::Action::Login { with_token },
         "status" => auth::Action::Status,
-        "logout" => auth::Action::Logout,
+        "logout" => auth::Action::Logout { yes },
         other => {
             return Err(format!(
                 "unknown auth action: {other} (use login, status, or logout)"
@@ -889,6 +898,9 @@ fn parse_auth(mut tokens: impl Iterator<Item = String>) -> Result<Command, Strin
     };
     if with_token && action != (auth::Action::Login { with_token: true }) {
         return Err("--with-token applies to `auth login`".into());
+    }
+    if yes && !matches!(action, auth::Action::Logout { .. }) {
+        return Err("--yes applies to `auth logout`".into());
     }
     Ok(Command::Auth(action, options))
 }
@@ -1499,9 +1511,10 @@ mod tests {
         assert_eq!(order(Sort::Smallest), order(Sort::Wait));
     }
 
-    /// GitHub's help: its length and FNV-1a hash, recorded before the other
-    /// providers' help listed only what they serve.
-    const GITHUB_HELP_FINGERPRINT: (usize, u64) = (7997, 11468399811448515554);
+    /// GitHub's help: its length and FNV-1a hash, so a change made for another
+    /// provider cannot alter it unnoticed. Update it with a change meant for
+    /// GitHub's help (last: `auth logout --yes`).
+    const GITHUB_HELP_FINGERPRINT: (usize, u64) = (8380, 12_190_336_338_132_820_946);
 
     #[test]
     fn gitlab_request_errors_use_merge_request_terms() {
@@ -1929,13 +1942,18 @@ mod tests {
         assert_eq!(
             parse_str("auth logout --host=ghe.acme.test").unwrap(),
             Command::Auth(
-                auth::Action::Logout,
+                auth::Action::Logout { yes: false },
                 auth::Options {
                     host: Some("ghe.acme.test".into()),
                     client_id: None,
                 }
             )
         );
+        assert_eq!(
+            parse_str("auth logout --yes").unwrap(),
+            Command::Auth(auth::Action::Logout { yes: true }, auth::Options::default())
+        );
+        assert!(parse_str("auth status --yes").is_err());
         assert!(matches!(
             parse_str("auth status").unwrap(),
             Command::Auth(auth::Action::Status, _)

@@ -325,7 +325,7 @@ prmarmot-cli auth login                     # device flow
 gh auth token | prmarmot-cli auth login --with-token
 prmarmot-cli auth login --host ghe.example.com
 prmarmot-cli auth status
-prmarmot-cli auth logout
+prmarmot-cli auth logout                    # asks first; --yes in a script
 ```
 
 **Where the token is kept.** macOS: the login keychain, service
@@ -334,10 +334,27 @@ Set `[auth] store = "file"` to use the file on macOS too — worth doing if the
 keychain prompts you once per binary, which it does because keychain access
 control is per-application.
 
-**Disconnecting.** Settings → **Disconnect**, or `prmarmot-cli auth logout`,
-removes the token from this machine. Revoking PR Marmot's access at GitHub is a
-separate step you take at `https://github.com/settings/applications`: doing it
-from the app would need a client secret, and PR Marmot has none by design.
+**Disconnecting.** Settings → **Disconnect…** and `prmarmot-cli auth logout`
+remove everything PR Marmot keeps on this machine for the account in use: its
+watches and snoozes, reading places and Viewed marks, saved boards, and the
+stored token. Both say what goes and ask first, because it can't be undone. Your
+settings, themes and other accounts stay. Quit PR Marmot before you run the
+command: an open app writes those files again.
+
+- With no terminal to ask on, the command removes nothing and exits with code 2.
+  Add `--yes` in a script.
+- A GitHub CLI login stays signed in. After a Disconnect the app shows the
+  sign-in screen; **Retry**, or opening PR Marmot again, uses that login again.
+  `gh auth logout` ends it.
+- A stored token that sits unused beside a GitHub CLI login is removed on its
+  own (**Remove unused token…** in Settings); the account you are using keeps
+  its files.
+- If something can't be removed, both name what stayed and keep the token. The
+  app stays connected; the command exits with code 1.
+
+Revoking PR Marmot's access at GitHub is a separate step you take at
+`https://github.com/settings/applications`: doing it from the app would need a
+client secret, and PR Marmot has none by design.
 
 **Environment overrides**, highest precedence first: `--host` / `--auth` flags
 (CLI), then `PRMARMOT_HOST`, `GH_HOST`, `PRMARMOT_AUTH`, `PRMARMOT_CLIENT_ID`,
