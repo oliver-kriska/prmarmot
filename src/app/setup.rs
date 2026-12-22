@@ -8,6 +8,12 @@ impl RootView {
         let theme = cx.theme();
         let provider = self.onboarding.read(cx).provider();
         let github = provider == prmarmot_local::config::ProviderKind::Github;
+        // After a Disconnect, a sign-in Retry can use at once.
+        let again = self
+            .state
+            .read(cx)
+            .signed_out
+            .filter(|out| out.login.is_some());
         // Not signed in: the sign-in screen takes over, with the GitHub CLI
         // route offered underneath for people who already use it.
         if github
@@ -32,26 +38,32 @@ impl RootView {
                                 .max_w(px(560.))
                                 .text_size(type_size::SMALL)
                                 .text_color(theme.muted_foreground)
-                                .child(
-                                    "Already use the GitHub CLI? Run `gh auth login` in Terminal, \
-                                     then choose Retry.",
-                                ),
+                                .child(match again {
+                                    Some(out) => {
+                                        prmarmot_core::status::after_disconnect_text(out.login)
+                                    }
+                                    None => "Already use the GitHub CLI? Run `gh auth login` in \
+                                             Terminal, then choose Retry."
+                                        .to_owned(),
+                                }),
                         )
                         .child(
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(
-                                    Button::new("copy-gh-auth")
-                                        .small()
-                                        .label("Copy `gh auth login`")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                "gh auth login".to_owned(),
-                                            ));
-                                            this.show_feedback("Command copied", cx);
-                                        })),
-                                )
+                                .when(again.is_none(), |row| {
+                                    row.child(
+                                        Button::new("copy-gh-auth")
+                                            .small()
+                                            .label("Copy `gh auth login`")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    "gh auth login".to_owned(),
+                                                ));
+                                                this.show_feedback("Command copied", cx);
+                                            })),
+                                    )
+                                })
                                 .child(Button::new("retry-setup").small().label("Retry").on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |state, cx| state.validate_setup(cx));

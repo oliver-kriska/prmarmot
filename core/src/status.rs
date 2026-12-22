@@ -567,6 +567,17 @@ pub fn disconnect_keeps_text(login: Option<&str>) -> String {
     }
 }
 
+/// The sign-in screen after a Disconnect. `login` is a sign-in PR Marmot can
+/// use again at once, so nobody is told to sign in to it first.
+pub fn after_disconnect_text(login: Option<&str>) -> String {
+    match login {
+        None => "You disconnected.".to_owned(),
+        Some(login) => {
+            format!("You disconnected. Choose Retry to connect again with {login}.")
+        }
+    }
+}
+
 /// Before removing a stored token that is not the login in use. `live` is the
 /// account that is; `files` is whether what PR Marmot keeps for the token's
 /// own account goes too.
@@ -1393,6 +1404,12 @@ mod tests {
             disconnect_keeps_text(None),
             "Your settings and themes stay."
         );
+        // Retry alone is enough while a login is left: no other step is named.
+        assert_eq!(
+            after_disconnect_text(Some("the GitHub CLI login")),
+            "You disconnected. Choose Retry to connect again with the GitHub CLI login."
+        );
+        assert_eq!(after_disconnect_text(None), "You disconnected.");
         assert!(disconnect_keeps_text(Some("the GitHub CLI login"))
             .contains("so does the GitHub CLI login"));
 

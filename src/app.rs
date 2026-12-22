@@ -47,6 +47,7 @@ use crate::updates::{AutomaticCheck, CheckResult, InstallChannel, StableVersion}
 pub(crate) mod chrome;
 pub(crate) mod conversation;
 mod details;
+mod disconnect;
 pub(crate) mod links;
 pub(crate) mod open_pr;
 pub(crate) mod overview;
@@ -686,6 +687,20 @@ impl RootView {
     /// The notice's Undo, as its button does.
     pub(crate) fn shots_undo_done(&mut self, cx: &mut Context<Self>) {
         self.undo_done_reading(cx);
+    }
+
+    /// What a Disconnect does once the files are gone, at once: requests
+    /// already asked for are still out.
+    pub(crate) fn shots_forget_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.shots_forget_account();
+            cx.notify();
+        });
+        self.forget_account(window, cx);
+    }
+
+    pub(crate) fn shots_show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_config(window, cx);
     }
 
     /// The open Settings dialog's view.
@@ -1380,7 +1395,7 @@ impl RootView {
     pub(super) fn opens_links(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
         open_pr_offered(
-            state.transport.opens_links(),
+            state.offers_links(),
             self.onboarding.read(cx).provider(),
             &state.setup,
         )
@@ -1896,9 +1911,11 @@ impl RootView {
         let can_preview = self.reader.is_none();
         let capabilities = self.capabilities(cx);
         let reads_changes = self.state.read(cx).transport.reads_changes();
+        let connected = self.state.read(cx).connected_account();
         let settings = cx.new(|cx| {
             let mut view = crate::settings::SettingsView::new(live, self.theme_pref, window, cx);
             view.can_preview = can_preview;
+            view.connected = connected;
             view.capabilities = capabilities;
             view.reads_changes = reads_changes;
             view
@@ -1932,6 +1949,10 @@ impl RootView {
                     }
                     SettingsEvent::Cancel => {
                         this.cancel_settings(window, cx);
+                        return;
+                    }
+                    SettingsEvent::Disconnect => {
+                        this.disconnect_account(settings, window, cx);
                         return;
                     }
                     SettingsEvent::Saved => {}
@@ -2204,12 +2225,15 @@ impl RootView {
 
     fn discovery_can_run(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        repo_list::discovery_can_run(
-            self.onboarding.read(cx).provider(),
-            state
-                .signed_in_via
-                .filter(|_| state.setup == SetupStatus::Ready),
-        )
+        // After a Disconnect it would sign in by itself, through a login
+        // still on this computer, and list that account's repositories.
+        state.signed_out.is_none()
+            && repo_list::discovery_can_run(
+                self.onboarding.read(cx).provider(),
+                state
+                    .signed_in_via
+                    .filter(|_| state.setup == SetupStatus::Ready),
+            )
     }
 
     fn discover_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2226,6 +2250,7 @@ impl RootView {
         self.repo_status = self.picker_words(cx).finding.into();
         cx.notify();
         let connector = self.state.read(cx).connector();
+        let connection = self.state.read(cx).connection;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2233,6 +2258,16 @@ impl RootView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.discovering_repos = false;
+                if this.state.read(cx).connection != connection {
+                    // Another sign-in's repositories, or a disconnected
+                    // account's. Look again for whoever is connected now;
+                    // with nobody, the first board after a sign-in does.
+                    this.repos_discovered = false;
+                    this.repo_status = String::new();
+                    this.discover_repos(window, cx);
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(discovery) => {
                         let words = this.picker_words(cx);

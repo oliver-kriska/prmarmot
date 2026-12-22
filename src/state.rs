@@ -2,6 +2,7 @@
 //! All GitHub work happens on the background executor; results hop back to
 //! the UI thread via `this.update`.
 
+pub(crate) mod disconnect;
 pub(crate) mod freshness;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -216,6 +217,14 @@ pub trait Connector: Send + Sync {
     /// The signed-in account as GitHub answers now, over the connection
     /// `connect` opened.
     fn verify_login(&self) -> Result<String, GhError>;
+    /// Remove what PR Marmot keeps for `account` on this machine, and the
+    /// stored token when the connection (`via`) uses it. The answer names a
+    /// sign-in the next `connect` could use at once. Blocking.
+    fn disconnect(
+        &self,
+        account: &SnapshotNamespace,
+        via: Option<session::Connection>,
+    ) -> Result<Option<&'static str>, prmarmot_local::disconnect::NotRemoved>;
     /// Connect to `host` from now on (the sign-in screen's Enterprise field).
     /// True when that changed the host.
     fn use_host(&self, host: &str) -> bool {
@@ -325,6 +334,14 @@ impl Connector for ConfiguredConnector {
         self.session()?.login()
     }
 
+    fn disconnect(
+        &self,
+        account: &SnapshotNamespace,
+        via: Option<session::Connection>,
+    ) -> Result<Option<&'static str>, prmarmot_local::disconnect::NotRemoved> {
+        self.remove_kept(account, via)
+    }
+
     fn use_host(&self, host: &str) -> bool {
         let mut settings = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
         let next = settings.for_host(host);
@@ -351,6 +368,8 @@ pub struct AppState {
     /// up). Only the attempt whose result is applied sets it.
     pub gitlab_sign_in: GitlabSignIn,
     pub setup: SetupStatus,
+    /// Disconnected in this run, until Retry or a sign-in.
+    pub(crate) signed_out: Option<disconnect::SignedOut>,
     pub mode: Mode,
     pub config: BoardConfig,
     pub transport: Arc<dyn Provider>,
@@ -708,6 +727,7 @@ impl AppState {
             token_reach_hint: false,
             gitlab_sign_in: GitlabSignIn::default(),
             setup: SetupStatus::Checking,
+            signed_out: None,
             mode,
             config,
             transport,
@@ -1065,6 +1085,7 @@ impl AppState {
         self.connection += 1;
         let setup_epoch = self.setup_epoch;
         self.setup = SetupStatus::Checking;
+        self.signed_out = None;
         self.error = None;
         // Results from the previous connection may be another account's.
         self.invalidate_all();
@@ -1107,6 +1128,9 @@ impl AppState {
                 state.gitlab_sign_in = glab;
                 match result {
                     Ok((connection, (attention, reading), board)) => {
+                        // Signed in again after a Disconnect: its files may
+                        // be written once more.
+                        prmarmot_local::account_files::revive(attention.snapshots.namespace());
                         state.attention = Some(Arc::new(attention));
                         state.install_reading(Some(reading));
                         state.place_checks.verifying_login = connection.login_remembered;
@@ -1290,6 +1314,7 @@ impl AppState {
                         // places, even for a moment (R46).
                         state.install_reading(None);
                         if let Some((attention, reading)) = attention {
+                            prmarmot_local::account_files::revive(attention.snapshots.namespace());
                             state.attention = Some(Arc::new(attention));
                             state.install_reading(Some(reading));
                         }
@@ -2470,6 +2495,15 @@ impl AppState {
         }));
     }
 
+    /// What a save writes now. The save counts as running only when there is
+    /// something to write: after a Disconnect there is not, and a flag nobody
+    /// clears would keep the next account from ever saving.
+    fn begin_save(&mut self) -> Option<Arc<AttentionState>> {
+        let snapshot = self.attention.clone()?;
+        self.persistence_in_flight = true;
+        Some(snapshot)
+    }
+
     fn spawn_persist(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let revision = self.persistence_revision;
         self.persistence_task = Some(cx.spawn(async move |this, cx| {
@@ -2478,8 +2512,7 @@ impl AppState {
                 if state.persistence_revision != revision || state.persistence_in_flight {
                     return None;
                 }
-                state.persistence_in_flight = true;
-                state.attention.clone()
+                state.begin_save()
             }) {
                 Ok(Some(snapshot)) => snapshot,
                 _ => return,
