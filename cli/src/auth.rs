@@ -450,6 +450,15 @@ fn borrowed_login(settings: &AuthSettings, stored: Option<&StoredAuth>) -> Optio
     }
 }
 
+/// The login PR Marmot turns to once its stored token is gone. Only `auto`
+/// looks further than the token, and on GitHub that is the GitHub CLI's.
+fn next_login(settings: &AuthSettings) -> Option<&'static str> {
+    (settings.provider == ProviderKind::Github
+        && settings.mode == AuthMode::Auto
+        && session::gh_login(&settings.host) == GhLogin::SignedIn)
+        .then_some("the GitHub CLI login")
+}
+
 fn live_account(
     settings: &AuthSettings,
     stored: Option<&StoredAuth>,
@@ -483,12 +492,17 @@ fn live_account(
 /// Ask before removing. Everything goes to standard error: standard output
 /// is for what was done.
 fn confirm(what: &str, files: bool, yes: bool) -> Result<(), Outcome> {
+    const OPEN_APP: &str = "while PR Marmot is open, it writes these files again";
     if yes {
+        // Nobody is asked, but a script's log should still say it.
+        if files {
+            eprintln!("prmarmot-cli: note: {OPEN_APP}; quit it before a logout");
+        }
         return Ok(());
     }
     eprintln!("{what}");
     if files {
-        eprintln!("Quit PR Marmot first: while it is open, it writes these files again.");
+        eprintln!("Quit PR Marmot first: {OPEN_APP}.");
     }
     if !std::io::stdin().is_terminal() {
         eprintln!("prmarmot-cli: nothing was removed; without a terminal, add --yes to confirm");
@@ -546,7 +560,11 @@ fn logout(settings: &AuthSettings, agent: &str, yes: bool) -> Outcome {
             let what = format!(
                 "{} {}",
                 words::disconnect_removes_text(&login, host, has_token),
-                words::disconnect_keeps_text(borrowed.filter(|_| !has_token))
+                words::disconnect_keeps_text(
+                    borrowed
+                        .filter(|_| !has_token)
+                        .or_else(|| has_token.then(|| next_login(settings)).flatten())
+                )
             );
             if let Err(outcome) = confirm(&what, true, yes) {
                 return outcome;

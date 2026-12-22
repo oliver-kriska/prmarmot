@@ -182,6 +182,7 @@ fn without_a_terminal_nothing_goes_until_yes() {
 
     let done = home.logout(&["--yes"], &[]);
     assert_eq!(code(&done), Some(0), "{done:?}");
+    assert!(err(&done).contains("while PR Marmot is open, it writes these files again"));
     assert!(out(&done).contains("Removed what PR Marmot kept for octo on github.com."));
     assert!(out(&done).contains("Removed the stored token for github.com."));
     assert!(out(&done).contains("https://github.com/settings/applications"));
@@ -214,6 +215,23 @@ fn a_github_cli_login_loses_its_files_and_stays_signed_in() {
         out(&again),
         "PR Marmot keeps nothing for octo on github.com.\n"
     );
+}
+
+#[test]
+fn a_pasted_token_in_use_says_the_github_cli_login_is_next() {
+    for (gh, next) in [(GH_OCTO, true), (GH_NOBODY, false)] {
+        let home = Home::new(gh);
+        home.save_token(Some("hubot"));
+        let refused = home.logout(&[], &[]);
+        assert_eq!(code(&refused), Some(2));
+        let said = err(&refused);
+        assert!(said.contains("for hubot on github.com, and the stored token"));
+        assert_eq!(
+            said.contains("so does the GitHub CLI login"),
+            next,
+            "{said}"
+        );
+    }
 }
 
 #[test]
