@@ -792,11 +792,15 @@ impl RootView {
                             .small()
                             .track_focus(&self.overview_keys.find)
                             .label("Find")
-                            .tooltip(if cfg!(target_os = "macos") {
-                                "Find in overview (⌘F)"
-                            } else {
-                                "Find in overview (Ctrl+F)"
-                            })
+                            .tooltip(format!(
+                                "{} ({})",
+                                crate::reader::FIND_OVERVIEW,
+                                if cfg!(target_os = "macos") {
+                                    "⌘F"
+                                } else {
+                                    "Ctrl+F"
+                                }
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.overview_keys.find.focus(window, cx);
                                 this.find_overview(window, cx);
