@@ -945,7 +945,15 @@ fn overview_prose_keeps_its_size() {
         })
         .expect("overview");
     assert!(matches!(board.wait_for(284), Shown::Ready(_)));
-    board.rest(Duration::from_millis(300));
+    // The description's upload decodes in the background: wait until it is
+    // drawn, so the picture never catches it still loading.
+    board.settle_pictures();
+    assert!(
+        board.ready(
+            "https://github.com/user-attachments/assets/5f3c9a2e-8b1d-4c7a-9e6f-2d4b8a1c3e70"
+        ),
+        "the upload is drawn before the picture"
+    );
     board.shoot("overview-prose-448");
     let first = crate::app::SHOTS_BOUNDS
         .with(|map| map.borrow().get("overview-description-first").copied())

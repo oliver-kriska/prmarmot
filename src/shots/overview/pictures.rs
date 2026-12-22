@@ -198,7 +198,7 @@ impl Board {
             .unwrap_or_else(|| panic!("{url} is drawn"))
     }
 
-    fn ready(&mut self, url: &str) -> bool {
+    pub(super) fn ready(&mut self, url: &str) -> bool {
         let media = self.media();
         self.cx.update(|cx| media.read(cx).shots_ready(url))
     }
