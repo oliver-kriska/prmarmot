@@ -2392,6 +2392,12 @@ impl RootView {
         });
     }
 
+    /// A view's button pressed (headless shots).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_select_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.select_mode(mode, cx);
+    }
+
     fn select_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let current = self.state.read(cx).mode;
         if current == mode {

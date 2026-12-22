@@ -35,6 +35,10 @@ use crate::size::ChangeSize;
 
 mod fetch;
 pub use fetch::*;
+mod from_all_open;
+use from_all_open::settle_derived_turns;
+pub(crate) use from_all_open::DerivedViews;
+pub use from_all_open::OtherViews;
 mod stacks;
 use serde::{Deserialize, Serialize};
 pub(crate) use stacks::infer_branch_stacks;
@@ -875,6 +879,9 @@ pub struct BoardPagination {
     /// How many rows this view's pages ask for, Load more included: fewer
     /// once GitHub gave up on a request.
     pages: PageSize,
+    /// All open of one repository, unfiltered: My PRs and the review queue
+    /// read from the same pages, until [`BoardFetch::take_other_views`].
+    derived: Option<std::sync::Arc<DerivedViews>>,
 }
 
 impl BoardPagination {

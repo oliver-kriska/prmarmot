@@ -434,6 +434,13 @@ pub struct AppState {
     /// in the background instead of flashing empty (critique #1). Bounded by
     /// [`MAX_CACHED_QUEUES`], the least recently shown queue out.
     cache: QueueCache,
+    /// My PRs and the review queue read from the last whole All open
+    /// refresh of their repository, for a switch to show at once.
+    derived: DerivedQueues,
+    /// The open view shows rows read from All open: here is its own last
+    /// accepted board, which the badge, the board file and Load more keep
+    /// using until the view's own refresh replaces both.
+    shown_derived: Option<CachedQueue>,
     /// Shared with the writer of a save in flight, so taking the snapshot to
     /// write costs nothing here; a change made while it writes copies it
     /// once (`Arc::make_mut`).
@@ -489,6 +496,55 @@ struct CachedQueue {
 
 /// A queue: one view in one scope.
 pub(crate) type QueueKey = (BoardScope, Mode);
+
+/// My PRs or the review queue as a whole All open refresh of the same
+/// repository read them (core's `BoardFetch::take_other_views`), synced
+/// when All open was. Shown on a switch in place of older rows while the
+/// view's own refresh runs; never observed, notified, counted in the Dock
+/// badge or written to the board file (Oliver, 2026-12-22).
+struct DerivedQueue {
+    rows: Vec<BoardRow>,
+    synced: DateTime<Local>,
+}
+
+/// Two repositories' My PRs and review queue: only the open All open is
+/// refreshed by the timer, so more would hold rows nobody can switch to
+/// faster than the cache already does. The oldest goes first.
+const MAX_DERIVED_QUEUES: usize = 4;
+
+#[derive(Default)]
+struct DerivedQueues(Vec<(QueueKey, DerivedQueue)>);
+
+impl DerivedQueues {
+    fn insert(&mut self, key: QueueKey, queue: DerivedQueue) {
+        self.0.retain(|(other, _)| *other != key);
+        if self.0.len() >= MAX_DERIVED_QUEUES {
+            self.0.remove(0);
+        }
+        self.0.push((key, queue));
+    }
+
+    fn remove(&mut self, key: &QueueKey) -> Option<DerivedQueue> {
+        let index = self.0.iter().position(|(other, _)| other == key)?;
+        Some(self.0.remove(index).1)
+    }
+
+    /// `key`'s rows if they were synced after `accepted`, the view's own.
+    fn take_newer(
+        &mut self,
+        key: &QueueKey,
+        accepted: Option<DateTime<Local>>,
+    ) -> Option<DerivedQueue> {
+        let derived = self.remove(key)?;
+        accepted
+            .is_none_or(|accepted| derived.synced > accepted)
+            .then_some(derived)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 /// Only the visible part of a cumulative progress event. No cursors,
 /// tracked rows, budget or sync time can come back with it.
@@ -685,6 +741,8 @@ impl AppState {
             setup_epoch: 0,
             connection: 0,
             cache: QueueCache::default(),
+            derived: DerivedQueues::default(),
+            shown_derived: None,
             attention: None,
             reading: None,
             place_checks: PlaceChecks::default(),
@@ -726,6 +784,17 @@ impl AppState {
                 });
             }
             self.clear_preview();
+        }
+        if let Some(accepted) = self.shown_derived.take() {
+            // Still newer than the view's own board: shown again on a
+            // switch back until its refresh lands.
+            if let Some(synced) = self.last_synced {
+                let rows = std::mem::take(&mut self.rows);
+                self.derived
+                    .insert(key.clone(), DerivedQueue { rows, synced });
+            }
+            self.cache.insert(key, accepted);
+            return;
         }
         let queue = CachedQueue {
             rows: std::mem::take(&mut self.rows),
@@ -796,11 +865,15 @@ impl AppState {
     /// its refresh is still running.
     fn restore_queue(&mut self, cx: &mut Context<Self>) {
         self.restore_rows();
-        let fresh = self.last_synced.is_some_and(|synced| {
-            (Local::now() - synced)
-                .to_std()
-                .is_ok_and(|age| age < FRESH_ON_SWITCH)
-        }) && (self.mode != Mode::AllOpen || self.rows_filter == self.remote_filter);
+        // Rows read from All open are not the view's own answer: its
+        // refresh still runs, however recent they are.
+        let fresh = self.shown_derived.is_none()
+            && self.last_synced.is_some_and(|synced| {
+                (Local::now() - synced)
+                    .to_std()
+                    .is_ok_and(|age| age < FRESH_ON_SWITCH)
+            })
+            && (self.mode != Mode::AllOpen || self.rows_filter == self.remote_filter);
         if !fresh {
             self.refresh(cx); // background-update the queue we just switched to
         }
@@ -820,6 +893,8 @@ impl AppState {
         self.pagination = queue.pagination;
         self.total = queue.total;
         self.rows_filter = queue.rows_filter;
+        self.shown_derived = None;
+        self.show_derived(&key);
         self.generation += 1;
         self.discard_mismatched_subset();
         if self.mode == Mode::AllOpen
@@ -871,7 +946,55 @@ impl AppState {
         }
     }
 
+    /// Rows All open read for this view, when they are newer than its own:
+    /// shown with All open's sync time, its own board kept behind them.
+    fn show_derived(&mut self, key: &QueueKey) {
+        let Some(derived) = self.derived.take_newer(key, self.last_synced) else {
+            return;
+        };
+        let pagination = self.pagination.restarted();
+        let total = (key.1 == Mode::Authored).then_some(derived.rows.len() as u64);
+        self.shown_derived = Some(CachedQueue {
+            rows: std::mem::replace(&mut self.rows, derived.rows),
+            last_synced: self.last_synced.replace(derived.synced),
+            truncated: std::mem::replace(&mut self.truncated, false),
+            pagination: std::mem::replace(&mut self.pagination, pagination),
+            total: std::mem::replace(&mut self.total, total),
+            rows_filter: std::mem::take(&mut self.rows_filter),
+            used: 0,
+        });
+    }
+
+    /// The open view shows rows read from All open, not its own answer.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn showing_derived(&self) -> bool {
+        self.shown_derived.is_some()
+    }
+
+    /// The rows All open read for `mode` of the open scope, kept for a
+    /// switch (headless shots).
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_derived(&self, mode: Mode) -> Option<Vec<BoardRow>> {
+        let key = (self.scope.clone(), mode);
+        self.derived
+            .0
+            .iter()
+            .find(|(other, _)| *other == key)
+            .map(|(_, queue)| queue.rows.clone())
+    }
+
+    /// The open scope's views the board file would hold now.
+    #[cfg(all(test, feature = "shots"))]
+    pub(crate) fn shots_saved_modes(&self) -> Vec<Mode> {
+        self.boards_to_save()
+            .into_iter()
+            .filter(|board| board.scope == self.scope)
+            .map(|board| board.mode)
+            .collect()
+    }
+
     fn clear_rows(&mut self) {
+        self.shown_derived = None;
         self.preview = false;
         self.rows.clear();
         self.last_synced = None;
@@ -1088,7 +1211,19 @@ impl AppState {
     /// that knows nothing about filters can safely display these rows.
     fn boards_to_save(&self) -> Vec<CachedBoard> {
         let mut boards = Vec::with_capacity(self.cache.len() + 1);
-        if let Some(synced) = self.last_synced.filter(|_| self.rows_filter.is_empty()) {
+        if let Some(queue) = &self.shown_derived {
+            // Rows read from All open are not this view's answer.
+            if let Some(synced) = queue.last_synced.filter(|_| queue.rows_filter.is_empty()) {
+                boards.push(CachedBoard {
+                    scope: self.scope.clone(),
+                    mode: self.mode,
+                    rows: queue.rows.clone(),
+                    synced_at: synced.timestamp(),
+                    truncated: queue.truncated,
+                    total: queue.total,
+                });
+            }
+        } else if let Some(synced) = self.last_synced.filter(|_| self.rows_filter.is_empty()) {
             boards.push(CachedBoard {
                 scope: self.scope.clone(),
                 mode: self.mode,
@@ -1161,6 +1296,7 @@ impl AppState {
                         state.me = Some(login);
                         state.connection += 1;
                         state.cache.clear();
+                        state.derived.clear();
                         state.reset_and_refetch(cx);
                     }
                     Err(error) => {
@@ -1193,6 +1329,7 @@ impl AppState {
         }
         self.config = config;
         self.cache.clear();
+        self.derived.clear();
         self.reset_and_refetch(cx);
     }
 
@@ -1773,6 +1910,11 @@ impl AppState {
     ) {
         let mode = key.1;
         self.keep_known_conflicts(&mut board.rows, mode);
+        let other_views = if key.0.is_all() {
+            None
+        } else {
+            board.take_other_views()
+        };
         for tracked in &mut board.tracked {
             if let Some(row) = tracked.row.as_mut() {
                 // Tracked rows read as in Involving me: your PRs as
@@ -1798,7 +1940,20 @@ impl AppState {
         self.process_accepted_rows(&observed, mode, cx);
         self.rate = board.rate.take();
         let synced = Some(Local::now());
+        // The view's own answer is newer than anything All open read for it.
+        self.derived.remove(&key);
+        if let (Some(views), Some(synced)) = (other_views, synced) {
+            for (other, mut rows) in [
+                (Mode::Authored, views.authored),
+                (Mode::Review, views.review),
+            ] {
+                self.keep_known_conflicts(&mut rows, other);
+                self.derived
+                    .insert((key.0.clone(), other), DerivedQueue { rows, synced });
+            }
+        }
         if key == self.current_key() {
+            self.shown_derived = None;
             self.reader_refresh(&board, cx);
             self.retry_attempts = 0; // loaded: the next failure starts over
             self.preview = false;
@@ -1879,6 +2034,9 @@ impl AppState {
                     let tiny = prmarmot_core::board::PageSize::Tiny;
                     if current {
                         self.pagination.mark_pages(tiny);
+                        if let Some(queue) = self.shown_derived.as_mut() {
+                            queue.pagination.mark_pages(tiny);
+                        }
                     } else if let Some(queue) = self.cache.get_mut(&key) {
                         queue.pagination.mark_pages(tiny);
                     }
@@ -2017,7 +2175,15 @@ impl AppState {
         let observed: Vec<&BoardRow> = board.rows.iter().collect();
         self.process_accepted_rows(&observed, mode, cx);
         self.rate = board.rate;
-        if key == self.current_key() {
+        let current = key == self.current_key();
+        if let Some(queue) = self.shown_derived.as_mut().filter(|_| current) {
+            // A Load more of the view's own board, asked before rows read
+            // from All open covered it: the page joins that board.
+            queue.rows = board.rows;
+            queue.truncated = board.truncated;
+            queue.total = board.total;
+            queue.pagination = board.pagination;
+        } else if current {
             let added = board.rows.len().saturating_sub(self.rows.len());
             self.rows = board.rows;
             self.truncated = board.truncated;
@@ -2227,8 +2393,13 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|attention| attention.snooze(id).is_some())
         };
-        let mut authored_loaded = self.mode == Mode::Authored && self.last_synced.is_some();
-        let mut review_loaded = self.mode == Mode::Review && self.last_synced.is_some();
+        // Rows read from All open count nothing: the view's own board does.
+        let (active_rows, active_synced) = match &self.shown_derived {
+            Some(queue) => (queue.rows.as_slice(), queue.last_synced),
+            None => (self.rows.as_slice(), self.last_synced),
+        };
+        let mut authored_loaded = self.mode == Mode::Authored && active_synced.is_some();
+        let mut review_loaded = self.mode == Mode::Review && active_synced.is_some();
         let mut ids = HashSet::new();
         let mut visit = |mode: Mode, rows: &[BoardRow]| {
             match mode {
@@ -2247,8 +2418,8 @@ impl AppState {
         for (mode, rows) in loaded_badge_sources(
             &self.scope,
             self.mode,
-            &self.rows,
-            self.last_synced.is_some(),
+            active_rows,
+            active_synced.is_some(),
             &self.cache,
         ) {
             visit(mode, rows);

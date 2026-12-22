@@ -548,6 +548,11 @@ impl BoardClient {
         let mut pages = self.last.lock().expect("board cache");
         if pages.generation == generation {
             pages.fetches.insert(key(mode), fetched.clone());
+            // My PRs and the review queue read from All open are the
+            // desktop's: Load more needs none of their rows.
+            if let Some(kept) = pages.fetches.get_mut(&key(mode)) {
+                let _ = kept.take_other_views();
+            }
         }
     }
 

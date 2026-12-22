@@ -934,6 +934,11 @@ def graphql(args):
             "requested": {"nodes": [{"id": node["id"]} for node in scoped(requested)]},
             "rateLimit": rate(4),
         }
+        # PRMARMOT_DEMO_ALL_OPEN_COUNT: GitHub's count of the search, which
+        # tells a whole repository from part of one. Off by default, so the
+        # header counts of the other scenes stay as they are.
+        if os.environ.get("PRMARMOT_DEMO_ALL_OPEN_COUNT"):
+            data["search"]["issueCount"] = len(everything)
         if "$tracked" in query:
             data["tracked"] = tracked
         return {"data": data}
