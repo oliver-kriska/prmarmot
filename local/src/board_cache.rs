@@ -128,13 +128,15 @@ pub fn to_bytes(
 
 /// Write the board for the next launch. Best effort for the caller: a
 /// failed write costs the next launch its first frame of rows, nothing else.
+/// Dropped, as if written, once the account was disconnected.
 pub fn save(
     namespace: &SnapshotNamespace,
     app_version: &str,
     boards: &[CachedBoard],
 ) -> Result<(), String> {
     let path = path(namespace);
-    crate::attention_state::atomic_write(&path, &to_bytes(namespace, app_version, boards)?)
+    crate::account_files::write(&path, &to_bytes(namespace, app_version, boards)?)
+        .map(|_| ())
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 

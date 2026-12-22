@@ -4,6 +4,7 @@
 //! Homebrew/installer update check, kept here so their tests need no GPUI.
 //! `prmarmot-core` stays free of filesystem code.
 
+pub mod account_files;
 pub mod app_files;
 pub mod attention_state;
 pub mod auth;

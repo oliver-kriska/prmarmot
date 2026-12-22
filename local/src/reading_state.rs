@@ -141,8 +141,7 @@ impl ReadingState {
                 .unwrap_or_else(|| "reading places are session-only".into()));
         }
         let bytes = self.to_bytes()?;
-        crate::attention_state::atomic_write(path, &bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        write(path, &bytes)
     }
 
     /// Save a place read under `account`; refused, and false, when that is
@@ -223,9 +222,11 @@ impl WriteGate {
     }
 }
 
-/// Replace the file atomically, owner-only.
+/// Replace the file atomically, owner-only. Dropped, as if written, once
+/// the account was disconnected.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    crate::attention_state::atomic_write(path, bytes)
+    crate::account_files::write(path, bytes)
+        .map(|_| ())
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
