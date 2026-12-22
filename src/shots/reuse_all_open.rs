@@ -155,7 +155,7 @@ fn a_switch_after_all_open_shows_its_rows_at_once_and_the_view_s_refresh_replace
         let state = board.state.clone();
         let recounted = board.cx.update(|cx| {
             state.update(cx, |state, _| {
-                let preferences = state.attention_preferences.clone();
+                let preferences = state.attention_preferences;
                 state.apply_attention_preferences(preferences);
                 state.badge_count
             })
