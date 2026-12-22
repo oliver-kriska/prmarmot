@@ -44,6 +44,7 @@ mod pushin_board;
 mod pushin_setup;
 mod reader_scenes;
 mod reading_settings;
+mod reuse_all_open;
 mod review_host_port;
 mod row_menu;
 mod saved_filters;
@@ -109,6 +110,7 @@ fn isolate(config_toml: &str) -> PathBuf {
         "PRMARMOT_DEFAULT_REVIEWERS",
         "PRMARMOT_DEMO_UPDATE_AVAILABLE",
         "PRMARMOT_DEMO_GRAPHQL_DELAY",
+        "PRMARMOT_DEMO_ALL_OPEN_COUNT",
     ] {
         std::env::remove_var(key);
     }
