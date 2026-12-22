@@ -118,7 +118,8 @@ views with a plain-language **Note** on every row.
 - **All open** lists every open PR in one repository, whoever opened it, in
   the same sections as the other views. A label or author filter goes to
   GitHub's search, so it covers the whole repository, not just the PRs loaded
-  so far.
+  so far. With All open loaded in full, a switch to My PRs or the Review queue
+  shows their rows at once while their own refresh runs.
 - **One name per section, in your order:** a section is called the same in
   every view, and Settings → **Section order** puts them in the order your
   workflow needs. The header counts only what needs you in the view on screen.
