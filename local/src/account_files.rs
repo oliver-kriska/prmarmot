@@ -116,7 +116,7 @@ fn present_in(root: &Path, namespace: &SnapshotNamespace) -> Present {
     }
 }
 
-fn remove_in(root: &Path, namespace: &SnapshotNamespace) -> Result<(), Vec<Kept>> {
+pub(crate) fn remove_in(root: &Path, namespace: &SnapshotNamespace) -> Result<(), Vec<Kept>> {
     let mut retired = RETIRED.write().unwrap_or_else(PoisonError::into_inner);
     let paths = paths(root, namespace);
     retired.extend(paths.iter().cloned());
@@ -160,7 +160,7 @@ fn remove_in(root: &Path, namespace: &SnapshotNamespace) -> Result<(), Vec<Kept>
     Err(kept)
 }
 
-fn revive_in(root: &Path, namespace: &SnapshotNamespace) {
+pub(crate) fn revive_in(root: &Path, namespace: &SnapshotNamespace) {
     let mut retired = RETIRED.write().unwrap_or_else(PoisonError::into_inner);
     for path in paths(root, namespace) {
         retired.remove(&path);

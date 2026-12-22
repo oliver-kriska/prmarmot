@@ -543,6 +543,74 @@ pub fn device_request_declined_text() -> &'static str {
     "The request was declined at GitHub. Start again, or sign in with a token."
 }
 
+/// Before a Disconnect: what goes, for one account on one host. `token` is
+/// whether PR Marmot holds one for it; the GitHub CLI's login is not ours to
+/// remove. Names no device, so every front end can show it.
+pub fn disconnect_removes_text(login: &str, host: &str, token: bool) -> String {
+    let token = if token { ", and the stored token" } else { "" };
+    format!(
+        "This removes PR Marmot's watches and snoozes, reading places and Viewed marks, and saved \
+         boards for {login} on {host}{token}. It cannot be undone."
+    )
+}
+
+/// Before a Disconnect, after [`disconnect_removes_text`]: what stays.
+/// `login` names a sign-in PR Marmot uses but does not hold ("the GitHub CLI
+/// login", "PRMARMOT_TOKEN").
+pub fn disconnect_keeps_text(login: Option<&str>) -> String {
+    match login {
+        None => "Your settings and themes stay.".to_owned(),
+        Some(login) => format!(
+            "Your settings and themes stay, and so does {login}: PR Marmot uses it again the next \
+             time it opens."
+        ),
+    }
+}
+
+/// Before removing a stored token that is not the login in use. `live` is the
+/// account that is; `files` is whether what PR Marmot keeps for the token's
+/// own account goes too.
+pub fn remove_unused_token_text(
+    login: Option<&str>,
+    host: &str,
+    live: Option<&str>,
+    files: bool,
+) -> String {
+    let whose = login
+        .map(|login| format!(" for {login}"))
+        .unwrap_or_default();
+    let files = if files {
+        ", with that account's watches and snoozes, reading places and Viewed marks, and saved \
+         boards"
+    } else {
+        ""
+    };
+    let stays = live
+        .map(|live| format!(" {live} stays signed in and keeps everything."))
+        .unwrap_or_default();
+    format!(
+        "This removes the stored token{whose} on {host}, which is not in use{files}. It cannot be \
+         undone.{stays}"
+    )
+}
+
+/// After a Disconnect that could not remove everything. The front end lists
+/// what stayed under it.
+pub fn disconnect_incomplete_text(login: &str, host: &str) -> String {
+    format!(
+        "Not everything could be removed, so {login} on {host} is still connected. Try again. What \
+         stayed:"
+    )
+}
+
+/// After a Disconnect that removed the token but could not tell whose it was.
+pub fn disconnect_unidentified_text(host: &str) -> String {
+    format!(
+        "The stored token for {host} is removed. Watches, reading places and saved boards stay, \
+         because PR Marmot could not find out which account it belonged to."
+    )
+}
+
 /// What every front end says when GitHub gave up on a request before it
 /// finished ([`crate::github::GhError::is_query_timeout`]): the status line,
 /// the CLI's stderr and the iPad's error all read this instead of the
@@ -1298,6 +1366,43 @@ pub fn stale_board_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disconnect_names_what_goes_and_what_stays() {
+        let own = disconnect_removes_text("octo", "github.com", true);
+        for part in [
+            "watches and snoozes",
+            "reading places and Viewed marks",
+            "saved boards",
+            "for octo on github.com",
+            "and the stored token",
+            "cannot be undone",
+        ] {
+            assert!(own.contains(part), "{part}: {own}");
+        }
+        assert!(!disconnect_removes_text("octo", "github.com", false).contains("token"));
+        assert_eq!(
+            disconnect_keeps_text(None),
+            "Your settings and themes stay."
+        );
+        assert!(disconnect_keeps_text(Some("the GitHub CLI login"))
+            .contains("so does the GitHub CLI login"));
+
+        assert_eq!(
+            remove_unused_token_text(None, "github.com", None, false),
+            "This removes the stored token on github.com, which is not in use. It cannot be undone."
+        );
+        let other = remove_unused_token_text(Some("hubot"), "github.com", Some("octo"), true);
+        assert!(other.contains("token for hubot on github.com"), "{other}");
+        assert!(other.contains("that account's watches"), "{other}");
+        assert!(
+            other.ends_with("octo stays signed in and keeps everything."),
+            "{other}"
+        );
+
+        assert!(disconnect_incomplete_text("octo", "github.com").contains("still connected"));
+        assert!(disconnect_unidentified_text("github.com").contains("saved boards stay"));
+    }
 
     #[test]
     fn the_agents_toggle_names_the_setting_where_only_it_names_agents() {
