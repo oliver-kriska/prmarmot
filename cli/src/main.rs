@@ -83,6 +83,8 @@ fn run_auth(
     match auth::run(file, action, options, env!("CARGO_PKG_VERSION")) {
         auth::Outcome::Ok => ExitCode::SUCCESS,
         auth::Outcome::NotSignedIn => ExitCode::from(EXIT_AUTH),
+        auth::Outcome::Unconfirmed => ExitCode::from(EXIT_USAGE),
+        auth::Outcome::Kept => ExitCode::from(EXIT_GITHUB),
         auth::Outcome::Failed(error, sign_in) => {
             fail(&error, provider.display_name(), sign_in.as_ref())
         }

@@ -594,6 +594,14 @@ pub fn remove_unused_token_text(
     )
 }
 
+/// Before removing the stored token in use when nobody can say whose it is.
+pub fn remove_token_only_text(host: &str) -> String {
+    format!(
+        "This removes the stored token for {host}. PR Marmot could not find out which account it \
+         belongs to, so watches, reading places and saved boards stay. It cannot be undone."
+    )
+}
+
 /// After a Disconnect that could not remove everything. The front end lists
 /// what stayed under it.
 pub fn disconnect_incomplete_text(login: &str, host: &str) -> String {

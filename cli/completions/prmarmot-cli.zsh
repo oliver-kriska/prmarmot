@@ -119,6 +119,7 @@ _prmarmot-cli() {
           _arguments -s $help \
             '1::action:(login status logout)' \
             '--with-token[read a personal access token from standard input]' \
+            '--yes[with logout: remove without asking]' \
             '--host=[GitHub host]:host: ' \
             '--client-id=[OAuth client ID for that host]:client id: ' && ret=0
           ;;
