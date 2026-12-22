@@ -518,11 +518,17 @@ impl BoardClient {
     fn tracked_board(
         &self,
         mode: Mode,
-        fetched: core_board::BoardFetch,
+        mut fetched: core_board::BoardFetch,
         now_epoch: i64,
         settings: &BoardSettings,
         generation: u64,
     ) -> Result<TrackedBoard, FfiError> {
+        // Before `remember`, which keeps none: core hands them over once, and
+        // only for a whole All open of one repository.
+        let other_views = fetched
+            .take_other_views()
+            .map(|views| OtherViews::from_core(&views, now_epoch, settings.stale_after_days))
+            .transpose()?;
         self.remember(mode.into(), &fetched, generation);
         let now = crate::types::instant(now_epoch)?;
         let tracked = fetched
@@ -540,6 +546,7 @@ impl BoardClient {
         Ok(TrackedBoard {
             board: board(mode, fetched, now_epoch, settings.stale_after_days)?,
             tracked,
+            other_views,
         })
     }
 
@@ -548,8 +555,9 @@ impl BoardClient {
         let mut pages = self.last.lock().expect("board cache");
         if pages.generation == generation {
             pages.fetches.insert(key(mode), fetched.clone());
-            // My PRs and the review queue read from All open are the
-            // desktop's: Load more needs none of their rows.
+            // My PRs and the review queue read from All open went out with
+            // the board (`TrackedBoard.other_views`): Load more continues
+            // each view's own pages and needs none of their rows.
             if let Some(kept) = pages.fetches.get_mut(&key(mode)) {
                 let _ = kept.take_other_views();
             }
@@ -607,6 +615,57 @@ impl BoardClient {
 pub struct TrackedBoard {
     pub board: Board,
     pub tracked: Vec<TrackedPr>,
+    /// My PRs and the review queue of the same repository, when `board` is
+    /// All open and holds every open PR of it. `None` for every other view,
+    /// across all repositories, with a `label:` or `author:` chip sent to
+    /// GitHub, and whenever core cannot vouch that the two are complete.
+    #[uniffi(default = None)]
+    pub other_views: Option<OtherViews>,
+}
+
+/// My PRs and the review queue as a whole All open read them: the rows, order
+/// and Notes their own refreshes would give, without a request. For showing
+/// at a switch in place of older rows, with All open's sync time; the view's
+/// own refresh still runs and replaces them. `load_more` does not know them.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct OtherViews {
+    /// My PRs.
+    pub authored: Board,
+    /// The review queue.
+    pub review: Board,
+}
+
+impl OtherViews {
+    fn from_core(
+        views: &core_board::OtherViews,
+        now_epoch: i64,
+        stale_after_days: u64,
+    ) -> Result<Self, FfiError> {
+        let now = crate::types::instant(now_epoch)?;
+        // Whole by core's rule, so nothing is truncated and no page is left.
+        // The budget and what the token could not read are All open's to say.
+        let whole = |mode, rows: &[core_board::BoardRow], total| Board {
+            mode,
+            rows: rows
+                .iter()
+                .map(|row| PullRequest::from_row(row, now, stale_after_days))
+                .collect(),
+            rate_limit: None,
+            truncated: false,
+            more_pages_available: false,
+            page_limit_reached: false,
+            access_notice: None,
+            total,
+        };
+        Ok(Self {
+            authored: whole(
+                Mode::Authored,
+                &views.authored,
+                Some(views.authored.len() as u64),
+            ),
+            review: whole(Mode::Review, &views.review, None),
+        })
+    }
 }
 
 fn key(mode: core_board::Mode) -> u8 {
@@ -654,6 +713,9 @@ fn board(
         total: fetched.total,
     })
 }
+
+#[cfg(test)]
+mod other_views_tests;
 
 #[cfg(test)]
 mod tests {
