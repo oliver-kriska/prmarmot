@@ -3603,7 +3603,7 @@ impl ReaderView {
             return;
         }
         let mut read = match outcome {
-            more_lines::Outcome::Read(read) => read,
+            more_lines::Outcome::Read(read) => *read,
             more_lines::Outcome::Failed(text) => {
                 ready.more.ended(&path, more_lines::Offer::Failed(text));
                 cx.notify();

@@ -231,7 +231,7 @@ pub(super) struct Read {
 }
 
 pub(super) enum Outcome {
-    Read(Read),
+    Read(Box<Read>),
     /// A read that can be tried again.
     Failed(SharedString),
     /// A read that would only fail the same way.
@@ -289,11 +289,13 @@ pub(super) fn splice_and_prepare(path: &str, original: &str, file: &str) -> Outc
         return refused(copy::NO_MORE_UNCHANGED_LINES);
     }
     match load::prepare_spliced(path.to_owned(), spliced) {
-        Ok(prepared) if matches!(prepared.files.first(), Some((_, Ok(_)))) => Outcome::Read(Read {
-            prepared,
-            original: before,
-            size,
-        }),
+        Ok(prepared) if matches!(prepared.files.first(), Some((_, Ok(_)))) => {
+            Outcome::Read(Box::new(Read {
+                prepared,
+                original: before,
+                size,
+            }))
+        }
         _ => refused(copy::COULD_NOT_LOAD_UNCHANGED_LINES),
     }
 }
@@ -305,6 +307,100 @@ pub(super) fn refusal(decision: Admission) -> &'static str {
             copy::UNCHANGED_LINES_TOO_LARGE
         }
         _ => copy::UNCHANGED_LINES_OVER_LIMIT,
+    }
+}
+
+/// For the windowless screenshots.
+#[cfg(all(test, feature = "shots"))]
+impl super::ReaderView {
+    /// The header's Load unchanged lines (or Try again) on `path`, as its
+    /// button does.
+    pub(crate) fn shots_more_lines(&mut self, path: &str, cx: &mut gpui::Context<Self>) {
+        let at = match &self.body {
+            super::Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
+            _ => None,
+        };
+        if let Some(at) = at {
+            self.load_more_lines(at, cx);
+        }
+    }
+
+    /// What `path`'s header offers for its unchanged lines, in words:
+    /// `load`, `loading`, `failed: …`, `refused: …`, `plain`, or none.
+    pub(crate) fn shots_more_offer(&self, path: &str) -> Option<String> {
+        let super::Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        ready.more.offer(path).map(|offer| match offer {
+            Offer::Load => "load".to_owned(),
+            Offer::Loading => "loading".to_owned(),
+            Offer::Failed(text) => format!("failed: {text}"),
+            Offer::Refused(text) => format!("refused: {text}"),
+            Offer::Plain => "plain".to_owned(),
+        })
+    }
+
+    /// Whether the code holds this new line of `path`, shown or folded.
+    pub(crate) fn shots_has_new_line(&self, path: &str, line: usize, cx: &gpui::App) -> bool {
+        let super::Body::Ready(ready) = &self.body else {
+            return false;
+        };
+        ready
+            .state
+            .read(cx)
+            .has_line(&gpui_component::diff::DiffLinePosition::new(
+                SharedString::from(path.to_owned()),
+                gpui_component::diff::DiffSide::Modified,
+                line,
+            ))
+    }
+
+    /// The left, top, width and height of `path`'s header as last painted.
+    pub(crate) fn shots_header_box(&self, path: &str) -> Option<(f32, f32, f32, f32)> {
+        let super::Body::Ready(ready) = &self.body else {
+            return None;
+        };
+        let at = ready.entries.iter().position(|e| e.path == path)?;
+        let painted = self.painted.borrow();
+        painted.headers.iter().find(|h| h.file == at).map(|h| {
+            (
+                f32::from(h.bounds.left()),
+                f32::from(h.bounds.top()),
+                f32::from(h.bounds.size.width),
+                f32::from(h.bounds.size.height),
+            )
+        })
+    }
+
+    /// How many matches the find bar holds.
+    pub(crate) fn shots_find_hits(&self) -> usize {
+        self.find.as_ref().map_or(0, |bar| bar.hits.len())
+    }
+
+    /// Every fold of every file open, as the widget's own expand does.
+    pub(crate) fn shots_open_folds(&mut self, cx: &mut gpui::Context<Self>) {
+        if let super::Body::Ready(ready) = &self.body {
+            ready
+                .state
+                .update(cx, |state, cx| state.expand_unchanged(cx));
+        }
+    }
+
+    /// The review progress the toolbar draws, as text.
+    pub(crate) fn shots_progress(&self) -> String {
+        let super::Body::Ready(ready) = &self.body else {
+            return String::new();
+        };
+        format!(
+            "{:?}",
+            prmarmot_core::reader::progress::Progress::of(
+                &ready.entries,
+                ready.pull.changed_files,
+                ready.paged,
+                &self.viewed,
+                &self.viewed_changed,
+            )
+        )
     }
 }
 
@@ -429,99 +525,5 @@ mod tests {
             &budget,
             Used { bytes: 0, lines: 8 }
         ));
-    }
-}
-
-/// For the windowless screenshots.
-#[cfg(all(test, feature = "shots"))]
-impl super::ReaderView {
-    /// The header's Load unchanged lines (or Try again) on `path`, as its
-    /// button does.
-    pub(crate) fn shots_more_lines(&mut self, path: &str, cx: &mut gpui::Context<Self>) {
-        let at = match &self.body {
-            super::Body::Ready(ready) => ready.entries.iter().position(|e| e.path == path),
-            _ => None,
-        };
-        if let Some(at) = at {
-            self.load_more_lines(at, cx);
-        }
-    }
-
-    /// What `path`'s header offers for its unchanged lines, in words:
-    /// `load`, `loading`, `failed: …`, `refused: …`, `plain`, or none.
-    pub(crate) fn shots_more_offer(&self, path: &str) -> Option<String> {
-        let super::Body::Ready(ready) = &self.body else {
-            return None;
-        };
-        ready.more.offer(path).map(|offer| match offer {
-            Offer::Load => "load".to_owned(),
-            Offer::Loading => "loading".to_owned(),
-            Offer::Failed(text) => format!("failed: {text}"),
-            Offer::Refused(text) => format!("refused: {text}"),
-            Offer::Plain => "plain".to_owned(),
-        })
-    }
-
-    /// Whether the code holds this new line of `path`, shown or folded.
-    pub(crate) fn shots_has_new_line(&self, path: &str, line: usize, cx: &gpui::App) -> bool {
-        let super::Body::Ready(ready) = &self.body else {
-            return false;
-        };
-        ready
-            .state
-            .read(cx)
-            .has_line(&gpui_component::diff::DiffLinePosition::new(
-                SharedString::from(path.to_owned()),
-                gpui_component::diff::DiffSide::Modified,
-                line,
-            ))
-    }
-
-    /// The left, top, width and height of `path`'s header as last painted.
-    pub(crate) fn shots_header_box(&self, path: &str) -> Option<(f32, f32, f32, f32)> {
-        let super::Body::Ready(ready) = &self.body else {
-            return None;
-        };
-        let at = ready.entries.iter().position(|e| e.path == path)?;
-        let painted = self.painted.borrow();
-        painted.headers.iter().find(|h| h.file == at).map(|h| {
-            (
-                f32::from(h.bounds.left()),
-                f32::from(h.bounds.top()),
-                f32::from(h.bounds.size.width),
-                f32::from(h.bounds.size.height),
-            )
-        })
-    }
-
-    /// How many matches the find bar holds.
-    pub(crate) fn shots_find_hits(&self) -> usize {
-        self.find.as_ref().map_or(0, |bar| bar.hits.len())
-    }
-
-    /// Every fold of every file open, as the widget's own expand does.
-    pub(crate) fn shots_open_folds(&mut self, cx: &mut gpui::Context<Self>) {
-        if let super::Body::Ready(ready) = &self.body {
-            ready
-                .state
-                .update(cx, |state, cx| state.expand_unchanged(cx));
-        }
-    }
-
-    /// The review progress the toolbar draws, as text.
-    pub(crate) fn shots_progress(&self) -> String {
-        let super::Body::Ready(ready) = &self.body else {
-            return String::new();
-        };
-        format!(
-            "{:?}",
-            prmarmot_core::reader::progress::Progress::of(
-                &ready.entries,
-                ready.pull.changed_files,
-                ready.paged,
-                &self.viewed,
-                &self.viewed_changed,
-            )
-        )
     }
 }
