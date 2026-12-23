@@ -4,11 +4,14 @@
 //! Threads visit. No request lives here; nothing here reads the clock.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
 use super::admission::MAX_REVIEW_BYTES;
+use super::comment::{self, Block};
 use super::place::Side;
+use crate::gitlab::place::ProjectPlace;
 
 /// Proposed product maxima (spec §6), not measured throughput.
 pub const THREADS_PER_PAGE: usize = 25;
@@ -36,6 +39,19 @@ pub struct Comment {
     pub body_truncated: bool,
     pub original_commit: Option<String>,
     pub permalink: Option<String>,
+    /// The project the body was written in, shared by its page's comments,
+    /// where a body leaves addresses short. GitHub's are whole: `None`.
+    pub place: Option<Arc<ProjectPlace>>,
+}
+
+impl Comment {
+    /// The body as cards draw it, read against its project when it has one.
+    pub fn blocks(&self) -> Vec<Block> {
+        match &self.place {
+            Some(place) => comment::parse_at(&self.body, self.body_truncated, place.as_ref()),
+            None => comment::parse(&self.body, self.body_truncated),
+        }
+    }
 }
 
 /// Who spoke last and when, read independently of paged replies.
@@ -570,6 +586,7 @@ mod tests {
             body_truncated: false,
             original_commit: None,
             permalink: None,
+            place: None,
         }
     }
 

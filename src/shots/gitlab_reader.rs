@@ -65,6 +65,53 @@ impl GithubTransport for DemoGitlab {
     }
 }
 
+/// The demo merge request with its project named, and a thread written in
+/// GitLab's own short forms: a reference, a file of the project, a name and
+/// an own upload.
+struct ShortForms;
+
+impl GithubTransport for ShortForms {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Network("the demo answers REST reads only".into()))
+    }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        let (body, headers) = DemoGitlab.rest_text(path, query, accept, max)?;
+        let TextBody::Complete(text) = body else {
+            panic!("a whole demo file")
+        };
+        let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::from_str(&text).expect("demo json");
+            edit(&mut value);
+            value.to_string()
+        };
+        let text = if path.ends_with("/merge_requests/7") {
+            edited(&|mr| {
+                mr["project_id"] = 42.into();
+                mr["references"] = serde_json::json!({"full": "demo-labs/platform/atlas!7"});
+            })
+        } else if path.ends_with("/discussions") {
+            edited(&|list| {
+                list[1]["notes"][0]["body"] = "Same rule as #3 and !12: see \
+                    [the turns guide](docs/turns.md).\n\n\
+                    ![Turns drawn as a chart]\
+                    (/uploads/0123456789abcdef0123456789abcdef/turns.png){width=640}"
+                    .into();
+                list[1]["notes"][1]["body"] = "Thanks @alex, fixed in !14.".into();
+            })
+        } else {
+            text
+        };
+        Ok((TextBody::Complete(text), headers))
+    }
+}
+
 /// The demo merge request while GitLab is still preparing its diff:
 /// `diff_refs` is null, as GitLab answers for a new merge request.
 struct NotReady;
@@ -168,6 +215,17 @@ fn defaults() -> crate::reader::Defaults {
 
 /// One frame of the reader on the demo merge request, at `path`.
 fn scene(theme: &'static str, path: &'static str, name: &str) {
+    scene_of(Arc::new(DemoGitlab), None, theme, path, name);
+}
+
+/// The same frame from `transport`'s answers, with the card `open` opened.
+fn scene_of(
+    transport: Arc<dyn GithubTransport>,
+    open: Option<&str>,
+    theme: &'static str,
+    path: &'static str,
+    name: &str,
+) {
     let _home = isolate(&demo_config(theme));
     let (file, _) = crate::config::ConfigWarnings::load();
     let look = crate::skin::Look::from_file(&file);
@@ -202,7 +260,7 @@ fn scene(theme: &'static str, path: &'static str, name: &str) {
         .open_window(size(px(W), px(H)), |window, cx| {
             theme.apply(window, cx);
             let provider: Arc<dyn prmarmot_core::provider::Provider> =
-                Arc::new(GitlabProvider::new(Arc::new(DemoGitlab)));
+                Arc::new(GitlabProvider::new(transport));
             let reader =
                 cx.new(|cx| crate::reader::ReaderView::new(target, provider, defaults, window, cx));
             view = Some(reader.clone());
@@ -222,7 +280,10 @@ fn scene(theme: &'static str, path: &'static str, name: &str) {
     let any: AnyWindowHandle = window.into();
     cx.update_window(any, |_, window, cx| {
         view.update(cx, |reader, cx| {
-            reader.shots_tree(TreeOp::Jump(path), window, cx)
+            reader.shots_tree(TreeOp::Jump(path), window, cx);
+            if let Some(id) = open {
+                reader.shots_open_card(id, window, cx);
+            }
         });
     })
     .expect("jump");
@@ -245,6 +306,21 @@ fn scene(theme: &'static str, path: &'static str, name: &str) {
 fn gitlab_reader_thread_on_its_line() {
     for theme in ["light", "dark"] {
         scene(theme, "src/turns.rs", &format!("gitlab-reader-{theme}"));
+    }
+}
+
+/// A thread's references, relative link and name are links, and its own
+/// upload is its words, without the size note after it.
+#[test]
+fn gitlab_reader_thread_short_forms() {
+    for theme in ["light", "dark"] {
+        scene_of(
+            Arc::new(ShortForms),
+            Some("d1turns"),
+            theme,
+            "src/turns.rs",
+            &format!("gitlab-reader-short-forms-{theme}"),
+        );
     }
 }
 
