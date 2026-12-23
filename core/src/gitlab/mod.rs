@@ -4,6 +4,8 @@
 
 mod discover;
 #[cfg(feature = "http")]
+mod guard;
+#[cfg(feature = "http")]
 pub mod http;
 mod model;
 pub mod open;
