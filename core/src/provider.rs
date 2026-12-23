@@ -250,6 +250,14 @@ pub trait Provider: Send + Sync {
         error.is_query_timeout()
     }
 
+    /// Whether `error` is the provider's server refusing a request because
+    /// it does not know a field, argument or type the request names: a
+    /// server older than the request needs, where asking again cannot help.
+    /// Never for GitHub, whose schema the requests are written against.
+    fn too_old_for(&self, _error: &GhError) -> bool {
+        false
+    }
+
     /// Whether the diff reader can open this provider's requests. Only a
     /// provider that says so is offered Read changes.
     fn reads_changes(&self) -> bool {

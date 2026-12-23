@@ -85,6 +85,13 @@ pub fn open_conversation_on(provider: &str) -> String {
     format!("Open conversation on {provider}")
 }
 
+/// The conversation's sentence when the provider's server is older than
+/// its request needs ([`Failure::TooOld`]); no Try again goes with it.
+/// Provisional wording.
+pub fn conversation_too_old(provider: &str) -> String {
+    format!("This {provider} server is too old to show the conversation here.")
+}
+
 /// The overview's line under the title: "Open · mira" (a draft says so).
 /// The board holds open requests only.
 pub fn state_line(draft: bool, author: Option<&str>) -> String {
@@ -465,6 +472,10 @@ pub enum Failure {
     GaveUp,
     /// Rate limited: every request here waits for the reset ([`Pause`]).
     RateLimited,
+    /// The server does not know a field or type the request names: it is
+    /// older than the request needs, so asking again cannot help and no
+    /// Try again is offered ([`crate::provider::Provider::too_old_for`]).
+    TooOld,
 }
 
 /// After a rate-limited answer no description or conversation request is

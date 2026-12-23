@@ -530,6 +530,18 @@ impl RootView {
                 drawn.push(copy::CONVERSATION_LOADING.to_owned());
                 sections.push(div().child(quiet(copy::CONVERSATION_LOADING.to_owned())));
             }
+            (
+                Shown::Failed {
+                    why: description::Failure::TooOld,
+                },
+                _,
+            ) => {
+                // Asking again cannot help: the sentence alone, and the
+                // link to the conversation on the provider below.
+                let line = description::conversation_too_old(provider);
+                drawn.push(line.clone());
+                sections.push(div().child(quiet(line)));
+            }
             (Shown::Failed { .. }, _) => {
                 drawn.push(copy::CONVERSATION_FAILED.to_owned());
                 sections.push(

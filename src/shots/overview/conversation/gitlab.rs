@@ -154,3 +154,83 @@ fn a_gitlab_conversation_shows_comments_and_approvals_as_cards() {
     assert_eq!(notes.asked.lock().unwrap()[1..], [["comments=c11"]]);
     board.finish();
 }
+
+/// A GitLab server older than the conversation's query (before 17.0): its
+/// GraphQL refuses the query's `filter` on notes, as GitLab refuses what
+/// its schema does not hold, with HTTP 200 and no data. Every query asked
+/// is counted.
+#[derive(Default)]
+struct OldServer {
+    asked: Mutex<usize>,
+}
+
+impl GithubTransport for OldServer {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
+        Err(GhError::Network("offline".into()))
+    }
+
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        _: &[(&str, &str)],
+        _: usize,
+    ) -> Result<Option<Value>, GhError> {
+        assert!(query.contains("GitlabConversation"), "{query}");
+        *self.asked.lock().unwrap() += 1;
+        let refusal = |alias: &str| {
+            json!({
+                "message": format!("Field '{alias}' doesn't accept argument 'filter'"),
+                "locations": [{"line": 1, "column": 120}],
+                "path": ["query", "project", "mergeRequest", alias, "filter"],
+                "extensions": {"code": "argumentNotAccepted", "name": alias,
+                               "typeName": "Field", "argumentName": "filter"},
+            })
+        };
+        Ok(Some(
+            json!({"errors": [refusal("comments"), refusal("events")]}),
+        ))
+    }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: &str,
+        max_bytes: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        Notes::default().rest_text(path, query, accept, max_bytes)
+    }
+}
+
+#[test]
+fn a_gitlab_server_too_old_for_the_conversation_says_so_without_try_again() {
+    let server = Arc::new(OldServer::default());
+    let mut board = open(Setup {
+        theme: "light",
+        width: 1120.,
+        height: 820.,
+        ..Setup::default()
+    });
+    let (state, provider) = (board.state.clone(), GitlabProvider::new(server.clone()));
+    board
+        .cx
+        .update(|cx| state.update(cx, |state, _| state.transport = Arc::new(provider)));
+    board.open_overview_of(284);
+    assert_eq!(
+        board.conversation_settled(),
+        [
+            "This GitLab server is too old to show the conversation here.",
+            "footer: Open conversation on GitLab",
+        ]
+    );
+    // Asking again cannot help, so nothing offers it.
+    assert!(board.probe("conversation-retry").is_none());
+    assert!(board.probe("overview-conversation").is_some());
+    board.shoot("overview-conversation-gitlab-too-old");
+    assert_eq!(
+        *server.asked.lock().unwrap(),
+        1,
+        "one request, never repeated"
+    );
+    board.finish();
+}
