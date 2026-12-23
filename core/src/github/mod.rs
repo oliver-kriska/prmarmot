@@ -317,6 +317,21 @@ pub trait GithubTransport: Send + Sync {
     ) -> Result<(TextBody, Headers), GhError> {
         Err(GhError::Parse("this sign-in cannot read changes".into()))
     }
+
+    /// Additive REST read of a file as it is, for a provider whose private
+    /// uploads only its API gives: GET `path` (relative to the host's REST
+    /// root) within `within`, following no redirect, keeping at most
+    /// `max_bytes`; `Ok(None)` when it was longer, and none of it is kept.
+    /// A transport that cannot promise the redirect part keeps the refusal.
+    fn rest_bytes(
+        &self,
+        _path: &str,
+        _accept: &str,
+        _max_bytes: usize,
+        _within: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, GhError> {
+        Err(GhError::Parse("this sign-in cannot read uploads".into()))
+    }
 }
 
 /// Where the API token comes from. `GhCliTransport` never touches a token

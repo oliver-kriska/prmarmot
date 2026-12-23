@@ -31,6 +31,7 @@ use crate::reader::review::{
     bounded_body, Comment, Edge, Subject, Thread, MAX_COMMENTS_PER_THREAD, THREADS_PER_PAGE,
 };
 
+use super::place::ProjectPlace;
 use super::valid_project_path;
 
 const JSON: &str = "application/json";
@@ -268,14 +269,14 @@ pub fn parse_description(number: u64, value: &Value) -> Result<Description, GhEr
         _ => return Err(GhError::Parse("description: no body".into())),
     };
     let (body, truncated) = description::bounded(body);
-    Ok(Description::new(
-        body,
-        truncated,
-        value
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    ))
+    let updated_at = value
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(match ProjectPlace::of(value) {
+        Some(place) => Description::at(&place, body, truncated, updated_at),
+        None => Description::new(body, truncated, updated_at),
+    })
 }
 
 /// Files in a git diff, by its `diff --git` lines.
@@ -1138,10 +1139,42 @@ mod tests {
         assert_eq!(script.log().len(), 4, "nothing more was sent");
     }
 
-    /// GitLab writes an upload as a path under the project. That is no
-    /// address, so nothing is fetched for it and its words stand in.
+    /// GitLab writes an upload as a path under the project: a picture, a
+    /// link and an HTML image all get the project's own address, and a
+    /// GitHub body with the same text gets none.
     #[test]
-    fn an_upload_named_by_a_path_is_never_an_address() {
+    fn an_upload_named_by_a_path_is_the_projects_own() {
+        use crate::reader::comment::{Block, Inline};
+        let file = "/uploads/0123456789abcdef0123456789abcdef";
+        let body = format!(
+            "![Trail map]({file}/map.png)\n\n[Notes]({file}/notes.pdf)\n\n<img src=\"{file}/b.png\" width=\"200\">"
+        );
+        let mut value = described(body.clone().into());
+        value["project_id"] = 42.into();
+        value["web_url"] = "https://gitlab.example/demo/atlas/-/merge_requests/7".into();
+        value["references"] = serde_json::json!({"full": "demo/atlas!7"});
+        let got = parse_description(7, &value).unwrap();
+        let [Block::Media { media: map, .. }, Block::Paragraph(notes), Block::Media { media: b, .. }] =
+            got.blocks()
+        else {
+            panic!("{:?}", got.blocks())
+        };
+        let at = format!("https://gitlab.example/-/project/42{file}");
+        assert_eq!(map.url, format!("{at}/map.png"));
+        assert_eq!((b.url.clone(), b.width), (format!("{at}/b.png"), Some(200)));
+        assert!(map.upload.is_some() && b.upload.is_some());
+        assert!(
+            matches!(notes.as_slice(), [Inline::Link { url, .. }] if *url == format!("{at}/notes.pdf")),
+            "{notes:?}"
+        );
+        let github = Description::new(body, false, None);
+        assert!(!format!("{:?}", github.blocks()).contains("/uploads/"));
+    }
+
+    /// Without the project's number and address it is no address, so
+    /// nothing is fetched for it and its words stand in.
+    #[test]
+    fn an_upload_with_no_known_project_is_never_an_address() {
         use crate::reader::comment::{Block, Inline};
         let got = parse_description(
             7,

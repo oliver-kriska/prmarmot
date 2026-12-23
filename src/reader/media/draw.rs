@@ -819,9 +819,12 @@ fn action(
             .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.try_again(&url, cx)))
             .into_any_element(),
         SlotAction::OpenOnProvider => open_button(id, "open", item, media, pictures),
-        SlotAction::Load { host } => button("load", copy::load_image_from(host))
-            .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.accept(&url, cx)))
-            .into_any_element(),
+        SlotAction::Load { host } => {
+            let media = media.clone();
+            button("load", copy::load_image_from(host))
+                .on_click(move |_, _, cx| cache.update(cx, |c, cx| c.accept(&media, cx)))
+                .into_any_element()
+        }
     })
 }
 

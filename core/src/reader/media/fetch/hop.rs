@@ -1,6 +1,6 @@
 //! The hop rule: where a fetch may go, first and after each redirect.
 
-use super::super::{host_and_path, policy, Decision, Refusal};
+use super::super::{elsewhere, host_and_path, policy, Decision, Refusal};
 use super::{checked, served_by_github, Fetched, LoadTicket, Refused};
 use crate::reader::comment::safe_link;
 
@@ -24,7 +24,12 @@ pub(crate) fn first_hop(ticket: &LoadTicket) -> Hop {
         let github = served_by_github(&host);
         return Hop::Go { url, github };
     }
-    match policy(&url, None) {
+    let decision = if ticket.elsewhere {
+        elsewhere::decide(&url)
+    } else {
+        policy(&url, None)
+    };
+    match decision {
         Decision::Load { url, .. } => {
             let github = served_by_github(&host_and_path(&url).0);
             Hop::Go { url, github }
@@ -46,11 +51,20 @@ pub(crate) fn next_hop(ticket: &LoadTicket, current: &str, location: &str) -> Ho
         return Hop::Stop(refusal(&target));
     };
     let host = host_and_path(&url).0;
-    if served_by_github(&host) || ticket.accepted.as_deref() == Some(host.as_str()) {
+    if may_follow(ticket, &host) {
         let github = served_by_github(&host);
         return Hop::Go { url, github };
     }
     Hop::Stop(Fetched::AskHost { host, url })
+}
+
+/// Whether a redirect may go to `host` without asking: the accepted host,
+/// or GitHub and its storage, which on another forge's board count only
+/// once GitHub is the accepted host.
+fn may_follow(ticket: &LoadTicket, host: &str) -> bool {
+    let accepted = ticket.accepted.as_deref();
+    accepted == Some(host)
+        || served_by_github(host) && (!ticket.elsewhere || accepted.is_some_and(served_by_github))
 }
 
 /// Why [`checked`] said no.
@@ -204,6 +218,42 @@ mod tests {
         let again = asked.accept().unwrap();
         assert_eq!(first_hop(&again), go("https://b.example/y.png", false));
         assert_eq!(Fetched::Expired.accept(), None);
+    }
+
+    /// On another forge's board an accepted host does not open the way to
+    /// GitHub; GitHub itself, once accepted, still reaches its storage.
+    #[test]
+    fn off_githubs_board_a_redirect_to_github_asks() {
+        let storage = "https://github-cloud.s3.amazonaws.com/a.png";
+        let avatar = "https://avatars.githubusercontent.com/u/1";
+        let from = "https://gitlab.example/a.png";
+        let accepted = policy(from, None).accept().unwrap();
+        for target in [storage, avatar] {
+            // As it was on GitHub's board.
+            assert_eq!(next_hop(&accepted, from, target), go(target, true));
+            assert_eq!(
+                next_hop(&accepted.clone().elsewhere(), from, target),
+                Hop::Stop(Fetched::AskHost {
+                    host: host_and_path(target).0,
+                    url: target.into()
+                })
+            );
+        }
+        let own = "https://gitlab.example/b.png";
+        assert_eq!(next_hop(&accepted.elsewhere(), from, own), go(own, false));
+        let upload = format!("https://github.com/user-attachments/assets/{UUID}");
+        let github = elsewhere::decide(&upload).accept().unwrap().elsewhere();
+        assert_eq!(first_hop(&github), go(&upload, true));
+        assert_eq!(next_hop(&github, &upload, storage), go(storage, true));
+        // A Load made by hand still asks there.
+        let forged = LoadTicket::for_test(&upload, None, None).elsewhere();
+        assert_eq!(
+            first_hop(&forged),
+            Hop::Stop(Fetched::AskHost {
+                host: "github.com".into(),
+                url: upload
+            })
+        );
     }
 
     #[test]

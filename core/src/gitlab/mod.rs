@@ -7,6 +7,7 @@ mod discover;
 pub mod http;
 mod model;
 pub mod open;
+pub mod place;
 mod query;
 pub mod reader;
 mod report;
@@ -1046,6 +1047,17 @@ impl Provider for GitlabProvider {
         number: u64,
     ) -> Result<crate::reader::description::Description, GhError> {
         reader::description(self.transport.as_ref(), repo, number)
+    }
+
+    /// A project's upload, by the uploads route of the REST API.
+    fn upload(
+        &self,
+        upload: &crate::reader::media::elsewhere::Upload,
+        max_bytes: usize,
+        within: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, GhError> {
+        self.transport
+            .rest_bytes(&upload.path(), "*/*", max_bytes, within)
     }
 
     fn opens_links(&self) -> bool {
