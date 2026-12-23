@@ -232,6 +232,52 @@ pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, Re
     })
 }
 
+/// One file's text at the merge request's head commit, at most `max_bytes`,
+/// for its unchanged lines: one GET of the repository files raw route on
+/// the target project, which holds a fork's head commit too. GitLab wants
+/// every `/` of the file path encoded; a `.` is encoded as well, so no
+/// route ever holds `..`. A path with an empty, `.` or `..` part is refused
+/// before anything is sent.
+pub fn file(
+    transport: &dyn GithubTransport,
+    pull: &PullIdentity,
+    path: &str,
+    max_bytes: usize,
+) -> Result<String, ReaderError> {
+    if !valid_oid(&pull.head_oid) {
+        return Err(ReaderError::Invalid("no head commit".into()));
+    }
+    if path.is_empty() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(ReaderError::Invalid(format!("not a file path: {path}")));
+    }
+    let route = format!(
+        "projects/{}/repository/files/{}/raw",
+        project(&pull.repo)?,
+        encode_file_path(path)
+    );
+    let (text, _) = get(
+        transport,
+        &route,
+        &[("ref", &pull.head_oid)],
+        TEXT,
+        max_bytes,
+    )?;
+    Ok(text)
+}
+
+/// Every byte but letters, digits, `-`, `_` and `~` percent-encoded.
+fn encode_file_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() * 3);
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// The merge request's description, for Details and the overview: one GET
 /// of the merge request, sent only for the one someone is looking at.
 /// GitLab takes about a million characters, far more than is kept, so a
@@ -969,6 +1015,70 @@ mod tests {
 
     fn never() -> bool {
         false
+    }
+
+    #[test]
+    fn a_files_lines_are_one_get_of_the_raw_file_at_the_head_commit() {
+        let pull = identity(&Script::new(vec![mr(HEAD, "1".into())]), REPO, 7)
+            .unwrap()
+            .pull;
+        let script = Script::new(vec![ok("fn main() {}\n")]);
+        let text = file(&script, &pull, "src/a dir/ünï.rs", 4096).unwrap();
+        assert_eq!(text, "fn main() {}\n");
+        assert_eq!(
+            script.log(),
+            [format!(
+                "GET projects/team%2Fsub%2Fapp/repository/files/src%2Fa%20dir%2F%C3%BCn%C3%AF%2Ers/raw \
+                 [(\"ref\", \"{HEAD}\")] text/plain 4096"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_file_path_that_could_leave_the_route_sends_nothing() {
+        let pull = identity(&Script::new(vec![mr(HEAD, "1".into())]), REPO, 7)
+            .unwrap()
+            .pull;
+        let script = Script::default();
+        for path in ["", "a//b", "./a", "a/../b", "..", "a/"] {
+            assert!(
+                matches!(
+                    file(&script, &pull, path, 4096),
+                    Err(ReaderError::Invalid(_))
+                ),
+                "{path:?}"
+            );
+        }
+        // A name with two dots in it is a file, encoded so the route holds none.
+        let script = Script::new(vec![ok("x\n")]);
+        file(&script, &pull, "a..b", 4096).unwrap();
+        assert!(script.log()[0].contains("files/a%2E%2Eb/raw"));
+        let mut headless = pull.clone();
+        headless.head_oid = "main".into();
+        assert!(matches!(
+            file(&Script::default(), &headless, "a", 4096),
+            Err(ReaderError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_refused_or_oversized_file_read_says_so() {
+        let pull = identity(&Script::new(vec![mr(HEAD, "1".into())]), REPO, 7)
+            .unwrap()
+            .pull;
+        let missing = GhError::Http {
+            status: 404,
+            message: "404 File Not Found".into(),
+        };
+        let script = Script::new(vec![Err(missing), Ok((TextBody::TooLarge, Vec::new()))]);
+        assert!(matches!(
+            file(&script, &pull, "gone.rs", 4096),
+            Err(ReaderError::Gh(GhError::Http { status: 404, .. }))
+        ));
+        assert!(matches!(
+            file(&script, &pull, "big.rs", 4096),
+            Err(ReaderError::TooLarge)
+        ));
     }
 
     #[test]
@@ -1792,6 +1902,55 @@ mod live {
             Some((repo, number)) => read_description(&repo, number),
             None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
         }
+    }
+
+    /// Each file whose patch leaves lines out, read at the head commit and
+    /// spliced: counts only, never a path.
+    fn unchanged_lines(repo: &str, number: u64) {
+        use crate::reader::more_lines;
+        let fetched = comparison(&glab(), repo, number, None, &|| false).unwrap();
+        let Fetched::Whole { pull, text } = fetched else {
+            println!("{number}: paged, skipped");
+            return;
+        };
+        for (i, f) in crate::reader::patch::scan(&text).iter().enumerate() {
+            let patch = &text[f.range.clone()];
+            if !more_lines::offered(patch) {
+                println!("{number} file {i}: not offered ({:?})", f.kind);
+                continue;
+            }
+            match file(&glab(), &pull, &f.path, 4 << 20) {
+                Ok(read) => println!(
+                    "{number} file {i}: {} lines, {} bytes; patch {} lines, spliced {:?}",
+                    read.lines().count(),
+                    read.len(),
+                    patch.lines().count(),
+                    more_lines::splice(patch, &read).map(|s| s.lines().count())
+                ),
+                Err(error) => println!("{number} file {i}: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn unchanged_lines_own_merge_request() {
+        match own_merge_request() {
+            Some((repo, number)) => unchanged_lines(&repo, number),
+            None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
+        }
+    }
+
+    /// A merge request from a fork: its head commit read through the
+    /// target project. A public merge request can be merged, closed or
+    /// deleted, and its fork removed: if this one no longer answers, pick
+    /// another open merge request from a fork on a public gitlab.com
+    /// project (its `source_project_id` differs from `project_id`) and put
+    /// its project and number here. Counts are printed, nothing is kept.
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn unchanged_lines_gitlab_runner_8294() {
+        unchanged_lines("gitlab-org/gitlab-runner", 8294);
     }
 
     #[test]

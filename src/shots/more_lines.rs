@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::tree_follow::{click, draw, wheel};
 use super::*;
 
-const TURNS: &str = "src/board/turns.rs";
+pub(super) const TURNS: &str = "src/board/turns.rs";
 const NOTES: &str = "src/board/votes.rs";
 
 /// One step of a scene.
@@ -78,7 +78,7 @@ fn head_line(path: &str, i: usize) -> String {
 /// A file of `n` lines changed at `changes` (each at least seven lines
 /// from the next): its patch, three unchanged lines around each change as
 /// Git writes them, and its text at the head commit.
-fn patch_and_head(path: &str, n: usize, changes: &[usize]) -> (String, String) {
+pub(super) fn patch_and_head(path: &str, n: usize, changes: &[usize]) -> (String, String) {
     let head: String = (1..=n).map(|i| head_line(path, i)).collect();
     let mut patch = format!(
         "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n"

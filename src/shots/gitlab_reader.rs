@@ -494,3 +494,155 @@ impl gpui::Render for Padded {
             .child(self.0.clone())
     }
 }
+
+/// A merge request whose file leaves unchanged lines out: its patch, the
+/// file at the head commit behind GitLab's repository files raw route, and
+/// every file read logged as `path ref`.
+struct DemoLines {
+    diff: String,
+    head: String,
+    reads: std::sync::Mutex<Vec<String>>,
+}
+
+impl DemoLines {
+    fn new() -> Self {
+        let (diff, head) =
+            super::more_lines::patch_and_head(super::more_lines::TURNS, 120, &[30, 80, 100]);
+        Self {
+            diff,
+            head,
+            reads: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl GithubTransport for DemoLines {
+    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
+        Err(GhError::Network("the demo answers REST reads only".into()))
+    }
+
+    fn rest_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        _: &str,
+        _: usize,
+    ) -> Result<(TextBody, Headers), GhError> {
+        let project = "projects/demo-labs%2Fplatform%2Fatlas";
+        let missing = || GhError::Http {
+            status: 404,
+            message: "404 File Not Found".into(),
+        };
+        let text = if let Some(file) = path
+            .strip_prefix(&format!("{project}/repository/files/"))
+            .and_then(|rest| rest.strip_suffix("/raw"))
+        {
+            let file = percent_decode(file);
+            let at = query.iter().find(|(k, _)| *k == "ref").map(|(_, v)| *v);
+            self.reads
+                .lock()
+                .unwrap()
+                .push(format!("{file} {}", at.unwrap_or("-")));
+            if file != super::more_lines::TURNS {
+                return Err(missing());
+            }
+            self.head.clone()
+        } else {
+            match path.strip_prefix(&format!("{project}/merge_requests/7")) {
+                Some("") => {
+                    let mr = std::fs::read_to_string(demo("gitlab-atlas-7").join("mr.json"))
+                        .expect("demo file");
+                    let mut mr: serde_json::Value = serde_json::from_str(&mr).expect("mr.json");
+                    mr["changes_count"] = "1".into();
+                    mr.to_string()
+                }
+                Some("/raw_diffs") => self.diff.clone(),
+                Some("/discussions") => "[]".into(),
+                _ => return Err(missing()),
+            }
+        };
+        Ok((
+            TextBody::Complete(text),
+            vec![("x-next-page".into(), String::new())],
+        ))
+    }
+}
+
+/// `%XX` back to bytes, for the demo's route.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).expect("ascii");
+            out.push(u8::from_str_radix(hex, 16).expect("hex"));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("utf-8 path")
+}
+
+/// Load unchanged lines on a GitLab merge request: one read of the file at
+/// the head commit through the repository files route, then the same fold
+/// rows as on GitHub.
+#[test]
+fn gitlab_reader_unchanged_lines() {
+    let theme = "light";
+    let _home = isolate(&demo_config(theme));
+    let (file, _) = crate::config::ConfigWarnings::load();
+    let look = crate::skin::Look::from_file(&file);
+    let mut cx = headless();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(look);
+    });
+    let pref = crate::theme::ThemePref::resolve(Some(theme));
+    let demo = Arc::new(DemoLines::new());
+    let transport = demo.clone();
+    let mut view = None;
+    let window = cx
+        .open_window(size(px(1100.), px(H)), |window, cx| {
+            pref.apply(window, cx);
+            let provider: Arc<dyn prmarmot_core::provider::Provider> =
+                Arc::new(GitlabProvider::new(transport));
+            let reader = cx.new(|cx| {
+                crate::reader::ReaderView::new(target(), provider, defaults(), window, cx)
+            });
+            view = Some(reader.clone());
+            cx.new(|cx| gpui_component::Root::new(reader, window, cx))
+        })
+        .expect("headless window");
+    let view = view.expect("reader");
+    settle(&mut cx, Duration::from_secs(60), |cx| view.read(cx).shown());
+    let turns = super::more_lines::TURNS;
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shots_more_offer(turns))
+            .as_deref(),
+        Some("load"),
+        "a GitLab file that leaves lines out offers them"
+    );
+    assert!(!cx.update(|cx| view.read(cx).shots_has_new_line(turns, 55, cx)));
+    cx.update(|cx| view.update(cx, |r, cx| r.shots_more_lines(turns, cx)));
+    settle(&mut cx, Duration::from_secs(30), |cx| {
+        view.read(cx).shots_more_offer(turns).as_deref() != Some("loading")
+    });
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shots_more_offer(turns)),
+        None,
+        "the lines went in"
+    );
+    assert!(cx.update(|cx| view.read(cx).shots_has_new_line(turns, 55, cx)));
+    assert!(cx.update(|cx| view.read(cx).shots_has_new_line(turns, 120, cx)));
+    assert_eq!(
+        *demo.reads.lock().unwrap(),
+        [format!("{turns} b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")],
+        "one read of the file, at the head commit"
+    );
+    let any: AnyWindowHandle = window.into();
+    let_time_pass(&mut cx, any, Duration::from_millis(300));
+    shoot(&mut cx, any, "gitlab-reader-unchanged-lines-light");
+}
