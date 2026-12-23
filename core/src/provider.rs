@@ -16,6 +16,7 @@ use crate::github::review_threads::{self, ReplyPage, ThreadPage};
 use crate::github::{gh_cli::RepoDiscovery, GhError};
 use crate::reader::admission::MAX_REVIEW_RESPONSE_BYTES;
 use crate::reader::comparison::{Evidence, ManifestFile, PullIdentity};
+use crate::reader::conversation;
 use crate::reader::description::{self, Description};
 use crate::report::ReportFetch;
 use crate::search::RemoteFilter;
@@ -171,7 +172,7 @@ impl Capabilities {
         bot_identity: true,
         device_flow: false,
         outdated_threads: true, // the reader marks them and quotes their lines
-        conversation: false,
+        conversation: true,     // comments and approvals, in one GraphQL read
     };
 
     pub const GITHUB: Self = Self {
@@ -269,6 +270,21 @@ pub trait Provider: Send + Sync {
             self.reader_graphql(query, vars, description::MAX_DESCRIPTION_RESPONSE_BYTES)
         };
         description::fetch(&graphql, repo, number)
+    }
+
+    /// One page of a request's conversation, for the overview that is open:
+    /// the newest, or the one before a cursor a page gave. The default is
+    /// GitHub's query through [`Provider::reader_graphql`].
+    fn conversation(
+        &self,
+        repo: &str,
+        number: u64,
+        before: Option<&str>,
+    ) -> Result<conversation::Page, GhError> {
+        let graphql = |query: &str, vars: &[(&str, &str)]| {
+            self.reader_graphql(query, vars, conversation::MAX_RESPONSE_BYTES)
+        };
+        conversation::fetch(&graphql, repo, number, before)
     }
 
     /// One upload of a request's own project through the board's sign-in,

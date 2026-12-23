@@ -6,26 +6,17 @@
 //! frame, the requests from the demo `gh`'s log.
 
 use super::*;
-use prmarmot_core::github::{GhError, GithubTransport, Headers, TextBody};
+use prmarmot_core::github::{GhError, GithubTransport, Headers, RestTransport, TextBody};
 
 mod find;
+mod gitlab;
 
 /// A transport that answers nothing, under a provider without the
 /// conversation.
 struct Offline;
 
-impl GithubTransport for Offline {
-    fn graphql(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
-        Err(GhError::Network("offline".into()))
-    }
-
-    fn rest_text(
-        &self,
-        _: &str,
-        _: &[(&str, &str)],
-        _: &str,
-        _: usize,
-    ) -> Result<(TextBody, Headers), GhError> {
+impl RestTransport for Offline {
+    fn rest_get(&self, _: &str, _: &[(&str, &str)]) -> Result<serde_json::Value, GhError> {
         Err(GhError::Network("offline".into()))
     }
 }
@@ -497,7 +488,7 @@ fn a_refresh_that_cannot_join_starts_at_the_first_card() {
 fn a_provider_without_the_conversation_asks_for_nothing() {
     let mut board = open(Setup::default());
     let provider: std::sync::Arc<dyn prmarmot_core::provider::Provider> = std::sync::Arc::new(
-        prmarmot_core::gitlab::GitlabProvider::new(std::sync::Arc::new(Offline)),
+        prmarmot_core::pushin::PushinProvider::new(std::sync::Arc::new(Offline)),
     );
     let state = board.state.clone();
     board

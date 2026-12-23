@@ -254,6 +254,17 @@ fn the_history_notice_says_only_what_is_known() {
         capped.prepend(page(&[&format!("p{n}")], Some("C")));
     }
     assert!(capped.capped && capped.earlier.is_none());
+    // Longer pages reach the bound on entries first.
+    let ids: Vec<String> = (0..100).map(|n| format!("n{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut long = Conversation::default();
+    for _ in 0..2 {
+        long.prepend(page(&ids, Some("C")));
+        assert!(!long.capped && long.earlier.is_some());
+    }
+    long.prepend(page(&ids, Some("C")));
+    assert!(long.capped && long.earlier.is_none());
+    assert_eq!(long.entries.len(), MAX_ENTRIES);
     assert_eq!(capped.notice(), Some("Earlier entries aren’t shown here."));
 
     let unsaid = parse_answer(&answer(vec![comment("a", "ivo", "a")], None, None)).unwrap();
@@ -574,7 +585,7 @@ fn a_refresh_reads_the_open_conversation_again_inside_the_budget() {
 /// Change c: whether a provider serves the conversation is in its
 /// capabilities table, never a host check; the board's JSON is unchanged.
 #[test]
-fn only_github_serves_the_conversation_and_the_board_json_is_unchanged() {
+fn github_and_gitlab_serve_the_conversation_and_the_board_json_is_unchanged() {
     use crate::provider::Capabilities;
     let serves = [
         Capabilities::GITHUB,
@@ -582,7 +593,7 @@ fn only_github_serves_the_conversation_and_the_board_json_is_unchanged() {
         Capabilities::PUSHIN,
     ]
     .map(|capabilities| capabilities.conversation);
-    assert_eq!(serves, [true, false, false]);
+    assert_eq!(serves, [true, true, false]);
     let json = serde_json::to_value(Capabilities::GITHUB).unwrap();
     assert!(json.get("conversation").is_none(), "{json}");
     assert!(json.get("outdated_threads").is_some());
