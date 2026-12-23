@@ -430,7 +430,7 @@ pub struct ParsedBody {
 
 impl ParsedBody {
     pub fn of(comment: &prmarmot_core::reader::review::Comment) -> ParsedBody {
-        let blocks = comment::parse(&comment.body, comment.body_truncated);
+        let blocks = comment.blocks();
         let plain = comment::plain_text(&blocks);
         let first = first_line(&plain);
         let plain_paragraph = match blocks.as_slice() {
@@ -2570,6 +2570,7 @@ mod tests {
                 body_truncated: false,
                 original_commit: None,
                 permalink: None,
+                place: None,
             }),
             latest: None,
             total_comments: Some(1),
@@ -3214,6 +3215,7 @@ mod review_parity {
             body_truncated: rng.chance(),
             original_commit: None,
             permalink: None,
+            place: None,
         }
     }
 

@@ -144,6 +144,7 @@ pub(super) fn failure_of(
             )
         }
         error if transport.gave_up(error) => (description::Failure::GaveUp, None),
+        error if transport.too_old_for(error) => (description::Failure::TooOld, None),
         _ => (description::Failure::Refused, None),
     }
 }

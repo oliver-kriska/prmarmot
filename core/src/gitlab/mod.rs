@@ -99,6 +99,26 @@ fn refused(e: &GhError) -> bool {
     e.is_query_timeout() || matches!(e, GhError::Http { status: 503, .. })
 }
 
+/// Whether every error of a GraphQL answer is GitLab's schema refusing
+/// the query: a field, argument, argument value or variable type it does
+/// not know. GitLab checks a query before running it and answers HTTP 200
+/// with no data and these messages (FACT, gitlab.com 2026-12-23; the
+/// conversation's `notes(filter:)` is in GitLab 17.0 and not in 16.0, so
+/// an older server answers "Field 'comments' doesn't accept argument
+/// 'filter'"). Any other error mixed in is not this.
+fn too_old(e: &GhError) -> bool {
+    let GhError::GraphqlErrors(messages) = e else {
+        return false;
+    };
+    let unknown = |m: &str| {
+        m.contains(" doesn't exist on type ")
+            || m.contains(" doesn't accept argument ")
+            || m.contains(" isn't a defined input type")
+            || (m.contains(" has an invalid value (") && m.contains(". Expected type '"))
+    };
+    !messages.is_empty() && messages.iter().all(|m| unknown(m))
+}
+
 /// The sign-in screen's sentence when no GitLab sign-in is usable: the CLI's
 /// text ([`GhError::GitlabNotAuthenticated`]) without literal backticks, the
 /// commands themselves unchanged so they can be copied as shown.
@@ -1033,6 +1053,10 @@ impl Provider for GitlabProvider {
     /// steps down on, so a view refused even at its last step keeps it.
     fn gave_up(&self, error: &GhError) -> bool {
         refused(error)
+    }
+
+    fn too_old_for(&self, error: &GhError) -> bool {
+        too_old(error)
     }
 
     fn reads_changes(&self) -> bool {

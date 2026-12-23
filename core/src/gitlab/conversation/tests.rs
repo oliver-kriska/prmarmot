@@ -357,3 +357,67 @@ fn a_comments_own_upload_is_the_projects() {
         "{drawn}"
     );
 }
+
+/// A hand-written refusal in the shape GitLab gives a query its schema does
+/// not hold: HTTP 200, no data, one error per unknown name.
+fn schema_refusal(messages: &[&str]) -> Answer {
+    let errors: Vec<Value> = messages
+        .iter()
+        .map(|message| {
+            json!({
+                "message": message,
+                "locations": [{"line": 1, "column": 120}],
+                "path": ["query", "project", "mergeRequest", "comments", "filter"],
+                "extensions": {"code": "argumentNotAccepted", "name": "comments",
+                               "typeName": "Field", "argumentName": "filter"},
+            })
+        })
+        .collect();
+    Ok(Some(json!({ "errors": errors })))
+}
+
+#[test]
+fn a_server_older_than_the_query_is_told_apart_from_a_failure() {
+    use crate::provider::Provider;
+    let gitlab = crate::gitlab::GitlabProvider::new(std::sync::Arc::new(Script::new(vec![])));
+    let refused = |messages: &[&str]| {
+        let script = Script::new(vec![schema_refusal(messages)]);
+        let error = fetch(&script, "demo/atlas", 7, None).unwrap_err();
+        // One request: a refusal is not asked again smaller.
+        assert_eq!(script.asked().len(), 1);
+        gitlab.too_old_for(&error)
+    };
+    // GitLab 16 has no `filter` on notes.
+    assert!(refused(&[
+        "Field 'comments' doesn't accept argument 'filter'",
+        "Field 'events' doesn't accept argument 'filter'",
+    ]));
+    assert!(refused(&["Field 'bot' doesn't exist on type 'UserCore'"]));
+    assert!(refused(&[
+        "Argument 'filter' on Field 'events' has an invalid value (ONLY_ACTIVITY). \
+         Expected type 'NotesFilterType'."
+    ]));
+    assert!(refused(&[
+        "NotesFilterType isn't a defined input type (on $filter)"
+    ]));
+    // Anything else keeps the failure that Try again may mend.
+    assert!(!refused(&["Request timed out"]));
+    assert!(!refused(&[
+        "Field 'comments' doesn't accept argument 'filter'",
+        "Internal server error",
+    ]));
+    assert!(!refused(&[]));
+    for other in [
+        GhError::Http {
+            status: 404,
+            message: "Not Found".into(),
+        },
+        GhError::Network("offline".into()),
+    ] {
+        assert!(!gitlab.too_old_for(&other));
+    }
+    // GitHub's requests are written against its own schema.
+    let github = crate::github::provider::GithubProvider::for_cli("github.com");
+    let unknown = GhError::GraphqlErrors(vec!["Field 'x' doesn't exist on type 'Y'".into()]);
+    assert!(!github.too_old_for(&unknown));
+}

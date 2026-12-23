@@ -246,6 +246,7 @@ fn comment(node: &Value) -> Option<Comment> {
         body_truncated,
         original_commit: text(node.pointer("/originalCommit/oid")),
         permalink: text(node.get("url")).filter(|u| u.starts_with("https://")),
+        place: None,
     })
 }
 
@@ -420,6 +421,40 @@ mod tests {
         with_errors["errors"] = json!([{"type":"FORBIDDEN","path":["repository","pullRequest",
             "reviewThreads","nodes",3],"message":"Resource not accessible"}]);
         assert!(parse_threads(&with_errors).unwrap().partial);
+    }
+
+    /// GitHub's comments have no project beside them: another forge's
+    /// shorthand stays the words it is, and each body parses exactly as
+    /// `comment::parse` reads it, root and reply alike.
+    #[test]
+    fn a_comment_is_parsed_as_written_with_no_project_beside_it() {
+        use crate::reader::comment::{links, parse, plain_text};
+        let written = "See #3, !12, @sam and [guide](docs/guide.md).\n\n\
+            ![map](/uploads/0123456789abcdef0123456789abcdef/map.png){width=200}\n\n\
+            [whole](https://github.com/o/r/pull/8) ![shot](https://github.com/user-attachments/assets/1)";
+        let mut body = page();
+        body["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["root"]["nodes"]
+            [0]["body"] = json!(written);
+        let threads = parse_threads(&body).unwrap().threads;
+        let replies = parse_replies(&json!({"data": {"node": {"comments": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"id": "PRRC_9", "author": {"login": "sam"}, "body": written}]}}}}))
+        .unwrap()
+        .replies;
+        for comment in [threads[0].root.as_ref().unwrap(), &replies[0]] {
+            assert_eq!(comment.place, None);
+            assert_eq!(comment.body, written);
+            let blocks = comment.blocks();
+            assert_eq!(blocks, parse(written, false));
+            let urls: Vec<String> = links([blocks.as_slice()])
+                .into_iter()
+                .map(|link| link.url)
+                .collect();
+            assert_eq!(urls, ["https://github.com/o/r/pull/8"]);
+            let words = plain_text(&blocks);
+            assert!(words.contains("See #3, !12, @sam and"), "{words}");
+            assert!(words.contains("{width=200}"), "{words}");
+        }
     }
 
     /// Image privacy, counted (R32): a page whose comments carry images in
