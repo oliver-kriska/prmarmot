@@ -36,6 +36,7 @@ mod gitlab_picker;
 mod gitlab_reader;
 mod gitlab_whole_path;
 mod languages;
+mod more_lines;
 mod more_menu;
 mod overview;
 mod picker_headings;
@@ -1165,6 +1166,8 @@ enum Act {
     /// one Load remaining files at the reader's own ceilings. A debug,
     /// headless figure: only comparable with itself.
     MeasureRemaining,
+    /// Load unchanged lines (Oliver, 2026-12-23): steps, in order.
+    MoreLines(&'static [more_lines::Step]),
 }
 
 /// Hub 1411, Task 3: the kinds fixture with three lockfiles kept for
@@ -1458,6 +1461,7 @@ fn reader(scene: Reader, fixture: &Path) -> PathBuf {
         Act::Follow(steps) | Act::FollowFinished(steps, _) => {
             tree_follow::run(&mut cx, any, &view, steps, &scene.name)
         }
+        Act::MoreLines(steps) => more_lines::run(&mut cx, any, &view, steps, &scene.name),
         Act::TreeAudit => {
             use prmarmot_core::reader::tree::Key;
             let step = |cx: &mut HeadlessAppContext, op: Option<TreeOp>| {

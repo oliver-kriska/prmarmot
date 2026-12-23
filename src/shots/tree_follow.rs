@@ -235,7 +235,7 @@ pub(super) fn click(
     cx.run_until_parked();
 }
 
-fn draw(cx: &mut HeadlessAppContext, any: AnyWindowHandle) {
+pub(super) fn draw(cx: &mut HeadlessAppContext, any: AnyWindowHandle) {
     // A probe not drawn again leaves no stale bounds behind.
     crate::app::SHOTS_BOUNDS.with(|map| map.borrow_mut().clear());
     for _ in 0..3 {
@@ -250,7 +250,7 @@ fn draw(cx: &mut HeadlessAppContext, any: AnyWindowHandle) {
     }
 }
 
-fn wheel(cx: &mut HeadlessAppContext, any: AnyWindowHandle, points: f32) {
+pub(super) fn wheel(cx: &mut HeadlessAppContext, any: AnyWindowHandle, points: f32) {
     cx.update_window(any, |_, window, cx| {
         let event = gpui::ScrollEvent {
             position: gpui::point(gpui::px(800.), gpui::px(300.)),
