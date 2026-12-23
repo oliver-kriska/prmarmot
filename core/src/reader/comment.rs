@@ -271,6 +271,43 @@ pub fn parse_at(body: &str, truncated: bool, place: &dyn Place) -> Vec<Block> {
 pub trait Place {
     /// The whole address `raw` stands for, when it names an upload.
     fn upload(&self, raw: &str) -> Option<Placed>;
+
+    /// The address a relative link stands for, still to pass [`safe_link`].
+    fn link(&self, _raw: &str) -> Option<String> {
+        None
+    }
+
+    /// The forge's own shorthand at the start of `text` (a `#`, `!` or `@`),
+    /// with the words just before it.
+    fn reference(&self, _before: &str, _text: &str) -> Option<Reference> {
+        None
+    }
+
+    /// The size written at the start of `text`, right after an image.
+    fn image_size(&self, _text: &str) -> Option<ImageSize> {
+        None
+    }
+}
+
+/// Another request, an issue or an account named in running text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// Bytes of the words before the mark that belong to it.
+    pub before: usize,
+    /// Bytes from the mark on that are drawn, and that are read: a suffix
+    /// that only asks the forge for more words is not drawn.
+    pub shown: usize,
+    pub len: usize,
+    /// Still to pass [`safe_link`].
+    pub url: String,
+}
+
+/// An image's size as its forge writes it, and how many bytes that took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSize {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub len: usize,
 }
 
 /// An address read against a [`Place`]: whole, and still to pass
@@ -1080,17 +1117,19 @@ impl Parser<'_> {
             if c == b'!' && bytes.get(i + 1) == Some(&b'[') {
                 if let Some((label, url, end)) = self.link_parts(text, i + 1) {
                     flush(&mut plain, &mut out);
+                    let size = self.place.and_then(|place| place.image_size(&text[end..]));
+                    let (width, height) = size.map_or((None, None), |s| (s.width, s.height));
                     // Past the depth cap the alt is the label as typed,
                     // and no address is kept (P8).
                     let (alt, src) = if depth < MAX_DEPTH {
                         let alt = plain_inlines(&self.inlines(label, depth + 1));
-                        let src = self.media_ref(url, &alt, None, None);
+                        let src = self.media_ref(url, &alt, width, height);
                         (alt, src)
                     } else {
                         (label.to_owned(), None)
                     };
                     out.push(Inline::Image { alt, src });
-                    i = end;
+                    i = end + size.map_or(0, |size| size.len);
                     continue;
                 }
             }
@@ -1207,6 +1246,23 @@ impl Parser<'_> {
                 i += run;
                 continue;
             }
+            if matches!(c, b'#' | b'!' | b'@') && self.in_link == 0 {
+                let found = self
+                    .place
+                    .and_then(|place| place.reference(&plain, &text[i..]))
+                    .and_then(|found| Some((safe_link(&found.url)?, found)));
+                if let Some((url, found)) = found {
+                    let mut words = plain.split_off(plain.len() - found.before);
+                    words.push_str(&text[i..i + found.shown]);
+                    flush(&mut plain, &mut out);
+                    out.push(Inline::Link {
+                        label: vec![Inline::Text(words)],
+                        url,
+                    });
+                    i += found.len;
+                    continue;
+                }
+            }
             let ch = text[i..].chars().next().unwrap_or(' ');
             plain.push(ch);
             i += ch.len_utf8();
@@ -1278,9 +1334,13 @@ impl Parser<'_> {
         Some((html_attribute(attributes, "alt"), src, close + 1))
     }
 
-    /// A typed link's address: whole as typed, or an upload's.
+    /// A typed link's address: whole as typed, or read against the place.
     fn link(&self, raw: &str) -> Option<String> {
-        safe_link(raw).or_else(|| safe_link(&self.place?.upload(raw)?.url))
+        safe_link(raw).or_else(|| {
+            let place = self.place?;
+            let upload = place.upload(raw).map(|placed| placed.url);
+            safe_link(&upload.or_else(|| place.link(raw))?)
+        })
     }
 
     /// A checked media address for `raw`, while fewer than

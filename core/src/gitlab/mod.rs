@@ -2,6 +2,7 @@
 //! personal: "available" has meaning inside a project or group, not across
 //! every public project a GitLab user can see.
 
+pub mod conversation;
 mod discover;
 #[cfg(feature = "http")]
 mod guard;
@@ -1049,6 +1050,15 @@ impl Provider for GitlabProvider {
         number: u64,
     ) -> Result<crate::reader::description::Description, GhError> {
         reader::description(self.transport.as_ref(), repo, number)
+    }
+
+    fn conversation(
+        &self,
+        repo: &str,
+        number: u64,
+        before: Option<&str>,
+    ) -> Result<crate::reader::conversation::Page, GhError> {
+        conversation::fetch(self.transport.as_ref(), repo, number, before)
     }
 
     /// A project's upload, by the uploads route of the REST API.

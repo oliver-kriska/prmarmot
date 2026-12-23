@@ -35,6 +35,9 @@ pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
 /// Pages of one conversation kept; reading one more drops none of the
 /// newest, it is refused (the rest is on GitHub).
 pub const MAX_PAGES: usize = 10;
+/// The most entries of one conversation kept: [`MAX_PAGES`] of GitHub's
+/// pages, and the bound for a provider whose pages are longer.
+pub const MAX_ENTRIES: usize = MAX_PAGES * PAGE_SIZE;
 /// The most bytes of one conversation kept (bodies and their parse).
 pub const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
 /// Conversations kept in memory, oldest out first: the overview's, and a
@@ -108,6 +111,37 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An entry with `body` cut and parsed as every body here is, read
+    /// against `place` when its provider leaves some addresses relative.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read(
+        id: String,
+        author: Author,
+        at: Option<String>,
+        edited: bool,
+        body: &str,
+        url: String,
+        kind: Kind,
+        place: Option<&dyn comment::Place>,
+    ) -> Self {
+        let (body, truncated) = bounded(body);
+        let blocks = match place {
+            Some(place) => comment::parse_at(&body, truncated, place),
+            None => comment::parse(&body, truncated),
+        };
+        Entry {
+            id,
+            author,
+            at,
+            edited,
+            body,
+            truncated,
+            url,
+            kind,
+            blocks,
+        }
+    }
+
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -357,7 +391,7 @@ fn entry(node: &Value) -> Option<Entry> {
             bot: false,
             deleted: true,
         });
-    let (body, truncated) = bounded(node.get("body").and_then(Value::as_str).unwrap_or(""));
+    let body = node.get("body").and_then(Value::as_str).unwrap_or("");
     let edited = node.get("lastEditedAt").is_some_and(|v| !v.is_null());
     let url = text(node, "url").unwrap_or_default();
     let (at, kind) = match node.get("__typename").and_then(Value::as_str)? {
@@ -383,18 +417,7 @@ fn entry(node: &Value) -> Option<Entry> {
         ),
         _ => return None,
     };
-    let blocks = comment::parse(&body, truncated);
-    Some(Entry {
-        id,
-        author,
-        at,
-        edited,
-        body,
-        truncated,
-        url,
-        kind,
-        blocks,
-    })
+    Some(Entry::read(id, author, at, edited, body, url, kind, None))
 }
 
 fn bounded(body: &str) -> (String, bool) {
@@ -416,7 +439,8 @@ pub struct Conversation {
     /// The cursor for "Load earlier"; `None` when the first entry is the
     /// conversation's first, or when the kept pages reached their bound.
     pub earlier: Option<String>,
-    /// The kept pages reached [`MAX_PAGES`] or [`MAX_HELD_BYTES`]: what
+    /// The kept pages reached [`MAX_PAGES`], [`MAX_ENTRIES`] or
+    /// [`MAX_HELD_BYTES`]: what
     /// stands in Load earlier's place ([`Conversation::notice`]).
     pub capped: bool,
     /// The last page read did not say whether older entries exist.
@@ -442,7 +466,9 @@ impl Conversation {
         let mut entries = page.entries;
         entries.append(&mut self.entries);
         self.entries = entries;
-        let full = self.pages >= MAX_PAGES || self.held >= MAX_HELD_BYTES;
+        let full = self.pages >= MAX_PAGES
+            || self.held >= MAX_HELD_BYTES
+            || self.entries.len() >= MAX_ENTRIES;
         self.capped = full && page.earlier.is_some();
         self.unknown_earlier = page.unknown_earlier;
         self.earlier = page.earlier.filter(|_| !full);
