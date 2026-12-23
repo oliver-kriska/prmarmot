@@ -931,6 +931,10 @@ here. **Open in browser** takes you to GitHub for any of that.
   files fit in a narrow window, click that count to reach **Load remaining
   files** in the picker. Binary files and files too large for the reader offer
   **Open file in browser**. A PR with more than 3,000 files shows the first 3,000.
+- **Unchanged lines:** **Load unchanged lines** in a file's header (or `e`)
+  reads that file at the latest commit, then opens the lines above, below and
+  between its changes 20 at a time, or a whole gap at once, as GitHub's diff
+  does.
 - **Diff colours:** Settings → **Reading changes** → **Diff colours** chooses
   **Use app colours** (the default), **Review**, **Blue/orange** (added in blue,
   removed in orange, for red–green colour vision), or a scheme of your own:

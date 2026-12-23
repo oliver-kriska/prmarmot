@@ -414,6 +414,28 @@ pub trait Provider: Send + Sync {
         review_threads::fetch_replies(&graphql, thread_id, after)
     }
 
+    /// Whether the reader can put back the unchanged lines around a file's
+    /// changes: GitHub's, read through [`Provider::reader_file`]. Off for
+    /// every other provider until it has a read of its own.
+    fn reads_file_lines(&self) -> bool {
+        self.display_name() == GITHUB_NAME && self.reads_changes()
+    }
+
+    /// One file's text at `pull`'s head commit, at most `max_bytes`: one
+    /// read, sent only when someone asks for more of that file's lines.
+    /// The default is GitHub's contents read through [`Provider::get_text`].
+    fn reader_file(
+        &self,
+        pull: &PullIdentity,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, ReaderError> {
+        let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+            self.get_text(path, query, accept, max)
+        };
+        diff::fetch_file(&get, pull, path, max_bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fetch_view(
         &self,

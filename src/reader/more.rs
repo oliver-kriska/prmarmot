@@ -360,6 +360,8 @@ pub fn shortcut_lines(
         LazyLock::new(|| step_pair(copy::PREVIOUS_FILE, copy::NEXT_FILE));
     static THREADS: LazyLock<String> =
         LazyLock::new(|| step_pair(copy::PREVIOUS_THREAD, copy::NEXT_THREAD));
+    static MORE_LINES: LazyLock<String> =
+        LazyLock::new(|| format!("{} (code focused)", copy::LOAD_UNCHANGED_LINES));
     vec![
         (CHANGES.as_str(), "[ / ]"),
         (FILES.as_str(), ", / ."),
@@ -370,6 +372,7 @@ pub fn shortcut_lines(
             "p / n",
         ),
         ("Toggle Viewed (code focused)", "v"),
+        (MORE_LINES.as_str(), "e"),
         (copy::FIND_FILE, "/"),
         (copy::FIND_IN_CHANGES, if mac { "⌘F" } else { "Ctrl+F" }),
         (super::FIND_OVERVIEW, if mac { "⌘F" } else { "Ctrl+F" }),
@@ -743,5 +746,7 @@ mod tests {
         )));
         // Viewed marks (Oliver, 2026-12-09).
         assert!(mac.contains(&("Toggle Viewed (code focused)", "v")));
+        // Load unchanged lines (Oliver, 2026-12-23).
+        assert!(mac.contains(&("Load unchanged lines (code focused)", "e")));
     }
 }
