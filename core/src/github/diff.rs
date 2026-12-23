@@ -396,6 +396,59 @@ fn fetch_pages(
     Ok((files, None))
 }
 
+/// A file's raw text, as GitHub serves it from the contents API.
+pub const RAW_ACCEPT: &str = "application/vnd.github.raw";
+
+/// `path` with every byte outside the unreserved set percent-encoded, one
+/// segment at a time, so a space or a non-ASCII name sits in a URL path.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// One file's text at the comparison's head commit, asked for by its ID so
+/// it is the revision the reader shows: the unchanged lines around the
+/// file's changes come from it. FACT (live, 2026-12-23): a fork's head
+/// commit is served through the base repository, the raw form has no 1 MB
+/// limit, and a missing path is 404. A submodule answers JSON and a symlink
+/// its target's text; the caller's check against the patch refuses both.
+pub fn fetch_file(
+    get: GetText,
+    pull: &PullIdentity,
+    path: &str,
+    max_bytes: usize,
+) -> Result<String, ReaderError> {
+    if !valid_repo(&pull.repo) || !valid_oid(&pull.head_oid) {
+        return Err(ReaderError::Invalid(pull.repo.clone()));
+    }
+    let named = !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !named {
+        return Err(ReaderError::Invalid(path.to_owned()));
+    }
+    let route = format!("repos/{}/contents/{}", pull.repo, encode_path(path));
+    let query = [("ref", pull.head_oid.as_str())];
+    match get(
+        &route,
+        &query,
+        RAW_ACCEPT,
+        max_bytes.min(MAX_RESPONSE_BYTES),
+    ) {
+        Ok(TextBody::Complete(text)) => Ok(text),
+        Ok(TextBody::TooLarge) => Err(ReaderError::TooLarge),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +857,84 @@ mod tests {
         let (files, _, stopped) = manifest(open(&s, &|| false).unwrap());
         assert_eq!(files.len(), MAX_MANIFEST_FILES);
         assert_eq!(stopped, Some(Stopped::SourceCap));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn pull() -> PullIdentity {
+        let text = r#"{"number":42,"node_id":"PR_x","title":"t",
+            "html_url":"https://github.com/tools/demo/pull/42","state":"open","merged_at":null,
+            "changed_files":1,"user":{"login":"octocat"},
+            "base":{"ref":"main","sha":"1111111111111111111111111111111111111111"},
+            "head":{"ref":"retry","sha":"2222222222222222222222222222222222222222"}}"#;
+        parse_identity("tools/demo", &serde_json::from_str(text).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_file_is_read_raw_at_the_head_commit_with_its_path_encoded() {
+        let asked = RefCell::new(Vec::new());
+        let get = |path: &str, query: &[(&str, &str)], accept: &str, max: usize| {
+            asked.borrow_mut().push((
+                path.to_owned(),
+                query
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>(),
+                accept.to_owned(),
+                max,
+            ));
+            Ok(TextBody::Complete("one\ntwo\n".into()))
+        };
+        let text = fetch_file(&get, &pull(), "docs/Read me/Товары.md", 1 << 20).unwrap();
+        assert_eq!(text, "one\ntwo\n");
+        let (path, query, accept, max) = asked.borrow()[0].clone();
+        assert_eq!(
+            path,
+            "repos/tools/demo/contents/docs/Read%20me/%D0%A2%D0%BE%D0%B2%D0%B0%D1%80%D1%8B.md"
+        );
+        assert_eq!(query, ["ref=2222222222222222222222222222222222222222"]);
+        assert_eq!(accept, RAW_ACCEPT);
+        assert_eq!(max, 1 << 20);
+    }
+
+    #[test]
+    fn a_path_that_could_leave_the_repository_is_never_asked_for() {
+        let get = |_: &str, _: &[(&str, &str)], _: &str, _: usize| -> Result<TextBody, GhError> {
+            panic!("no request for a path like this")
+        };
+        for path in ["", "../secrets", "a//b", "a/./b", "/abs", "a/"] {
+            assert!(
+                matches!(
+                    fetch_file(&get, &pull(), path, 1),
+                    Err(ReaderError::Invalid(_))
+                ),
+                "{path:?}"
+            );
+        }
+        // `?` and `#` are encoded, never read as a query or a fragment.
+        assert_eq!(encode_path("a?b#c%d"), "a%3Fb%23c%25d");
+    }
+
+    #[test]
+    fn a_missing_file_and_a_too_large_one_say_so() {
+        let missing = |_: &str, _: &[(&str, &str)], _: &str, _: usize| {
+            Err(GhError::Http {
+                status: 404,
+                message: "Not Found".into(),
+            })
+        };
+        assert!(matches!(
+            fetch_file(&missing, &pull(), "a.rs", 1),
+            Err(ReaderError::Gh(GhError::Http { status: 404, .. }))
+        ));
+        let large = |_: &str, _: &[(&str, &str)], _: &str, _: usize| Ok(TextBody::TooLarge);
+        assert_eq!(
+            fetch_file(&large, &pull(), "a.rs", 1),
+            Err(ReaderError::TooLarge)
+        );
     }
 }
