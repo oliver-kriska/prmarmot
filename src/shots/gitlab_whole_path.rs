@@ -27,7 +27,8 @@
 //! that step), and a project the account cannot read.
 //!
 //! Drawn, light and dark at 1440×860: My MRs, Details, Review queue and All
-//! open for one project; the reader opened from a row by keyboard; Open MR…
+//! open for one project; the overview and the reader opened from a row by
+//! keyboard; Open MR…
 //! with a link and with a reference; the project picker; My MRs, Review
 //! queue and All open for all projects.
 //!
@@ -762,10 +763,21 @@ fn demo(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Atlas !12's description, as Details shows it.
+const MR12_WORDS: &str = "The picker counts words the way the header does.";
+
 /// What the fixture answers for one REST read: the reader's demo merge
-/// request (atlas!7) only, its links on the configured host.
+/// request (atlas!7), its links on the configured host, and atlas!12's own
+/// resource, for its description.
 fn rest(path: &str, query: &[(String, String)], port: u16) -> Option<Answer> {
     let path = path.replace("%2f", "/").replace("%2F", "/");
+    if path == format!("projects/{ATLAS}/merge_requests/12") {
+        return Some(Answer::Json(json!({
+            "id": 4212, "iid": 12, "state": "opened",
+            "description": format!("{MR12_WORDS}\n\n```\ncargo test picker\n```"),
+            "updated_at": "2026-12-10T11:00:00.000Z",
+        })));
+    }
     let tail = path.strip_prefix(&format!("projects/{ATLAS}/merge_requests/7"))?;
     let page = query
         .iter()
@@ -1280,6 +1292,26 @@ impl Board {
         })
     }
 
+    /// Waits for the description of `number`'s row; its text.
+    fn description(&mut self, number: u64) -> String {
+        use prmarmot_core::reader::description::Shown;
+        let id = self.cx.update(|cx| {
+            let rows = &self.state.read(cx).rows;
+            let row = rows.iter().find(|row| row.number == number);
+            row.expect("the row is loaded").id.clone()
+        });
+        let root = self.root.clone();
+        let shown = |cx: &gpui::App| root.read(cx).shots_description(&id, cx);
+        settle(&mut self.cx, Duration::from_secs(30), |cx| {
+            !matches!(shown(cx), Shown::Idle | Shown::Loading)
+        });
+        self.draw();
+        match self.cx.update(|cx| shown(cx)) {
+            Shown::Ready(found) => found.body.clone(),
+            other => panic!("!{number}: {other:?}"),
+        }
+    }
+
     fn reader_open(&mut self) -> bool {
         let root = self.root.clone();
         self.cx.update(|cx| root.read(cx).shots_reader().is_some())
@@ -1416,6 +1448,9 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
         })
         .expect("details");
     board.draw();
+    assert!(board.description(12).starts_with(MR12_WORDS));
+    step("Details of !12", &fixture, &mut requests);
+    assert_eq!(requests.last().map(|r| r.1), Some(1), "its description");
     shoot(
         &mut board.cx,
         board.any,
@@ -1438,6 +1473,19 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
         board.any,
         &format!("{prefix}-review-{theme}"),
     );
+
+    // The overview from a row, by keyboard: `i` on the focused row.
+    board.select(7);
+    board.key("i");
+    assert!(board.description(7).starts_with("## Why"));
+    step("overview opened from !7", &fixture, &mut requests);
+    assert_eq!(requests.last().map(|r| r.1), Some(1), "its description");
+    shoot(
+        &mut board.cx,
+        board.any,
+        &format!("{prefix}-overview-{theme}"),
+    );
+    board.key("escape");
 
     // The reader from a row, by keyboard: `d` on the focused row.
     board.select(7);
