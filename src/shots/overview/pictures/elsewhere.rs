@@ -28,6 +28,27 @@ impl GithubTransport for Project {
         Err(GhError::Network("offline".into()))
     }
 
+    /// Nobody wrote anything yet: this scene is about the description.
+    fn graphql_bounded(
+        &self,
+        query: &str,
+        _: &[(&str, &str)],
+        _: usize,
+    ) -> Result<Option<serde_json::Value>, GhError> {
+        assert!(query.contains("GitlabConversation"), "{query}");
+        let none = serde_json::json!({"pageInfo": {"hasPreviousPage": false}, "edges": []});
+        Ok(Some(serde_json::json!({"data": {"project": {
+            "id": "gid://gitlab/Project/42",
+            "fullPath": "demo-labs/atlas",
+            "mergeRequest": {
+                "webUrl": format!("https://{HOST}/demo-labs/atlas/-/merge_requests/284"),
+                "approvedBy": {"nodes": []},
+                "comments": none,
+                "events": none,
+            },
+        }}})))
+    }
+
     fn rest_text(
         &self,
         path: &str,
@@ -148,6 +169,9 @@ fn a_gitlab_description_draws_its_own_uploads_and_asks_for_the_rest() {
         "{reads:?}"
     );
     assert!(!reads.iter().any(|path| path.contains("projects/7/")));
+    let talk = board.conversation_settled();
+    let empty = prmarmot_core::reader::copy::CONVERSATION_EMPTY;
+    assert!(talk.iter().any(|line| line == empty), "{talk:?}");
     board.shoot("overview-pictures-gitlab");
 
     // Load image from github.com: that picture, by its own address.
