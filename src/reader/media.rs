@@ -1,5 +1,6 @@
-//! Pictures in a pull request's description, on the Overview and over a diff
-//! (the `prose` drawing; comments and cards keep words). Core decides what
+//! Pictures in a pull request's description, on the Overview and over a diff,
+//! and in the Overview's comments and review summaries (the `prose` drawing;
+//! the reader's own comment threads keep words). Core decides what
 //! may load and fetches it ([`prmarmot_core::reader::media`]); this module
 //! asks for the pictures near the reader, decodes each at the size it is
 //! drawn and keeps them within bounds.
@@ -33,6 +34,11 @@
 //!   showing more than that at once holds what it shows (at most about
 //!   three viewports of pictures, each at most 660 × 360 pt at the
 //!   screen's scale).
+//! - Drawn slots: at most [`MAX_MEDIA_PER_PAGE`] (80, a proposed maximum,
+//!   not a measurement) for a whole Overview, its description and every
+//!   comment together, and as many places remembered ([`MAX_SLOTS`]).
+//!   Which ones is settled as they are first drawn and holds for the visit
+//!   ([`PageMedia`]); the rest keep their words.
 //! - Remembered sizes: at most [`MAX_SIZES`]; ended fetches (failures, too
 //!   large, a host to ask about, video probe results) at most [`MAX_FAILURES`],
 //!   the oldest forgotten first. A board refresh clears picture failures
@@ -43,7 +49,7 @@
 //! fetch ends in words ([`WORDS_HEIGHT`]). When that slot lies wholly above
 //! the visible part of the page, the difference is added to an anchor that
 //! the next frame applies to the scroll offset, so the first visible line
-//! stays put. Video promotions use the measured height of the entire row.
+//! stays put. A picture drawn in several places counts once for each. Video promotions use the measured height of the entire row.
 //! Drop corrections during a scroll or drag, never catching up afterward.
 //!
 //! Two Overview windows: each has its own cache and bounds; only the fetch
@@ -61,8 +67,10 @@
 //! A private repository's uploads ([`prmarmot_core::reader::media::rendered`]):
 //! an upload refused by its own address makes the window read the
 //! current PR's rendered body once, through its [`Asker`], and the uploads
-//! load by the signed addresses it names. Those live in the cache's
-//! [`Rendered`] and the fetch tickets only, until that description closes.
+//! load by the signed addresses it names. The Overview's comments are read
+//! the same way, several in one request
+//! ([`prmarmot_core::reader::media::bodies`]). The addresses live in the
+//! cache's [`Bodies`] and the fetch tickets only, until that page closes.
 //!
 //! On a board that is not GitHub's ([`Elsewhere`]), every outside host asks,
 //! GitHub included, and the rendered body is never asked for. An upload of
@@ -84,15 +92,16 @@ use gpui::{
 };
 use image::ImageFormat;
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::bodies::{Answer, Ask, Bodies};
 use prmarmot_core::reader::media::elsewhere::{self, Verdict};
 use prmarmot_core::reader::media::fetch::{
     client::{own::OwnUploads, MediaFetch},
     decided_slot, fetched_slot, Fetched, LoadTicket, Slot, SlotAction, TooLarge,
 };
 use prmarmot_core::reader::media::header::ImageKind;
-use prmarmot_core::reader::media::rendered::{After, Rendered, Rendering, Unread};
+use prmarmot_core::reader::media::rendered::{After, Rendering, Unread};
 use prmarmot_core::reader::media::video::Video;
-use prmarmot_core::reader::media::{decide, Decision, MediaRef, SignedMedia};
+use prmarmot_core::reader::media::{decide, Decision, MediaRef, MAX_MEDIA_PER_PAGE};
 
 mod anchor;
 pub(crate) mod demo;
@@ -109,7 +118,8 @@ use draw::Look;
 #[cfg(all(test, feature = "shots"))]
 pub use draw::SHOTS_FOCUS;
 pub use draw::{
-    attachment, picture_run, player_row, runs, upload_row, video_stage, with_pictures, Pictures,
+    attachment, picture_run, player_row, runs, upload_row, video_stage, with_entry_pictures,
+    with_pictures, PageMedia, Pictures,
 };
 
 /// Fetches in flight per window, fetched pictures waiting for a decode
@@ -127,6 +137,11 @@ pub const MAX_DRAWN_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SIZES: usize = 512;
 /// Ended fetches remembered.
 pub const MAX_FAILURES: usize = 256;
+/// Drawn slots whose place is remembered. One page draws no more
+/// ([`PageMedia`]), so this is reached only by slots no longer drawn (a
+/// closed section), which go first. Past it a picture still loads, but its
+/// change of height is not taken back from the reader's place.
+pub const MAX_SLOTS: usize = MAX_MEDIA_PER_PAGE;
 /// Pictures waiting for a fetch.
 const MAX_QUEUE: usize = 64;
 /// The time one picture has, every request and wait included.
@@ -141,10 +156,11 @@ pub const LOADING_HEIGHT: f32 = 96.;
 /// of them; longer words wrap and the slot grows.
 pub const WORDS_HEIGHT: f32 = 60.;
 
-/// Reads the open Overview's rendered body for its uploads' signed
-/// addresses (a private repository's pictures): one GraphQL request,
-/// blocking, sent off the UI thread. It carries no answer text back.
-pub type Asker = Arc<dyn Fn() -> Result<Vec<SignedMedia>, Unread> + Send + Sync>;
+/// Reads the open Overview's rendered description, or some of its comments',
+/// for their uploads' signed addresses (a private repository's pictures):
+/// one GraphQL request, blocking, sent off the UI thread. It carries no
+/// answer text back.
+pub type Asker = Arc<dyn Fn(&Ask) -> Answer + Send + Sync>;
 
 /// The board a description is on, when it is not GitHub's.
 #[derive(Clone)]
@@ -154,7 +170,8 @@ pub struct Elsewhere {
     pub uploads: Arc<OwnUploads>,
 }
 
-/// Where one description's pictures come from, beside the fetcher.
+/// Where one description's pictures come from, and on the overview its
+/// comments', beside the fetcher.
 pub struct BodySource {
     pub asker: Asker,
     pub elsewhere: Option<Elsewhere>,
@@ -186,9 +203,9 @@ pub fn set_shots_rendered(graphql: Option<ShotsGraphql>) {
 #[cfg(all(test, feature = "shots"))]
 pub(crate) fn shots_asker(repo: String, number: u64) -> Asker {
     let graphql = SHOTS_RENDERED.lock().unwrap().clone();
-    Arc::new(move || match &graphql {
+    Arc::new(move |ask| match &graphql {
         Some(graphql) => {
-            prmarmot_core::reader::media::rendered::fetch(&|q, v| graphql(q, v), &repo, number)
+            prmarmot_core::reader::media::bodies::fetch(&|q, v| graphql(q, v), &repo, number, ask)
         }
         None => Ok(Vec::new()),
     })
@@ -255,7 +272,7 @@ pub struct Stats {
     pub peak_decode_bytes: u64,
     /// Decoded pixels kept now.
     pub drawn_bytes: u64,
-    /// Requests for the rendered body (a private repository's uploads).
+    /// Requests for rendered bodies (a private repository's uploads).
     pub rendered_asks: u64,
 }
 
@@ -276,8 +293,12 @@ enum State {
     Ended(Fetched),
 }
 
-#[derive(Clone, Copy)]
+/// One drawn slot. The same picture can have several: in the description
+/// and in comments.
 struct Slotted {
+    url: String,
+    /// The frame it was last drawn in ([`MediaCache::frame`]).
+    frame: u64,
     bounds: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
     probe: bool,
@@ -301,7 +322,7 @@ struct ParkedOverview {
     states: HashMap<String, State>,
     ended: VecDeque<String>,
     accepted: HashMap<String, LoadTicket>,
-    rendered: Rendered,
+    rendered: Bodies,
     asker: Option<Asker>,
     elsewhere: Option<Elsewhere>,
     anchor: f32,
@@ -330,9 +351,13 @@ pub struct MediaCache {
     accepted: HashMap<String, LoadTicket>,
     /// Pictures decoded before, to count a fetch after an eviction.
     decoded_once: HashSet<String>,
-    /// Each slot's last bounds, the viewport it was drawn in and the
-    /// picture's `width`/`height` attributes.
+    /// Each drawn slot's last bounds, the viewport it was drawn in and the
+    /// picture's `width`/`height` attributes, by the slot's id. At most
+    /// [`MAX_SLOTS`].
     slots: HashMap<String, Slotted>,
+    /// Counts the drawn frames, to tell a slot still drawn from one in a
+    /// section closed since.
+    frame: u64,
     scale: f32,
     anchor: f32,
     last_scroll: Option<Instant>,
@@ -340,11 +365,13 @@ pub struct MediaCache {
     generation: u64,
     tasks: HashMap<String, Task<()>>,
     stats: Stats,
-    /// What the open Overview's rendered body said about its uploads: its
-    /// signed addresses live here only, and go with the Overview.
-    rendered: Rendered,
+    /// What the open Overview's rendered bodies said about their uploads:
+    /// their signed addresses live here only, and go with the Overview.
+    rendered: Bodies,
     asker: Option<Asker>,
+    /// The description's request, and the comments'.
     ask: Option<Task<()>>,
+    ask_comments: Option<Task<()>>,
     elsewhere: Option<Elsewhere>,
     #[cfg(target_os = "macos")]
     stills: still::Page,
@@ -396,6 +423,7 @@ impl MediaCache {
             accepted: HashMap::new(),
             decoded_once: HashSet::new(),
             slots: HashMap::new(),
+            frame: 0,
             scale: 2.,
             anchor: 0.,
             last_scroll: None,
@@ -403,9 +431,10 @@ impl MediaCache {
             generation: 0,
             tasks: HashMap::new(),
             stats: Stats::default(),
-            rendered: Rendered::default(),
+            rendered: Bodies::default(),
             asker: None,
             ask: None,
+            ask_comments: None,
             elsewhere: None,
             #[cfg(target_os = "macos")]
             stills: still::Page::default(),
@@ -484,10 +513,12 @@ impl MediaCache {
         }
     }
 
-    /// A slot was laid out: remember where, and whether it is near the
-    /// reader. Returns whether it should be asked for now.
+    /// The slot `id` was laid out in `entry` (`None`: the description):
+    /// remember where, and whether it is near the reader. Returns whether
+    /// its picture should be asked for now.
     fn record(
         &mut self,
+        (id, entry): (&str, Option<&str>),
         media: &MediaRef,
         probe: bool,
         bounds: Bounds<Pixels>,
@@ -495,18 +526,26 @@ impl MediaCache {
         scale: f32,
     ) -> bool {
         self.scale = scale;
-        if self.slots.len() >= MAX_SIZES && !self.slots.contains_key(&media.url) {
-            self.slots.clear();
+        if self.elsewhere.is_none() && self.slots.get(id).is_none_or(|s| s.url != media.url) {
+            self.rendered.holds(entry, &media.url);
         }
-        self.slots.insert(
-            media.url.clone(),
-            Slotted {
-                bounds,
-                viewport,
-                probe,
-                attrs: (media.width, media.height),
-            },
-        );
+        if self.slots.len() >= MAX_SLOTS && !self.slots.contains_key(id) {
+            let frame = self.frame;
+            self.slots.retain(|_, slot| slot.frame == frame);
+        }
+        if self.slots.len() < MAX_SLOTS || self.slots.contains_key(id) {
+            self.slots.insert(
+                id.to_owned(),
+                Slotted {
+                    url: media.url.clone(),
+                    frame: self.frame,
+                    bounds,
+                    viewport,
+                    probe,
+                    attrs: (media.width, media.height),
+                },
+            );
+        }
         let reach = if probe {
             gpui::px(0.)
         } else {
@@ -542,7 +581,7 @@ impl MediaCache {
         }
         let ticket = match self.plan(media) {
             Plan::Fetch(ticket) => ticket,
-            Plan::Ask => return self.ask(window, cx),
+            Plan::Ask => return self.ask(&media.url, window, cx),
             Plan::Ended(result) => {
                 self.end(media.url.clone(), result);
                 return cx.notify();
@@ -556,31 +595,47 @@ impl MediaCache {
         cx.notify();
     }
 
-    /// Read the rendered body, once at a time: the uploads waiting on it
-    /// are decided again when it is in.
-    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.rendered.asking() {
+    /// Read the rendered body `url` is in, or for a comment's those of the
+    /// comments together, each once at a time: the uploads waiting on it are
+    /// decided again when it is in.
+    fn ask(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = self.rendered.asking(url, now()) else {
             return;
-        }
+        };
         self.stats.rendered_asks += 1;
         let Some(asker) = self.asker.clone() else {
-            self.rendered.answered(Err(Unread));
+            self.rendered.answered(&ask, Err(Unread));
             return cx.notify();
         };
         let generation = self.generation;
-        self.ask = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = cx.background_spawn(async move { asker() }).await;
+        let description = ask == Ask::Description;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (ask, answer) = cx
+                .background_spawn(async move {
+                    let answer = asker(&ask);
+                    (ask, answer)
+                })
+                .await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.ask = None;
-                this.rendered.answered(answer);
+                if description {
+                    this.ask = None;
+                } else {
+                    this.ask_comments = None;
+                }
+                this.rendered.answered(&ask, answer);
                 #[cfg(target_os = "macos")]
                 this.continue_video(_window, cx);
                 cx.notify();
             });
-        }));
+        });
+        if description {
+            self.ask = Some(task);
+        } else {
+            self.ask_comments = Some(task);
+        }
         cx.notify();
     }
 
@@ -719,12 +774,11 @@ impl MediaCache {
                 height,
             } => {
                 self.remember_size(&url, (width, height));
-                if let Some(slotted) = self.slots.get(&url).copied() {
+                self.keep_place(&url, |slotted| {
                     let column = f32::from(slotted.bounds.size.width);
-                    let height = drawn_size(slotted.attrs, Some((width, height)))
-                        .map_or(LOADING_HEIGHT, |size| height_in(size, column));
-                    self.keep_place(&url, height);
-                }
+                    drawn_size(slotted.attrs, Some((width, height)))
+                        .map_or(LOADING_HEIGHT, |size| height_in(size, column))
+                });
                 self.states.insert(url.clone(), State::Decoding);
                 self.decode_queue.push_back(Job {
                     url,
@@ -811,17 +865,19 @@ impl MediaCache {
         cx.notify();
     }
 
-    /// A slot is about to take `height`: its picture's size became known,
-    /// or it ended in words. When the slot is above the reader, the page
-    /// below it moves by the difference, so the reader's place is kept.
-    fn keep_place(&mut self, url: &str, height: f32) {
-        let Some(slotted) = self.slots.get(url).copied() else {
-            return;
-        };
-        if slotted.probe || slotted.bounds.bottom() > slotted.viewport.top() {
-            return;
-        }
-        self.anchor += height - f32::from(slotted.bounds.size.height);
+    /// The slots of `url` are about to take `height`: the picture's size
+    /// became known, or it ended in words. Where a slot is above the reader,
+    /// the page below it moves by the difference, so the reader's place is
+    /// kept.
+    fn keep_place(&mut self, url: &str, height: impl Fn(&Slotted) -> f32) {
+        let moved: f32 = self
+            .slots
+            .values()
+            .filter(|slot| slot.url == url && slot.frame == self.frame && !slot.probe)
+            .filter(|slot| slot.bounds.bottom() <= slot.viewport.top())
+            .map(|slot| height(slot) - f32::from(slot.bounds.size.height))
+            .sum();
+        self.anchor += moved;
     }
 
     /// Evict the least recently near pictures past the bound, never `kept`
@@ -895,7 +951,7 @@ impl MediaCache {
         }
         self.ended.push_back(url.clone());
         if !matches!(state, State::Probed(None)) {
-            self.keep_place(&url, WORDS_HEIGHT);
+            self.keep_place(&url, |_| WORDS_HEIGHT);
         }
         self.states.insert(url, state);
     }
@@ -933,12 +989,12 @@ impl MediaCache {
     }
 
     /// "Try again": the picture is asked for again when it is drawn. After
-    /// a failed read of the rendered body, every upload waiting on it is.
+    /// a failed read of its rendered body, every upload that read was for is.
     pub fn try_again(&mut self, url: &str, cx: &mut Context<Self>) {
-        let rendered = self.rendered.failed();
+        let rendered = self.rendered.failed(url);
         if rendered {
-            self.rendered.try_again();
-            self.forget_rendered_failures();
+            self.rendered.try_again(url);
+            self.forget_rendered_failures(url);
         }
         let ended = matches!(self.states.get(url), Some(State::Ended(_)));
         if ended {
@@ -949,8 +1005,9 @@ impl MediaCache {
         }
     }
 
-    /// The uploads that ended because the rendered body could not be read.
-    fn forget_rendered_failures(&mut self) {
+    /// The uploads that ended because the read `asked` is in failed.
+    fn forget_rendered_failures(&mut self, asked: &str) {
+        let rendered = &self.rendered;
         self.states.retain(|url, state| {
             !(matches!(
                 state,
@@ -958,7 +1015,8 @@ impl MediaCache {
                     status: None,
                     retry: true
                 })
-            ) && prmarmot_core::reader::media::attachment_uuid(url).is_some())
+            ) && prmarmot_core::reader::media::attachment_uuid(url).is_some()
+                && rendered.read_together(asked, url))
         });
     }
 
@@ -966,10 +1024,11 @@ impl MediaCache {
     /// board it is on.
     pub fn open_body(&mut self, source: BodySource, cx: &mut Context<Self>) {
         self.stop_video(cx);
-        self.rendered = Rendered::default();
+        self.rendered = Bodies::default();
         self.asker = Some(source.asker);
         self.elsewhere = source.elsewhere;
         self.ask = None;
+        self.ask_comments = None;
     }
 
     pub fn open_sheet(&mut self, same_pr: bool, source: BodySource, cx: &mut Context<Self>) {
@@ -1013,7 +1072,7 @@ impl MediaCache {
         }
         self.accepted.clear();
         self.ended.clear();
-        self.rendered = Rendered::default();
+        self.rendered = Bodies::default();
         self.asker = None;
         self.elsewhere = None;
         self.anchor = 0.;
@@ -1091,7 +1150,7 @@ impl MediaCache {
         self.accepted.clear();
         self.decoded_once.clear();
         self.anchor = 0.;
-        self.rendered = Rendered::default();
+        self.rendered = Bodies::default();
         self.asker = None;
         self.elsewhere = None;
     }
@@ -1101,10 +1160,9 @@ impl MediaCache {
         self.stills.stop();
         self.generation += 1;
         self.tasks.clear();
-        if self.ask.take().is_some() {
-            self.rendered.answered(Err(Unread));
-            self.rendered.try_again();
-        }
+        self.ask = None;
+        self.ask_comments = None;
+        self.rendered.interrupted();
         self.states
             .retain(|_, s| matches!(s, State::Ready { .. } | State::Ended(_) | State::Probed(_)));
         self.queue.clear();
@@ -1122,6 +1180,7 @@ impl MediaCache {
     /// reader's place holds, unless the reader is moving it.
     fn take_anchor(&mut self, row_growth: f32) -> Option<f32> {
         self.frame_start = self.tick;
+        self.frame += 1;
         let anchor = std::mem::take(&mut self.anchor) + row_growth;
         // A metadata response can arrive between successive momentum events.
         let moving = self.pressed
@@ -1134,9 +1193,22 @@ impl MediaCache {
 
 #[cfg(all(test, feature = "shots"))]
 impl MediaCache {
-    /// Where a picture's slot was last laid out.
+    /// Where a picture's slot was last laid out; the first down the page
+    /// when it is drawn more than once.
     pub fn shots_slot(&self, url: &str) -> Option<Bounds<Pixels>> {
-        self.slots.get(url).map(|slotted| slotted.bounds)
+        self.shots_slots(url).into_iter().next()
+    }
+
+    /// Where a picture's slots were laid out in the last frame, down the page.
+    pub fn shots_slots(&self, url: &str) -> Vec<Bounds<Pixels>> {
+        let mut slots: Vec<_> = self
+            .slots
+            .values()
+            .filter(|slot| slot.url == url && slot.frame == self.frame)
+            .map(|slot| slot.bounds)
+            .collect();
+        slots.sort_by(|a, b| f32::from(a.top()).total_cmp(&f32::from(b.top())));
+        slots
     }
 
     /// The words a picture's ended fetch shows, for its `alt`.
@@ -1162,6 +1234,7 @@ impl MediaCache {
     pub fn shots_busy(&self) -> bool {
         self.fetching + self.decoding + self.queue.len() + self.decode_queue.len() > 0
             || self.ask.is_some()
+            || self.ask_comments.is_some()
     }
 
     pub fn shots_pictures(&self) -> usize {

@@ -25,7 +25,9 @@ use prmarmot_core::reader::comment::{Block, Inline};
 use prmarmot_core::reader::copy;
 use prmarmot_core::reader::media::fetch::{Slot, SlotAction};
 use prmarmot_core::reader::media::video::{Format, Video, MAX_VIDEO_BYTES};
-use prmarmot_core::reader::media::{MediaKind, MediaOrigin, MediaRef, MAX_MEDIA_PER_BODY};
+use prmarmot_core::reader::media::{
+    MediaKind, MediaOrigin, MediaRef, MAX_MEDIA_PER_BODY, MAX_MEDIA_PER_PAGE,
+};
 
 use super::{MediaCache, State, MAX_HEIGHT, MAX_WIDTH, WORDS_HEIGHT};
 
@@ -41,7 +43,21 @@ pub(super) enum Look {
     Ended(Slot),
 }
 
-/// What a description's drawing needs for its pictures.
+/// The pictures and videos one page may draw, its description and comments
+/// together: at most [`MAX_MEDIA_PER_PAGE`], by slot. The first drawn are
+/// taken and stay taken for the visit, so an earlier page of comments that
+/// comes in above never turns a picture already shown into words.
+#[derive(Default)]
+pub struct PageMedia(RefCell<std::collections::HashSet<String>>);
+
+impl PageMedia {
+    fn admit(&self, id: &str) -> bool {
+        let mut taken = self.0.borrow_mut();
+        taken.contains(id) || (taken.len() < MAX_MEDIA_PER_PAGE && taken.insert(id.to_owned()))
+    }
+}
+
+/// What the drawing of a description and its comments needs for pictures.
 #[derive(Clone)]
 pub struct Pictures {
     pub cache: Entity<MediaCache>,
@@ -51,10 +67,13 @@ pub struct Pictures {
     pub page_focus: gpui::FocusHandle,
     pub in_sheet: bool,
     pub rows: std::rc::Rc<super::anchor::Rows>,
+    pub page: std::rc::Rc<PageMedia>,
 }
 
 struct Drawing {
     pictures: Pictures,
+    /// The comment being drawn; `None` for the description.
+    entry: Option<SharedString>,
     videos: usize,
     items: usize,
 }
@@ -70,9 +89,18 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// Draw `f` with pictures: the description's Markdown drawing reads them
-/// from here, so the comment drawing it shares never sees them.
+/// Draw the description in `f` with pictures: its Markdown drawing reads
+/// them from here, so the reader's comment drawing it shares never sees them.
 pub fn with_pictures<R>(pictures: &Pictures, f: impl FnOnce() -> R) -> R {
+    drawing(pictures, None, f)
+}
+
+/// [`with_pictures`] for the overview's comment or review summary `entry`.
+pub fn with_entry_pictures<R>(pictures: &Pictures, entry: &str, f: impl FnOnce() -> R) -> R {
+    drawing(pictures, Some(entry.to_owned().into()), f)
+}
+
+fn drawing<R>(pictures: &Pictures, entry: Option<SharedString>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Drawing>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -82,6 +110,7 @@ pub fn with_pictures<R>(pictures: &Pictures, f: impl FnOnce() -> R) -> R {
     }
     let drawing = Drawing {
         pictures: pictures.clone(),
+        entry,
         videos: 0,
         items: 0,
     };
@@ -240,7 +269,7 @@ pub fn attachment(
     let stage = video_stage(&media.url, cx);
     let row = if stage > 0 {
         video(id, media, &pictures, table, cx)
-    } else if can_probe(media, &pictures) {
+    } else if can_probe(id, media, &pictures) {
         div()
             .id(SharedString::from(format!("mdv-{id}")))
             .relative()
@@ -255,7 +284,7 @@ pub fn attachment(
                 },
                 content: LinkContent::Authored(link),
             })
-            .child(probe(&pictures, media, true))
+            .child(probe(id, &pictures, media, true))
             .into_any_element()
     } else {
         return link;
@@ -353,20 +382,21 @@ impl RenderOnce for UploadLink {
     }
 }
 
-fn can_probe(media: &MediaRef, pictures: &Pictures) -> bool {
+fn can_probe(id: &str, media: &MediaRef, pictures: &Pictures) -> bool {
     pictures.provider.as_ref() == "GitHub"
         && media.origin.github_served()
         && media.url.starts_with("https://")
-        && reserve_item()
+        && reserve_item(id)
 }
 
 // Lone links in table cells are inlines, so share the parser's media
-// budget across cells, pictures and standalone uploads in reading order.
-fn reserve_item() -> bool {
+// budget across cells, pictures and standalone uploads in reading order,
+// then the page's.
+fn reserve_item(id: &str) -> bool {
     PICTURES.with_borrow_mut(|p| {
         let drawing = p.as_mut().expect("drawing a description");
         drawing.items += 1;
-        drawing.items <= MAX_MEDIA_PER_BODY
+        drawing.items <= MAX_MEDIA_PER_BODY && drawing.pictures.page.admit(id)
     })
 }
 
@@ -425,7 +455,7 @@ fn video(
     } else {
         media.alt.trim().to_owned()
     };
-    let allowed = can_probe(media, pictures);
+    let allowed = can_probe(id, media, pictures);
     let cache = pictures.cache.read(cx);
     let state = cache.states.get(&media.url);
     let details = match state {
@@ -542,7 +572,7 @@ fn video(
         .relative()
         .w_full()
         .child(row)
-        .when(allowed, |row| row.child(probe(pictures, media, true)))
+        .when(allowed, |row| row.child(probe(id, pictures, media, true)))
         .into_any_element()
 }
 
@@ -595,7 +625,7 @@ fn slot(
     if video_stage(&media.url, cx) > 0 {
         return video(id, media, pictures, None, cx);
     }
-    if !reserve_item() {
+    if !reserve_item(id) {
         let text = copy::image_not_loaded(&item.alt);
         return words(id, &text, Some(&text), None, None, cx);
     }
@@ -614,7 +644,7 @@ fn slot(
                 None => d.w_full().h(px(height)),
             })
             .child(body)
-            .child(probe(pictures, media, false))
+            .child(probe(id, pictures, media, false))
             .into_any_element()
     };
     match look {
@@ -637,7 +667,7 @@ fn slot(
                 disclosure(&slot),
                 cx,
             ))
-            .child(probe(pictures, media, false))
+            .child(probe(id, pictures, media, false))
             .into_any_element(),
         Look::Loading => reserved(loading(id, cx)),
         Look::Picture(image) => {
@@ -681,7 +711,9 @@ fn slot(
 
 /// Records where the slot was laid out and asks for its picture once it is
 /// near the reader.
-fn probe(pictures: &Pictures, media: &MediaRef, metadata: bool) -> AnyElement {
+fn probe(id: &str, pictures: &Pictures, media: &MediaRef, metadata: bool) -> AnyElement {
+    let id = id.to_owned();
+    let entry = PICTURES.with_borrow(|p| p.as_ref().and_then(|d| d.entry.clone()));
     let cache = pictures.cache.clone();
     let scroll = pictures.scroll.clone();
     let media = media.clone();
@@ -692,7 +724,14 @@ fn probe(pictures: &Pictures, media: &MediaRef, metadata: bool) -> AnyElement {
             let viewport = scroll.bounds().intersect(&window.content_mask().bounds);
             let scale = window.scale_factor();
             let wanted = cache.update(cx, |c, _| {
-                c.record(&media, metadata, bounds, viewport, scale)
+                c.record(
+                    (&id, entry.as_deref()),
+                    &media,
+                    metadata,
+                    bounds,
+                    viewport,
+                    scale,
+                )
             });
             if wanted {
                 let cache = cache.clone();

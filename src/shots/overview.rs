@@ -98,6 +98,7 @@ fn open_with_links(setup: Setup, inbox: Option<async_channel::Receiver<Option<St
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION");
     std::env::remove_var("PRMARMOT_DEMO_DESCRIPTION_DELAY");
     std::env::remove_var("PRMARMOT_DEMO_CONVERSATION");
+    std::env::remove_var("PRMARMOT_DEMO_CONVERSATION_FILE");
     let (file, warnings) = crate::config::ConfigWarnings::load();
     let auth = prmarmot_local::config::auth_settings(&file, None, None, &mut Vec::new());
     let boot = crate::Boot::read(&file, warnings, auth, None, None);
@@ -350,6 +351,7 @@ impl Board {
             "PRMARMOT_DEMO_DESCRIPTION_DELAY",
             "PRMARMOT_DEMO_BODY_FILE",
             "PRMARMOT_DEMO_CONVERSATION",
+            "PRMARMOT_DEMO_CONVERSATION_FILE",
         ] {
             std::env::remove_var(var);
         }

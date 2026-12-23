@@ -19,6 +19,7 @@ use prmarmot_core::reader::media::{media_ref, MediaRef};
 use super::{open, Board, Setup};
 use crate::reader::media::MediaCache;
 
+mod comments;
 mod elsewhere;
 #[cfg(target_os = "macos")]
 mod playback;
@@ -809,6 +810,26 @@ fn resident_mib() -> f64 {
         / 1024.
 }
 
+/// `count` pictures of 1200 × 900, for the memory measurements.
+fn screens(count: u32) -> Vec<(String, Fetched)> {
+    (0..count)
+        .map(|n| {
+            let shade = (n * 7 % 200) as u8;
+            (
+                upload(100 + n),
+                picture(1200, 900, [shade, 120, 200 - shade]),
+            )
+        })
+        .collect()
+}
+
+/// A body that draws these of them.
+fn screens_body(numbers: std::ops::Range<u32>) -> String {
+    numbers
+        .map(|n| format!("Screen {n}.\n\n![Screen {n}]({})\n\n", upload(100 + n)))
+        .collect()
+}
+
 /// The memory measurement (run by hand, `--ignored --nocapture`): 36
 /// pictures of 1200 × 900, the page read from top to bottom and back, the Overview
 /// closed, then opened and closed 100 times more. Prints resident memory
@@ -817,30 +838,20 @@ fn resident_mib() -> f64 {
 #[ignore]
 fn picture_memory() {
     const COUNT: u32 = 36;
-    let answers: Vec<(String, Fetched)> = (0..COUNT)
-        .map(|n| {
-            let shade = (n * 7 % 200) as u8;
-            (
-                upload(100 + n),
-                picture(1200, 900, [shade, 120, 200 - shade]),
-            )
-        })
-        .collect();
-    let mock = Mock::new(answers);
-    let mut body = String::new();
-    for n in 0..COUNT {
-        body.push_str(&format!(
-            "Screen {n}.\n\n![Screen {n}]({})\n\n",
-            upload(100 + n)
-        ));
-    }
-    let mut board = overview(&body, "light", &mock, 820.);
+    let mock = Mock::new(screens(COUNT));
+    let board = overview(&screens_body(0..COUNT), "light", &mock, 820.);
+    measure_memory("picture memory", board, 40);
+}
+
+/// Reads `steps` × 400 px down the page and back, then closes, reopens and
+/// closes it 100 times.
+fn measure_memory(name: &str, mut board: Board, steps: u32) {
     let baseline = resident_mib();
     board.settle_pictures();
     let mut peak = resident_mib();
     let mut peak_drawn = 0;
     let media = board.media();
-    for step in 1..=40 {
+    for step in 1..=steps {
         board.scroll_page(step as f32 * 400.);
         board.settle_pictures();
         peak = peak.max(resident_mib());
@@ -879,7 +890,7 @@ fn picture_memory() {
     let after_cycles = resident_mib();
     let stats = board.cx.update(|cx| media.read(cx).stats());
     println!(
-        "picture memory: baseline {baseline:.1} MiB, peak {peak:.1} MiB, after close \
+        "{name}: baseline {baseline:.1} MiB, peak {peak:.1} MiB, after close \
          {after_close:.1} MiB, after 100 cycles {after_cycles:.1} MiB; drawn peak {:.1} MiB; \
          read once: fetched {}, decoded {}, refetched {}; in all: fetched {}, decoded {}, \
          refetched {}, peak in-flight decode {:.1} MiB",

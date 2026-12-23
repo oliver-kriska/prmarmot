@@ -9,6 +9,7 @@
 //! through a signed address that lives a few minutes, and an external image
 //! through GitHub's proxy, which keeps the reader's address from its host.
 
+pub mod bodies;
 pub mod elsewhere;
 pub mod fetch;
 pub mod header;
@@ -21,6 +22,10 @@ use super::comment::{html_attribute_of, safe_link, MAX_INLINE_SCAN};
 /// Media kept with their addresses per body; past it an image keeps only
 /// its words (the most seen in one description was 36).
 pub const MAX_MEDIA_PER_BODY: usize = 40;
+/// Pictures and videos drawn on one overview page, its description and
+/// every comment together; past it one keeps only its words. A proposed
+/// maximum, not a measurement: twice one body's.
+pub const MAX_MEDIA_PER_PAGE: usize = 2 * MAX_MEDIA_PER_BODY;
 /// The largest width or height attribute kept; larger is no size at all.
 pub const MAX_MEDIA_SIDE: u32 = 20_000;
 /// The most of a body's rendered HTML read for signed and proxied

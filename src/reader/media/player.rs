@@ -115,7 +115,9 @@ impl MediaCache {
             transfer: None,
             renewed: false,
         });
-        self.rendered.try_again();
+        if let Some(active) = &self.active {
+            self.rendered.try_again(&active.clip.media.url);
+        }
         self.continue_video(window, cx);
         cx.notify();
     }
@@ -127,8 +129,10 @@ impl MediaCache {
         }
         let ticket = match self.plan(&active.clip.media) {
             Plan::Ask if !active.renewed && self.asker.is_some() => {
-                self.active.as_mut().unwrap().renewed = true;
-                return self.ask(window, cx);
+                let active = self.active.as_mut().unwrap();
+                active.renewed = true;
+                let url = active.clip.media.url.clone();
+                return self.ask(&url, window, cx);
             }
             Plan::Wait => return,
             Plan::Fetch(ticket) => ticket,
@@ -229,7 +233,7 @@ impl MediaCache {
             }
             _ => gpui::px(0.),
         };
-        if self.slots.get(&active.clip.media.url).is_some_and(|slot| {
+        if self.slots.get(&active.clip.id).is_some_and(|slot| {
             slot.bounds.top() + shift < slot.viewport.bottom()
                 && slot.bounds.bottom() + shift > slot.viewport.top()
         }) {

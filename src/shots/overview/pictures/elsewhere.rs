@@ -19,6 +19,8 @@ fn address(project: u64, secret: &str, name: &str) -> String {
 /// One merge request, and one private file its API gives.
 struct Project {
     body: String,
+    /// What people wrote under it.
+    comments: Vec<String>,
     file: Vec<u8>,
     reads: Mutex<Vec<String>>,
 }
@@ -28,7 +30,6 @@ impl GithubTransport for Project {
         Err(GhError::Network("offline".into()))
     }
 
-    /// Nobody wrote anything yet: this scene is about the description.
     fn graphql_bounded(
         &self,
         query: &str,
@@ -36,15 +37,26 @@ impl GithubTransport for Project {
         _: usize,
     ) -> Result<Option<serde_json::Value>, GhError> {
         assert!(query.contains("GitlabConversation"), "{query}");
-        let none = serde_json::json!({"pageInfo": {"hasPreviousPage": false}, "edges": []});
+        let page = |edges: Vec<serde_json::Value>| serde_json::json!({"pageInfo": {"hasPreviousPage": false}, "edges": edges});
+        let comments = self.comments.iter().zip(1..).map(|(body, n)| {
+            serde_json::json!({"cursor": format!("c{n}"), "node": {
+                "id": format!("gid://gitlab/Note/{n}"),
+                "createdAt": format!("2026-12-10T09:1{n}:00Z"),
+                "author": {"username": "ivo-lane", "bot": false},
+                "url": format!("https://{HOST}/demo-labs/atlas/-/merge_requests/284#note_{n}"),
+                "body": body,
+                "lastEditedBy": null,
+                "position": null,
+            }})
+        });
         Ok(Some(serde_json::json!({"data": {"project": {
             "id": "gid://gitlab/Project/42",
             "fullPath": "demo-labs/atlas",
             "mergeRequest": {
                 "webUrl": format!("https://{HOST}/demo-labs/atlas/-/merge_requests/284"),
                 "approvedBy": {"nodes": []},
-                "comments": none,
-                "events": none,
+                "comments": page(comments.collect()),
+                "events": page(Vec::new()),
             },
         }}})))
     }
@@ -85,35 +97,8 @@ impl GithubTransport for Project {
     }
 }
 
-#[test]
-fn a_gitlab_description_draws_its_own_uploads_and_asks_for_the_rest() {
-    let body = format!(
-        "## Offline maps\n\nThe library opens with no network.\n\n\
-         ![Library after restart](/uploads/{PUBLIC}/library.png)\n\n\
-         ![Trail map](/uploads/{PRIVATE}/trail%20map.png)\n\n\
-         ![Legend]({GITHUB})\n\n\
-         ![Route from another project](/-/project/7/uploads/{PUBLIC}/route.png)\n\n\
-         ![Deleted capture](/uploads/{GONE}/old.png)\n\n\
-         ![Offline run](/uploads/{PUBLIC}/run.mp4)\n"
-    );
-    let (library, trail) = (
-        address(42, PUBLIC, "library.png"),
-        address(42, PRIVATE, "trail%20map.png"),
-    );
-    let gone = address(42, GONE, "old.png");
-    let Fetched::Loaded { bytes: file, .. } = picture(640, 260, [90, 170, 110]) else {
-        unreachable!()
-    };
-    let project = Arc::new(Project {
-        body,
-        file,
-        reads: Mutex::default(),
-    });
-    // Every address not named here answers 404, as a private project does.
-    let mock = Mock::new(vec![
-        (library.clone(), picture(800, 300, [72, 120, 200])),
-        (GITHUB.to_owned(), picture(320, 120, [200, 110, 90])),
-    ]);
+/// The merge request's overview, once the picture `last` is in.
+fn overview_on(project: &Arc<Project>, mock: &Arc<Mock>, last: &str) -> Board {
     let mut board = open(Setup {
         theme: "light",
         width: 1120.,
@@ -140,10 +125,87 @@ fn a_gitlab_description_draws_its_own_uploads_and_asks_for_the_rest() {
         })
         .expect("overview");
     let start = std::time::Instant::now();
-    while !board.ready(&trail) && start.elapsed() < Duration::from_secs(10) {
+    while !board.ready(last) && start.elapsed() < Duration::from_secs(10) {
         board.rest(Duration::from_millis(40));
     }
     board.settle_pictures();
+    board
+}
+
+/// A comment's pictures follow the description's rules: the project's own
+/// uploads load, a private one through the API, and any other host asks.
+#[test]
+fn a_gitlab_comment_draws_the_projects_uploads_and_asks_for_the_rest() {
+    let Fetched::Loaded { bytes: file, .. } = picture(640, 260, [90, 170, 110]) else {
+        unreachable!()
+    };
+    let (library, trail) = (
+        address(42, PUBLIC, "library.png"),
+        address(42, PRIVATE, "trail%20map.png"),
+    );
+    let project = Arc::new(Project {
+        body: "Restores the trail cache after a restart.".to_owned(),
+        comments: vec![
+            format!("Mine is empty:\n\n![Library](/uploads/{PUBLIC}/library.png)"),
+            format!(
+                "Fixed:\n\n![Trail map](/uploads/{PRIVATE}/trail%20map.png)\n\n![Legend]({GITHUB})"
+            ),
+        ],
+        file,
+        reads: Mutex::default(),
+    });
+    let mock = Mock::new(vec![
+        (library.clone(), picture(800, 300, [72, 120, 200])),
+        (GITHUB.to_owned(), picture(320, 120, [200, 110, 90])),
+    ]);
+    let mut board = overview_on(&project, &mock, &trail);
+    assert!(board.ready(&library) && board.ready(&trail));
+    let mut asked: Vec<_> = mock.seen();
+    asked.dedup();
+    let host = Some(HOST.to_owned());
+    let mut own = vec![(library, host.clone()), (trail, host)];
+    own.sort();
+    assert_eq!(asked, own, "nothing went to another host");
+    assert_eq!(
+        *project.reads.lock().unwrap(),
+        [format!("projects/42/uploads/{PRIVATE}/trail%20map.png")]
+    );
+    assert_eq!(board.stats().rendered_asks, 0);
+    board.shoot("overview-comment-pictures-gitlab");
+    board.finish();
+}
+
+#[test]
+fn a_gitlab_description_draws_its_own_uploads_and_asks_for_the_rest() {
+    let body = format!(
+        "## Offline maps\n\nThe library opens with no network.\n\n\
+         ![Library after restart](/uploads/{PUBLIC}/library.png)\n\n\
+         ![Trail map](/uploads/{PRIVATE}/trail%20map.png)\n\n\
+         ![Legend]({GITHUB})\n\n\
+         ![Route from another project](/-/project/7/uploads/{PUBLIC}/route.png)\n\n\
+         ![Deleted capture](/uploads/{GONE}/old.png)\n\n\
+         ![Offline run](/uploads/{PUBLIC}/run.mp4)\n"
+    );
+    let (library, trail) = (
+        address(42, PUBLIC, "library.png"),
+        address(42, PRIVATE, "trail%20map.png"),
+    );
+    let gone = address(42, GONE, "old.png");
+    let Fetched::Loaded { bytes: file, .. } = picture(640, 260, [90, 170, 110]) else {
+        unreachable!()
+    };
+    let project = Arc::new(Project {
+        body,
+        comments: Vec::new(),
+        file,
+        reads: Mutex::default(),
+    });
+    // Every address not named here answers 404, as a private project does.
+    let mock = Mock::new(vec![
+        (library.clone(), picture(800, 300, [72, 120, 200])),
+        (GITHUB.to_owned(), picture(320, 120, [200, 110, 90])),
+    ]);
+    let mut board = overview_on(&project, &mock, &trail);
     assert!(board.ready(&library) && board.ready(&trail));
     // Only the project's own files went anywhere, each to its own host.
     let host = Some(HOST.to_owned());
