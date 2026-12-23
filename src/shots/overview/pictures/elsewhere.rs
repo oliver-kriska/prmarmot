@@ -116,8 +116,18 @@ fn overview_on(project: &Arc<Project>, mock: &Arc<Mock>, last: &str) -> Board {
             ));
         })
     });
-    board.select(284);
     let root = board.root.clone();
+    // In GitLab's own words too, as a GitLab configuration has it:
+    // "demo-labs/atlas!284" and "MR facts".
+    board
+        .cx
+        .update_window(board.any, |_, window, cx| {
+            root.update(cx, |app, cx| {
+                app.shots_boot_as(prmarmot_local::config::ProviderKind::Gitlab, window, cx)
+            })
+        })
+        .expect("a GitLab board");
+    board.select(284);
     board
         .cx
         .update_window(board.any, |_, window, cx| {
