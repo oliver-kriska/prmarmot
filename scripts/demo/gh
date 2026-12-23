@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
+import urllib.parse
 
 
 def now():
@@ -1474,6 +1475,18 @@ def reader_fixture(root, args):
         sys.stdout.write(page.read_text() if page.exists() else "[]")
     elif len(parts) == 5 and parts[3] == "pulls":
         sys.stdout.write((root / "pull.json").read_text())
+    elif len(parts) >= 5 and parts[3] == "contents":
+        # Load unchanged lines: one file at the head commit, from
+        # contents/<path>. PRMARMOT_DEMO_READER_FILE_FAIL: GitHub gives up.
+        if os.environ.get("PRMARMOT_DEMO_READER_FILE_FAIL"):
+            print("gh: HTTP 502: Bad Gateway", file=sys.stderr)
+            raise SystemExit(1)
+        name = urllib.parse.unquote("/".join(parts[4:]))
+        target = root / "contents" / name
+        if ".." in name.split("/") or not target.is_file():
+            print("gh: Not Found (HTTP 404)", file=sys.stderr)
+            raise SystemExit(1)
+        sys.stdout.buffer.write(target.read_bytes())
     else:
         raise ValueError("unexpected reader path")
 

@@ -903,6 +903,51 @@ pub const MERGED: &str = "Merged";
 // adds it around them, never inside.
 /// The file header's action for a file kept closed.
 pub const LOAD_FILE: &str = "Load file";
+/// The file header's action for the unchanged lines its patch leaves out
+/// (Oliver, 2026-12-23): read once, then opened a few at a time around
+/// each change. Plain label; a front end that names a key adds it around.
+pub const LOAD_UNCHANGED_LINES: &str = "Load unchanged lines";
+/// The same action while its read is on its way.
+pub const LOADING_UNCHANGED_LINES: &str = "Loading unchanged lines\u{2026}";
+/// What the action does, for its tooltip.
+pub const LOAD_UNCHANGED_LINES_HINT: &str =
+    "Read this file at the latest commit, then open the lines around each change.";
+/// The read found nothing the patch leaves out.
+pub const NO_MORE_UNCHANGED_LINES: &str = "This file has no more unchanged lines.";
+/// The lines would not fit what this reader may hold.
+pub const UNCHANGED_LINES_OVER_LIMIT: &str =
+    "Loading this file\u{2019}s unchanged lines would exceed this reader\u{2019}s limit.";
+/// The file read does not agree with the file's changes.
+pub const UNCHANGED_LINES_MISMATCH: &str =
+    "This file at the latest commit doesn\u{2019}t match its changes, so its unchanged lines aren\u{2019}t shown.";
+pub const UNCHANGED_LINES_TOO_LARGE: &str = "This file is too large to load its unchanged lines.";
+pub const COULD_NOT_LOAD_UNCHANGED_LINES: &str =
+    "Couldn\u{2019}t load this file\u{2019}s unchanged lines.";
+/// GitHub refused the file read itself while the changes read fine: a
+/// fine-grained token without Contents: read, for one.
+pub const UNCHANGED_LINES_NO_ACCESS: &str =
+    "This sign-in can\u{2019}t read this repository\u{2019}s files, so its unchanged lines aren\u{2019}t shown.";
+
+/// The sentence for a failed read of a file's unchanged lines.
+pub fn unchanged_lines_failure(error: &crate::github::diff::ReaderError) -> String {
+    use crate::github::diff::ReaderError;
+    use crate::github::GhError;
+    match error {
+        ReaderError::TooLarge => UNCHANGED_LINES_TOO_LARGE.to_owned(),
+        ReaderError::Gh(GhError::Timeout(_)) => TIMED_OUT.to_owned(),
+        ReaderError::Gh(GhError::Http { status: 403, .. }) => UNCHANGED_LINES_NO_ACCESS.to_owned(),
+        _ => COULD_NOT_LOAD_UNCHANGED_LINES.to_owned(),
+    }
+}
+
+/// The sentence for a file read that was refused.
+pub fn unchanged_lines_refused(refused: crate::reader::more_lines::Refused) -> &'static str {
+    use crate::reader::more_lines::Refused;
+    match refused {
+        Refused::Mismatch => UNCHANGED_LINES_MISMATCH,
+        Refused::Unreadable => COULD_NOT_LOAD_UNCHANGED_LINES,
+    }
+}
 pub const RELOAD_CHANGES: &str = "Reload changes";
 /// The reader's overflow menu.
 pub const MORE: &str = "More";
