@@ -856,6 +856,13 @@ def conversation(query, fields):
             nodes = nodes[1:] + [comment(
                 "IC_284_6", "mira-vale", "2026-12-10T10:02:00Z",
                 "Added a test for an interrupted download.")]
+    # PRMARMOT_DEMO_CONVERSATION_FILE FILE: bodies by entry id, read from
+    # FILE (the picture scenes' comments).
+    bodies_file = os.environ.get("PRMARMOT_DEMO_CONVERSATION_FILE")
+    if bodies_file:
+        with open(bodies_file) as text:
+            bodies = json.load(text)
+        nodes = [dict(node, body=bodies.get(node["id"], node["body"])) for node in nodes]
     start = "c-284-0" if before == "c-284-1" else "c-284-1"
     info = {"hasPreviousPage": earlier, "startCursor": start if earlier else None}
     if mode == "unknown":

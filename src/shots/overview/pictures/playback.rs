@@ -52,7 +52,7 @@ impl Board {
         self.rest(Duration::from_millis(100));
     }
 
-    fn play_clip(&mut self, n: u32) {
+    pub(super) fn play_clip(&mut self, n: u32) {
         let focus = crate::reader::media::SHOTS_FOCUS.with(|map| map.borrow()[&upload(n)].clone());
         self.cx
             .update_window(self.any, |_, w, cx| {
@@ -65,7 +65,7 @@ impl Board {
         self.rest(Duration::from_millis(100));
     }
 
-    fn player(&mut self) -> (String, usize, usize, bool) {
+    pub(super) fn player(&mut self) -> (String, usize, usize, bool) {
         let media = self.media();
         self.cx.update(|cx| media.read(cx).shots_player(cx))
     }

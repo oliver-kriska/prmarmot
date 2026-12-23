@@ -23,6 +23,8 @@ pub(super) struct OverviewPage {
     pub(super) focus: FocusHandle,
     find: Option<find::Search>,
     pub(super) landed_bot: Option<String>,
+    /// The pictures this visit draws, bounded for the whole page.
+    media: std::rc::Rc<crate::reader::media::PageMedia>,
 }
 
 /// The description loads of one connection.
@@ -646,6 +648,7 @@ impl RootView {
             focus,
             find: None,
             landed_bot: None,
+            media: Default::default(),
         });
         self.media
             .update(cx, |media, cx| media.open_body(source, cx));
@@ -677,9 +680,10 @@ impl RootView {
         }
     }
 
-    /// Where the current description's rendered body is read from, for a private
-    /// repository's uploads: the provider's reader request (GitHub only;
-    /// another provider answers without sending anything).
+    /// Where the current description's rendered body is read from, and on the
+    /// overview its comments', for a private repository's uploads: the
+    /// provider's reader request (GitHub only; another provider answers
+    /// without sending anything).
     fn rendered_body_asker(
         &self,
         repo: String,
@@ -693,13 +697,13 @@ impl RootView {
         };
         #[cfg(not(all(test, feature = "shots")))]
         let asker: crate::reader::media::Asker = {
-            use prmarmot_core::reader::media::rendered;
+            use prmarmot_core::reader::media::{bodies, rendered};
             let transport = self.state.read(cx).transport.clone();
-            std::sync::Arc::new(move || {
+            std::sync::Arc::new(move |ask| {
                 let graphql = |query: &str, vars: &[(&str, &str)]| {
                     transport.reader_graphql(query, vars, rendered::MAX_RESPONSE_BYTES)
                 };
-                rendered::fetch(&graphql, &repo, number)
+                bodies::fetch(&graphql, &repo, number, ask)
             })
         };
         asker
@@ -760,6 +764,7 @@ impl RootView {
             page_focus: page.focus.clone(),
             in_sheet: false,
             rows: Default::default(),
+            page: page.media.clone(),
         };
 
         let toolbar = h_flex()
@@ -1123,16 +1128,17 @@ impl RootView {
                     .into_any_element()
             }
         };
-        #[cfg(target_os = "macos")]
-        self.media
-            .update(cx, |media, cx| media.check_video_drawn(cx));
         let description_section = v_flex()
             .py(px(20.))
             .border_b_1()
             .border_color(theme.border)
             .child(section_heading(description::DESCRIPTION).mb(px(10.)))
             .child(description_body);
-        let conversation_sections = self.conversation_sections(&row, provider, cx);
+        let conversation_sections = self.conversation_sections(&row, provider, &pictures, cx);
+        // Once every body is drawn: a clip may play in a comment.
+        #[cfg(target_os = "macos")]
+        self.media
+            .update(cx, |media, cx| media.check_video_drawn(cx));
         let column = |section: Div| {
             div()
                 .w_full()

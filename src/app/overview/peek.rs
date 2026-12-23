@@ -141,6 +141,7 @@ impl Render for DescriptionSheet {
             page_focus: self.focus.clone(),
             in_sheet: true,
             rows: Default::default(),
+            page: Default::default(),
         };
         let body = match &shown {
             Shown::Ready(found) | Shown::Outdated { found, .. } | Shown::Updating { found, .. } => {

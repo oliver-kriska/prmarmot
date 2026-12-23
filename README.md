@@ -788,21 +788,22 @@ conversation, read the way GitHub shows them. It is read-only like the reader:
   alerts such as `> [!NOTE]`, nested lists, links, and the simple HTML people
   write (`<br>`, `<b>`, `<code>`). HTML comments, such as a template's hints,
   are not shown.
-- **Pictures:** a picture in the description on GitHub's own servers loads by
-  itself as you near it. One kept on another site shows **Load image from
+- **Pictures:** a picture in the description, a comment or a review summary on
+  GitHub's own servers loads by itself as you near it. One kept on another site shows **Load image from
   HOST** and "Loading this image shares your IP address with that site."; it
   loads only when you click it, and the click isn't kept once the overview
   closes. A picture uploaded to a pull request loads in a private repository
   too: its own address answers 404 there, so the overview asks GitHub for the
-  description as GitHub draws it and loads the upload through the short-lived
-  address named there, kept in memory only. Other files in a private
-  repository say "Couldn’t load image" with **Open on GitHub**. Pictures in
-  comments and in Details read as their words.
-- **Videos:** when a GitHub video upload comes into view, the description
-  shows its format, duration and size when known, with **Open on GitHub**.
+  description or the comments as GitHub draws them and loads the upload through
+  the short-lived address named there, kept in memory only. Other files in a
+  private repository say "Couldn’t load image" with **Open on GitHub**. One
+  overview draws up to 80 pictures and videos; the rest, and the ones in
+  Details, read as their words.
+- **Videos:** when a GitHub video upload comes into view, the description or
+  comment shows its format, duration and size when known, with **Open on GitHub**.
   This works for a link on its own or alone in a table cell, too. On an
   Apple-silicon Mac, the Play area can show the first frame of an MP4 or MOV.
-  Previews read up to 1 MiB per clip and 4 MiB per description in memory.
+  Previews read up to 1 MiB per clip and 4 MiB per overview in memory.
   If the frame doesn't fit, you can still play the clip.
   **Play** downloads an MP4 or MOV up to 100 MiB and
   starts it muted in the overview or the **Description** sheet over a diff.
@@ -1239,10 +1240,11 @@ description's budget. A picture on GitHub's own servers is fetched 4 at a
 time, up to 10 MB each, without your token; a picture on another site is
 fetched only when you click **Load image from HOST**. An upload whose own
 address answers 404, as in a private repository, costs one more request
-(1 point) for the description as GitHub draws it. It is sent again only when
-an upload must be fetched after the address it named has run out or was
-refused, at most 12 times per overview or sheet visit, never on a timer or by
-a refresh.
+(1 point) for the description as GitHub draws it, and one for up to 30
+comments together. It is sent again only when an upload must be fetched after
+the address it named has run out or was refused, or for a comment not read
+yet: at most 12 times for the description and 12 for the comments per
+overview or sheet visit, never on a timer or by a refresh.
 Reviewer, label, thread, and stack information is subject to the GraphQL
 query's per-PR limits. The newest 60 reviews and newest 100 review threads are
 read, and a PR with more threads shows its unresolved count as a minimum

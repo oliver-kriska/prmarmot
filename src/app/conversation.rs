@@ -400,6 +400,7 @@ impl RootView {
         &self,
         row: &BoardRow,
         provider: &str,
+        pictures: &crate::reader::media::Pictures,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let theme = cx.theme().clone();
@@ -598,7 +599,7 @@ impl RootView {
                     }
                     None => {
                         drawn.push(format!("card: {}", card_text(entry, reads)));
-                        card(entry, reads, arrived, &theme, cx)
+                        card(entry, reads, arrived, pictures, &theme, cx)
                     }
                 };
                 sections.push(
@@ -696,11 +697,13 @@ fn inline_thread(entry: &Entry, reads: bool) -> Option<&str> {
 }
 
 /// One entry in full: the meta line (time, author, the decision's dot and
-/// words, edited), then the body through the inert renderer.
+/// words, edited), then the body through the inert renderer, its pictures
+/// drawn as the description's are.
 fn card(
     entry: &Entry,
     reads: bool,
     arrived: Option<&gpui::FocusHandle>,
+    pictures: &crate::reader::media::Pictures,
     theme: &gpui_component::Theme,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -735,10 +738,16 @@ fn card(
             .text_size(px(13.))
             .line_height(px(20.15))
             .text_color(theme.foreground)
-            .child(crate::reader::markdown::render_description(
-                &format!("conversation-md-{}", entry.id),
-                blocks,
-                cx,
+            .child(crate::reader::media::with_entry_pictures(
+                pictures,
+                &entry.id,
+                || {
+                    crate::reader::markdown::render_description(
+                        &format!("conversation-md-{}", entry.id),
+                        blocks,
+                        cx,
+                    )
+                },
             ))
     });
     let card = v_flex()

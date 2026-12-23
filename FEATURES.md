@@ -1151,7 +1151,7 @@ values in the code. New features get the next free number in their area.
   footnote mark stays on its word (rows*), and small print set that way reads as its plain words. Alerts (`> [!NOTE]`, Tip, Important, Warning, Caution) name their kind over the quote. `<details>`
   folds under its summary, closed until clicked. Tables draw as a grid with their header and alignment, a long
   cell wrapping in its column; past 50 rows or 12 columns a line says how many more there are. Images load only in
-  the overview's description (F-reader-27); elsewhere they read as their words. _since v0.25.0_
+  the overview (F-reader-27); elsewhere they read as their words. _since v0.25.0_
 - **F-reader-22** The overview shows the pull request's conversation under its description: comments and review
   summaries, oldest to newest, as cards with the time, the author, a review's decision ("approved", "changes
   requested", "commented", "dismissed") with its coloured dot, "edited" when the text was changed, and the text as
@@ -1224,7 +1224,9 @@ values in the code. New features get the next free number in their area.
   MB, over 24 megapixels or over 12,000 pixels on a side says "Image too large to preview". A private repository's
   uploads load as F-reader-28 says. A failure that may pass offers **Try again** and is otherwise asked again only
   when the board refreshes. While a picture loads its place is kept, and one that takes its size above the part being
-  read does not move the page. Comments and Details' preview keep images as words. GitHub only. _since v0.25.0_
+  read does not move the page. Comments in the diff and Details' preview keep images as words. GitHub only. _since v0.25.0_ The overview's
+  comments and review summaries show their pictures and videos the same way; one page draws at most 80, the first
+  down the page, and the rest read as their words. _unreleased_
 - **F-reader-28** A private repository's uploads show in the overview and the Description sheet too. GitHub gives them only to a
   signed-in browser, so when an upload's own address is refused, PR Marmot asks GitHub once for the description as
   GitHub draws it (one request, 1 point) and loads each upload through the short-lived address that answer names; a
@@ -1239,7 +1241,8 @@ values in the code. New features get the next free number in their area.
   request fails it says "Couldn't load image" with **Try again**, and only that or opening the description again asks
   once more. A file GitHub cannot draw as a picture or video says "Couldn't load image" with **Open on GitHub**
   when written as a picture. A private repository's own files (not uploads) still say "Couldn't load image".
-  GitHub only. _since v0.25.0_
+  GitHub only. _since v0.25.0_ Uploads in the overview's comments and review summaries load the same way: one request
+  (1 point) reads up to 30 of them together, at most 12 such requests a visit. _unreleased_
 - **F-reader-29** While reading changes, press `i` or choose **Description** (under **More** in a narrow window)
   to read the current PR's description over the diff. It scrolls separately and stays open until you press `i`
   again, press `Esc`, click **Done** or click outside. The reader keeps your place and selection. The sheet shares
@@ -1254,7 +1257,7 @@ values in the code. New features get the next free number in their area.
 - **F-reader-31** On an Apple-silicon Mac, **Play** downloads an MP4 or MOV up to 100 MiB and starts it muted in
   the overview or Description sheet. The player fits the recording, including portrait videos, without cropping it.
   When available, the first frame appears behind **Play**. PR Marmot allows up to five seconds and 1 MiB
-  per preview, with 4 MiB for the whole description. A missing frame leaves Play available.
+  per preview, with 4 MiB for the whole page. A missing frame leaves Play available.
   The whole area above the caption is one Play button. The player replaces
   it in place. A video in a table plays below it and the cell offers **Close player**. A notice below the overview toolbar or
   above the sheet footer explains that playing a video saves a temporary copy, even for private uploads.

@@ -59,7 +59,7 @@ impl Board {
     }
 
     /// The conversation as drawn in a frame drawn now, one line a piece.
-    fn conversation(&mut self) -> Vec<String> {
+    pub(super) fn conversation(&mut self) -> Vec<String> {
         crate::app::conversation::SHOTS_DRAWN_CONVERSATION.with(|drawn| drawn.borrow_mut().clear());
         self.drawn_overview();
         crate::app::conversation::SHOTS_DRAWN_CONVERSATION.with(|drawn| drawn.borrow().clone())

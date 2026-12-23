@@ -40,7 +40,7 @@ use serde_json::Value;
 use super::fetch::Fetched;
 use super::MAX_MEDIA_PER_BODY;
 use super::{classify, decide, signed_for, signed_urls, Decision, MediaKind, MediaOrigin};
-use super::{SignedKey, SignedMedia};
+use super::{Access, SignedKey, SignedMedia, RENEW_MARGIN};
 use crate::github::diff::valid_repo;
 use crate::github::review_threads::Graphql;
 
@@ -71,10 +71,15 @@ pub fn parse_answer(answer: &Value) -> Result<Vec<SignedMedia>, Unread> {
         .pointer("/data/repository/pullRequest/bodyHTML")
         .and_then(Value::as_str)
         .ok_or(Unread)?;
-    Ok(signed_urls(html)
+    Ok(uploads_in(html))
+}
+
+/// The uploads one rendered body draws, by uuid.
+pub(super) fn uploads_in(html: &str) -> Vec<SignedMedia> {
+    signed_urls(html)
         .into_iter()
         .filter(|signed| matches!(signed.key, SignedKey::Attachment(_)))
-        .collect())
+        .collect()
 }
 
 /// Send [`query`] for `repo`'s pull request `number` and read the answer.
@@ -285,6 +290,30 @@ impl Rendered {
                 _ => After::End,
             },
             _ => After::End,
+        }
+    }
+
+    /// Whether a read that is being sent for another body anyway should
+    /// take this one along: it was never read, is due again, or names an
+    /// address about to expire.
+    pub(super) fn due(&self, now: u64) -> bool {
+        match &self.phase {
+            Phase::Unasked { .. } => true,
+            Phase::Known { media, .. } => media.iter().any(|signed| {
+                matches!(signed.access, Access::Signed { expires_at }
+                    if now.saturating_add(RENEW_MARGIN) >= expires_at)
+            }),
+            Phase::Asking { .. } | Phase::Failed => false,
+        }
+    }
+
+    /// The request under way was dropped: it is due again.
+    pub(super) fn interrupted(&mut self) {
+        if matches!(self.phase, Phase::Asking { .. }) {
+            self.phase = Phase::Unasked {
+                needed: true,
+                after_refusal: false,
+            };
         }
     }
 
