@@ -14,10 +14,12 @@ use prmarmot_core::reader::media::fetch::client::MediaFetch;
 use prmarmot_core::reader::media::fetch::{Fetched, LoadTicket, SlotAction, TooLarge, Unsupported};
 use prmarmot_core::reader::media::header::ImageKind;
 use prmarmot_core::reader::media::video::{Format, Video};
+use prmarmot_core::reader::media::{media_ref, MediaRef};
 
 use super::{open, Board, Setup};
 use crate::reader::media::MediaCache;
 
+mod elsewhere;
 #[cfg(target_os = "macos")]
 mod playback;
 mod sheet;
@@ -29,6 +31,11 @@ fn upload(n: u32) -> String {
 
 const ASKED: &str = "https://images.example.com/sync-chart.png";
 const SVG: &str = "https://raw.githubusercontent.com/demo-labs/atlas/main/docs/flow.svg";
+
+/// A picture of nothing but its address, as a body names it.
+fn plain(url: &str) -> MediaRef {
+    media_ref(url, String::new(), None, None).expect("an address")
+}
 
 /// A picture drawn by hand: a tinted page with a header bar and a few
 /// blocks, like a screenshot.
@@ -425,7 +432,7 @@ fn pictures_in_the_description() {
         // its host accepted.
         board
             .cx
-            .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+            .update(|cx| media.update(cx, |m, cx| m.accept(&plain(ASKED), cx)));
         board.settle_pictures();
         assert!(board.ready(ASKED));
         let mut expected = github.clone();
@@ -980,7 +987,7 @@ fn the_demo_draws_its_map_and_sends_nothing() {
     let media = board.media();
     board
         .cx
-        .update(|cx| media.update(cx, |m, cx| m.accept(library, cx)));
+        .update(|cx| media.update(cx, |m, cx| m.accept(&plain(library), cx)));
     board.settle_pictures();
     let ended = board
         .cx

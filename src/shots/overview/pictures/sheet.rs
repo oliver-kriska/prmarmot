@@ -88,7 +88,7 @@ fn changing_account_dismisses_the_sheet_before_restoring_the_overview() {
     let media = board.media();
     board
         .cx
-        .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+        .update(|cx| media.update(cx, |m, cx| m.accept(&plain(ASKED), cx)));
     board.settle_pictures();
     assert!(board.ready(ASKED));
     board.cx.update(|cx| {
@@ -162,7 +162,7 @@ fn the_sheet_draws_pictures_and_reuses_them_until_leaving_the_diff() {
     let media = board.media();
     board
         .cx
-        .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+        .update(|cx| media.update(cx, |m, cx| m.accept(&plain(ASKED), cx)));
     board.settle_pictures();
     assert!(board.ready(ASKED));
     board.press("i");
@@ -209,7 +209,7 @@ fn the_sheet_uses_its_own_pr_and_restores_the_overview() {
     let media = board.media();
     board
         .cx
-        .update(|cx| media.update(cx, |m, cx| m.accept(ASKED, cx)));
+        .update(|cx| media.update(cx, |m, cx| m.accept(&plain(ASKED), cx)));
     board.settle_pictures();
     assert!(board.ready(&shared) && board.ready(ASKED));
     let bytes = board.stats().drawn_bytes;

@@ -30,6 +30,7 @@ pub mod client;
 #[cfg(any(test, feature = "http"))]
 mod hop;
 
+use super::elsewhere::Upload;
 use super::header::ImageKind;
 #[cfg(test)]
 use super::policy;
@@ -86,6 +87,10 @@ pub struct LoadTicket {
     url: String,
     expires_at: Option<u64>,
     accepted: Option<String>,
+    /// For a board that is not GitHub's, where GitHub is one more outside
+    /// host ([`super::elsewhere`]).
+    elsewhere: bool,
+    upload: Option<Upload>,
 }
 
 impl LoadTicket {
@@ -104,12 +109,35 @@ impl LoadTicket {
         self.accepted.as_deref()
     }
 
+    /// The request's own project's upload this is, if it is one.
+    pub fn upload(&self) -> Option<&Upload> {
+        self.upload.as_ref()
+    }
+
+    /// The same ticket on a board that is not GitHub's: a redirect to
+    /// GitHub then asks, unless GitHub is the host that was accepted.
+    pub fn elsewhere(self) -> Self {
+        LoadTicket {
+            elsewhere: true,
+            ..self
+        }
+    }
+
+    pub(super) fn for_upload(self, upload: Upload) -> Self {
+        LoadTicket {
+            upload: Some(upload),
+            ..self
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(url: &str, expires_at: Option<u64>, accepted: Option<&str>) -> Self {
         LoadTicket {
             url: url.to_owned(),
             expires_at,
             accepted: accepted.map(str::to_owned),
+            elsewhere: false,
+            upload: None,
         }
     }
 }
@@ -122,6 +150,8 @@ impl Decision {
                 url: url.clone(),
                 expires_at: *expires_at,
                 accepted: None,
+                elsewhere: false,
+                upload: None,
             }),
             _ => None,
         }
@@ -135,6 +165,8 @@ impl Decision {
                 url: url.clone(),
                 expires_at: None,
                 accepted: Some(host.clone()),
+                elsewhere: false,
+                upload: None,
             }),
             _ => None,
         }
@@ -180,6 +212,8 @@ impl Fetched {
                 url: url.clone(),
                 expires_at: None,
                 accepted: Some(host.clone()),
+                elsewhere: false,
+                upload: None,
             }),
             _ => None,
         }

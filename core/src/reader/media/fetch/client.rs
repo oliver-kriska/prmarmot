@@ -39,6 +39,7 @@ use super::{
     MAX_IMAGE_WIRE_BYTES, MAX_REDIRECTS,
 };
 
+pub mod own;
 pub mod preview;
 use preview::Preview;
 
@@ -616,6 +617,13 @@ struct Gate {
 struct Turn<'a>(&'a Gate);
 
 impl Gate {
+    const fn new() -> Self {
+        Gate {
+            busy: Mutex::new(0),
+            free: Condvar::new(),
+        }
+    }
+
     /// A turn, waiting at most `wait` for one.
     fn enter(&self, wait: Duration) -> Option<Turn<'_>> {
         let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);

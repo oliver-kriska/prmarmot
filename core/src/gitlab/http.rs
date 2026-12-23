@@ -14,6 +14,7 @@ use crate::github::{response::graphql_body, GhError, GithubTransport, Headers, T
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const CLIENT_TIMEOUT: &str = "GitLab request exceeded 60s";
+const UPLOAD_TIMEOUT: &str = "GitLab upload took too long";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// How much of a 503's body is read for GitLab's reason: its timeout answer
 /// is about a hundred bytes.
@@ -244,6 +245,53 @@ impl GithubTransport for HttpTransport {
             Err(_) => return Err(GhError::Network("Could not read GitLab response".into())),
         };
         Ok((body, headers))
+    }
+
+    /// The agent follows no redirect, so the token goes to the API host
+    /// alone; a redirect ends as its status. The budget the footer shows is
+    /// left alone: gitlab.com counts uploads under a limit of their own.
+    fn rest_bytes(
+        &self,
+        path: &str,
+        accept: &str,
+        max_bytes: usize,
+        within: Duration,
+    ) -> Result<Option<Vec<u8>>, GhError> {
+        check_rest_path(path)?;
+        let root = self.url.trim_end_matches("graphql");
+        let mut req = self
+            .agent
+            .get(format!("{root}v4/{path}"))
+            .header("Accept", accept);
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let timed_out = |e: &ureq::Error| matches!(e, ureq::Error::Timeout(_));
+        let mut res = req
+            .config()
+            .timeout_global(Some(within.min(TIMEOUT)))
+            .build()
+            .call()
+            .map_err(|e| match timed_out(&e) {
+                true => GhError::Timeout(UPLOAD_TIMEOUT.into()),
+                false => GhError::Network("GitLab request failed".into()),
+            })?;
+        check_rest_status(res.status().as_u16(), |k| {
+            res.headers().get(k)?.to_str().ok()?.parse().ok()
+        })?;
+        let cap = max_bytes.min(MAX_BYTES);
+        // One byte past the ceiling tells "exactly at" from "over".
+        match res
+            .body_mut()
+            .with_config()
+            .limit(cap as u64 + 1)
+            .read_to_vec()
+        {
+            Ok(body) => Ok((body.len() <= cap).then_some(body)),
+            Err(ureq::Error::BodyExceedsLimit(_)) => Ok(None),
+            Err(e) if timed_out(&e) => Err(GhError::Timeout(UPLOAD_TIMEOUT.into())),
+            Err(_) => Err(GhError::Network("Could not read GitLab response".into())),
+        }
     }
 }
 
@@ -1796,6 +1844,100 @@ mod tests {
             .unwrap()
             .to_lowercase()
             .contains("authorization:"));
+    }
+
+    /// An upload comes back byte for byte, from the API host with the token,
+    /// within its ceiling and its time.
+    #[test]
+    fn http_rest_bytes_keeps_a_file_as_it_is() {
+        let path = "projects/42/uploads/0123456789abcdef0123456789abcdef/a%20b.png";
+        let file: Vec<u8> = (0..=255).cycle().take(1024).collect();
+        let within = Duration::from_secs(5);
+        for (max, want) in [(1024, Some(file.clone())), (1023, None)] {
+            let (host, server) = serve_once("200 OK", "", file.clone());
+            let transport = HttpTransport::new(&host, Some("secret".into()), "test").unwrap();
+            assert_eq!(transport.rest_bytes(path, "*/*", max, within), Ok(want));
+            let seen = server.join().unwrap();
+            assert!(
+                seen.starts_with(&format!("GET /api/v4/{path} HTTP/1.1")),
+                "{seen}"
+            );
+            assert!(seen.to_lowercase().contains("authorization: bearer secret"));
+            assert!(transport.request_budget().is_none());
+        }
+        let transport = HttpTransport::new("127.0.0.1:9", None, "test").unwrap();
+        for bad in ["user", "projects/../user", "projects/42/uploads/a?b"] {
+            assert!(
+                transport.rest_bytes(bad, "*/*", 9, within).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A redirect is a refusal: nothing goes to the address it names.
+    #[test]
+    fn http_rest_bytes_follows_no_redirect() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let location = format!(
+            "Location: http://{}/a.png\r\n",
+            elsewhere.local_addr().unwrap()
+        );
+        for status in ["302 Found", "307 Temporary Redirect"] {
+            let (host, server) = serve_once(status, &location, Vec::new());
+            let transport = HttpTransport::new(&host, Some("secret".into()), "test").unwrap();
+            let error = transport
+                .rest_bytes(
+                    "projects/42/uploads/x/a.png",
+                    "*/*",
+                    9,
+                    Duration::from_secs(5),
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert!(matches!(error, GhError::Http { .. }), "{error:?}");
+            assert!(!format!("{error:?}").contains("127.0.0.1"), "{error:?}");
+            assert_eq!(
+                elsewhere.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    /// glab follows redirects with its credential, so it reads no uploads.
+    #[cfg(unix)]
+    #[test]
+    fn glab_reads_no_uploads() {
+        let (transport, dir) = fake_glab("uploads", b"HTTP/2.0 200 OK\r\n\r\nfile");
+        let read = transport.rest_bytes("projects/42/uploads/x/a.png", "*/*", 9, TIMEOUT);
+        assert!(matches!(read, Err(GhError::Parse(_))), "{read:?}");
+        assert!(!dir.join("args").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Answers one request with `status`, `headers` and `body`; gives back
+    /// what was asked.
+    fn serve_once(
+        status: &'static str,
+        headers: &str,
+        body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let headers = headers.to_owned();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let seen = read_request(&socket);
+            let head = format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            // The reader may stop at its ceiling and close first.
+            let _ = socket.write_all(head.as_bytes());
+            let _ = socket.write_all(&body);
+            seen
+        });
+        (host, server)
     }
 
     /// A glab request that cannot run says so in the same words in the
