@@ -30,7 +30,12 @@ impl ProjectPlace {
         let text = |pointer: &str| merge_request.pointer(pointer)?.as_str();
         let id = merge_request.get("project_id")?.as_u64()?;
         let (path, _) = text("/references/full")?.rsplit_once('!')?;
-        let (page, _) = text("/web_url")?.split_once("/-/merge_requests/")?;
+        Self::new(id, path, text("/web_url")?)
+    }
+
+    /// The project `id` at `path`, by the page of one of its merge requests.
+    pub fn new(id: u64, path: &str, web_url: &str) -> Option<Self> {
+        let (page, _) = web_url.split_once("/-/merge_requests/")?;
         let site = page.strip_suffix(path)?.strip_suffix('/')?;
         let whole = safe_link(site).filter(|site| site.starts_with("https://"))?;
         (id > 0 && valid_project_path(path) && whole == site).then(|| ProjectPlace {

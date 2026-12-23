@@ -205,14 +205,8 @@ impl RootView {
                     let (repo, number, cursor) = (key.repo.clone(), key.number, before.clone());
                     let answer = cx
                         .background_spawn(async move {
-                            let graphql = |query: &str, vars: &[(&str, &str)]| {
-                                transport.reader_graphql(
-                                    query,
-                                    vars,
-                                    conversation::MAX_RESPONSE_BYTES,
-                                )
-                            };
-                            conversation::fetch(&graphql, &repo, number, cursor.as_deref())
+                            transport
+                                .conversation(&repo, number, cursor.as_deref())
                                 .map_err(|e| overview::failure_of(transport.as_ref(), &e))
                         })
                         .await;
