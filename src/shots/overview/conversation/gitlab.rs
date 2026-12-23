@@ -2,6 +2,8 @@
 //! and who asked for changes, in the cards GitHub's has, and the link that
 //! names GitLab.
 
+use std::sync::{Arc, Mutex};
+
 use super::*;
 use prmarmot_core::gitlab::GitlabProvider;
 use serde_json::{json, Value};
@@ -125,11 +127,11 @@ fn a_gitlab_conversation_shows_comments_and_approvals_as_cards() {
     let cards = [
         "card: Dec 10, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
         "folded: atlas-build · bot · Offline fixture passed on iOS 18 and Android 15.",
-        "card: Dec 10, 09:20 · sol-reed · changes requested",
+        "card: Dec 10, 09:20 · sol-reed · changes requested | ",
         "card: Dec 10, 09:26 · mira-vale | Yes. I tested a cold launch with the network disabled.",
-        "card: Dec 10, 10:30 · sol-reed · approved",
+        "card: Dec 10, 10:30 · sol-reed · approved | ",
         // Taken back: not among those who approve now.
-        "card: Dec 10, 10:41 · ivo-lane · dismissed",
+        "card: Dec 10, 10:41 · ivo-lane · dismissed | ",
         "footer: Open conversation on GitLab",
     ];
     assert_eq!(board.conversation_settled(), with_earlier(&cards));
