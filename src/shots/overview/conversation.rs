@@ -66,7 +66,7 @@ impl Board {
     }
 
     /// Draw until the conversation says something other than "Loading".
-    fn conversation_settled(&mut self) -> Vec<String> {
+    pub(super) fn conversation_settled(&mut self) -> Vec<String> {
         let start = std::time::Instant::now();
         loop {
             let lines = self.conversation();

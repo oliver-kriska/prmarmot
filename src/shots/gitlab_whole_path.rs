@@ -747,6 +747,40 @@ fn graphql(text: &str, vars: &Value, port: u16) -> Option<Value> {
                 .find(|mr| mr.project == path && mr.iid.to_string() == iid)?;
             json!({ "data": { "project": { "mergeRequest": { "id": gid(mr) } } } })
         }
+        // atlas!7's conversation, all on its newest page. Its row is not
+        // approved, so the one approval was taken back by a later push.
+        "query GitlabConversation" => {
+            if (var("fullPath")?, var("iid")?) != (ATLAS, "7") {
+                return None;
+            }
+            let note = |id: u64, at: &str, more: Value| {
+                let mut node = json!({
+                    "id": format!("gid://gitlab/Note/{id}"),
+                    "createdAt": at,
+                    "author": { "username": "alex", "bot": false },
+                    "url": format!("{}/{ATLAS}/-/merge_requests/7#note_{id}", web(port)),
+                });
+                for (name, value) in more.as_object().into_iter().flatten() {
+                    node[name] = value.clone();
+                }
+                json!({ "cursor": format!("c{id}"), "node": node })
+            };
+            let list = |notes: Vec<Value>| json!({ "pageInfo": { "hasPreviousPage": false }, "edges": notes });
+            json!({ "data": { "project": {
+                "id": "gid://gitlab/Project/42", "fullPath": ATLAS,
+                "mergeRequest": {
+                    "webUrl": format!("{}/{ATLAS}/-/merge_requests/7", web(port)),
+                    "approvedBy": { "nodes": [] },
+                    "comments": list(vec![note(9301, "2026-12-09T14:05:00Z", json!({
+                        "body": "The groups read well on a full board.",
+                        "lastEditedBy": null, "position": null,
+                    }))]),
+                    "events": list(vec![note(9302, "2026-12-09T14:06:00Z", json!({
+                        "systemNoteMetadata": { "action": "approved" },
+                    }))]),
+                },
+            } } })
+        }
         // The reader's outdated-thread excerpts: none in the demo.
         "query" if text.contains("truncatedDiffLines") => json!({ "data": { "project": {
             "mergeRequest": { "discussions": {
@@ -1312,6 +1346,25 @@ impl Board {
         }
     }
 
+    /// Waits for the open overview's conversation; its lines as drawn.
+    fn conversation(&mut self) -> Vec<String> {
+        use crate::app::conversation::SHOTS_DRAWN_CONVERSATION as DRAWN;
+        let start = std::time::Instant::now();
+        loop {
+            DRAWN.with(|drawn| drawn.borrow_mut().clear());
+            self.draw();
+            let lines = DRAWN.with(|drawn| drawn.borrow().clone());
+            let loading = lines.is_empty()
+                || lines
+                    .iter()
+                    .any(|line| line == prmarmot_core::reader::copy::CONVERSATION_LOADING);
+            if !loading || start.elapsed() > Duration::from_secs(30) {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn reader_open(&mut self) -> bool {
         let root = self.root.clone();
         self.cx.update(|cx| root.read(cx).shots_reader().is_some())
@@ -1382,6 +1435,15 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
         let checks = slice.iter().filter(|s| s.method == "GLAB").count();
         requests.push((name, slice.len() - checks, checks));
         mark = now;
+        // The API requests, for a step that names them: two that go out
+        // together arrive in either order.
+        let mut api: Vec<String> = slice
+            .iter()
+            .filter(|s| s.method != "GLAB")
+            .map(|s| format!("{} {}", s.method, s.what.replace("%2F", "/")))
+            .collect();
+        api.sort();
+        api
     };
     board.loaded(Mode::Authored);
     step("boot and My MRs, one project", &fixture, &mut requests);
@@ -1449,8 +1511,11 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
         .expect("details");
     board.draw();
     assert!(board.description(12).starts_with(MR12_WORDS));
-    step("Details of !12", &fixture, &mut requests);
-    assert_eq!(requests.last().map(|r| r.1), Some(1), "its description");
+    // Its description only: Details has no conversation, the overview does.
+    assert_eq!(
+        step("Details of !12", &fixture, &mut requests),
+        [format!("GET /api/v4/projects/{ATLAS}/merge_requests/12")]
+    );
     shoot(
         &mut board.cx,
         board.any,
@@ -1478,8 +1543,22 @@ fn gitlab_whole_path(via: Via, theme: &str) -> Vec<Count> {
     board.select(7);
     board.key("i");
     assert!(board.description(7).starts_with("## Why"));
-    step("overview opened from !7", &fixture, &mut requests);
-    assert_eq!(requests.last().map(|r| r.1), Some(1), "its description");
+    assert_eq!(
+        board.conversation(),
+        [
+            "card: Dec 9, 14:05 · alex | The groups read well on a full board.",
+            "card: Dec 9, 14:06 · alex · dismissed | ",
+            "footer: Open conversation on GitLab",
+        ]
+    );
+    // Its description and the newest page of its conversation.
+    assert_eq!(
+        step("overview opened from !7", &fixture, &mut requests),
+        [
+            format!("GET /api/v4/projects/{ATLAS}/merge_requests/7"),
+            "POST query GitlabConversation".to_owned(),
+        ]
+    );
     shoot(
         &mut board.cx,
         board.any,
