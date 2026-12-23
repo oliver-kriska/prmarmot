@@ -12,6 +12,8 @@
 //! far it got. Review threads come from the REST discussions list, every
 //! note of a thread in one answer, with multi-line ranges GraphQL lacks.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -129,6 +131,8 @@ pub struct Read {
     pub pull: PullIdentity,
     pub count: Count,
     pub refs: DiffRefs,
+    /// Its project, which its comments' short addresses are read against.
+    pub place: Option<ProjectPlace>,
 }
 
 /// The merge request's identity, current revision and file count.
@@ -229,6 +233,7 @@ pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, Re
         },
         count,
         refs,
+        place: ProjectPlace::of(value),
     })
 }
 
@@ -679,8 +684,10 @@ fn discussion_pages(
     let Read {
         pull,
         refs: current,
+        place,
         ..
     } = identity(transport, repo, number)?;
+    let place = place.map(Arc::new);
     let path = format!("{}/discussions", mr_path(repo, number)?);
     let per_page = DISCUSSION_PAGE_SIZE.to_string();
     let link = web_url.starts_with("https://").then_some(web_url);
@@ -716,7 +723,7 @@ fn discussion_pages(
             }
         };
         for discussion in &list {
-            match thread(discussion, &current, link) {
+            match thread(discussion, &current, link, place.as_ref()) {
                 Found::Thread(thread) => page.threads.push(*thread),
                 Found::NotOnDiff => {}
                 Found::Unreadable => page.partial = true,
@@ -779,7 +786,12 @@ fn anchor(point: &Value) -> Option<(Side, u32)> {
     }
 }
 
-fn thread(discussion: &Value, current: &DiffRefs, link: Option<&str>) -> Found {
+fn thread(
+    discussion: &Value,
+    current: &DiffRefs,
+    link: Option<&str>,
+    place: Option<&Arc<ProjectPlace>>,
+) -> Found {
     let Some(notes) = discussion.get("notes").and_then(Value::as_array) else {
         return Found::Unreadable;
     };
@@ -833,7 +845,7 @@ fn thread(discussion: &Value, current: &DiffRefs, link: Option<&str>) -> Found {
     let comments: Vec<Comment> = notes
         .iter()
         .take(MAX_COMMENTS_PER_THREAD)
-        .filter_map(|n| comment(n, text("head_sha"), link))
+        .filter_map(|n| comment(n, text("head_sha"), link, place))
         .collect();
     let mut comments = comments.into_iter();
     let Some(root_comment) = comments.next() else {
@@ -882,7 +894,12 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
 
 /// A note as a comment, or `None` without an ID. The body is bounded; the
 /// link is the merge request's page at the note.
-fn comment(note: &Value, commit: Option<&str>, link: Option<&str>) -> Option<Comment> {
+fn comment(
+    note: &Value,
+    commit: Option<&str>,
+    link: Option<&str>,
+    place: Option<&Arc<ProjectPlace>>,
+) -> Option<Comment> {
     let id = number_text(note.get("id"))?;
     let raw = note.get("body").and_then(Value::as_str).unwrap_or("");
     let (body, body_truncated) = bounded_body(raw, MAX_COMMENT_BYTES);
@@ -894,6 +911,7 @@ fn comment(note: &Value, commit: Option<&str>, link: Option<&str>) -> Option<Com
         body,
         body_truncated,
         original_commit: commit.filter(|c| valid_oid(c)).map(str::to_owned),
+        place: place.cloned(),
     })
 }
 
@@ -1717,6 +1735,66 @@ mod tests {
         assert_eq!((file.subject, file.line), (Subject::File, None));
         assert!(by("resolved").resolved);
         assert!(!added.resolved);
+    }
+
+    /// A thread's comments, replies included, are read against the merge
+    /// request's project, in the same requests as before; a reply that
+    /// does not name the project leaves them as written.
+    #[test]
+    fn a_threads_comments_are_read_against_their_project() {
+        use crate::reader::comment::{links, plain_text, Block};
+        let file = "/uploads/0123456789abcdef0123456789abcdef/map.png";
+        let mut list: Value = serde_json::from_str(&discussions()).unwrap();
+        list[2]["notes"][0]["body"] =
+            format!("As in #3 and !12, @ana.\n\n![Trail map]({file}){{width=200}}").into();
+        list[2]["notes"][1]["body"] = "See [the guide](docs/guide.md).".into();
+        let read = |named: bool| {
+            let Ok((TextBody::Complete(text), _)) = mr(HEAD, "1".into()) else {
+                panic!("the merge request")
+            };
+            let mut value: Value = serde_json::from_str(&text).unwrap();
+            if named {
+                value["project_id"] = 42.into();
+                value["references"] = serde_json::json!({"full": "team/sub/app!7"});
+            }
+            let script = Script::new(vec![ok(value.to_string()), paged(list.to_string(), None)]);
+            let page = threads(&script, REPO, 7, URL, None).unwrap();
+            assert_eq!(script.log().len(), 3);
+            let thread = page.threads.into_iter().find(|t| t.id == "added").unwrap();
+            (thread.root.unwrap().blocks(), thread.replies[0].blocks())
+        };
+        let urls = |blocks: &[Block]| -> Vec<String> {
+            links(std::iter::once(blocks))
+                .into_iter()
+                .map(|link| link.url)
+                .collect()
+        };
+        let site = "https://gitlab.example";
+
+        let (root, reply) = read(true);
+        assert_eq!(
+            urls(&root),
+            [
+                format!("{site}/team/sub/app/-/issues/3"),
+                format!("{site}/team/sub/app/-/merge_requests/12"),
+                format!("{site}/ana"),
+            ]
+        );
+        let Some(Block::Media { media, .. }) = root.last() else {
+            panic!("{root:?}")
+        };
+        assert_eq!(media.url, format!("{site}/-/project/42{file}"));
+        assert_eq!(media.width, Some(200));
+        assert!(media.upload.is_some());
+        assert!(!plain_text(&root).contains("width"), "{root:?}");
+        assert_eq!(
+            urls(&reply),
+            [format!("{site}/team/sub/app/-/blob/HEAD/docs/guide.md")]
+        );
+
+        let (root, reply) = read(false);
+        assert!(urls(&root).is_empty() && urls(&reply).is_empty());
+        assert!(plain_text(&root).contains("#3 and !12, @ana"));
     }
 
     /// The board's JSON prints `outdated_threads` for GitLab: this reader
