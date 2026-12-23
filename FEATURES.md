@@ -566,6 +566,10 @@ values in the code. New features get the next free number in their area.
   the header explains why. _since v0.9.1_ When a pasted fine-grained token carries the board and the GitHub CLI is
   signed in to the same host, a second line says the `gh` login would also reach organization private
   repositories. _since v0.11.0_
+  Loading a file's unchanged lines (F-reader-35) in a private repository also needs Contents: read. Without it the
+  file keeps showing only its changes, with **Try again**, and its header says "Couldn’t load this file’s unchanged
+  lines." _since v0.31.0_ If GitHub answers 403, it says "This sign-in can’t read this repository’s files, so its
+  unchanged lines aren’t shown." _unreleased_
 - **F-auth-5** GitHub Enterprise Server: set `[auth] host`, `PRMARMOT_HOST`, or `GH_HOST`. Sign in with a token, or
   with the device flow once `[auth] client_id` names that instance's own registration. _since v0.9.0_ A host typed
   in the sign-in screen's **Enterprise host** field is used right away and saved as `[auth] host`. _since v0.9.1_ On the
@@ -1060,7 +1064,7 @@ values in the code. New features get the next free number in their area.
   this visit. Inline cards stay visible. Clear the filter to return to your **Include resolved** choice. _since v0.27.0_
 - **F-reader-13** Keys in the code: `[` / `]` previous and next change, which say "First change" or "Last change"
   when they wrap and "No other change" when there is nowhere to go; `,` / `.` previous and next file; `Shift+P` /
-  `Shift+N` previous and next thread; `p` / `n` the previous and next layer of a stacked PR; `v` Viewed; `/` find a
+  `Shift+N` previous and next thread; `p` / `n` the previous and next layer of a stacked PR; `v` Viewed; `e` unchanged lines (F-reader-35); `/` find a
   file by path; `⌘F` / `Ctrl+F` find in loaded changes, then Enter and `Shift+Enter` for the next and previous
   match; `Esc` closes Find, the picker, or the reader. More → **Keyboard shortcuts** lists them. _since v0.23.0_
   **Previous file** and **Next file** (keys, More and footer) follow the path and **Unviewed only** filters.
@@ -1269,6 +1273,14 @@ values in the code. New features get the next free number in their area.
   Enter and Shift+Enter move between matches, opening folded bot posts and details as needed. Comments
   hidden by GitHub stay out of results until you open them. Esc leaves the current passage open.
   **Load earlier** adds older comments to the search without changing the selected match. _since v0.29.0_
+- **F-reader-35** **Load unchanged lines** in a shown file's header (or `e` with the code focused, for the current file)
+  reads that file once at the pull request's latest commit. Rows then fold the unchanged lines above, below and
+  between its changes: an arrow opens 20 more at a time, and the row's count opens the whole gap. Threads stay on
+  their lines, Find also searches the folded lines and opens the one it finds, and Viewed marks and review progress
+  don't change. The lines count against the reader's limit, and a file that would pass it is refused before anything
+  is read. A file over 2,000 lines once they are in is shown without colours, as the header says. If the read fails,
+  the header says why and offers **Try again**. At most 16 files keep their unchanged lines at once; opening a
+  seventeenth puts the oldest back to its changes. GitHub only. _since v0.31.0_
 
 ## Platform notes
 

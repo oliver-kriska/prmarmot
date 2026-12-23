@@ -19,6 +19,7 @@ pub mod lines;
 pub mod load;
 pub mod marks;
 pub mod media;
+pub mod more_lines;
 pub mod open;
 pub mod overview_find;
 pub mod patch;

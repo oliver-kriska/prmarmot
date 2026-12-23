@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::guard;
 use crate::github::rate_limit::{RateLimitInfo, RequestWindow};
 use crate::github::{response::graphql_body, GhError, GithubTransport, Headers, TextBody};
 
@@ -488,6 +489,11 @@ pub struct GlabTransport {
     program: Option<PathBuf>,
     check_timeout: Duration,
     refused: GlabRefused,
+    /// How an upload's guard reaches the host; a test points it here.
+    dial: guard::Dial,
+    /// glab answered an upload read without going through its guard: no
+    /// further one is asked.
+    unguarded: AtomicBool,
 }
 
 impl GlabTransport {
@@ -513,6 +519,8 @@ impl GlabTransport {
             program,
             check_timeout,
             refused: GlabRefused::default(),
+            dial: guard::dial,
+            unguarded: AtomicBool::new(false),
         })
     }
 
@@ -654,6 +662,24 @@ impl GlabTransport {
         Ok(cmd)
     }
 
+    /// `glab api` for a GET of `target`, with glab's status and headers on
+    /// stdout (`--include`).
+    fn rest_command(&self, target: &str, accept: &str) -> Result<Command, GhError> {
+        let mut cmd = self.command().ok_or_else(not_runnable)?;
+        cmd.args([
+            "api",
+            "--hostname",
+            self.glab_hostname(),
+            "--method",
+            "GET",
+            "--include",
+            "--header",
+        ])
+        .arg(format!("Accept: {accept}"))
+        .arg(target);
+        Ok(cmd)
+    }
+
     /// glab's `--include` output read as a GraphQL answer.
     fn graphql_answer(&self, stdout: &[u8]) -> Result<Value, GhError> {
         // glab --include writes a status line, headers and body to stdout even
@@ -749,18 +775,7 @@ impl GithubTransport for GlabTransport {
     ) -> Result<(TextBody, Headers), GhError> {
         check_rest_path(path)?;
         let cap = max_bytes.min(MAX_BYTES);
-        let mut cmd = self.command().ok_or_else(not_runnable)?;
-        cmd.args([
-            "api",
-            "--hostname",
-            self.glab_hostname(),
-            "--method",
-            "GET",
-            "--include",
-            "--header",
-        ])
-        .arg(format!("Accept: {accept}"))
-        .arg(rest_target(path, query));
+        let mut cmd = self.rest_command(&rest_target(path, query), accept)?;
         // Room for the status line and headers above the body's ceiling.
         let limit = cap + REST_HEADER_BYTES + 1;
         let output = crate::process::run_bounded(&mut cmd, TIMEOUT, limit, true)
@@ -793,6 +808,52 @@ impl GithubTransport for GlabTransport {
             .filter(|(k, _)| kept_header(k))
             .collect();
         Ok((body, headers))
+    }
+
+    /// glab follows redirects with its credential, so this read goes
+    /// through a [`guard`] that opens to the signed-in host alone. A user's
+    /// own proxy is not replaced: then nothing is asked.
+    fn rest_bytes(
+        &self,
+        path: &str,
+        accept: &str,
+        max_bytes: usize,
+        within: Duration,
+    ) -> Result<Option<Vec<u8>>, GhError> {
+        check_rest_path(path)?;
+        let unreadable = || GhError::Parse("this sign-in cannot read uploads".into());
+        if self.unguarded.load(Ordering::Relaxed)
+            || !guard::possible(&self.host, |key| std::env::var_os(key))
+        {
+            return Err(unreadable());
+        }
+        let within = within.min(TIMEOUT);
+        let cap = max_bytes.min(MAX_BYTES);
+        let limit = cap + REST_HEADER_BYTES + 1;
+        let mut cmd = self.rest_command(path, accept)?;
+        let guard = guard::Guard::open(&self.host, within, self.dial).map_err(|_| unreadable())?;
+        guard.shield(&mut cmd);
+        let output = crate::process::run_bounded(&mut cmd, within, limit, true);
+        let (passed, refused) = (guard.passed(), guard.refused());
+        drop(guard);
+        let output = output
+            .map_err(|_| not_runnable())?
+            .ok_or_else(|| GhError::Timeout(UPLOAD_TIMEOUT.into()))?;
+        if refused {
+            return Err(unreadable());
+        }
+        let (status, headers, body) = split_included(&output.stdout)
+            .ok_or_else(|| GhError::Network("GitLab request failed".into()))?;
+        if !passed {
+            // This glab does not go through a proxy it is given.
+            self.unguarded.store(true, Ordering::Relaxed);
+            return Err(unreadable());
+        }
+        check_rest_status(status, |k| {
+            let (_, value) = headers.iter().find(|(name, _)| name == k)?;
+            value.parse().ok()
+        })?;
+        Ok((output.stdout.len() < limit && body.len() <= cap).then(|| body.to_vec()))
     }
 }
 
@@ -1904,11 +1965,117 @@ mod tests {
         }
     }
 
-    /// glab follows redirects with its credential, so it reads no uploads.
+    /// glab's upload read goes through its guard, by its environment alone.
+    /// One that answers without using it is not believed, nor asked again.
     #[cfg(unix)]
     #[test]
-    fn glab_reads_no_uploads() {
+    fn glab_reads_an_upload_only_through_its_guard() {
         let (transport, dir) = fake_glab("uploads", b"HTTP/2.0 200 OK\r\n\r\nfile");
+        write_script(
+            &dir.join("glab"),
+            &format!(
+                "#!/bin/sh\nenv >> '{0}/env'\nprintf '%s\\n' \"$@\" >> '{0}/args'\ncat '{0}/out'\n",
+                dir.display()
+            ),
+            0o755,
+        );
+        let path = "projects/42/uploads/x/a.png";
+        for _ in 0..2 {
+            let read = transport.rest_bytes(path, "*/*", 9, TIMEOUT);
+            assert!(matches!(read, Err(GhError::Parse(_))), "{read:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("args")).unwrap(),
+            format!(
+                "api\n--hostname\ngitlab.example\n--method\nGET\n--include\n\
+                 --header\nAccept: */*\n{path}\n"
+            ),
+            "asked once"
+        );
+        let env = std::fs::read_to_string(dir.join("env")).unwrap();
+        let value = |key: &str| env.lines().find_map(|l| l.strip_prefix(&format!("{key}=")));
+        let door = value("HTTPS_PROXY").unwrap();
+        let port = door.strip_prefix("http://127.0.0.1:").unwrap();
+        for key in ["https_proxy", "HTTP_PROXY", "http_proxy"] {
+            assert_eq!(value(key), Some(door), "{key}");
+        }
+        for key in [
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "REQUEST_METHOD",
+        ] {
+            assert_eq!(value(key), None, "{key}");
+        }
+        let address = ("127.0.0.1", port.parse::<u16>().unwrap());
+        assert!(std::net::TcpStream::connect(address).is_err(), "gone");
+        // The board's own reads have no guard.
+        std::fs::remove_file(dir.join("env")).unwrap();
+        transport.rest_text(path, &[], "text/plain", 64).unwrap();
+        let env = std::fs::read_to_string(dir.join("env")).unwrap();
+        assert!(!env.contains("PROXY=http://127.0.0.1:"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// KNOWN LIMIT, recorded as it is: glab follows a redirect to 127.0.0.1
+    /// past its guard and sends the token there, because Go gives no
+    /// loopback address to a proxy. If this fails, glab has changed: read
+    /// [`guard`]'s limit again. CI has no glab, so run it by hand after a
+    /// glab upgrade:
+    ///
+    /// `cargo test -p prmarmot-core --features http --lib known_limit_glab -- --ignored`
+    ///
+    /// It uses the installed glab, its own config directory, a made-up token
+    /// and two local servers.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs the installed glab against local servers"]
+    fn known_limit_glab_follows_a_redirect_to_loopback_past_its_guard() {
+        let (target, target_seen) = serve_once("200 OK", "", b"file".to_vec());
+        let location = format!("Location: http://{target}/x.png\r\n");
+        let (instance, instance_seen) = serve_once("302 Found", &location, Vec::new());
+        let dir = std::env::temp_dir().join(format!("prmarmot-glab-{}-limit", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yml");
+        std::fs::write(
+            &config,
+            format!(
+                "check_update: false\ntelemetry: false\nhost: gitlab.test\nhosts:\n    \
+                 gitlab.test:\n        api_protocol: http\n        api_host: {instance}\n        \
+                 token: made-up\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let transport = GlabTransport::new("gitlab.test").unwrap();
+        let mut cmd = transport
+            .rest_command("projects/42/uploads/x/a.png", "*/*")
+            .unwrap();
+        cmd.env("GLAB_CONFIG_DIR", &dir).env("HOME", &dir);
+        let guard = guard::Guard::open("gitlab.test", CHECK_TIMEOUT, guard::dial).unwrap();
+        guard.shield(&mut cmd);
+        let output = crate::process::run_bounded(&mut cmd, CHECK_TIMEOUT, 4096, true)
+            .unwrap()
+            .unwrap();
+        assert!(output.stdout.ends_with(b"file"));
+        assert!(!guard.passed() && !guard.refused(), "never seen");
+        for seen in [instance_seen, target_seen] {
+            let seen = seen.join().unwrap().to_lowercase();
+            assert!(seen.contains("private-token: made-up"), "{seen}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A host glab would reach past its guard starts no glab at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_loopback_gitlab_reads_no_uploads_through_glab() {
+        let (fake, dir) = fake_glab("uploads-loopback", b"HTTP/2.0 200 OK\r\n\r\nfile");
+        let transport =
+            GlabTransport::with_lookup("127.0.0.1:9", fake.program.clone(), CHECK_TIMEOUT).unwrap();
         let read = transport.rest_bytes("projects/42/uploads/x/a.png", "*/*", 9, TIMEOUT);
         assert!(matches!(read, Err(GhError::Parse(_))), "{read:?}");
         assert!(!dir.join("args").exists());
