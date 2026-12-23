@@ -3,6 +3,8 @@
  "iid": 7,
  "title": "Group the board by whose turn it is",
  "state": "opened",
+ "description": "## Why\n\nThe board says **what** a merge request waits for, not **who**. This groups its rows by whose turn it is.\n\n- Rows waiting on you come first\n- A bot's comment never takes the turn\n\nTry it with `scope = \"repo\"`.",
+ "updated_at": "2026-12-10T09:30:00.000Z",
  "web_url": "https://gitlab.example/demo-labs/platform/atlas/-/merge_requests/7",
  "source_branch": "turns",
  "target_branch": "main",

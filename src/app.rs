@@ -326,13 +326,17 @@ fn board_capabilities(
 
 /// Whether the board reads descriptions (the overview, `i`): the
 /// connection's answer once connected; before that the transport is a
-/// GitHub placeholder, so the configured provider's, and only GitHub reads
-/// them (an unsupported provider never connects).
+/// GitHub placeholder, so the configured provider's: GitHub and GitLab read
+/// them, Pushin does not (an unsupported provider never connects).
 fn board_reads_descriptions(
     connected: Option<bool>,
     configured: prmarmot_local::config::ProviderKind,
 ) -> bool {
-    connected.unwrap_or(configured == prmarmot_local::config::ProviderKind::Github)
+    use prmarmot_local::config::ProviderKind;
+    connected.unwrap_or(matches!(
+        configured,
+        ProviderKind::Github | ProviderKind::Gitlab
+    ))
 }
 
 /// Whether the board reads changes, for the shortcut sheet: the
@@ -5561,24 +5565,18 @@ mod tests {
                 Capabilities::PUSHIN
             );
         }
-        // Descriptions (the overview's `i`): only GitHub's before a
+        // Descriptions (the overview's `i`): GitHub's and GitLab's before a
         // connection, the connection's own after.
         let reads = |provider| super::board_reads_descriptions(None, provider);
-        assert!(reads(ProviderKind::Github));
-        for provider in [
-            ProviderKind::Gitlab,
-            ProviderKind::Pushin,
-            ProviderKind::Unsupported,
-        ] {
-            assert!(!reads(provider), "{provider:?}");
-        }
+        assert!(reads(ProviderKind::Github) && reads(ProviderKind::Gitlab));
+        assert!(!reads(ProviderKind::Pushin) && !reads(ProviderKind::Unsupported));
         assert!(!super::board_reads_descriptions(
             Some(false),
             ProviderKind::Github
         ));
         assert!(super::board_reads_descriptions(
             Some(true),
-            ProviderKind::Gitlab
+            ProviderKind::Pushin
         ));
         // Changes (the sheet's reader lines): GitHub's and GitLab's before a
         // connection, the connection's own after.

@@ -1035,6 +1035,19 @@ impl Provider for GitlabProvider {
         true
     }
 
+    /// The merge request's own REST read, not GitHub's query.
+    fn reads_descriptions(&self) -> bool {
+        true
+    }
+
+    fn description(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<crate::reader::description::Description, GhError> {
+        reader::description(self.transport.as_ref(), repo, number)
+    }
+
     fn opens_links(&self) -> bool {
         true
     }

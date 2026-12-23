@@ -256,8 +256,8 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether Details and the overview can read a request's description
-    /// on demand: GitHub's, whose answer [`description::query`] reads. Off
-    /// for every other provider until it has its own.
+    /// on demand: GitHub's, whose answer [`description::query`] reads. A
+    /// provider with its own read says so with it; off for the rest.
     fn reads_descriptions(&self) -> bool {
         self.display_name() == GITHUB_NAME
     }

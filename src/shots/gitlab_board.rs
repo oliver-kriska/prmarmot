@@ -15,7 +15,8 @@ use prmarmot_core::gitlab::GitlabProvider;
 
 use super::*;
 
-/// A GitLab transport that answers nothing: the scenes only draw rows that
+/// A GitLab transport that answers one read, the description of the merge
+/// request Details is opened on: the scenes otherwise only draw rows that
 /// are already loaded.
 struct Offline;
 
@@ -26,14 +27,23 @@ impl GithubTransport for Offline {
 
     fn rest_text(
         &self,
-        _: &str,
+        path: &str,
         _: &[(&str, &str)],
         _: &str,
         _: usize,
     ) -> Result<(TextBody, Headers), GhError> {
+        if path == "projects/demo-labs%2Fstacks/merge_requests/541" {
+            let mr = serde_json::json!({
+                "iid": 541, "description": STACK_WORDS, "updated_at": "2026-12-10T10:00:00.000Z",
+            });
+            return Ok((TextBody::Complete(mr.to_string()), Vec::new()));
+        }
         Err(GhError::Network("offline demo".into()))
     }
 }
+
+/// !541's description, as Details shows it.
+const STACK_WORDS: &str = "The first layer: the store alone, with nothing reading it yet.";
 
 /// The stacks demo's Review queue on a GitLab board, the lower layer of a
 /// native stack selected with Details open: the stack header and Details
@@ -140,7 +150,11 @@ fn stack_header(theme: &str) -> PathBuf {
         root.update(cx, |app, cx| app.shots_open_details(cx));
     })
     .expect("select");
-    settle(&mut cx, Duration::from_secs(5), |_| true);
+    settle(&mut cx, Duration::from_secs(5), |cx| {
+        use prmarmot_core::reader::description::Shown;
+        let shown = root.read(cx).shots_description(&lower, cx);
+        matches!(shown, Shown::Ready(found) if found.body == STACK_WORDS)
+    });
     cx.update_window(any, |_, window, cx| {
         window.refresh();
         let arena = window.draw(cx);
@@ -257,8 +271,7 @@ fn all_projects(theme: &str) -> PathBuf {
         !names.iter().any(|name| name == "Repo" || name == "PR"),
         "{names:?}"
     );
-    // A row's menu reads its changes here; GitLab descriptions are not read,
-    // so there is no overview.
+    // A row's menu reads its changes and its description here.
     let menu: Vec<String> = cx.update(|cx| {
         let delegate = table.read(cx).delegate();
         let ix = delegate.shots_pr_rows()[0];
@@ -272,8 +285,7 @@ fn all_projects(theme: &str) -> PathBuf {
     });
     assert!(menu.iter().any(|l| l == "Read changes"), "{menu:?}");
     assert!(
-        !menu
-            .iter()
+        menu.iter()
             .any(|l| l == prmarmot_core::reader::description::READ_OVERVIEW),
         "{menu:?}"
     );
