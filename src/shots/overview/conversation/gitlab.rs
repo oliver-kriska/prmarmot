@@ -110,6 +110,24 @@ impl GithubTransport for Notes {
     }
 }
 
+impl Board {
+    /// The demo board as a GitLab configuration has it: read through
+    /// `provider`, and in GitLab's own words, so the overview's header says
+    /// "demo-labs/atlas!284" and its fold "MR facts".
+    fn read_through_gitlab(&mut self, provider: GitlabProvider) {
+        let (state, root) = (self.state.clone(), self.root.clone());
+        self.cx
+            .update(|cx| state.update(cx, |state, _| state.transport = Arc::new(provider)));
+        self.cx
+            .update_window(self.any, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.shots_boot_as(prmarmot_local::config::ProviderKind::Gitlab, window, cx)
+                })
+            })
+            .expect("a GitLab board");
+    }
+}
+
 #[test]
 fn a_gitlab_conversation_shows_comments_and_approvals_as_cards() {
     let notes = Arc::new(Notes::default());
@@ -119,10 +137,7 @@ fn a_gitlab_conversation_shows_comments_and_approvals_as_cards() {
         height: 820.,
         ..Setup::default()
     });
-    let (state, provider) = (board.state.clone(), GitlabProvider::new(notes.clone()));
-    board
-        .cx
-        .update(|cx| state.update(cx, |state, _| state.transport = Arc::new(provider)));
+    board.read_through_gitlab(GitlabProvider::new(notes.clone()));
     board.open_overview_of(284);
     let cards = [
         "card: Dec 10, 09:12 · ivo-lane | Does the saved map still open in airplane mode?",
@@ -211,10 +226,7 @@ fn a_gitlab_server_too_old_for_the_conversation_says_so_without_try_again() {
         height: 820.,
         ..Setup::default()
     });
-    let (state, provider) = (board.state.clone(), GitlabProvider::new(server.clone()));
-    board
-        .cx
-        .update(|cx| state.update(cx, |state, _| state.transport = Arc::new(provider)));
+    board.read_through_gitlab(GitlabProvider::new(server.clone()));
     board.open_overview_of(284);
     assert_eq!(
         board.conversation_settled(),
