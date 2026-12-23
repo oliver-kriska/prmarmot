@@ -1276,7 +1276,7 @@ values in the code. New features get the next free number in their area.
   don't change. The lines count against the reader's limit, and a file that would pass it is refused before anything
   is read. A file over 2,000 lines once they are in is shown without colours, as the header says. If the read fails,
   the header says why and offers **Try again**. At most 16 files keep their unchanged lines at once; opening a
-  seventeenth puts the oldest back to its changes. GitHub only. _unreleased_
+  seventeenth puts the oldest back to its changes. GitHub only. _since v0.31.0_
 
 ## Platform notes
 
