@@ -21,6 +21,11 @@ const NOTES: &str = "src/board/votes.rs";
 pub(crate) enum Step {
     /// Take a picture now, named after this label.
     Shoot(&'static str),
+    /// Take a picture of this very frame, letting nothing under way finish
+    /// first (a settled draw would let a read in flight land).
+    ShootNow(&'static str),
+    /// The demo `gh` holds every reader answer a second (or no longer does).
+    HoldReads(bool),
     /// Press the header's Load unchanged lines (or Try again) on this file.
     Press(&'static str),
     /// Press `e` with focus in the code: the current file's lines.
@@ -192,6 +197,16 @@ pub(super) fn run(
                 draw(cx, any);
                 shoot(cx, any, &format!("{name}-{label}"));
             }
+            Step::ShootNow(label) => {
+                shoot(cx, any, &format!("{name}-{label}"));
+            }
+            Step::HoldReads(on) => {
+                if on {
+                    std::env::set_var("PRMARMOT_DEMO_READER_DELAY", "1");
+                } else {
+                    std::env::remove_var("PRMARMOT_DEMO_READER_DELAY");
+                }
+            }
             Step::Press(path) => {
                 // No run until parked: the read is seen under way.
                 cx.update(|cx| view.update(cx, |r, cx| r.shots_more_lines(path, cx)));
@@ -335,6 +350,7 @@ pub(super) fn run(
     }
     crate::reader::SHOTS_BUDGET.with(|budget| budget.set(None));
     std::env::remove_var("PRMARMOT_DEMO_READER_FILE_FAIL");
+    std::env::remove_var("PRMARMOT_DEMO_READER_DELAY");
     std::env::remove_var("PRMARMOT_DEMO_GH_LOG");
     let _ = std::fs::remove_file(&log);
 }
@@ -349,10 +365,17 @@ const LOADED: &[Step] = &[
     Step::Offer(TURNS, Some("load")),
     Step::HasLine(TURNS, 55, false),
     Step::Shoot("header"),
+    Step::HoldReads(true),
     Step::Press(TURNS),
     Step::Offer(TURNS, Some("loading")),
-    Step::Shoot("loading"),
+    Step::ShootNow("loading"),
+    // The picture is of the read under way: it has not landed.
+    Step::Offer(TURNS, Some("loading")),
+    Step::HasLine(TURNS, 55, false),
+    // The demo gh reads the hold when it starts, which may be only once the
+    // scene lets work run: keep it until the read has landed.
     Step::Settle,
+    Step::HoldReads(false),
     Step::Offer(TURNS, None),
     Step::HasLine(TURNS, 55, true),
     Step::HasLine(TURNS, 1, true),
