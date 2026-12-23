@@ -347,7 +347,7 @@ impl crate::github::RestTransport for Unused {
 }
 
 #[test]
-fn only_github_reads_a_files_lines() {
+fn github_and_gitlab_read_a_files_lines() {
     use crate::provider::Provider;
     let github = crate::github::provider::GithubProvider::for_cli("github.com");
     assert!(github.reads_file_lines());
@@ -355,7 +355,7 @@ fn only_github_reads_a_files_lines() {
     let bare = crate::github::provider::GithubProvider::new(Arc::new(Unused), None);
     assert!(!bare.reads_file_lines());
     let gitlab = crate::gitlab::GitlabProvider::new(Arc::new(Unused));
-    assert!(gitlab.reads_changes() && !gitlab.reads_file_lines());
+    assert!(gitlab.reads_changes() && gitlab.reads_file_lines());
     let pushin = crate::pushin::PushinProvider::new(Arc::new(Unused));
     assert!(!pushin.reads_file_lines());
 }

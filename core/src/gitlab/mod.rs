@@ -1102,6 +1102,20 @@ impl Provider for GitlabProvider {
         reader::comparison(self.transport.as_ref(), repo, number, known, cancelled)
     }
 
+    /// A file's unchanged lines read through the repository files route.
+    fn reads_file_lines(&self) -> bool {
+        true
+    }
+
+    fn reader_file(
+        &self,
+        pull: &crate::reader::comparison::PullIdentity,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, crate::github::diff::ReaderError> {
+        reader::file(self.transport.as_ref(), pull, path, max_bytes)
+    }
+
     fn reader_more(
         &self,
         pull: &crate::reader::comparison::PullIdentity,
