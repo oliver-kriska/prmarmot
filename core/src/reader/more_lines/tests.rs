@@ -375,7 +375,13 @@ fn a_failed_or_refused_read_says_why() {
         status: 403,
         message: "no".into(),
     };
-    assert_eq!(said(ReaderError::Gh(denied)), copy::NO_ACCESS);
+    // The changes are on screen, so the refusal names the files, not the
+    // changes as the reader's own refusal does.
+    assert_eq!(
+        said(ReaderError::Gh(denied)),
+        copy::UNCHANGED_LINES_NO_ACCESS
+    );
+    assert_ne!(copy::UNCHANGED_LINES_NO_ACCESS, copy::NO_ACCESS);
     let missing = GhError::Http {
         status: 404,
         message: "Not Found".into(),
