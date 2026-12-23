@@ -923,6 +923,10 @@ pub const UNCHANGED_LINES_MISMATCH: &str =
 pub const UNCHANGED_LINES_TOO_LARGE: &str = "This file is too large to load its unchanged lines.";
 pub const COULD_NOT_LOAD_UNCHANGED_LINES: &str =
     "Couldn\u{2019}t load this file\u{2019}s unchanged lines.";
+/// GitHub refused the file read itself while the changes read fine: a
+/// fine-grained token without Contents: read, for one.
+pub const UNCHANGED_LINES_NO_ACCESS: &str =
+    "This sign-in can\u{2019}t read this repository\u{2019}s files, so its unchanged lines aren\u{2019}t shown.";
 
 /// The sentence for a failed read of a file's unchanged lines.
 pub fn unchanged_lines_failure(error: &crate::github::diff::ReaderError) -> String {
@@ -931,7 +935,7 @@ pub fn unchanged_lines_failure(error: &crate::github::diff::ReaderError) -> Stri
     match error {
         ReaderError::TooLarge => UNCHANGED_LINES_TOO_LARGE.to_owned(),
         ReaderError::Gh(GhError::Timeout(_)) => TIMED_OUT.to_owned(),
-        ReaderError::Gh(GhError::Http { status: 403, .. }) => NO_ACCESS.to_owned(),
+        ReaderError::Gh(GhError::Http { status: 403, .. }) => UNCHANGED_LINES_NO_ACCESS.to_owned(),
         _ => COULD_NOT_LOAD_UNCHANGED_LINES.to_owned(),
     }
 }
