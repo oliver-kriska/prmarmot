@@ -1942,7 +1942,11 @@ mod live {
     }
 
     /// A merge request from a fork: its head commit read through the
-    /// target project.
+    /// target project. A public merge request can be merged, closed or
+    /// deleted, and its fork removed: if this one no longer answers, pick
+    /// another open merge request from a fork on a public gitlab.com
+    /// project (its `source_project_id` differs from `project_id`) and put
+    /// its project and number here. Counts are printed, nothing is kept.
     #[test]
     #[ignore = "live, read-only, needs a glab login for gitlab.com"]
     fn unchanged_lines_gitlab_runner_8294() {
