@@ -9,6 +9,7 @@
 //! through a signed address that lives a few minutes, and an external image
 //! through GitHub's proxy, which keeps the reader's address from its host.
 
+pub mod elsewhere;
 pub mod fetch;
 pub mod header;
 pub mod network;
@@ -39,6 +40,9 @@ pub struct MediaRef {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub origin: MediaOrigin,
+    /// The file it is among the request's own project's uploads, on a forge
+    /// that names them by project ([`elsewhere`]); never set for GitHub.
+    pub upload: Option<elsewhere::Upload>,
 }
 
 /// Who serves an address.
@@ -109,6 +113,7 @@ pub fn media_ref(
         width,
         height,
         origin,
+        upload: None,
     })
 }
 

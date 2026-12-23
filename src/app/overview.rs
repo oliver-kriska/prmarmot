@@ -637,7 +637,7 @@ impl RootView {
     ) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let asker = self.rendered_body_asker(row.repo.clone(), row.number, cx);
+        let source = self.body_source(row.repo.clone(), row.number, cx);
         self.overview = Some(OverviewPage {
             row_id: row.id.clone(),
             row,
@@ -648,11 +648,33 @@ impl RootView {
             landed_bot: None,
         });
         self.media
-            .update(cx, |media, cx| media.open_body(asker, cx));
+            .update(cx, |media, cx| media.open_body(source, cx));
         self.refresh_description(true, cx);
         self.open_conversation(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    /// Where a description's pictures come from beside the window's fetcher:
+    /// GitHub's rendered body, or on another provider's board the host it is
+    /// signed in to and that provider's own read of an upload.
+    fn body_source(&self, repo: String, number: u64, cx: &App) -> crate::reader::media::BodySource {
+        use prmarmot_core::reader::media::fetch::client::own::OwnUploads;
+        let state = self.state.read(cx);
+        let provider = state.transport.clone();
+        let elsewhere =
+            (provider.display_name() != prmarmot_core::provider::GITHUB_NAME).then(|| {
+                crate::reader::media::Elsewhere {
+                    host: super::web_host(state),
+                    uploads: std::sync::Arc::new(OwnUploads::new(move |upload, max, within| {
+                        provider.upload(upload, max, within)
+                    })),
+                }
+            });
+        crate::reader::media::BodySource {
+            asker: self.rendered_body_asker(repo, number, cx),
+            elsewhere,
+        }
     }
 
     /// Where the current description's rendered body is read from, for a private

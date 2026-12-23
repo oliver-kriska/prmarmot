@@ -42,9 +42,9 @@ impl RootView {
             .overview
             .as_ref()
             .is_some_and(|page| page.row.repo == target.repo && page.row.number == target.number);
-        let asker = self.rendered_body_asker(target.repo.clone(), target.number, cx);
+        let source = self.body_source(target.repo.clone(), target.number, cx);
         self.media
-            .update(cx, |media, cx| media.open_sheet(same_pr, asker, cx));
+            .update(cx, |media, cx| media.open_sheet(same_pr, source, cx));
         let root = cx.entity();
         let sheet = cx.new(|cx| {
             // Loads, including a delayed or retried read, belong to the window.

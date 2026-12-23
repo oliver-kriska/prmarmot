@@ -271,6 +271,19 @@ pub trait Provider: Send + Sync {
         description::fetch(&graphql, repo, number)
     }
 
+    /// One upload of a request's own project through the board's sign-in,
+    /// at most `max_bytes` of it (`Ok(None)` when it is larger), for a
+    /// provider whose private uploads only its API gives. Asked only after
+    /// the upload's own address was refused.
+    fn upload(
+        &self,
+        _upload: &crate::reader::media::elsewhere::Upload,
+        _max_bytes: usize,
+        _within: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, GhError> {
+        Err(GhError::Parse("this provider cannot read uploads".into()))
+    }
+
     /// Whether Open PR… can name one of this provider's requests by a link
     /// or a reference. The sheet reads the existing provider's links only.
     fn opens_links(&self) -> bool {

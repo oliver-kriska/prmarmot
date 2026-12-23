@@ -258,6 +258,31 @@ thread_local! {
 /// ceiling, so an open fence at its end is incomplete rather than closed by
 /// the end of the comment.
 pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
+    parse_with(body, truncated, None)
+}
+
+/// [`parse`] for a body whose forge leaves some addresses relative: they
+/// are read against `place`. GitHub's are whole, so its bodies have none.
+pub fn parse_at(body: &str, truncated: bool, place: &dyn Place) -> Vec<Block> {
+    parse_with(body, truncated, Some(place))
+}
+
+/// Where a body was written.
+pub trait Place {
+    /// The whole address `raw` stands for, when it names an upload.
+    fn upload(&self, raw: &str) -> Option<Placed>;
+}
+
+/// An address read against a [`Place`]: whole, and still to pass
+/// [`safe_link`] like one that was typed whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub url: String,
+    /// The file it is, when it is the request's own project's.
+    pub upload: Option<media::elsewhere::Upload>,
+}
+
+fn parse_with(body: &str, truncated: bool, place: Option<&dyn Place>) -> Vec<Block> {
     let body = body.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = body.split('\n').collect();
     let mut budget = MAX_INLINE_SCAN;
@@ -267,6 +292,7 @@ pub fn parse(body: &str, truncated: bool) -> Vec<Block> {
         truncated,
         in_link: 0,
         media: 0,
+        place,
     };
     parser.blocks(&lines, 0)
 }
@@ -347,6 +373,7 @@ struct Parser<'b> {
     in_link: usize,
     /// Media kept with their addresses so far ([`media::MAX_MEDIA_PER_BODY`]).
     media: usize,
+    place: Option<&'b dyn Place>,
 }
 
 /// A fence opener: its character, its length and its info word.
@@ -1080,7 +1107,7 @@ impl Parser<'_> {
                         continue;
                     }
                     flush(&mut plain, &mut out);
-                    match safe_link(url) {
+                    match self.link(url) {
                         Some(url) => out.push(Inline::Link { label, url }),
                         // A refused link keeps its words, not its target.
                         None => out.extend(label),
@@ -1251,6 +1278,11 @@ impl Parser<'_> {
         Some((html_attribute(attributes, "alt"), src, close + 1))
     }
 
+    /// A typed link's address: whole as typed, or an upload's.
+    fn link(&self, raw: &str) -> Option<String> {
+        safe_link(raw).or_else(|| safe_link(&self.place?.upload(raw)?.url))
+    }
+
     /// A checked media address for `raw`, while fewer than
     /// [`media::MAX_MEDIA_PER_BODY`] are kept.
     fn media_ref(
@@ -1263,7 +1295,10 @@ impl Parser<'_> {
         if self.media >= media::MAX_MEDIA_PER_BODY {
             return None;
         }
-        let found = media::media_ref(raw, alt.to_owned(), width, height)?;
+        let placed = self.place.and_then(|place| place.upload(raw));
+        let url = placed.as_ref().map_or(raw, |placed| &placed.url);
+        let mut found = media::media_ref(url, alt.to_owned(), width, height)?;
+        found.upload = placed.and_then(|placed| placed.upload);
         self.media += 1;
         Some(found)
     }
@@ -1441,7 +1476,7 @@ impl Parser<'_> {
             "i" | "em" => vec![Inline::Emphasis(inner)],
             "sup" => marked('^', inner, attached(text, from - tag.len)),
             "sub" => marked('_', inner, attached(text, from - tag.len)),
-            "a" => match tag.href.as_deref().and_then(safe_link) {
+            "a" => match tag.href.as_deref().and_then(|href| self.link(href)) {
                 // A link never holds a link: the inner one wins.
                 Some(url) if !holds_link(&inner) && !inner.is_empty() => {
                     vec![Inline::Link { label: inner, url }]

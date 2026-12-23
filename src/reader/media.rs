@@ -64,8 +64,14 @@
 //! load by the signed addresses it names. Those live in the cache's
 //! [`Rendered`] and the fetch tickets only, until that description closes.
 //!
+//! On a board that is not GitHub's ([`Elsewhere`]), every outside host asks,
+//! GitHub included, and the rendered body is never asked for. An upload of
+//! the request's own project loads through [`OwnUploads`]: its own address
+//! first, and only when that is refused the closure the window gave.
+//!
 //! No credential reaches this module: core's fetcher holds none and is
-//! given none, and the ticket it is handed carries an address only.
+//! given none, the ticket it is handed carries an address only, and the
+//! closure gives back a file or nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
@@ -78,8 +84,10 @@ use gpui::{
 };
 use image::ImageFormat;
 use prmarmot_core::reader::copy;
+use prmarmot_core::reader::media::elsewhere::{self, Verdict};
 use prmarmot_core::reader::media::fetch::{
-    client::MediaFetch, decided_slot, fetched_slot, Fetched, LoadTicket, Slot, SlotAction, TooLarge,
+    client::{own::OwnUploads, MediaFetch},
+    decided_slot, fetched_slot, Fetched, LoadTicket, Slot, SlotAction, TooLarge,
 };
 use prmarmot_core::reader::media::header::ImageKind;
 use prmarmot_core::reader::media::rendered::{After, Rendered, Rendering, Unread};
@@ -137,6 +145,20 @@ pub const WORDS_HEIGHT: f32 = 60.;
 /// addresses (a private repository's pictures): one GraphQL request,
 /// blocking, sent off the UI thread. It carries no answer text back.
 pub type Asker = Arc<dyn Fn() -> Result<Vec<SignedMedia>, Unread> + Send + Sync>;
+
+/// The board a description is on, when it is not GitHub's.
+#[derive(Clone)]
+pub struct Elsewhere {
+    /// The host the board is signed in to.
+    pub host: String,
+    pub uploads: Arc<OwnUploads>,
+}
+
+/// Where one description's pictures come from, beside the fetcher.
+pub struct BodySource {
+    pub asker: Asker,
+    pub elsewhere: Option<Elsewhere>,
+}
 
 /// A scene's stand-in for the provider's reader request, answering the
 /// rendered-body query with hand-written GraphQL.
@@ -281,6 +303,7 @@ struct ParkedOverview {
     accepted: HashMap<String, LoadTicket>,
     rendered: Rendered,
     asker: Option<Asker>,
+    elsewhere: Option<Elsewhere>,
     anchor: f32,
 }
 
@@ -322,6 +345,7 @@ pub struct MediaCache {
     rendered: Rendered,
     asker: Option<Asker>,
     ask: Option<Task<()>>,
+    elsewhere: Option<Elsewhere>,
     #[cfg(target_os = "macos")]
     stills: still::Page,
     #[cfg(target_os = "macos")]
@@ -382,6 +406,7 @@ impl MediaCache {
             rendered: Rendered::default(),
             asker: None,
             ask: None,
+            elsewhere: None,
             #[cfg(target_os = "macos")]
             stills: still::Page::default(),
             #[cfg(target_os = "macos")]
@@ -402,6 +427,13 @@ impl MediaCache {
     fn plan(&self, media: &MediaRef) -> Plan {
         if let Some(ticket) = self.accepted.get(&media.url) {
             return Plan::Fetch(ticket.clone());
+        }
+        if let Some(board) = &self.elsewhere {
+            return match elsewhere::verdict(media, &board.host) {
+                Verdict::Load(ticket) => Plan::Fetch(ticket),
+                Verdict::Decided(decision) => Plan::Decided(decided_slot(&decision)),
+                Verdict::Ended(result) => Plan::Ended(result),
+            };
         }
         match self.rendered.decide(&media.url, now()) {
             Rendering::Decided(decision) => match decision.ticket() {
@@ -605,6 +637,7 @@ impl MediaCache {
             self.stats.refetches += 1;
         }
         let fetcher = self.fetcher.clone();
+        let uploads = self.elsewhere.as_ref().map(|board| board.uploads.clone());
         let (tx, rx) = async_channel::bounded(1);
         // Its own thread: a fetch blocks for as long as the network takes,
         // within its time.
@@ -618,6 +651,8 @@ impl MediaCache {
                     fetcher.probe_preview(&ticket, &remaining)
                 } else if probe {
                     (fetcher.probe(&ticket, &remaining), None)
+                } else if let Some(uploads) = uploads {
+                    (uploads.fetch(&*fetcher, &ticket, &remaining), None)
                 } else {
                     (fetcher.fetch(&ticket, &remaining), None)
                 };
@@ -669,7 +704,7 @@ impl MediaCache {
         let Some(State::Fetching { signed, probe }) = self.states.remove(&url) else {
             return;
         };
-        if self.rendered.ended(&url, signed, &result) == After::Again {
+        if self.elsewhere.is_none() && self.rendered.ended(&url, signed, &result) == After::Again {
             // Decided again once the rendered body is read.
             self.pump(window, cx);
             return cx.notify();
@@ -878,10 +913,13 @@ impl MediaCache {
     }
 
     /// "Load image from HOST": this picture only, until this description closes.
-    pub fn accept(&mut self, url: &str, cx: &mut Context<Self>) {
-        let ticket = match self.states.get(url) {
-            Some(State::Ended(result)) => result.accept(),
-            _ => decide(url, &[], None).accept(),
+    pub fn accept(&mut self, media: &MediaRef, cx: &mut Context<Self>) {
+        let url = media.url.as_str();
+        let ticket = match (self.states.get(url), &self.elsewhere) {
+            (Some(State::Ended(result)), None) => result.accept(),
+            (Some(State::Ended(result)), Some(_)) => result.accept().map(LoadTicket::elsewhere),
+            (_, Some(board)) => elsewhere::accept(media, &board.host),
+            (_, None) => decide(url, &[], None).accept(),
         };
         let Some(ticket) = ticket else {
             return;
@@ -924,15 +962,17 @@ impl MediaCache {
         });
     }
 
-    /// Where this description's private uploads are read from.
-    pub fn open_body(&mut self, asker: Asker, cx: &mut Context<Self>) {
+    /// Where this description's private uploads are read from, and whose
+    /// board it is on.
+    pub fn open_body(&mut self, source: BodySource, cx: &mut Context<Self>) {
         self.stop_video(cx);
         self.rendered = Rendered::default();
-        self.asker = Some(asker);
+        self.asker = Some(source.asker);
+        self.elsewhere = source.elsewhere;
         self.ask = None;
     }
 
-    pub fn open_sheet(&mut self, same_pr: bool, asker: Asker, cx: &mut Context<Self>) {
+    pub fn open_sheet(&mut self, same_pr: bool, source: BodySource, cx: &mut Context<Self>) {
         if self.parked.is_none() {
             self.cancel_pending();
             let mut states = std::mem::take(&mut self.states);
@@ -952,10 +992,11 @@ impl MediaCache {
                 accepted: std::mem::take(&mut self.accepted),
                 rendered: std::mem::take(&mut self.rendered),
                 asker: self.asker.take(),
+                elsewhere: self.elsewhere.take(),
                 anchor: std::mem::take(&mut self.anchor),
             });
         }
-        self.open_body(asker, cx);
+        self.open_body(source, cx);
     }
 
     pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -974,6 +1015,7 @@ impl MediaCache {
         self.ended.clear();
         self.rendered = Rendered::default();
         self.asker = None;
+        self.elsewhere = None;
         self.anchor = 0.;
     }
 
@@ -1000,6 +1042,7 @@ impl MediaCache {
         self.accepted = overview.accepted;
         self.rendered = overview.rendered;
         self.asker = overview.asker;
+        self.elsewhere = overview.elsewhere;
         self.anchor = overview.anchor;
     }
 
@@ -1050,6 +1093,7 @@ impl MediaCache {
         self.anchor = 0.;
         self.rendered = Rendered::default();
         self.asker = None;
+        self.elsewhere = None;
     }
 
     fn cancel_pending(&mut self) {

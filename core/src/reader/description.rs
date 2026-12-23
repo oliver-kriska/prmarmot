@@ -154,7 +154,31 @@ pub struct Description {
 
 impl Description {
     pub fn new(body: String, truncated: bool, updated_at: Option<String>) -> Self {
-        let blocks = comment::parse(&body, truncated);
+        Self::parsed(
+            comment::parse(&body, truncated),
+            body,
+            truncated,
+            updated_at,
+        )
+    }
+
+    /// A body whose forge leaves some addresses relative to `place`.
+    pub fn at(
+        place: &dyn comment::Place,
+        body: String,
+        truncated: bool,
+        updated_at: Option<String>,
+    ) -> Self {
+        let blocks = comment::parse_at(&body, truncated, place);
+        Self::parsed(blocks, body, truncated, updated_at)
+    }
+
+    fn parsed(
+        blocks: Vec<Block>,
+        body: String,
+        truncated: bool,
+        updated_at: Option<String>,
+    ) -> Self {
         Self {
             body,
             truncated,
@@ -200,6 +224,10 @@ fn media_bytes(media: &crate::reader::media::MediaRef) -> usize {
             MediaOrigin::External { host } => host.len(),
             _ => 0,
         }
+        + media
+            .upload
+            .as_ref()
+            .map_or(0, |upload| upload.held_bytes())
 }
 
 fn block_bytes(block: &Block) -> usize {
