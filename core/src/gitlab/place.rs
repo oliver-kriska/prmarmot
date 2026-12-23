@@ -110,15 +110,16 @@ impl Place for ProjectPlace {
     }
 
     fn reference(&self, before: &str, text: &str) -> Option<Reference> {
-        let mark = text.chars().next()?;
-        let rest = &text[1..];
+        let mut chars = text.chars();
+        let mark = chars.next()?;
+        let rest = chars.as_str();
         if mark == '@' {
             let joined = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/');
             if before.ends_with(joined) {
                 return None;
             }
-            let run = run(rest.chars());
-            let name = rest[..run].trim_end_matches(['.', '-', '/']);
+            let name = rest.get(..run(rest.chars()))?;
+            let name = name.trim_end_matches(['.', '-', '/']);
             // `@all` is everyone in the project, not an account.
             if name == "all" || !name.split('/').all(path_part) {
                 return None;
@@ -136,7 +137,8 @@ impl Place for ProjectPlace {
             _ => return None,
         };
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let number: u32 = rest[..digits].parse().ok()?;
+        let (number, after) = rest.split_at_checked(digits)?;
+        let number: u32 = number.parse().ok()?;
         if number == 0 || number > MAX_NUMBER || rest.starts_with('0') {
             return None;
         }
@@ -146,7 +148,6 @@ impl Place for ProjectPlace {
                 .is_some_and(|c| c.is_alphanumeric() || c == '_')
         };
         // `#3+` and `#3+s` ask GitLab to write the title out.
-        let after = &rest[digits..];
         let suffix = ["+s", "+"]
             .into_iter()
             .find(|suffix| after.strip_prefix(suffix).is_some_and(|rest| !word(rest)))
@@ -154,7 +155,8 @@ impl Place for ProjectPlace {
         if suffix == 0 && word(after) {
             return None;
         }
-        let named = &before[before.len() - run(before.chars().rev())..];
+        let start = before.len().checked_sub(run(before.chars().rev()))?;
+        let named = before.get(start..)?;
         let path = if named.is_empty() {
             // `&#39;` is a character, and `é#3` a word.
             if before.ends_with(|c: char| c.is_alphanumeric() || c == '&') {
@@ -181,7 +183,7 @@ impl Place for ProjectPlace {
         let inner = text.strip_prefix('{')?;
         let end = inner.bytes().take(MAX_SIZE_BYTES).position(|b| b == b'}')?;
         let (mut width, mut height, mut sized) = (None, None, false);
-        for part in inner[..end].split_ascii_whitespace() {
+        for part in inner.get(..end)?.split_ascii_whitespace() {
             let (name, value) = part.split_once('=')?;
             let value = media::side(value.trim_matches(['"', '\'']));
             match name {
@@ -205,6 +207,10 @@ const MAX_NUMBER: u32 = i32::MAX as u32;
 const MAX_PATH_BYTES: usize = 255;
 /// The longest `{…}` read after an image.
 const MAX_SIZE_BYTES: usize = 128;
+
+// The iPad links this file, though nothing there calls it: a slice or an
+// `unwrap` that can panic would leave the file's path, and the forge's name in
+// it, in the app (`scripts/check-ios-strings.sh`). Hence `get` and `?` above.
 
 /// How many of `chars` in a row a path can have, at most
 /// [`MAX_PATH_BYTES`]: all of them are one byte.
