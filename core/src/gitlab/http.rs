@@ -2021,9 +2021,13 @@ mod tests {
     /// KNOWN LIMIT, recorded as it is: glab follows a redirect to 127.0.0.1
     /// past its guard and sends the token there, because Go gives no
     /// loopback address to a proxy. If this fails, glab has changed: read
-    /// [`guard`]'s limit again. Run by hand after a glab upgrade; it uses
-    /// the installed glab, its own config directory, a made-up token and two
-    /// local servers.
+    /// [`guard`]'s limit again. CI has no glab, so run it by hand after a
+    /// glab upgrade:
+    ///
+    /// `cargo test -p prmarmot-core --features http --lib known_limit_glab -- --ignored`
+    ///
+    /// It uses the installed glab, its own config directory, a made-up token
+    /// and two local servers.
     #[cfg(unix)]
     #[test]
     #[ignore = "runs the installed glab against local servers"]

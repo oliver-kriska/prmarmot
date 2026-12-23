@@ -66,7 +66,10 @@ pub(super) fn possible(host: &str, var: impl Fn(&str) -> Option<OsString>) -> bo
     .to_ascii_lowercase();
     let loopback = name == "localhost"
         || name.ends_with(".localhost")
-        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        // An IPv4 address written as IPv6 is loopback to Go, not to Rust.
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback());
     let proxied = PROXIES
         .iter()
         .chain(&["ALL_PROXY", "all_proxy", "REQUEST_METHOD"])
@@ -439,6 +442,7 @@ mod tests {
             "gitlab.com",
             "gitlab.example:8443",
             "10.0.0.4",
+            "::ffff:10.0.0.4",
             "localhost.example",
         ] {
             assert!(possible(host, none), "{host}");
@@ -454,6 +458,9 @@ mod tests {
             "::1",
             "[::1]",
             "[::1]:8443",
+            "::ffff:127.0.0.1",
+            "[::FFFF:127.0.0.1]:8443",
+            "[::ffff:7f00:1]",
         ] {
             assert!(!possible(host, none), "{host}");
         }
