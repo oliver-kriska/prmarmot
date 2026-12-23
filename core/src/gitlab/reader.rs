@@ -24,6 +24,7 @@ use crate::reader::admission::{
     PAGED_PATCH_HOLD_BYTES,
 };
 use crate::reader::comparison::{append_sorted, Evidence, ManifestFile, PullIdentity, PullState};
+use crate::reader::description::{self, Description, MAX_DESCRIPTION_RESPONSE_BYTES};
 use crate::reader::patch::ChangeKind;
 use crate::reader::place::Side;
 use crate::reader::review::{
@@ -228,6 +229,53 @@ pub fn parse_identity(repo: &str, number: u64, value: &Value) -> Result<Read, Re
         count,
         refs,
     })
+}
+
+/// The merge request's description, for Details and the overview: one GET
+/// of the merge request, sent only for the one someone is looking at.
+/// GitLab takes about a million characters, far more than is kept, so a
+/// long one is cut; an answer over the ceiling is an error, never an empty
+/// description.
+pub fn description(
+    transport: &dyn GithubTransport,
+    repo: &str,
+    number: u64,
+) -> Result<Description, GhError> {
+    let read = || {
+        let path = mr_path(repo, number)?;
+        let (text, _) = get(transport, &path, &[], JSON, MAX_DESCRIPTION_RESPONSE_BYTES)?;
+        json(&text, "the merge request")
+    };
+    let value = read().map_err(|error| match error {
+        ReaderError::Gh(error) => error,
+        ReaderError::TooLarge => GhError::Parse("description: the answer was too large".into()),
+        _ => GhError::Parse("description: not a merge request".into()),
+    })?;
+    parse_description(number, &value)
+}
+
+/// Null is GitLab's word for no description; a reply without the field, or
+/// about another merge request, is not one.
+pub fn parse_description(number: u64, value: &Value) -> Result<Description, GhError> {
+    if value.get("iid").and_then(Value::as_u64) != Some(number) {
+        return Err(GhError::Parse(
+            "description: a reply without the number asked for".into(),
+        ));
+    }
+    let body = match value.get("description") {
+        Some(Value::String(body)) => body.as_str(),
+        Some(Value::Null) => "",
+        _ => return Err(GhError::Parse("description: no body".into())),
+    };
+    let (body, truncated) = description::bounded(body);
+    Ok(Description::new(
+        body,
+        truncated,
+        value
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
 }
 
 /// Files in a git diff, by its `diff --git` lines.
@@ -805,6 +853,7 @@ fn comment(note: &Value, commit: Option<&str>, link: Option<&str>) -> Option<Com
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::Provider;
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -990,6 +1039,145 @@ mod tests {
             identity(&Script::default(), "app", 7),
             Err(ReaderError::Invalid(_))
         ));
+    }
+
+    fn described(description: Value) -> Value {
+        serde_json::json!({
+            "id": 900, "iid": 7, "title": "Teach the parser", "state": "opened",
+            "description": description, "updated_at": "2026-12-15T08:41:25.900Z",
+        })
+    }
+
+    #[test]
+    fn a_description_is_one_bounded_get_of_the_merge_request() {
+        let script = std::sync::Arc::new(Script::new(vec![ok(described(
+            "## Why\n\nKeeps the **map**.".into(),
+        )
+        .to_string())]));
+        let provider = crate::gitlab::GitlabProvider::new(script.clone());
+        assert!(provider.reads_descriptions());
+        let got = provider.description(REPO, 7).unwrap();
+        assert_eq!(got.body, "## Why\n\nKeeps the **map**.");
+        assert!(!got.truncated);
+        assert_eq!(got.updated_at.as_deref(), Some("2026-12-15T08:41:25.900Z"));
+        assert_eq!(got.blocks().len(), 2);
+        assert_eq!(
+            script.log(),
+            [format!(
+                "GET {MR} [] application/json {MAX_DESCRIPTION_RESPONSE_BYTES}"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_null_description_is_empty_and_a_reply_without_one_is_an_error() {
+        let read = |value: Value| parse_description(7, &value);
+        for none in [Value::Null, "".into()] {
+            let got = read(described(none)).unwrap();
+            assert_eq!((got.body.as_str(), got.blocks().len()), ("", 0));
+        }
+        let mut value = described("x".into());
+        value.as_object_mut().unwrap().remove("description");
+        assert!(read(value).is_err(), "no field");
+        assert!(read(described(7.into())).is_err(), "not text");
+        assert!(
+            parse_description(8, &described("x".into())).is_err(),
+            "another merge request"
+        );
+    }
+
+    #[test]
+    fn a_long_description_is_cut_and_an_answer_over_the_ceiling_is_an_error() {
+        use crate::reader::description::MAX_DESCRIPTION_BYTES;
+        let long = "é".repeat(MAX_DESCRIPTION_BYTES);
+        let got = parse_description(7, &described(long.into())).unwrap();
+        assert!(got.truncated && got.body.len() <= MAX_DESCRIPTION_BYTES);
+        let script = Script::new(vec![Ok((TextBody::TooLarge, Vec::new()))]);
+        assert!(matches!(
+            description(&script, REPO, 7),
+            Err(GhError::Parse(_))
+        ));
+    }
+
+    /// Details words a pause, a time limit and a refusal apart, so each
+    /// error arrives as the transport gave it. A project that is not a path
+    /// is never asked for.
+    #[test]
+    fn a_refused_description_keeps_its_error_and_a_bad_project_asks_nothing() {
+        let limited = GhError::ProviderRateLimited {
+            provider: "GitLab",
+            reset_epoch: Some(9),
+            retry_after_secs: Some(60),
+        };
+        let busy = GhError::Http {
+            status: 503,
+            message: "GitLab refused the request (HTTP 503)".into(),
+        };
+        let script = std::sync::Arc::new(Script::new(vec![
+            Err(limited.clone()),
+            Err(busy.clone()),
+            not_found(),
+            ok("<html>"),
+        ]));
+        let provider = crate::gitlab::GitlabProvider::new(script.clone());
+        assert_eq!(provider.description(REPO, 7).unwrap_err(), limited);
+        let gave_up = provider.description(REPO, 7).unwrap_err();
+        assert_eq!(gave_up, busy);
+        assert!(provider.gave_up(&gave_up));
+        let gone = provider.description(REPO, 7).unwrap_err();
+        assert!(matches!(gone, GhError::Http { status: 404, .. }));
+        assert!(!provider.gave_up(&gone));
+        assert!(matches!(
+            provider.description(REPO, 7),
+            Err(GhError::Parse(_))
+        ));
+        assert_eq!(script.log().len(), 4);
+        assert!(provider.description("app", 7).is_err());
+        assert!(provider.description("team/../app", 7).is_err());
+        assert!(provider.description(REPO, 0).is_err());
+        assert_eq!(script.log().len(), 4, "nothing more was sent");
+    }
+
+    /// GitLab writes an upload as a path under the project. That is no
+    /// address, so nothing is fetched for it and its words stand in.
+    #[test]
+    fn an_upload_named_by_a_path_is_never_an_address() {
+        use crate::reader::comment::{Block, Inline};
+        let got = parse_description(
+            7,
+            &described("![Trail map](/uploads/0a1b2c/map.png)".into()),
+        )
+        .unwrap();
+        let [Block::Paragraph(inlines)] = got.blocks() else {
+            panic!("{:?}", got.blocks())
+        };
+        assert!(
+            matches!(inlines.as_slice(), [Inline::Image { alt, src: None }] if alt == "Trail map"),
+            "{inlines:?}"
+        );
+    }
+
+    /// Details, then the diff reader, then its threads, on one merge
+    /// request: the merge request itself is read four times, each for its
+    /// own purpose, beside its diff and its discussions.
+    #[test]
+    fn details_and_the_reader_read_the_merge_request_four_times() {
+        let script = std::sync::Arc::new(Script::new(vec![
+            ok(described("Why".into()).to_string()),
+            mr(HEAD, "1".into()),
+            raw(1),
+            mr(HEAD, "1".into()),
+            mr(HEAD, "1".into()),
+            paged("[]", None),
+        ]));
+        let provider = crate::gitlab::GitlabProvider::new(script.clone());
+        provider.description(REPO, 7).unwrap();
+        provider.reader_comparison(REPO, 7, None, &never).unwrap();
+        provider.reader_threads(REPO, 7, URL, None).unwrap();
+        let log = script.log();
+        let itself = format!("GET {MR} [] application/json {MAX_DESCRIPTION_RESPONSE_BYTES}");
+        assert_eq!(log.iter().filter(|line| **line == itself).count(), 4);
+        assert_eq!(log.len(), 6, "{log:?}");
     }
 
     #[test]
@@ -1548,6 +1736,35 @@ mod live {
             Some((repo, number)) => read_threads(&repo, number),
             None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
         }
+    }
+
+    fn read_description(repo: &str, number: u64) {
+        use crate::reader::comment::Block;
+        let got = description(&glab(), repo, number).unwrap();
+        let media = |b: &&Block| matches!(b, Block::Media { .. });
+        println!(
+            "{number}: {} bytes, cut {}, {} blocks, {} of them media, changed at {:?}",
+            got.body.len(),
+            got.truncated,
+            got.blocks().len(),
+            got.blocks().iter().filter(media).count(),
+            got.updated_at
+        );
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn description_own_merge_request() {
+        match own_merge_request() {
+            Some((repo, number)) => read_description(&repo, number),
+            None => println!("PRMARMOT_LIVE_GITLAB_MR is not set: skipped"),
+        }
+    }
+
+    #[test]
+    #[ignore = "live, read-only, needs a glab login for gitlab.com"]
+    fn description_gitlab_272273() {
+        read_description("gitlab-org/gitlab", 272273);
     }
 
     #[test]

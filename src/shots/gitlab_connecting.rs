@@ -163,8 +163,9 @@ fn assert_gitlab_shortcuts() {
         let lists = |label| rows.iter().any(|(_, what, _)| what == label);
         assert!(lists("Read the selected MR's changes"), "{rows:?}");
         assert!(lists("Find in loaded changes"), "{rows:?}");
-        assert!(!lists("Find in overview"), "{rows:?}");
-        assert!(!rows.iter().any(|(_, _, keys)| keys == "i"), "{rows:?}");
+        assert!(lists("Read the selected MR's overview"), "{rows:?}");
+        assert!(lists("Find in overview"), "{rows:?}");
+        assert!(lists("Toggle description"), "{rows:?}");
     });
 }
 

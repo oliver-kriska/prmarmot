@@ -108,7 +108,8 @@ pub fn paused_line(provider: &str, left_ms: u64) -> String {
 /// The line standing in for a description not shown: loading (once a
 /// request went out), failed or paused. `None` for [`Shown::Ready`] and for
 /// [`Shown::Idle`], whose reserved space says nothing while the selection
-/// settles. A request GitHub gave up on adds the query-timeout sentence.
+/// settles. A request GitHub gave up on adds the query-timeout sentence,
+/// which is about GitHub's own limit, so no other provider's line has it.
 pub fn standing_line(shown: &Shown, provider: &str) -> Option<String> {
     match shown {
         Shown::Idle | Shown::Ready(_) => None,
@@ -117,7 +118,9 @@ pub fn standing_line(shown: &Shown, provider: &str) -> Option<String> {
         Shown::Loading => Some(LOADING.to_owned()),
         Shown::Failed {
             why: Failure::GaveUp,
-        } => Some(format!("{FAILED} {}", crate::status::query_timeout_text())),
+        } if provider == crate::provider::GITHUB_NAME => {
+            Some(format!("{FAILED} {}", crate::status::query_timeout_text()))
+        }
         Shown::Failed { .. } => Some(FAILED.to_owned()),
         Shown::Paused { left_ms } => Some(paused_line(provider, *left_ms)),
     }
@@ -282,7 +285,8 @@ pub fn parse_answer(answer: &Value) -> Result<Description, GhError> {
     ))
 }
 
-fn bounded(body: &str) -> (String, bool) {
+/// `body` cut at [`MAX_DESCRIPTION_BYTES`], and whether it was.
+pub(crate) fn bounded(body: &str) -> (String, bool) {
     if body.len() <= MAX_DESCRIPTION_BYTES {
         return (body.to_owned(), false);
     }
@@ -987,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn only_github_reads_descriptions_and_with_one_bounded_request() {
+    fn github_reads_a_description_with_one_bounded_request_and_pushin_reads_none() {
         use crate::provider::Provider;
         let transport = Arc::new(Counted::default());
         let github = crate::github::provider::GithubProvider::new(transport.clone(), None);
@@ -997,8 +1001,6 @@ mod tests {
         let sent = transport.0.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, MAX_DESCRIPTION_RESPONSE_BYTES);
-        let gitlab = crate::gitlab::GitlabProvider::new(Arc::new(Counted::default()));
-        assert!(!gitlab.reads_descriptions());
         let pushin = crate::pushin::PushinProvider::new(Arc::new(Counted::default()));
         assert!(!pushin.reads_descriptions());
     }
@@ -1213,16 +1215,17 @@ mod tests {
             .as_deref(),
             Some(FAILED)
         );
-        let gave_up = standing_line(
-            &Shown::Failed {
-                why: Failure::GaveUp,
-            },
-            "GitHub",
-        )
-        .unwrap();
-        assert!(
-            gave_up.starts_with(FAILED) && gave_up.ends_with(crate::status::query_timeout_text())
+        let gave_up = Shown::Failed {
+            why: Failure::GaveUp,
+        };
+        assert_eq!(
+            standing_line(&gave_up, "GitHub").as_deref(),
+            Some(
+                "Couldn't load description. GitHub gave up on this request before it finished \
+                 \u{2014} it stops answering after about 10 seconds. Try again in a moment."
+            )
         );
+        assert_eq!(standing_line(&gave_up, "Other").as_deref(), Some(FAILED));
         assert_eq!(
             standing_line(&Shown::Paused { left_ms: 240_000 }, "GitHub").as_deref(),
             Some("GitHub rate limited \u{2014} try again in 4m")
