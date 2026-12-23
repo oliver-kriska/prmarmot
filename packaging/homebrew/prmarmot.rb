@@ -45,6 +45,7 @@ cask "prmarmot" do
     "~/.local/state/prmarmot",
     "~/Library/Application Support/prmarmot",
     "~/Library/Caches/dev.oliverkriska.prmarmot",
+    "~/Library/Caches/prmarmot",
     "~/Library/Saved Application State/dev.oliverkriska.prmarmot.savedState",
   ]
 end
