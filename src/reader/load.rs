@@ -18,6 +18,7 @@ use prmarmot_core::provider::Provider;
 use prmarmot_core::reader::admission::{self, Admission, Budget, Measure, Used};
 use prmarmot_core::reader::comparison::{Evidence, ManifestFile, PullIdentity};
 use prmarmot_core::reader::files::{placeholder_diff, FileEntry, FileState};
+use prmarmot_core::reader::more_lines;
 use prmarmot_core::reader::patch::{self, FilePatch};
 use prmarmot_core::reader::rows::{self, ChangedRange, ContextRun};
 use prmarmot_core::reader::words::{self, Span};
@@ -42,6 +43,9 @@ pub struct Batch {
     /// Files drawn plain past the colouring bound, by path, and the
     /// language each would have had (its header says so).
     pub bound: HashMap<String, SharedString>,
+    /// The patches of admitted files that leave unchanged lines out, for
+    /// Load unchanged lines (`more_lines::offered`).
+    pub patches: Vec<(String, Arc<str>)>,
     pub stopped: Option<Stopped>,
     pub evidence: Evidence,
 }
@@ -238,6 +242,7 @@ fn admit<S: AsRef<str>>(
         runs: HashMap::new(),
         contexts: HashMap::new(),
         bound: HashMap::new(),
+        patches: Vec::new(),
         stopped,
         evidence,
     };
@@ -279,6 +284,9 @@ fn admit<S: AsRef<str>>(
                     let (parsed, bound) = plain_if_large(parsed.remove(0), &Measure::of(&file));
                     if let Some(language) = bound {
                         batch.bound.insert(entry.path.clone(), language);
+                    }
+                    if more_lines::offered(text) {
+                        batch.patches.push((entry.path.clone(), Arc::from(text)));
                     }
                     batch.entries.push(entry);
                     batch.files.push(parsed);
@@ -332,8 +340,23 @@ fn sort_together(batch: &mut Batch) {
 /// reader's own name for the file where it has one. Past it, also the
 /// language the file would have had.
 fn plain_if_large(file: DiffFile, measure: &Measure) -> (DiffFile, Option<SharedString>) {
+    // Measurement only: what colouring a file past the bound would cost.
+    #[cfg(all(test, feature = "shots"))]
+    if SHOTS_KEEP_COLOUR.load(Ordering::Relaxed) {
+        let small = Measure {
+            bytes: 0,
+            lines: 0,
+            ..measure.clone()
+        };
+        return super::syntax::coloured_as(file, &small);
+    }
     super::syntax::coloured_as(file, measure)
 }
+
+/// A scene that measures colouring past the bound sets this (the scenes
+/// run one at a time).
+#[cfg(all(test, feature = "shots"))]
+pub(crate) static SHOTS_KEEP_COLOUR: AtomicBool = AtomicBool::new(false);
 
 /// Changed words of one file's patch, or none past the colouring bound:
 /// there the file stays row-only, the same bound that keeps it plain.
@@ -387,6 +410,8 @@ pub struct Prepared {
     pub words: HashMap<String, Vec<Span>>,
     pub runs: HashMap<String, Vec<ChangedRange>>,
     pub contexts: HashMap<String, Vec<ContextRun>>,
+    /// As [`Batch::patches`].
+    pub patches: Vec<(String, Arc<str>)>,
 }
 
 /// Parse files already admitted and charged (Load remaining files). The
@@ -395,16 +420,36 @@ pub fn prepare_loaded(
     items: Vec<(String, String)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Prepared, ReaderError> {
+    prepare(items, cancelled, true)
+}
+
+/// A file whose unchanged lines were put into its patch, parsed like a
+/// loaded one; its patch is not held again (it leaves nothing out).
+pub fn prepare_spliced(path: String, text: String) -> Result<Prepared, ReaderError> {
+    prepare(vec![(path, text)], &|| false, false)
+}
+
+fn prepare(
+    items: Vec<(String, String)>,
+    cancelled: &dyn Fn() -> bool,
+    hold: bool,
+) -> Result<Prepared, ReaderError> {
     let mut prepared = Prepared {
         files: Vec::with_capacity(items.len()),
         bound: HashMap::new(),
         words: HashMap::new(),
         runs: HashMap::new(),
         contexts: HashMap::new(),
+        patches: Vec::new(),
     };
     for (path, text) in items {
         if cancelled() {
             return Err(ReaderError::Cancelled);
+        }
+        if hold && more_lines::offered(&text) {
+            prepared
+                .patches
+                .push((path.clone(), Arc::from(text.as_str())));
         }
         let scanned = patch::scan(&text);
         let parsed = scanned.first().and_then(|file| {

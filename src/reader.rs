@@ -18,6 +18,9 @@ mod load;
 pub(crate) mod markdown;
 pub mod media;
 pub mod more;
+mod more_lines;
+#[cfg(all(test, feature = "shots"))]
+pub(crate) use load::SHOTS_KEEP_COLOUR;
 pub mod places;
 mod progress;
 mod syntax;
@@ -205,6 +208,9 @@ struct Ready {
     /// Files drawn plain past the colouring bound (`load::Batch::bound`).
     bound: Rc<HashMap<String, SharedString>>,
     used: Used,
+    /// Load unchanged lines: the patches held for it, what each header
+    /// offers, and the files whose lines are in.
+    more: more_lines::Lines,
     stopped: Option<Stopped>,
     /// How the loaded files are known to be one revision (manifest only).
     evidence: Evidence,
@@ -2227,6 +2233,8 @@ impl ReaderView {
             used.bytes
         );
         let entries = batch.entries;
+        let mut more = more_lines::Lines::new(self.provider.reads_file_lines());
+        more.hold(batch.patches);
         Ready {
             index: Rc::new(index_of(&entries)),
             parents: Rc::new(parents_of(&entries)),
@@ -2242,6 +2250,7 @@ impl ReaderView {
             fills: line_fills::LineFills::of(batch.runs, batch.contexts),
             bound: Rc::new(batch.bound),
             used,
+            more,
             stopped: batch.stopped,
             evidence: batch.evidence,
             paged,
@@ -3487,6 +3496,7 @@ impl ReaderView {
                     *slot = file;
                 }
                 ready.fills.insert(entry.path.clone(), &text);
+                ready.more.hold_one(&entry.path, &text);
                 let files = ready.files.clone();
                 let path = entry.path.clone();
                 ready.thread_origin = None;
@@ -3521,6 +3531,149 @@ impl ReaderView {
             self.mark_loaded_words(entry.path.clone(), text, cx);
         }
         // The file's lines are searchable now.
+        self.run_find(false, cx);
+        cx.notify();
+    }
+
+    /// Load unchanged lines (Oliver, 2026-12-23): one read of the file at
+    /// the head commit, off the main thread; nothing moves while it waits.
+    /// A reader with no room left says so and sends nothing.
+    fn load_more_lines(&mut self, at: usize, cx: &mut Context<Self>) {
+        // A page is charged against the usage when it starts (N2).
+        if self._refresh.is_some() {
+            return;
+        }
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        let Some(entry) = ready.entries.get(at) else {
+            return;
+        };
+        if entry.state != FileState::Shown {
+            return;
+        }
+        let path = entry.path.clone();
+        let Some(original) = ready.more.patch(&path) else {
+            return;
+        };
+        if !more_lines::room(&original, &budget(), ready.used) {
+            ready.more.ended(
+                &path,
+                more_lines::Offer::Refused(copy::UNCHANGED_LINES_OVER_LIMIT.into()),
+            );
+            cx.notify();
+            return;
+        }
+        ready.more.set(&path, more_lines::Offer::Loading);
+        let provider = self.provider.clone();
+        let pull = ready.pull.clone();
+        let state = ready.state.downgrade();
+        let key = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let read_path = path.clone();
+            let outcome = cx
+                .background_spawn(async move {
+                    more_lines::read(provider.as_ref(), &pull, &read_path, &original)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let same =
+                    matches!(&this.body, Body::Ready(ready) if ready.state.downgrade() == state);
+                if same {
+                    this.finish_more_lines(path, outcome, cx);
+                }
+            });
+        });
+        ready.more.keep_read(key, task);
+        cx.notify();
+    }
+
+    /// The read's outcome: the lines charged and put in, or why not, said
+    /// under the file's header. The line at the top stays at the top.
+    fn finish_more_lines(
+        &mut self,
+        path: String,
+        outcome: more_lines::Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        let Body::Ready(ready) = &mut self.body else {
+            return;
+        };
+        if ready.more.offer(&path) != Some(&more_lines::Offer::Loading) {
+            return;
+        }
+        let mut read = match outcome {
+            more_lines::Outcome::Read(read) => *read,
+            more_lines::Outcome::Failed(text) => {
+                ready.more.ended(&path, more_lines::Offer::Failed(text));
+                cx.notify();
+                return;
+            }
+            more_lines::Outcome::Refused(text) => {
+                ready.more.ended(&path, more_lines::Offer::Refused(text));
+                cx.notify();
+                return;
+            }
+        };
+        let decision = prmarmot_core::reader::more_lines::charge(
+            read.original,
+            &read.size.measure(&path),
+            &budget(),
+            &mut ready.used,
+        );
+        if decision != admission::Admission::Admit {
+            let text = more_lines::refusal(decision);
+            ready
+                .more
+                .ended(&path, more_lines::Offer::Refused(text.into()));
+            cx.notify();
+            return;
+        }
+        let top = {
+            let state = ready.state.read(cx);
+            state
+                .top_visible_line(DiffSide::Modified)
+                .or_else(|| state.top_visible_line(DiffSide::Original))
+        };
+        let was_plain = ready.bound.contains_key(&path);
+        let spliced_cost = prmarmot_core::reader::more_lines::cost(&read.size.measure(&path));
+        let Some((_, Ok(file))) = read.prepared.files.pop() else {
+            return;
+        };
+        install_prepared(ready, &path, file, &mut read.prepared);
+        let plain = !was_plain && ready.bound.contains_key(&path);
+        if let Some(back) = ready
+            .more
+            .spliced(&path, read.original, spliced_cost, plain)
+        {
+            // Past the bound the oldest file gives its lines back: drawn with
+            // its own patch again, charged as it was.
+            prmarmot_core::reader::more_lines::give_back(back.cost, back.spliced, &mut ready.used);
+            if let Ok(mut prepared) =
+                load::prepare_loaded(vec![(back.path.clone(), back.text.to_string())], &|| false)
+            {
+                prepared.patches.clear();
+                if let Some((_, Ok(file))) = prepared.files.pop() {
+                    install_prepared(ready, &back.path, file, &mut prepared);
+                }
+            }
+        }
+        // Our own rebuild: where it leaves the top line is not a move.
+        own_scroll(ready);
+        let files = ready.files.clone();
+        let current = ready
+            .current
+            .and_then(|at| ready.entries.get(at))
+            .map(|entry| entry.path.clone());
+        ready.state.update(cx, |state, cx| {
+            state.set_files(files, cx);
+            match (top.filter(|top| state.has_line(top)), current) {
+                (Some(top), _) => state.scroll_to_line(top, cx),
+                (None, Some(path)) => state.scroll_to_file(&path, cx),
+                (None, None) => keep_top(state, cx),
+            }
+        });
+        // The new lines are searchable now.
         self.run_find(false, cx);
         cx.notify();
     }
@@ -3662,6 +3815,7 @@ impl ReaderView {
         ready.words.extend(prepared.words);
         ready.fills.extend(prepared.runs, prepared.contexts);
         Rc::make_mut(&mut ready.bound).extend(prepared.bound);
+        ready.more.hold(prepared.patches);
         ready.entries = Rc::new(entries);
         // Our own rebuild: where it leaves the top line is not a move.
         own_scroll(ready);
@@ -3789,6 +3943,11 @@ impl ReaderView {
         let Some(page) = page_to_retry(self._refresh.is_some(), ready.stopped.as_ref()) else {
             return;
         };
+        // A page is admitted against what this reader has used when it
+        // starts: it waits for a read of unchanged lines to be charged.
+        if ready.more.loading() {
+            return;
+        }
         let pull = ready.pull.clone();
         let used = ready.used;
         // The text Load file already keeps counts against this page (P11).
@@ -3839,6 +3998,7 @@ impl ReaderView {
                 ready.words.extend(batch.words);
                 ready.fills.extend(batch.runs, batch.contexts);
                 Rc::make_mut(&mut ready.bound).extend(batch.bound);
+                ready.more.hold(batch.patches);
                 ready.used.bytes += charged.bytes;
                 ready.used.lines += charged.lines;
                 ready.stopped = batch.stopped;
@@ -4381,6 +4541,18 @@ impl ReaderView {
                     let in_code = ready.state.focus_handle(cx).contains_focused(window, cx);
                     if let Some(at) = viewed_key_target(in_code, ready.current) {
                         self.toggle_viewed(at, cx);
+                    }
+                }
+                true
+            }
+            // Load unchanged lines of the current file.
+            "e" => {
+                if let Body::Ready(ready) = &self.body {
+                    let in_code = ready.state.focus_handle(cx).contains_focused(window, cx);
+                    if let Some(at) = viewed_key_target(in_code, ready.current) {
+                        if !event.is_held {
+                            self.load_more_lines(at, cx);
+                        }
                     }
                 }
                 true
@@ -5512,7 +5684,7 @@ impl ReaderView {
                 .collect::<Vec<_>>()
         });
         let counts = Rc::new(self.review.counts());
-        let colouring = (self.syntax, ready.bound.clone());
+        let colouring = (self.syntax, ready.bound.clone(), ready.more.offers());
         let viewed = self.viewed_for_headers();
         let (annotations, cards) = self.annotations(cx);
         let card_view = view.clone();
@@ -5619,7 +5791,7 @@ impl ReaderView {
                     &view,
                     &url,
                     (current, stroke, &painted),
-                    (colouring.0, &colouring.1),
+                    (colouring.0, &colouring.1, &colouring.2),
                     cx,
                 )
             })
@@ -5828,6 +6000,31 @@ fn header_only_paths(entries: &[FileEntry]) -> Vec<SharedString> {
 const MAX_WORD_TASKS: usize = 4;
 
 /// Keep `task` for `path`: one per path, at most [`MAX_WORD_TASKS`], FIFO.
+/// A file parsed off the main thread in place of the one shown: its
+/// stream file, changed words, line runs and colouring bound.
+fn install_prepared(ready: &mut Ready, path: &str, file: DiffFile, prepared: &mut load::Prepared) {
+    if let Some(slot) = ready.files.iter_mut().find(|f| f.path().as_str() == path) {
+        *slot = file;
+    }
+    ready.words.insert(
+        path.to_owned(),
+        prepared.words.remove(path).unwrap_or_default(),
+    );
+    ready.fills.extend(
+        std::mem::take(&mut prepared.runs),
+        std::mem::take(&mut prepared.contexts),
+    );
+    let bound = Rc::make_mut(&mut ready.bound);
+    match prepared.bound.remove(path) {
+        Some(language) => {
+            bound.insert(path.to_owned(), language);
+        }
+        None => {
+            bound.remove(path);
+        }
+    }
+}
+
 fn keep_task<T>(tasks: &mut VecDeque<(String, T)>, path: String, task: T) {
     tasks.retain(|(kept, _)| *kept != path);
     while tasks.len() >= MAX_WORD_TASKS {
@@ -5955,7 +6152,11 @@ fn header(
     view: &WeakEntity<ReaderView>,
     url: &SharedString,
     (current, stroke, painted): (Option<usize>, u32, &Rc<RefCell<top_file::Painted>>),
-    (colour, bound): (bool, &HashMap<String, SharedString>),
+    (colour, bound, more): (
+        bool,
+        &HashMap<String, SharedString>,
+        &HashMap<String, more_lines::Offer>,
+    ),
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -5991,6 +6192,39 @@ fn header(
             .text_color(theme.muted_foreground)
             .child(text)
     };
+    // Load unchanged lines (Oliver, 2026-12-23): a quiet action of a shown
+    // file, beside where Load file sits for a kept one; its outcome is said
+    // under the header like the file's other notes.
+    let offer = more
+        .get(&entry.path)
+        .filter(|_| entry.state == FileState::Shown);
+    let more_button = offer.and_then(|offer| {
+        let label = match offer {
+            more_lines::Offer::Load => copy::LOAD_UNCHANGED_LINES,
+            more_lines::Offer::Loading => copy::LOADING_UNCHANGED_LINES,
+            more_lines::Offer::Failed(_) => copy::TRY_AGAIN,
+            _ => return None,
+        };
+        let view = view.clone();
+        Some(
+            Button::new(("reader-more-lines", at))
+                .xsmall()
+                .ghost()
+                .label(label)
+                .disabled(paging || *offer == more_lines::Offer::Loading)
+                .tooltip(copy::LOAD_UNCHANGED_LINES_HINT)
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.load_more_lines(at, cx));
+                }),
+        )
+    });
+    let more_note = offer.and_then(|offer| match offer {
+        more_lines::Offer::Failed(text) | more_lines::Offer::Refused(text) => {
+            Some(quiet(text.to_string()))
+        }
+        more_lines::Offer::Plain => Some(quiet(copy::SYNTAX_OVER_BOUND.to_owned())),
+        _ => None,
+    });
     let is_viewed = viewed.0.contains(&entry.path);
     let changed = (!is_viewed && viewed.1.contains(&entry.path))
         .then(|| quiet(copy::VIEWED_CHANGED.to_owned()));
@@ -6128,12 +6362,14 @@ fn header(
                 // Load file and the browser link first; Viewed trails
                 // (1169 #5).
                 .children(load)
+                .children(more_button)
                 .children(browser)
                 .child(viewed_box),
         )
         .children(former.map(quiet))
         .children(changed)
         .children(note.map(quiet))
+        .children(more_note)
         .into_any_element()
 }
 
