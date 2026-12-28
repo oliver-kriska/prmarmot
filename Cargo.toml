@@ -130,7 +130,7 @@ gpui_apple = { package = "gpui-fast-apple", version = "=0.1.22", optional = true
 
 # Desktop notifications elsewhere (freedesktop D-Bus).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-notify-rust = "=4.19.0"
+notify-rust = "=4.19.1"
 
 # No tokio, no reqwest — transport is a `gh` subprocess on GPUI's background executor.
 # No `open` crate — gpui's cx.open_url covers open-in-browser.
